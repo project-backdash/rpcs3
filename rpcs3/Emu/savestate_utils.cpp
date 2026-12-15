@@ -9,6 +9,8 @@
 #include "savestate_utils.hpp"
 
 #include "System.h"
+#include "Emu/Cell/PPUThread.h"
+#include "Emu/PBD/core/session/pbd_setup_capture.h"
 
 #include <set>
 #include <span>
@@ -627,6 +629,12 @@ extern u16 serial_breathe_and_tag(utils::serial& ar, std::string_view name, bool
 	return ::stx::serial_breathe_and_tag(ar, name, tag_bit);
 }
 
+// First-run setup needs guard provenance. Ordinary games keep the original counter-only admission path.
+hle_locks_t::hle_locks_t()
+	: record_calls(pbd::setup_capture::verification_requested())
+{
+}
+
 [[noreturn]] void hle_locks_t::lock()
 {
 	// Unreachable
@@ -637,6 +645,9 @@ bool hle_locks_t::try_lock()
 {
 	while (true)
 	{
+		std::unique_lock calls_lock(calls_mutex, std::defer_lock);
+		if (record_calls)
+			calls_lock.lock();
 		auto [old, success] = lock_val.fetch_op([](s64& value)
 		{
 			if (value >= 0)
@@ -650,9 +661,17 @@ bool hle_locks_t::try_lock()
 
 		if (success)
 		{
+			if (record_calls)
+			{
+				const auto ppu = get_current_cpu_thread<ppu_thread>();
+				calls[std::this_thread::get_id()].push_back(fmt::format("%s on %s",
+					ppu && ppu->current_function ? ppu->current_function : "unknown HLE call", thread_ctrl::get_name()));
+			}
 			return true;
 		}
 
+		if (calls_lock.owns_lock())
+			calls_lock.unlock();
 		if (old == finalized)
 		{
 			break;
@@ -666,7 +685,32 @@ bool hle_locks_t::try_lock()
 
 void hle_locks_t::unlock()
 {
+	if (record_calls)
+	{
+		std::lock_guard lock(calls_mutex);
+		const auto it = calls.find(std::this_thread::get_id());
+		ensure(it != calls.end() && !it->second.empty());
+		it->second.pop_back();
+		if (it->second.empty())
+			calls.erase(it);
+		lock_val--;
+		return;
+	}
 	lock_val--;
+}
+
+std::string hle_locks_t::open_calls()
+{
+	std::lock_guard lock(calls_mutex);
+	std::string names;
+	for (const auto& [thread, held] : calls)
+		for (const auto& name : held)
+		{
+			if (!names.empty())
+				names += "; ";
+			names += name;
+		}
+	return names.empty() ? "unknown (guard ended before snapshot)" : names;
 }
 
 bool hle_locks_t::try_finalize(std::function<bool()> test)

@@ -68,6 +68,7 @@ target_sources(rpcs3_emu PRIVATE
     ../util/emu_utils.cpp
     ../util/media_utils.cpp
     ../util/video_provider.cpp
+    ../util/pbd_clips.cpp
     ../util/logs.cpp
     ../util/yaml.cpp
     ../util/vm_native.cpp
@@ -107,10 +108,37 @@ set_source_files_properties("../../Utilities/JITLLVM.cpp" "../../Utilities/JITAS
     SKIP_PRECOMPILE_HEADERS ON
 )
 
-set_source_files_properties("../util/yaml.cpp" PROPERTIES
-    COMPILE_FLAGS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>"
-    SKIP_PRECOMPILE_HEADERS ON
+set(RPCS3_EXCEPTION_CONSUMERS
+    "../util/yaml.cpp"
+    "../util/logs.cpp"
+    "../../Utilities/File.cpp"
+    "System.cpp"
+    "Cell/Modules/cellAtracXdec.cpp"
+    "Cell/Modules/cellPad.cpp"
+    "GDB.cpp"
+    "Cell/PPUThread.cpp"
+    "Cell/PPUTranslator.cpp"
+    "RSX/Core/RSXDisplayEngine.cpp"
+    "RSX/Core/RSXRendererFactory.cpp"
+    "RSX/Overlays/overlay_perf_metrics.cpp"
+    "RSX/RSXThread.cpp"
+    "RSX/GL/GLDraw.cpp"
+    "RSX/GL/GLGSRender.cpp"
+    "RSX/GL/GLPresent.cpp"
+    "RSX/GL/GLRenderTargets.cpp"
+    "RSX/GL/GLTexture.cpp"
+    "RSX/GL/GLVertexBuffers.cpp"
+    "RSX/VK/VKDraw.cpp"
+    "RSX/VK/VKGSRender.cpp"
+    "RSX/VK/VKHelpers.cpp"
+    "RSX/VK/VKPresent.cpp"
+    "RSX/VK/VKQueryPool.cpp"
+    "RSX/VK/VKResourceManager.cpp"
+    "RSX/VK/VKTexture.cpp"
+    "RSX/VK/VKVertexBuffers.cpp"
 )
+set_property(SOURCE ${RPCS3_EXCEPTION_CONSUMERS} APPEND PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>")
+set_source_files_properties(${RPCS3_EXCEPTION_CONSUMERS} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
 # Crypto
 target_sources(rpcs3_emu PRIVATE
@@ -158,7 +186,12 @@ target_sources(rpcs3_emu PRIVATE
 )
 
 if(USE_FAUDIO)
-    find_package(SDL3)
+    if(TARGET SDL3::SDL3 AND NOT USE_SYSTEM_SDL)
+        get_target_property(SDL3_VERSION SDL3::SDL3 SDL_FULL_VERSION)
+        set(SDL3_FOUND TRUE)
+    else()
+        find_package(SDL3)
+    endif()
     if(SDL3_FOUND AND SDL3_VERSION VERSION_GREATER_EQUAL 3.2.0)
         target_sources(rpcs3_emu PRIVATE
             Audio/FAudio/FAudioBackend.cpp
@@ -180,6 +213,13 @@ if(WIN32)
     target_link_libraries(rpcs3_emu PRIVATE pdh bcrypt dbghelp)
 endif()
 
+# The rollback session's diagnostic extension
+if(PBD_DIAGNOSTIC_BUILD)
+    target_sources(rpcs3_emu PRIVATE
+        PBD/emulator/rollback/pbd_diagnostic_session.cpp
+    )
+endif()
+
 # Cell
 target_sources(rpcs3_emu PRIVATE
     Cell/ErrorCodes.cpp
@@ -190,6 +230,115 @@ target_sources(rpcs3_emu PRIVATE
     Cell/PPUInterpreter.cpp
     Cell/PPUModule.cpp
     Cell/PPUThread.cpp
+    PBD/emulator/game/pbd_ppu_object_name.cpp
+    PBD/platform/pbd_owner_timeline.cpp
+    PBD/emulator/game/pbd_fn_hook.cpp
+    PBD/emulator/rollback/pbd_rollback_session.cpp
+    PBD/emulator/session/pbd_session_setup.cpp
+    PBD/emulator/rollback/pbd_checkpoint_setup.cpp
+    PBD/emulator/rollback/pbd_boundary_completion.cpp
+    PBD/emulator/rollback/pbd_boundary_dispatch.cpp
+    PBD/emulator/rollback/pbd_correction_execution.cpp
+    PBD/emulator/rollback/pbd_correction_memory.cpp
+    PBD/emulator/practice/pbd_dummy_contact_observation.cpp
+    PBD/emulator/practice/pbd_dummy_native_route.cpp
+    PBD/emulator/session/pbd_exit_gate.cpp
+    PBD/emulator/input/pbd_input_selection.cpp
+    PBD/emulator/match/pbd_lobby_start.cpp
+    PBD/emulator/peer/pbd_peer_timing.cpp
+    PBD/emulator/practice/pbd_practice_boundary_commands.cpp
+    PBD/emulator/practice/pbd_practice_frame_observation.cpp
+    PBD/emulator/practice/pbd_practice_lesson_boundary.cpp
+    PBD/emulator/practice/pbd_practice_menu_navigation.cpp
+    PBD/emulator/practice/pbd_practice_move_observation.cpp
+    PBD/emulator/practice/pbd_practice_opening.cpp
+    PBD/emulator/customs/pbd_custom_catalogue_native.cpp
+    PBD/emulator/customs/pbd_custom_editor.cpp
+    PBD/emulator/customs/pbd_custom_photo.cpp
+    PBD/emulator/practice/pbd_practice_option_commands.cpp
+    PBD/emulator/practice/pbd_practice_pad_actions.cpp
+    PBD/emulator/practice/pbd_practice_restart.cpp
+    PBD/emulator/replay/pbd_replay_control_boundary.cpp
+    PBD/emulator/replay/pbd_replay_viewer_commands.cpp
+    PBD/emulator/rollback/pbd_segment_barrier.cpp
+    PBD/emulator/rollback/pbd_tick_checkpoint.cpp
+    PBD/emulator/rollback/pbd_tick_entry.cpp
+    PBD/emulator/rollback/pbd_tick_input.cpp
+    PBD/emulator/rollback/pbd_tick_state.cpp
+    PBD/emulator/session/pbd_session_practice_setup.cpp
+    PBD/emulator/game/pbd_fighter_side.cpp
+    PBD/emulator/practice/pbd_practice_collision.cpp
+    PBD/emulator/practice/pbd_practice_frame_events.cpp
+    PBD/emulator/practice/pbd_practice_placement.cpp
+    PBD/emulator/practice/pbd_practice_reset.cpp
+    PBD/emulator/replay/pbd_replay_native.cpp
+    PBD/emulator/session/pbd_boot_dispatch.cpp
+    PBD/emulator/replay/pbd_direct_replay_configuration.cpp
+    PBD/emulator/replay/pbd_direct_replay_input.cpp
+    PBD/emulator/replay/pbd_direct_replay_rounds.cpp
+    PBD/emulator/game/pbd_function_hook_configuration.cpp
+    PBD/emulator/game/pbd_function_hook_dispatch.cpp
+    PBD/emulator/game/pbd_function_hook_gates.cpp
+    PBD/emulator/game/pbd_function_hook_random.cpp
+    PBD/emulator/game/pbd_function_hook_report.cpp
+    PBD/emulator/game/pbd_function_hook_voice.cpp
+    PBD/emulator/practice/pbd_practice_menu_builder.cpp
+    PBD/emulator/practice/pbd_practice_menu_rows.cpp
+    PBD/emulator/rollback/pbd_rollback_session_capture.cpp
+    PBD/emulator/rollback/pbd_rollback_session_configure.cpp
+    PBD/emulator/rollback/pbd_rollback_session_configure_link.cpp
+    PBD/emulator/rollback/pbd_rollback_session_correction.cpp
+    PBD/emulator/rollback/pbd_rollback_session_lobby.cpp
+    PBD/emulator/match/pbd_session_profiles.cpp
+    PBD/emulator/match/pbd_spectator_session.cpp
+    PBD/emulator/peer/pbd_peer_match.cpp
+    PBD/emulator/practice/pbd_practice_session.cpp
+    PBD/emulator/practice/pbd_practice_control_steps.cpp
+    PBD/emulator/practice/pbd_practice_dummy.cpp
+    PBD/emulator/practice/pbd_practice_menu_choices.cpp
+    PBD/emulator/practice/pbd_practice_pad.cpp
+    PBD/emulator/practice/pbd_practice_publish.cpp
+    PBD/emulator/rollback/pbd_rollback_session_replay.cpp
+    PBD/emulator/rollback/pbd_rollback_session_rewind.cpp
+    PBD/emulator/rollback/pbd_rollback_session_rows.cpp
+    PBD/emulator/rollback/pbd_rollback_session_run.cpp
+    PBD/emulator/rollback/pbd_rollback_session_run_steps.cpp
+    PBD/emulator/rollback/pbd_rollback_session_takeover.cpp
+    PBD/emulator/rollback/pbd_rollback_session_tick.cpp
+    PBD/emulator/rollback/pbd_rollback_session_tick_record.cpp
+    PBD/emulator/practice/pbd_practice_native.cpp
+    PBD/emulator/practice/pbd_practice_paint.cpp
+    PBD/emulator/practice/pbd_practice_position.cpp
+    PBD/emulator/practice/pbd_practice_sets.cpp
+    PBD/emulator/practice/pbd_practice_commands.cpp
+    PBD/emulator/match/pbd_hidden_selection.cpp
+    PBD/emulator/match/pbd_versus_native.cpp
+    PBD/emulator/session/pbd_sound_options.cpp
+    PBD/emulator/session/pbd_boot_request.cpp
+    PBD/emulator/replay/pbd_live_replay.cpp
+    PBD/emulator/match/pbd_direct_match.cpp
+    PBD/emulator/game/pbd_anchor_dump.cpp
+    PBD/platform/pbd_host.cpp
+    PBD/platform/pbd_environment.cpp
+    PBD/platform/pbd_file_host.cpp
+    PBD/platform/pbd_peer_key_pipe.cpp
+    PBD/emulator/game/pbd_memory_dump_native.cpp
+    PBD/emulator/replay/pbd_replay_bone_segments.cpp
+    PBD/emulator/replay/pbd_replay_boot.cpp
+    PBD/emulator/replay/pbd_replay_carry.cpp
+    PBD/emulator/replay/pbd_replay_game_carry.cpp
+    PBD/emulator/replay/pbd_replay_hit_contacts.cpp
+    PBD/emulator/replay/pbd_replay_reaction.cpp
+    PBD/emulator/replay/pbd_replay_reaction_result.cpp
+    PBD/emulator/replay/pbd_replay_resource_cursor.cpp
+    PBD/emulator/replay/pbd_replay_restore.cpp
+    PBD/emulator/replay/pbd_replay_retained_terms.cpp
+    PBD/emulator/match/pbd_rematch_native.cpp
+    PBD/emulator/match/pbd_character_rule_native.cpp
+    PBD/emulator/match/pbd_stage_rule_native.cpp
+    PBD/emulator/customs/pbd_fight_money_native.cpp
+    PBD/emulator/match/pbd_pick_transition.cpp
+    PBD/emulator/match/pbd_rank_screens.cpp
     Cell/PPUTranslator.cpp
     Cell/RawSPUThread.cpp
     Cell/SPUAnalyser.cpp
@@ -298,6 +447,8 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/cellOskDialog.cpp
     Cell/Modules/cellOvis.cpp
     Cell/Modules/cellPad.cpp
+    Cell/Modules/pbd_pad_read.cpp
+    Cell/Modules/pbd_pad_words.cpp
     Cell/Modules/cellPamf.cpp
     Cell/Modules/cellPesmUtility.cpp
     Cell/Modules/cellPhotoDecode.cpp
@@ -405,6 +556,8 @@ endif()
 # CPU
 target_sources(rpcs3_emu PRIVATE
     CPU/CPUThread.cpp
+    PBD/platform/pbd_diagnostic_file.cpp
+    PBD/emulator/session/pbd_ordinary_metrics.cpp
     CPU/CPUTranslator.cpp
 )
 
@@ -562,6 +715,14 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Overlays/overlay_osk_panel.cpp
     RSX/Overlays/overlay_perf_metrics.cpp
     RSX/Overlays/overlay_gauge_button.cpp
+    RSX/Overlays/pbd/pbd_overlays.cpp
+    RSX/Overlays/pbd/pbd_status_overlay.cpp
+    RSX/Overlays/pbd/pbd_menu_overlay.cpp
+    RSX/Overlays/pbd/pbd_practice_overlay.cpp
+    RSX/Overlays/pbd/pbd_clip_overlay.cpp
+    RSX/Overlays/pbd/pbd_spectator_overlay.cpp
+    RSX/Overlays/pbd/pbd_lobby_set_overlay.cpp
+    RSX/Overlays/pbd/pbd_settings_overlay.cpp
     RSX/Overlays/overlay_progress_bar.cpp
     RSX/Overlays/overlay_save_dialog.cpp
     RSX/Overlays/overlay_select.cpp
@@ -692,6 +853,15 @@ if(TARGET 3rdparty_vulkan)
         )
     endif()
 endif()
+
+# PBD owners and their named adapters handle file, allocation and channel failures.
+get_target_property(RPCS3_EMU_SOURCES rpcs3_emu SOURCES)
+foreach(source IN LISTS RPCS3_EMU_SOURCES)
+    if(source MATCHES "(^|/)PBD/.*\\.(cpp|cc|cxx)$" OR source MATCHES "(^|/)pbd_[^/]*\\.(cpp|cc|cxx)$")
+        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>")
+        set_source_files_properties("${source}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    endif()
+endforeach()
 
 if(NOT WIN32)
     set(THREADS_PREFER_PTHREAD_FLAG ON)

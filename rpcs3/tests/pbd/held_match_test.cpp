@@ -1,0 +1,482 @@
+// A held match game through its real first-boundary gate, wait and binds, each test in a process of its own. While it is
+// held it has not returned from that boundary, so a poll of its wait is not a tick.
+// As test_rsx_mm_queue.cpp does with MM.cpp, this file compiles two product sources in place of their library objects. It
+// substitutes two things, only while a held test runs: the readers of the game's code and tables, whose pinned hashes need
+// the game's bytes, and the length of each poll's 50 ms sleep, so that the hold can outlast a lap of the history.
+#include "pbd_test.h"
+
+#if defined(_WIN32) && GTEST_HAS_DEATH_TEST
+#include <winsock2.h>
+
+#include "stdafx.h"
+#include "Emu/Cell/PPUThread.h"
+#include "Emu/Cell/SPUThread.h"
+// Before the substitutions: every header of the two sources that itself sleeps or declares those readers comes with it.
+#include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/Cell/lv2/sys_prx.h"
+#include "Emu/emu_callbacks.h"
+#include "Emu/PBD/core/replay/pbd_replay_capture.h"
+#include "Emu/PBD/emulator/match/pbd_spectator_standby.h"
+#include "Input/pad_thread.h"
+#include "select_tables_fixture.h"
+
+#include <algorithm>
+#include <functional>
+#include <thread>
+
+namespace
+{
+	bool game_data_stands_in = false;
+	thread_local std::function<void()> on_poll;
+
+	std::chrono::milliseconds poll_delay(std::chrono::milliseconds delay)
+	{
+		if (!on_poll)
+			return delay;
+		on_poll();
+		return std::chrono::milliseconds(0);
+	}
+} // namespace
+
+#define pinned_binary product_pinned_binary
+#define read_native_tables product_native_tables
+#include "Emu/PBD/emulator/match/pbd_hidden_selection.cpp"
+#undef pinned_binary
+#undef read_native_tables
+
+bool pbd::hidden_selection::pinned_binary()
+{
+	return game_data_stands_in || product_pinned_binary();
+}
+
+std::optional<pbd::hidden_selection::tables> pbd::hidden_selection::read_native_tables(std::string* refusal)
+{
+	return game_data_stands_in ? std::optional{pbd::test::select_tables()} : product_native_tables(refusal);
+}
+
+#define sleep_for(delay) sleep_for(::poll_delay(delay))
+#include "Emu/PBD/emulator/rollback/pbd_rollback_session_configure_link.cpp"
+#undef sleep_for
+
+namespace pbd::test
+{
+	// Lives in a test's own process, which ends without destroying it.
+	struct held_match_fixture
+	{
+		// Not 0, which an exit from inside the product could give as well.
+		static constexpr int held_exit = 77;
+
+		std::filesystem::path root;
+		std::wstring pipe;
+		replay_pacing::channel pacing;
+		rollback_session runtime;
+		std::unique_ptr<ppu_thread> owner;
+		u32 pc = rollback_session::pcs[0];
+
+		// The parent shows this process's stderr with the failed test.
+		static void need(condition tested, std::string_view what, std::source_location where = std::source_location::current())
+		{
+			if (tested.passed)
+				return;
+			std::fprintf(stderr, "held_match_test.cpp:%u: %.*s\n", static_cast<u32>(where.line()), static_cast<int>(what.size()), what.data());
+			std::fflush(stderr);
+			std::_Exit(1);
+		}
+
+		[[noreturn]] static void child(const std::filesystem::path& directory, void (held_match_fixture::*body)())
+		{
+			auto* const held = new held_match_fixture(directory);
+			try
+			{
+				held->start();
+				(held->*body)();
+				std::_Exit(held_exit);
+			}
+			catch (const session_runtime::session_error& error)
+			{
+				need(false, error.message ? error.message : "a session step refused");
+			}
+			catch (const std::exception& error)
+			{
+				need(false, error.what());
+			}
+			std::_Exit(1);
+		}
+
+		explicit held_match_fixture(const std::filesystem::path& directory) : root(directory) {}
+
+		void start()
+		{
+			clear_switches();
+			launch_environment();
+			booted_checkpoint();
+			character_select();
+			connected_controller();
+			runtime.m_engine = std::make_unique<session_runtime::rollback_engine>(pacing, configuration::current()); // it reads the launch policy as it is made
+			runtime.m_match = std::make_unique<session_runtime::peer_match>();
+			runtime.m_spectator = std::make_unique<session_runtime::spectator_state>();
+			runtime.m_playback = std::make_unique<session_runtime::replay_playback>();
+			runtime.m_practice = std::make_unique<session_runtime::practice_state>();
+			configure();
+		}
+
+		// The process inherits its environment, with whatever the shell or an earlier test left there.
+		static void clear_switches()
+		{
+			auto* const block = ::GetEnvironmentStringsW();
+			need(block, "the environment could not be read");
+			std::vector<std::wstring> names;
+			for (const wchar_t* entry = block; *entry; entry += std::wcslen(entry) + 1)
+				if (const std::wstring_view text(entry); text.starts_with(L"PBD_"))
+					names.emplace_back(text.substr(0, text.find(L'=')));
+			::FreeEnvironmentStringsW(block);
+			for (const auto& name : names)
+				need(!_wputenv_s(name.c_str(), L""), "an inherited switch could not be cleared");
+		}
+
+		// The launcher's switches that the gate and both binds read.
+		void launch_environment()
+		{
+			const auto set = [](const char* name, const std::wstring& value)
+			{
+				need(pbd::env::set_wide(name, value.c_str()), name);
+			};
+			auto id = std::to_wstring(::GetCurrentProcessId());
+			id.resize(36, L'0');
+			pipe = LR"(\\.\pipe\pbd-peer-key-)" + id;
+			set("PBD_SESSION_POLICY", L"direct-v1");
+			set("PBD_SESSION_MENU_HASH", L"0");
+			set("PBD_MATCH_STANDBY_CHANNEL", root.wstring());
+			set("PBD_MENU_CHANNEL", root.wstring());
+			set("PBD_TICK_TRACE", (root / "tick.jsonl").wstring());
+			set("PBD_MATCH_REPLAY_RECORD", L"1");
+			set("PBD_MATCH_REPLAY_RECIPE_SHA256", std::wstring(64, L'c'));
+			set("PBD_MATCH_REPLAY_STATE_SHA256", std::wstring(64, L'b'));
+			set("PBD_MATCH_REPLAY_CLEAN_STATE", (root / "clean.SAVESTAT").wstring());
+			set("PBD_STOP_FILE", (root / "STOP.flag").wstring());
+			set("PBD_PEER_AUTH_REQUIRED", L"1");
+			set("PBD_PEER_AUTH_PIPE", pipe);
+			set("PBD_PEER_AUTH_NONCE", std::wstring(64, L'a'));
+			set("PBD_PEER_AUTH_SET_ID", L"held-set");
+			set("PBD_PEER_DELAY", L"2");
+			set("PBD_PEER_LIVE", L"1");
+			set("PBD_SET_BUILD", L"test-build");
+			set("PBD_SET_COMPAT", L"test-compat");
+			const auto& hash = pbd::emulator_identity::executable_sha256();
+			set("PBD_SET_EMULATOR_SHA256", std::wstring(hash.begin(), hash.end()));
+		}
+
+		// As much of a booted checkpoint as the gate, Pause, Resume and the page set read.
+		void booted_checkpoint()
+		{
+			Emu.SetTestMode();
+			{
+				struct construction_id
+				{
+					u32 previous = std::exchange(id_manager::g_id, ppu_thread::id_base);
+					~construction_id()
+					{
+						id_manager::g_id = previous;
+					}
+				} identity;
+				owner = std::make_unique<ppu_thread>(ppu_thread_params{}, "held-match-test", 100);
+			}
+			Emu.m_title_id = pbd::supported_game::title_id;
+			Emu.m_pbd_checkpoint_boot_identity = pbd_checkpoint_boot_identity{"clean.SAVESTAT", std::string(64, 'b'), 1,
+				static_cast<u64>(Emu.GetEmulationIdentifier())};
+			g_emu_callbacks.call_from_main_thread = [](std::function<void()> call, atomic_t<u32>* done)
+			{
+				call();
+				if (done)
+					*done = 1;
+			};
+			g_emu_callbacks.on_pause = g_emu_callbacks.on_resume = [] {};
+			g_emu_callbacks.enable_display_sleep = [](bool) {};
+			g_fxo->reset();
+			g_fxo->init<id_manager::id_map<named_thread<ppu_thread>>>();
+			g_fxo->init<id_manager::id_map<named_thread<spu_thread>>>();
+			g_fxo->init<id_manager::id_map<lv2_obj>>();
+			const auto gcm = idm::make_ptr<lv2_obj, lv2_prx>();
+			pbd::replay_capture::undo_deny_module.copy(gcm->module_info_name, sizeof(gcm->module_info_name) - 1);
+			gcm->segs.push_back({0x50300000, 0x1000, 1, 2, 0x1000}); // a writable load segment
+		}
+
+		// The clean character select: its scene, rounds and both stock button maps.
+		static void character_select()
+		{
+			vm::init();
+			for (const u32 base : {0x10050000u, 0x10080000u})
+				need(vm::map(base, 0x10000, vm::block_size_64k) && vm::falloc(base, 0x10000), "the guest pages could not be made");
+			vm::write32(pbd::supported_game::scene_address, 3u);
+			vm::write32(pbd::supported_game::subscene_address, 44u);
+			vm::write8(0x1008ebd4, 3);
+			for (u32 port = 0; port < 2; ++port)
+				for (u32 bit = 0; bit < 16; ++bit)
+					vm::write16(session_runtime::mapping_base + port * 32 + bit * 2, static_cast<u16>(bit < 4 ? 0 : 1u << bit));
+		}
+
+		// A live pairing waits for the player's connected controller. Its thread is never started, so no device is opened.
+		static void connected_controller()
+		{
+			auto* const pads = new pad_thread(nullptr, nullptr, pbd::supported_game::title_id);
+			pads->GetPads()[0] = std::make_shared<Pad>(pad_handler::keyboard, 0, CELL_PAD_STATUS_CONNECTED, 0, 0);
+		}
+
+		void configure()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			// configure_output and read_input_history leave these; their inputs are private to pbd_session_setup.cpp.
+			engine.generation = static_cast<u64>(Emu.GetEmulationIdentifier());
+			engine.origin = session_runtime::session_clock::now();
+			engine.input_sequence.resize(rollback_session::max_updates);
+			engine.history.samples.resize(rollback_session::max_updates);
+			engine.history.ticks.resize(rollback_session::max_updates);
+			runtime.configure_input_options();
+			runtime.configure_tick_trace();
+			need(match.lobby.match_standby && engine.correction.active && playback.replay.vblank, "the standby was not configured");
+			need(engine.game_overlay.enabled && playback.match_replay.requested && playback.match_replay.setup_error, "the held game lost its menu or record");
+			check_unplayed();
+		}
+
+		void check_unplayed()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			need(!match.peer.enabled, "a held game has a peer before its bind");
+			need(engine.history.session_history_rolling && engine.trace, "a held game lost its rolling history");
+			need(!engine.next_index && !engine.start_index && !engine.session.matches, "a held game left boundary 0");
+			need(!engine.published.load() && !engine.written_through.load() && !engine.history.samples.contains(0), "a held game has a row");
+			need(match.peer.hash_checked == -1 && !history_retired(engine, match.peer), "a held game retired history");
+		}
+
+		std::string ending() const
+		{
+			const auto text = pbd::json::detail::read_text(root / "match-standby-end.json");
+			return text.value ? *text.value : std::string("no reason was reported");
+		}
+
+		// The real gate parks, waits, reads the bind written at poll `bind_after` and activates it.
+		void hold_until_bound(const char* file, const std::string& text, u32 bind_after)
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			u32 polls = 0;
+			game_data_stands_in = true;
+			on_poll = [&]
+			{
+				if (++polls < bind_after)
+					return;
+				if (polls == bind_after)
+				{
+					check_unplayed();
+					need(Emu.IsPaused() && std::filesystem::exists(root / "match-standby.json"), "the held game did not park");
+					need(pbd::spectator_standby::publish(root / file, text), "the bind could not be written");
+				}
+				// Windows can deny a new file for a moment, and the wait then polls again.
+				need(polls < bind_after + 2000, "the wait missed its bind");
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			};
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			const bool ended = call.match_standby();
+			on_poll = nullptr;
+			need(!ended, "the held game ended: " + ending());
+			need(polls >= bind_after && !match.lobby.match_standby && Emu.IsRunning(), "the held game did not go on from its bind");
+		}
+
+		// Pairing takes the set's key over the launcher's private pipe.
+		void serve_key() const
+		{
+			const HANDLE server = ::CreateNamedPipeW(pipe.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 256, 256, 0, nullptr);
+			need(server != INVALID_HANDLE_VALUE, "the key pipe could not be made");
+			std::thread worker([server]
+				{
+					namespace key_pipe = pbd::peer_key_pipe;
+					key_pipe::request_bytes request{};
+					key_pipe::response_bytes response{};
+					key_pipe::ack_bytes ack{};
+					std::copy(key_pipe::magic.begin(), key_pipe::magic.end(), response.begin());
+					pbd::peer_auth::detail::store(std::span(response), 8, std::uint32_t{1});
+					pbd::peer_auth::detail::store(std::span(response), 12, std::uint32_t{1});
+					std::fill(response.begin() + 16, response.end(), static_cast<std::uint8_t>(0x5a));
+					DWORD done = 0;
+					if ((::ConnectNamedPipe(server, nullptr) || ::GetLastError() == ERROR_PIPE_CONNECTED) &&
+						::ReadFile(server, request.data(), static_cast<DWORD>(request.size()), &done, nullptr) &&
+						::WriteFile(server, response.data(), static_cast<DWORD>(response.size()), &done, nullptr))
+						::ReadFile(server, ack.data(), static_cast<DWORD>(ack.size()), &done, nullptr);
+				});
+			worker.detach();
+		}
+
+		static u32 free_port()
+		{
+			WSADATA wsa{};
+			need(::WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "Winsock did not start");
+			const SOCKET probe = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			sockaddr_in address{};
+			address.sin_family = AF_INET;
+			address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			int size = static_cast<int>(sizeof(address));
+			need(::bind(probe, reinterpret_cast<const sockaddr*>(&address), size) == 0 &&
+					 ::getsockname(probe, reinterpret_cast<sockaddr*>(&address), &size) == 0,
+				"no loopback port was free");
+			::closesocket(probe);
+			return ntohs(address.sin_port);
+		}
+
+		static std::string bind_identity()
+		{
+			return R"("checkpointSha256":")" + std::string(64, 'b') + R"(","recipeSha256":")" + std::string(64, 'c') +
+			       R"(","emulatorSha256":")" + pbd::emulator_identity::executable_sha256() + '"';
+		}
+
+		void unproved_start()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			need(call.match_standby(), "the first boundary was handed back without a proved start and a bind");
+			need(!match.lobby.match_standby && engine.reason.load() == session_runtime::guard_failed, "the gate did not end the session");
+			need(ending().find("clean_start_unverified") != std::string::npos, "the gate did not report its refusal");
+			check_unplayed();
+		}
+
+		void long_hold_then_pairing()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			const std::string generation = std::to_string(engine.generation);
+			const std::string set = R"({"schema":"pbd-set-contract-1","sessionId":"held-session","setId":"held-set","matchId":"held-match",)"
+									R"("localMemberId":"left-test","localSide":"left",)"
+									R"("left":{"memberId":"left-test","name":"Left","character":{"id":"left","row":12}},)"
+									R"("right":{"memberId":"right-test","name":"Right","character":{"id":"right","row":32}},)"
+									R"("stage":{"rule":"fixed","id":17},"rules":{"firstToGames":1,"roundsPerGame":3},)"
+									R"("score":{"left":0,"right":0},"gameNumber":1,"build":"test-build","compat":"test-compat",)"
+									R"("spectator":{"publishConfirmedInputs":true,"encoding":"pbd-pad-v1"}})";
+			const std::string activation = R"({"schema":"pbd-match-activate-1","setId":"held-set","nativeGeneration":")" + generation +
+			                               R"(","checkpointSha256":")" + std::string(64, 'b') + R"("})";
+			const u32 port = free_port();
+			const std::string bind = R"({"schema":"pbd-match-bind-1","nativeGeneration":")" + generation + R"(",)" + bind_identity() +
+			                         R"(,"setId":"held-set","seed":77,"spectatorFromStart":true,"peer":{"role":0,"session":7,"localPort":)" + std::to_string(port) +
+			                         R"(,"remotePort":)" + std::to_string(port ^ 1u) +
+			                         R"(,"address":"127.0.0.1","inputDelay":"auto","predictionBound":8}})";
+			need(pbd::spectator_standby::publish(root / "set-session.json", set), "the set could not be written");
+			need(pbd::spectator_standby::publish(root / "match-activate.json", activation), "the activation could not be written");
+			const auto* trace = engine.trace.get();
+			const u32 before = history_retired(engine, match.peer);
+			serve_key();
+			// More polls than the history has rows. None is a tick, and none may end the hold.
+			hold_until_bound("match-bind.json", bind, rollback_session::max_updates + 64);
+			need(match.peer.enabled && match.lobby.channel && std::filesystem::exists(root / "match-bound.json"), "the bind did not pair the game");
+			need(match.peer.live.enabled && match.peer.phase_delay, "pairing lost the live controller");
+			need(engine.session.seed_set && engine.session.seed == 77 && !playback.match_replay.setup_error, "pairing left the set's seed unbound");
+			need(engine.history.session_history_rolling && engine.trace.get() == trace, "pairing replaced the held game's history");
+			need(!engine.next_index && !engine.published.load() && history_retired(engine, match.peer) == before, "pairing moved the retired history");
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			need(!call.reclaim_session_history(engine.next_index), "the first boundary after pairing could not reclaim its history");
+			// Tick 0 is published as it completes, and cannot have been hash-checked before that.
+			auto& row = engine.sample_at(0);
+			row.completed = true;
+			call.complete_live_row(0, row);
+			need(engine.published.load() == 1 && match.peer.hash_checked == -1, "the first row after pairing was not published unchecked");
+			need(!history_retired(engine, match.peer), "a peer's history was retired before its hash check");
+		}
+
+		void adoption()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			const auto policy = session_runtime::watcher_policy(engine);
+			const auto flag = [](bool value)
+			{
+				return std::string(value ? "true" : "false");
+			};
+			const std::string watch = R"({"schema":"pbd-spectator-session-1","generation":"123","bindingDigest":")" + std::string(64, 'd') +
+			                          R"(","build":"test-build","compat":"test-compat","titleId":"NPUB30009",)" + bind_identity() +
+			                          R"(,"seed":77,"stageId":17,"leftCharacterRow":12,"rightCharacterRow":32,"roundsPerGame":3)" +
+			                          R"(,"syncEncoding":"pbd-sync-facts-v1","syncDefinition":"pbd-peer-sync-v3","appliedEncoding":"pbd-applied-pad-v1")" +
+			                          R"(,"inputPolicy":{"sessionStartSkip":)" + flag(policy.start_skip) + R"(,"exitGate":)" + flag(policy.exit_gate) +
+			                          R"(,"phaseDelay":false,"keyedDraws":)" + flag(policy.keyed_draws) +
+			                          R"(,"battleClockVersion":)" + std::to_string(policy.battle_clock_version) +
+			                          R"(,"menuHashMask":)" + std::to_string(policy.menu_hash_mask) + "}}";
+			hold_until_bound("spectator-session.json", watch, 3);
+			need(spectator.channel && !engine.correction.active && !engine.game_overlay.enabled, "the held game did not become a watcher");
+			check_unplayed();
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			constexpr u32 lap = rollback_session::max_updates, last = 3 * lap;
+			for (u32 index = 0; index <= last; ++index)
+			{
+				if (call.reclaim_session_history(index))
+					need(false, "a watcher's history waited for a peer's hash check at boundary " + std::to_string(index));
+				auto& row = engine.sample_at(index);
+				row.completed = true;
+				call.complete_live_row(index, row);
+			}
+			need(!match.peer.enabled && match.peer.hash_checked == -1, "a watcher gained a peer");
+			need(engine.reason.load() == session_runtime::collecting && engine.published.load() == last + 1, "the watch ended early");
+			need(history_retired(engine, match.peer) == engine.published.load(), "a watcher's published history was not retired");
+			// The boundary that would need the slot of the first row it has not published.
+			need(call.reclaim_session_history(engine.next_index + lap - 64), "a watcher reused the slot of an unpublished row");
+		}
+	};
+} // namespace pbd::test
+
+namespace
+{
+	// Windows runs an exit test again in a new process, which finds its parent's directory in the environment.
+	void in_own_process(void (pbd::test::held_match_fixture::*body)())
+	{
+		const auto inherited = pbd::env::path("PBD_TEST_HELD_MATCH");
+		struct test_directory
+		{
+			std::filesystem::path path;
+			bool owned;
+			~test_directory()
+			{
+				if (!owned)
+					return;
+				pbd::env::set_wide("PBD_TEST_HELD_MATCH", L"");
+				std::error_code error;
+				std::filesystem::remove_all(path, error);
+			}
+		} directory{inherited, inherited.empty()};
+		if (directory.owned)
+		{
+			directory.path = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+			                 ("pbd-held-match-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+			pbd::test::check(std::filesystem::create_directory(directory.path));
+			pbd::test::check(pbd::env::set_wide("PBD_TEST_HELD_MATCH", directory.path.c_str()));
+		}
+		EXPECT_EXIT(pbd::test::held_match_fixture::child(directory.path, body),
+			::testing::ExitedWithCode(pbd::test::held_match_fixture::held_exit), "");
+	}
+} // namespace
+
+PBD_TEST(PbdHeldMatchDeathTest, AnUnprovedStartNeverHandsTheFirstBoundaryBack)
+{
+	in_own_process(&pbd::test::held_match_fixture::unproved_start);
+}
+
+PBD_TEST(PbdHeldMatchDeathTest, ALongHoldPairsAtBoundaryZeroAndRetiresOnlyByHashChecks)
+{
+	in_own_process(&pbd::test::held_match_fixture::long_hold_then_pairing);
+}
+
+PBD_TEST(PbdHeldMatchDeathTest, AnAdoptedWatchReusesOnlyPublishedHistoryPastEachLap)
+{
+	in_own_process(&pbd::test::held_match_fixture::adoption);
+}
+#endif

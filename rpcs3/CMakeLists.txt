@@ -23,6 +23,11 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
     endif()
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(XKBCOMMON_X11 REQUIRED IMPORTED_TARGET xkbcommon-x11)
+endif()
+
 if (NOT ANDROID)
     # Qt
     # finds Qt libraries and setups custom commands for MOC and UIC
@@ -80,14 +85,14 @@ if (NOT ANDROID)
 
     # Unix display manager
     if(X11_FOUND)
-        target_link_libraries(rpcs3_lib PRIVATE X11::X11 xkbcommon-x11)
+        target_link_libraries(rpcs3_lib PRIVATE X11::X11)
     elseif(USE_VULKAN AND UNIX AND NOT WAYLAND_FOUND AND NOT APPLE AND NOT ANDROID)
         # Wayland has been checked in 3rdparty/CMakeLists.txt already.
         message(FATAL_ERROR "RPCS3 requires either X11 or Wayland (or both) for Vulkan.")
     endif()
 
     if(WIN32)
-        target_link_libraries(rpcs3_lib PRIVATE ws2_32 Iphlpapi Winmm Psapi gdi32 setupapi)
+        target_link_libraries(rpcs3_lib PRIVATE ws2_32 Iphlpapi Winmm Psapi gdi32 setupapi mfplat mfuuid d3d11 ole32 oleaut32 shell32)
     else()
         target_link_libraries(rpcs3_lib PRIVATE ${CMAKE_DL_LIBS})
     endif()
@@ -98,12 +103,32 @@ if (NOT ANDROID)
 
     # Build rpcs3 executable
     add_executable(rpcs3 WIN32 MACOSX_BUNDLE)
+    set(pbd_build_family_header "${CMAKE_CURRENT_SOURCE_DIR}/pbd-build-family.h")
+    add_custom_target(pbd_native_build_family
+        COMMAND "${CMAKE_COMMAND}" "-DSOURCE_ROOT=${CMAKE_SOURCE_DIR}"
+            "-DOUTPUT_HEADER=${pbd_build_family_header}"
+            -P "${CMAKE_SOURCE_DIR}/tools/pbd_build_family.cmake"
+        BYPRODUCTS "${pbd_build_family_header}"
+        VERBATIM)
+    add_dependencies(rpcs3 pbd_native_build_family)
+    set_property(SOURCE main.cpp APPEND PROPERTY OBJECT_DEPENDS "${pbd_build_family_header}")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_custom_target(pbd_native_fonts
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/Emu/RSX/Overlays/PbdFonts"
+                "${PROJECT_BINARY_DIR}/bin/fonts"
+            VERBATIM)
+        add_dependencies(rpcs3 pbd_native_fonts)
+    endif()
     if(WIN32)
         target_sources(rpcs3 PRIVATE rpcs3.rc)
         target_compile_definitions(rpcs3 PRIVATE UNICODE _UNICODE)
 
         # Merged into the generated manifest by the MSVC linker (enables the segment heap)
         if(MSVC)
+            # Clips load Media Foundation only once they find it: N editions of Windows lack it without the Media Feature Pack.
+            target_link_options(rpcs3 PRIVATE /DELAYLOAD:mfplat.dll)
+            target_link_libraries(rpcs3 PRIVATE delayimp)
             target_sources(rpcs3 PRIVATE rpcs3.manifest)
         else()
             # MinGW linkers don't generate or merge manifests, so embed rpcs3.manifest as a resource
@@ -125,6 +150,7 @@ if (NOT ANDROID)
     target_link_libraries(rpcs3
         PRIVATE
             rpcs3_lib
+            3rdparty::qt6
     )
 
     if(USE_PRECOMPILED_HEADERS)
@@ -185,6 +211,9 @@ if(BUILD_RPCS3_TESTS)
     message(STATUS "Building unit tests...")
 
     add_executable(rpcs3_test)
+    if(TARGET pbd_native_fonts)
+        add_dependencies(rpcs3_test pbd_native_fonts)
+    endif()
 
     target_sources(rpcs3_test
         PRIVATE
@@ -208,8 +237,11 @@ if(BUILD_RPCS3_TESTS)
             tests/test_types_util.cpp
     )
 
+    include(${CMAKE_CURRENT_SOURCE_DIR}/tests/pbd/pbd_tests.cmake)
+
     target_link_libraries(rpcs3_test
         PRIVATE
+            3rdparty::qt6
             rpcs3_lib
             rpcs3_emu
             GTest::gtest

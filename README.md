@@ -1,42 +1,68 @@
-RPCS3
-=====
+PROJECT BACKDASH emulator
+=========================
 
-[![GitHub Actions](https://img.shields.io/github/actions/workflow/status/RPCS3/rpcs3/rpcs3.yml?branch=master&logo=github&label=Actions)](https://github.com/RPCS3/rpcs3/actions/workflows/rpcs3.yml)
-[![RPCS3 Discord Server](https://img.shields.io/discord/272035812277878785?color=5865F2&label=RPCS3%20Discord&logo=discord&logoColor=white)](https://discord.gg/rpcs3)
+This is RPCS3, the open-source PlayStation 3 emulator, with rollback netplay, lobby sets, replays, spectating and
+Practice added for one game: Tekken 5: Dark Resurrection Online (title ID NPUB30009). It is the emulator half of
+PROJECT BACKDASH (PBD, https://backdash.gg). The PBD launcher sets the game up from the files the player supplies and
+starts this emulator.
 
-The world's first free and open-source PlayStation 3 emulator/debugger, written in C++ for Windows, Linux, macOS and FreeBSD.
+## Player limits
 
-You can find some basic information on our [**website**](https://rpcs3.net/). Game info is being populated on the [**Wiki**](https://wiki.rpcs3.net/).
-For discussion about this emulator, PS3 emulation, and game compatibility reports, please visit our [**forums**](https://forums.rpcs3.net) and our [**Discord server**](https://discord.gg/RPCS3).
+- Rollback runs up to 8 frames past the last remote input received, then waits (a ring of 9 checkpoints).
+- Input delay is 0 to 6 frames. Automatic delay chooses at most 3.
+- The game runs at 60 Hz. Both PCs compare confirmed-frame hashes and stop on a mismatch.
 
-[**Support the Lead Developers on Patreon**](https://rpcs3.net/patreon)
+## Platforms
 
-## Contributing
-
-If you want to help the project but do not code, the best way to help out is to test games and make bug reports. See:
-* [Quickstart](https://rpcs3.net/quickstart)
-
-If you want to contribute as a developer, please take a look at the following pages:
-
-* [Coding Style](https://github.com/RPCS3/rpcs3/wiki/Coding-Style)
-* [Developer Information](https://github.com/RPCS3/rpcs3/wiki/Developer-Information)
-
-**Before opening a pull request, please read our [contribution guidelines](.github/CONTRIBUTING.md).** In short:
-
-* Discuss new ideas with the developers first, either in the **#development** channel on [Discord](https://discord.gg/RPCS3) or by opening a GitHub issue.
-* Pull requests from first-time contributors must link an issue that a maintainer has assigned to them (`Fixes #<issue number>` in the description). Pull requests without one are closed automatically.
-* Test your changes before submitting them. AI-assisted contributions must be disclosed, and you must fully understand and own any code you submit. See the [AI use policy](.github/CONTRIBUTING.md#ai-use).
+Players use Windows. Linux builds from the same source; what it still lacks is listed in
+[KNOWN-DEBT.md](KNOWN-DEBT.md#platforms).
 
 ## Building
 
-See [BUILDING.md](BUILDING.md) for more information about how to setup an environment to build RPCS3.
+[BUILDING.md](BUILDING.md) has the requirements and steps for Windows and Linux. [CHECKS.md](CHECKS.md) lists the
+checks and the CI jobs that run them.
 
-## Running
+## Entry points
 
-Check our friendly [quickstart](https://rpcs3.net/quickstart) guide to make sure your computer meets the minimum system requirements to run RPCS3.
+Paths are under `rpcs3/Emu/PBD/` unless they start with `rpcs3/`. [ARCHITECTURE.md](ARCHITECTURE.md) describes the
+layers, threads and state owners; [SOURCE.md](SOURCE.md) lists every file the fork adds or changes.
 
-Don't forget to have your graphics driver up to date and to install the [Visual C++ Redistributable Packages for Visual Studio 2022](https://aka.ms/vs/17/release/VC_redist.x64.exe) if you are a Windows user.
+| Area | Start here |
+|---|---|
+| Frame boundary and rollback | `emulator/rollback/pbd_rollback_session.cpp`, `pbd_boundary_dispatch.cpp`, `pbd_correction_execution.cpp` |
+| Peer link | `emulator/peer/pbd_peer_configuration.h`, `pbd_peer_poll.h`, `pbd_peer_receiver.h`; wire codec `core/peer/pbd_peer_message.h` |
+| Game callbacks | `emulator/game/pbd_fn_hook.cpp`; game identifiers in `core/game/pbd_supported_game.h` |
+| Lobby sets | `core/match/pbd_set_channel.h`, `pbd_lobby_set_driver.h`; `emulator/match/pbd_direct_match.cpp` |
+| Replays | `emulator/replay/pbd_live_replay.cpp`; `core/replay/pbd_match_recording.h`, `pbd_replay_game_file.h` |
+| Spectating | `core/match/pbd_spectator_local_channel.h`; `emulator/match/pbd_spectator_boundary_steps.h`, `pbd_spectator_session.cpp` |
+| Practice | `emulator/practice/pbd_practice_native.cpp`; the models in `core/practice` |
+| Input | `core/input`; `rpcs3/Input/pbd_pad_*`, `rpcs3/Emu/Cell/Modules/pbd_pad_*` |
+| Display and window | `core/display`; `rpcs3/Emu/RSX/Overlays/pbd/`, `rpcs3/rpcs3qt/pbd_game_window*` |
 
-## License
+The design notes are in [docs/design](docs/design).
 
-Most files are licensed under the terms of GNU GPL-2.0-only License; see LICENSE file for details. Some files may be licensed differently; check appropriate file headers for details.
+## Licence
+
+PBD is a modified copy of upstream RPCS3 at commit
+[`47599599a4cea37f350eb0936d7c5e4de6f7bf57`](https://github.com/RPCS3/rpcs3/commit/47599599a4cea37f350eb0936d7c5e4de6f7bf57).
+RPCS3's contributors do not support it; report PBD problems to PBD. Upstream's README is
+[README.rpcs3.md](README.rpcs3.md).
+
+Copyright © 2026 DeeSam for the PROJECT BACKDASH changes. The emulator is licensed under the GNU General Public
+License version 2 only, like upstream RPCS3 ([LICENSE](LICENSE)).
+
+| Path | Licence |
+|---|---|
+| `3rdparty/` and the submodules | each library's own licence, in its folder |
+| `rpcs3/Emu/RSX/Overlays/PbdFonts/` | SIL Open Font License 1.1 (`OFL-PBD.txt`, `OFL-Barlow.txt`) |
+| `rpcs3/Input/pbd_gamecontrollerdb.h` | zlib, from SDL_GameControllerDB (`pbd_gamecontrollerdb.LICENSE`) |
+
+The repository holds no game packages, firmware, licence files, keys, saved games or savestates; players supply the
+game themselves. It holds the identifiers the emulator checks against the loaded game (guest addresses and SHA-256
+digests) and the fighter and stage names the fork displays. [SOURCE.md](SOURCE.md#compatibility-identifiers) lists
+them.
+
+## Contact
+
+Report a problem from the launcher's Help menu, open an issue, or follow
+[CONTRIBUTING.md](.github/CONTRIBUTING.md). Email deesam@backdash.gg.

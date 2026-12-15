@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
 #include "Utilities/ppu_patch.h"
 #include "Utilities/JIT.h"
 #include "Utilities/StrUtil.h"
@@ -18,6 +19,13 @@
 #include "Emu/System.h"
 #include "PPUThread.h"
 #include "PPUInterpreter.h"
+#include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
+#include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/core/util/pbd_env.h"
+#include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+#include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
+#include "Emu/PBD/emulator/session/pbd_freeze_readers.h"
+#include "Emu/PBD/core/session/pbd_requested_snapshot.h"
 #include "PPUAnalyser.h"
 #include "PPUModule.h"
 #include "PPUDisAsm.h"
@@ -480,6 +488,29 @@ static inline u8* ppu_seg_ptr(u32 addr)
 	return vm::g_exec_addr + vm::g_exec_addr_seg_offset + (addr >> 1);
 }
 
+#ifdef PBD_DIAGNOSTIC_BUILD
+// PBD: maps each host entry of the recompiled code to its guest function, so host IP samples in generated code can be
+// attributed to the nearest guest entry below them.
+extern void pbd_dump_ppu_jit_map(const std::string& path)
+{
+	std::string text = "host,guest\n";
+	const uptr fallback = std::bit_cast<uptr>(ppu_recompiler_fallback_ghc);
+	for (u64 page = 0; page < 0x30000000; page += 0x1000)
+	{
+		if (!vm::check_addr(static_cast<u32>(page), vm::page_executable))
+			continue;
+		for (u32 addr = static_cast<u32>(page); addr < page + 0x1000; addr += 4)
+		{
+			const uptr ptr = read_from_ptr_unsafe<uptr>(ppu_ptr(addr));
+			if (ptr && ptr != fallback)
+				fmt::append(text, "0x%x,0x%x\n", ptr, addr);
+		}
+	}
+	if (pbd::diagnostic_output out(path, fs::rewrite); out)
+		out.write(text.data(), text.size());
+}
+#endif
+
 static inline ppu_intrp_func_t ppu_read(u32 addr)
 {
 	return read_from_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr));
@@ -502,6 +533,85 @@ static ppu_intrp_func ppu_ret = {[](ppu_thread& ppu, ppu_opcode_t, be_t<u32>* th
 	ppu.cia = vm::get_addr(this_op);
 	return;
 }};
+
+static bool pbd_slot_matches(int slot) noexcept
+{
+	// All four words at each slot share the instruction's mapped page.
+	return pbd::rollback_session::slot_word_matches(slot, [slot](u32 offset, u32& value)
+		{
+			value = vm::read32(pbd::rollback_session::pcs[static_cast<usz>(slot)] + offset);
+			return true;
+		});
+}
+
+static void ppu_pbd_update(ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, ppu_intrp_func* next_fn)
+{
+	const u32 actual_pc = vm::get_addr(this_op);
+	ppu.cia = actual_pc;
+	if (ppu.state && (ppu.check_state() || actual_pc != atomic_storage<u32>::load(ppu.cia)))
+		return;
+	auto& latch = g_fxo->get<pbd::rollback_session>();
+	const int slot = pbd::rollback_session::slot_for(actual_pc);
+	if (auto current = ppu_read(actual_pc); current != &ppu_pbd_update)
+	{
+		latch.invalidate();
+		return (current ? current : ppu_cache(actual_pc))(ppu, {*this_op}, this_op, ppu.state ? &ppu_ret : next_fn);
+	}
+	if (slot < 0 || !pbd_slot_matches(slot))
+	{
+		latch.invalidate();
+		return ppu_cache(actual_pc)(ppu, {*this_op}, this_op, ppu.state ? &ppu_ret : next_fn);
+	}
+	latch.observe(ppu, actual_pc);
+	// A read-only checkpoint hold may have released this thread's passive VM marker.
+	// Restore normal owner state before executing even this first instruction.
+	if (ppu.state && (ppu.check_state() || actual_pc != atomic_storage<u32>::load(ppu.cia)))
+		return;
+	return latch.original(slot)(ppu, op, this_op, ppu.state ? &ppu_ret : next_fn);
+}
+
+// LLVM materializes scalar and cached vector registers before this session callback and reloads them after.
+// observe() places input, captures checkpoints and can restore/re-execute corrections on the owning PPU thread.
+// A read-only checkpoint hold releases only the passive VM marker; it must restore owner state before guest code runs.
+static void ppu_pbd_update_llvm(ppu_thread& ppu, u32 pc)
+{
+	auto& latch = g_fxo->get<pbd::rollback_session>();
+	const int slot = pbd::rollback_session::slot_for(pc);
+	if (slot < 0 || !vm::check_addr(pc, vm::page_executable) ||
+		!pbd_slot_matches(slot))
+	{
+		latch.invalidate();
+		return;
+	}
+	latch.observe(ppu, pc);
+}
+
+u64 pbd_tick_timebase(ppu_thread&, u32, u64) noexcept;
+
+// Compiled MFTB reads go through the same timebase policy as the interpreter (battle clock, journals).
+static u64 ppu_pbd_get_tb(ppu_thread& ppu, u32 pc)
+{
+	return pbd_tick_timebase(ppu, pc, get_timebased_time());
+}
+
+static void ppu_pbd_invalidate_range(u32 addr, u32 size)
+{
+	if (size && g_fxo->is_init<pbd::rollback_session>())
+	{
+		auto& latch = g_fxo->get<pbd::rollback_session>();
+		if (pbd::session_mode::rollback_input())
+		{
+			for (u32 pc : pbd::rollback_session::pcs)
+			{
+				if (addr <= pc && u64{addr} + size > pc)
+				{
+					latch.invalidate();
+					break;
+				}
+			}
+		}
+	}
+}
 
 static void ppu_fallback(ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, ppu_intrp_func* next_fn)
 {
@@ -789,6 +899,7 @@ extern void ppu_register_range(u32 addr, u32 size)
 	}
 
 	const u64 seg_base = addr;
+	ppu_pbd_invalidate_range(addr, size);
 
 	while (size)
 	{
@@ -816,6 +927,7 @@ extern void ppu_register_function_at(u32 addr, u32 size, ppu_intrp_func_t ptr = 
 	// Initialize specific function
 	if (ptr)
 	{
+		ppu_pbd_invalidate_range(addr, 4);
 		write_to_ptr_unsafe<uptr>(ppu_ptr(addr), std::bit_cast<uptr>(ptr));
 		return;
 	}
@@ -843,7 +955,14 @@ extern void ppu_register_function_at(u32 addr, u32 size, ppu_intrp_func_t ptr = 
 	{
 		if (auto old = ppu_read(addr); old != ppu_break && old != ppu_far_jump)
 		{
-			write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr), ppu_cache(addr));
+			const int latch_slot = old == &ppu_pbd_update ? pbd::rollback_session::slot_for(addr) : -1;
+			const bool keep_latch = old == &ppu_pbd_update && latch_slot >= 0 && pbd_slot_matches(latch_slot);
+			if (!keep_latch)
+			{
+				if (old == &ppu_pbd_update)
+					ppu_pbd_invalidate_range(addr, 4);
+				write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr), ppu_cache(addr));
+			}
 		}
 
 		addr += 4;
@@ -1188,6 +1307,7 @@ bool ppu_form_branch_to_code(u32 entry, u32 target)
 
 void ppu_remove_hle_instructions(u32 addr, u32 size)
 {
+	ppu_pbd_invalidate_range(addr, size);
 	if (Emu.IsStopped() || !g_fxo->is_init<ppu_far_jumps_t>())
 	{
 		return;
@@ -1274,6 +1394,11 @@ extern bool ppu_breakpoint(u32 addr, bool is_adding)
 
 	if (is_adding)
 	{
+		if (ppu_read(addr) == &ppu_pbd_update)
+		{
+			ppu_log.error("Breakpoint at 0x%08x conflicts with an opt-in PBD diagnostic callback.", addr);
+			return false;
+		}
 		if (ppu_read(addr) == ppu_fallback)
 		{
 			ppu_log.error("Unregistered instruction replaced with a breakpoint at 0x%08x", addr);
@@ -1326,6 +1451,7 @@ extern bool ppu_patch(u32 addr, u32 value)
 	}
 
 	*vm::get_super_ptr<u32>(addr) = value;
+	ppu_pbd_invalidate_range(addr, 4);
 
 	if (is_exec)
 	{
@@ -2700,6 +2826,22 @@ void ppu_thread::cpu_task()
 	}
 }
 
+// PBD: keep snapshot construction out of the common execution header.
+std::shared_ptr<pbd::requested_snapshot<pbd::freeze_probe::ppu_snapshot>> pbd::freeze_probe::make_ppu_snapshot()
+{
+	return std::make_shared<pbd::requested_snapshot<pbd::freeze_probe::ppu_snapshot>>();
+}
+
+// PBD: the existing pending-work dispatch has no extra frame-path polling.
+void ppu_thread::cpu_work()
+{
+	cpu_thread::cpu_work();
+	pbd_freeze_snapshot->publish([this]() noexcept
+		{
+			return pbd::freeze_probe::capture_ppu(*this);
+		});
+}
+
 void ppu_thread::cpu_sleep()
 {
 	// Clear reservation
@@ -3861,11 +4003,18 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 
 extern bool ppu_stwcx(ppu_thread& ppu, u32 addr, u32 reg_value)
 {
+	// PBD: conditional stores reach memory inside this helper, so compiled and interpreted execution both
+	// report the span here. A failed reservation writes nothing, but the span is reported first for the same reason
+	// the interpreter reports before writing: marking is conservative, an unpublished execution stays terminal.
+	if (g_pbd_tick_undo_enabled.load(std::memory_order_relaxed))
+		pbd_tick_undo_store(ppu, addr, 4);
 	return ppu_store_reservation<u32>(ppu, addr, reg_value);
 }
 
 extern bool ppu_stdcx(ppu_thread& ppu, u32 addr, u64 reg_value)
 {
+	if (g_pbd_tick_undo_enabled.load(std::memory_order_relaxed))
+		pbd_tick_undo_store(ppu, addr, 8);
 	return ppu_store_reservation<u64>(ppu, addr, reg_value);
 }
 
@@ -5089,6 +5238,44 @@ extern void ppu_initialize()
 		ppu_initialize(*ptr);
 	}
 
+	if (pbd::session_mode::rollback_input())
+	{
+		std::array<ppu_intrp_func_t, 4> originals{};
+		const char* failure = nullptr;
+		const bool compiled = g_cfg.core.ppu_decoder == ppu_decoder_type::llvm;
+		if (Emu.GetTitleID() != pbd::supported_game::title_id || (!compiled && g_cfg.core.ppu_decoder != ppu_decoder_type::_static))
+		{
+			failure = "requires_NPUB30009_static_or_LLVM_PPU";
+		}
+		else
+		{
+			for (u32 index = 0; index < originals.size(); index++)
+			{
+				const u32 address = pbd::rollback_session::pcs[index];
+				if (!vm::check_addr(address, vm::page_executable) || !pbd_slot_matches(static_cast<int>(index)))
+				{
+					failure = "update_hook_opcode_or_mapping_mismatch";
+					break;
+				}
+				if (compiled)
+					continue; // Separate-cache LLVM callbacks, no dispatch-slot replacement.
+				originals[index] = ppu_read(address);
+				if (originals[index] != ppu_cache(address) && originals[index] != &ppu_check_toc)
+				{
+					failure = "update_hook_dispatch_conflict";
+					break;
+				}
+			}
+		}
+		// configure records a setup failure when a valid fresh trace path exists;
+		// install all four slots only after every setup/scene guard has passed.
+		if (g_fxo->get<pbd::rollback_session>().configure(originals, failure, compiled) && !compiled)
+		{
+			for (u32 address : pbd::rollback_session::pcs)
+				write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(address), &ppu_pbd_update);
+		}
+	}
+
 	ppu_initialize_patch_helpers();
 }
 
@@ -5152,6 +5339,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			if (g_cfg.core.ppu_debug && func.size && func.toc != umax && !ppu_get_far_jump(func.addr))
 			{
 				ppu_toc[func.addr] = func.toc;
+				ppu_pbd_invalidate_range(func.addr, 4);
 				write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(func.addr), &ppu_check_toc);
 			}
 		}
@@ -5162,29 +5350,43 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	// Link table
 	static const std::unordered_map<std::string, u64> s_link_table = []()
 	{
-		std::unordered_map<std::string, u64> link_table
-		{
-			{ "sys_game_set_system_sw_version", reinterpret_cast<u64>(ppu_execute_syscall) },
-			{ "__trap", reinterpret_cast<u64>(&ppu_trap) },
-			{ "__error", reinterpret_cast<u64>(&ppu_error) },
-			{ "__check", reinterpret_cast<u64>(&ppu_check) },
-			{ "__trace", reinterpret_cast<u64>(&ppu_trace) },
-			{ "__syscall", reinterpret_cast<u64>(ppu_execute_syscall) },
-			{ "__get_tb", reinterpret_cast<u64>(get_timebased_time) },
-			{ "__lwarx", reinterpret_cast<u64>(ppu_lwarx) },
-			{ "__ldarx", reinterpret_cast<u64>(ppu_ldarx) },
-			{ "__stwcx", reinterpret_cast<u64>(ppu_stwcx) },
-			{ "__stdcx", reinterpret_cast<u64>(ppu_stdcx) },
-			{ "__dcbz", reinterpret_cast<u64>(+[](u32 addr){ alignas(64) static constexpr u8 z[128]{}; do_cell_atomic_128_store(addr, z); }) },
-			{ "__resupdate", reinterpret_cast<u64>(vm::reservation_update) },
-			{ "__resinterp", reinterpret_cast<u64>(ppu_reservation_fallback) },
-			{ "__escape", reinterpret_cast<u64>(+ppu_escape) },
-			{ "__read_maybe_mmio32", reinterpret_cast<u64>(+ppu_read_mmio_aware_u32) },
-			{ "__write_maybe_mmio32", reinterpret_cast<u64>(+ppu_write_mmio_aware_u32) },
-			{ "__vrefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrefp>) },
-			{ "__vrsqrtefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrsqrtefp>) },
-			{ "__vexptefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vexptefp>) },
-			{ "__vlogefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vlogefp>) },
+		std::unordered_map<std::string, u64> link_table{
+			{"sys_game_set_system_sw_version", reinterpret_cast<u64>(ppu_execute_syscall)},
+			{"__trap", reinterpret_cast<u64>(&ppu_trap)},
+			{"__error", reinterpret_cast<u64>(&ppu_error)},
+			{"__check", reinterpret_cast<u64>(&ppu_check)},
+			{"__trace", reinterpret_cast<u64>(&ppu_trace)},
+			{pbd::ppu_import::update_latch, reinterpret_cast<u64>(&ppu_pbd_update_llvm)},
+			{pbd::ppu_import::function_probe, reinterpret_cast<u64>(&ppu_pbd_fn_observe)},
+			{"__syscall", reinterpret_cast<u64>(ppu_execute_syscall)},
+			{"__get_tb", reinterpret_cast<u64>(get_timebased_time)},
+			{pbd::ppu_import::read_timebase, reinterpret_cast<u64>(&ppu_pbd_get_tb)},
+			{"__lwarx", reinterpret_cast<u64>(ppu_lwarx)},
+			{"__ldarx", reinterpret_cast<u64>(ppu_ldarx)},
+			{"__stwcx", reinterpret_cast<u64>(ppu_stwcx)},
+			{"__stdcx", reinterpret_cast<u64>(ppu_stdcx)},
+			// PBD write-fault capture: dcbz zeroes through the sudo alias (do_cell_atomic_128_store) and cannot fault,
+		    // so its span is reported host-side like the reservation stores.
+			{"__dcbz", reinterpret_cast<u64>(+[](u32 addr)
+						   {
+							   if (g_pbd_tick_undo_enabled.load(std::memory_order_relaxed))
+							   {
+								   if (const auto cpu = get_current_cpu_thread())
+									   if (cpu->get_class() == thread_class::ppu)
+										   pbd_tick_undo_store(*static_cast<ppu_thread*>(cpu), addr & ~u32{127}, 128);
+							   }
+							   alignas(64) static constexpr u8 z[128]{};
+							   do_cell_atomic_128_store(addr, z);
+						   })},
+			{"__resupdate", reinterpret_cast<u64>(vm::reservation_update)},
+			{"__resinterp", reinterpret_cast<u64>(ppu_reservation_fallback)},
+			{"__escape", reinterpret_cast<u64>(+ppu_escape)},
+			{"__read_maybe_mmio32", reinterpret_cast<u64>(+ppu_read_mmio_aware_u32)},
+			{"__write_maybe_mmio32", reinterpret_cast<u64>(+ppu_write_mmio_aware_u32)},
+			{"__vrefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrefp>)},
+			{"__vrsqrtefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrsqrtefp>)},
+			{"__vexptefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vexptefp>)},
+			{"__vlogefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vlogefp>)},
 		};
 
 		for (u64 index = 0; index < 1024; index++)
@@ -5807,8 +6009,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			if (g_cfg.core.ppu_set_vest)
 				settings += ppu_settings::accurate_vest;
 
-			// Write version, hash, CPU, settings
-			fmt::append(obj_name, "v9-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			// Write version, hash, CPU, settings; the PBD tags name the code-shaping switches and probe sites (pbd_ppu_object_name.h)
+			fmt::append(obj_name, "%s%s%s-%s-%s.obj", pbd::ppu_object_name::build_prefix(), pbd::ppu_object_name::part_tags(part),
+				fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
@@ -6414,6 +6617,21 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 			out.flush();
 			ppu_log.error("LLVM: Verification failed for %s:\n%s", obj_name, result);
 			Emu.CallFromMainThread([]{ Emu.GracefulShutdown(false, true); });
+			return;
+		}
+
+		// The cache reuses an object by its name alone: one whose code reaches a PBD probe its name does not list must never be written.
+		const auto unnamed = pbd::ppu_object_name::unnamed_hit(module_part, translator.GetHookHits());
+		if (unnamed || !pbd::ppu_object_name::calls_only_named_hooks(*_module, module_part))
+		{
+			if (unnamed)
+				ppu_log.error("LLVM: %s was built with a PBD probe or fast path at 0x%x (kind %u) its name does not list; the object is not written", obj_name, unnamed->site, static_cast<u32>(unnamed->kind));
+			else
+				ppu_log.error("LLVM: %s calls a PBD function probe its name does not list; the object is not written", obj_name);
+			Emu.CallFromMainThread([]
+				{
+					Emu.GracefulShutdown(false, true);
+				});
 			return;
 		}
 

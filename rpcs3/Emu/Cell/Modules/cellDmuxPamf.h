@@ -415,6 +415,9 @@ private:
 		void discard_access_unit();
 
 	protected:
+		// The PES payload may end before its containing pack's padding bytes.
+		std::span<const u8> pack_window(std::span<const u8> chunk) const;
+
 		const u8 channel : 4;
 		const u32 au_max_size;                                     // Maximum possible size of an access unit
 		u32 au_size_unk = 0;                                       // For user data streams, used to store the size of the current access unit. For other private streams, used as a bool for some reason

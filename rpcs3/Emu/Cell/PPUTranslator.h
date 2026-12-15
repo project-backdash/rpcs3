@@ -5,6 +5,7 @@
 #include "Emu/CPU/CPUTranslator.h"
 #include "PPUOpcodes.h"
 #include "PPUAnalyser.h"
+#include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
 
 #include "util/types.hpp"
 
@@ -74,6 +75,16 @@ class PPUTranslator final : public cpu_translator
 
 	llvm::Value* nan_vec4;
 	bool m_may_be_mmio = false;
+	// PBD: every PBD probe site this module's translation tested for and found, and every copy loop it unrolled. ppu_initialize2 writes
+	// the object only when its name lists them all (pbd_ppu_object_name.h first_unnamed).
+	std::vector<pbd::ppu_object_name::hook_hit> m_hook_hits;
+
+	// The PBD probe tests, each recording what it finds in m_hook_hits: the input slot at `at` (-1 for none), a function
+	// probe or skippable entry there, and any of the three.
+	int InputSlotAt(u32 at);
+	bool ObserveAt(u32 at);
+	bool SkippableAt(u32 at);
+	bool HookAt(u32 at);
 
 #define DEF_VALUE(loc, glb, pos)\
 	llvm::Value*& loc = m_locals[pos];\
@@ -346,6 +357,12 @@ public:
 	// Parses PPU opcodes and translate them into LLVM IR
 	llvm::Function* Translate(const ppu_function& info);
 	llvm::Function* GetSymbolResolver(const ppu_module<lv2_obj>& info);
+
+	// The PBD probe sites found and the copy loops unrolled so far (m_hook_hits)
+	const std::vector<pbd::ppu_object_name::hook_hit>& GetHookHits() const
+	{
+		return m_hook_hits;
+	}
 
 	void MFVSCR(ppu_opcode_t op);
 	void MTVSCR(ppu_opcode_t op);

@@ -63,6 +63,7 @@ namespace rsx
 		atomic_t<f64> m_cached_display_rate = 60.;
 
 		// Frame pacing
+		atomic_t<bool> m_frame_limit_logged = false;
 		std::deque<frame_time_t> frame_times;
 		u32 prevent_preempt_increase_tickets = 0;
 		u64 preempt_fail_old_preempt_count = 0;
@@ -117,7 +118,11 @@ namespace rsx
 		u64 get_vblank_count() const { return vblank_count; }
 
 		// Records the finished frame of a context for the next guest flip
-		void queue_frame(const context* ctx, u32 buffer);
+		display_flip_info_t& queue_frame(const context* ctx, u32 buffer, const ::pbd::frame_presentation::frame_tag_queue::record& token = {});
+		const display_flip_info_t& queued_flip() const
+		{
+			return m_queued_flip;
+		}
 
 		// Presents a frame through the renderer. Guest flips and the native UI both end here.
 		void flip(const display_flip_info_t& info);

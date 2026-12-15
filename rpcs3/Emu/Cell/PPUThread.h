@@ -9,6 +9,17 @@
 #include "util/logs.hpp"
 #include "util/v128.hpp"
 
+namespace pbd
+{
+	template <typename T>
+	class requested_snapshot;
+	namespace freeze_probe
+	{
+		struct ppu_snapshot;
+		std::shared_ptr<requested_snapshot<ppu_snapshot>> make_ppu_snapshot();
+	} // namespace freeze_probe
+} // namespace pbd
+
 LOG_CHANNEL(ppu_log, "PPU");
 
 enum class ppu_cmd : u32
@@ -387,6 +398,11 @@ public:
 	ppu_thread* next_cpu{}; // LV2 sleep queues' node link
 	ppu_thread* next_ppu{}; // LV2 PPU running queue's node link
 	bool ack_suspend = false;
+
+	// PBD: allocated once, retained independently by a census during teardown.
+	const std::shared_ptr<pbd::requested_snapshot<pbd::freeze_probe::ppu_snapshot>> pbd_freeze_snapshot =
+		pbd::freeze_probe::make_ppu_snapshot();
+	void cpu_work() override;
 
 	be_t<u64>* get_stack_arg(s32 i, u64 align = alignof(u64));
 	void exec_task();

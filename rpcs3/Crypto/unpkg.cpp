@@ -10,6 +10,7 @@
 #include "Emu/system_utils.hpp"
 #include "Emu/VFS.h"
 #include "unpkg.h"
+#include "package_path.h"
 #include "util/sysinfo.hpp"
 #include "Loader/PSF.h"
 
@@ -982,11 +983,6 @@ bool package_reader::fill_data(std::map<std::string, install_entry*>& all_instal
 		return false;
 	}
 
-	const auto is_inside_install_path = [&install_path](const std::filesystem::path& path)
-	{
-		return std::mismatch(install_path.begin(), install_path.end(), path.begin(), path.end()).first == install_path.end();
-	};
-
 	m_install_entries.clear();
 	m_bootable_file_path.clear();
 	m_entry_indexer = 0;
@@ -1062,7 +1058,7 @@ bool package_reader::fill_data(std::map<std::string, install_entry*>& all_instal
 			canonical_path = found->second / fs_path_from_utf8(std::string_view(path).substr(slash + 1));
 		}
 
-		if (canonical_path.empty() || !is_inside_install_path(canonical_path))
+		if (canonical_path.empty() || !pkg_path::inside(install_path, canonical_path))
 		{
 			num_failures++;
 			pkg_log.error("PKG entry path escapes installation directory: '%s'", name);

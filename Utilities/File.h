@@ -109,6 +109,15 @@ namespace fs
 		virtual u64 read(void* buffer, u64 size) = 0;
 		virtual u64 read_at(u64 offset, void* buffer, u64 size) = 0;
 		virtual u64 write(const void* buffer, u64 size) = 0;
+		// Optional host output must report I/O failure to its caller. Unsupported virtual devices refuse the write.
+		virtual u64 write_checked(const void*, u64)
+		{
+			return 0;
+		}
+		virtual bool sync_checked()
+		{
+			return false;
+		}
 		virtual u64 seek(s64 offset, seek_mode whence) = 0;
 		virtual u64 size() = 0;
 		virtual native_handle get_handle();
@@ -366,6 +375,16 @@ namespace fs
 		{
 			if (!m_file) xnull(src_loc);
 			return m_file->write(buffer, count);
+		}
+
+		// A closed or unavailable output returns failure, without invoking the fatal file checks.
+		u64 write_checked(const void* buffer, u64 count) const
+		{
+			return m_file ? m_file->write_checked(buffer, count) : 0;
+		}
+		bool sync_checked() const
+		{
+			return m_file && m_file->sync_checked();
 		}
 
 		// Change current position, returns resulting position
@@ -675,7 +694,7 @@ namespace fs
 		fs::file file{};
 
 		// This is meant to modify files atomically, overwriting is likely
-		bool commit(bool overwrite = true);
+		bool commit(bool overwrite = true, bool checked = false);
 		bool open(std::string_view path);
 
 		pending_file() noexcept = default;

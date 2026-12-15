@@ -46,6 +46,8 @@ if(WITH_LLVM)
 		endif()
 
 		# LLVM needs to be built out-of-tree
+		# libusb's cached package version must not become LLVM's generated version metadata.
+		set(PACKAGE_VERSION "")
 		add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/llvm/llvm ${CMAKE_CURRENT_BINARY_DIR}/llvm_build EXCLUDE_FROM_ALL)
 		set(LLVM_DIR "${CMAKE_CURRENT_BINARY_DIR}/llvm_build/lib/cmake/llvm/")
 

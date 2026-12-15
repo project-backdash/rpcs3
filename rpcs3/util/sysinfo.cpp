@@ -1010,7 +1010,7 @@ static const bool s_tsc_freq_evaluated = []() -> bool
 		if (!fs::is_file(clocksource_file))
 		{
 			// OS doesn't support sysfs?
-			printf("[TSC calibration] Could not determine available clock sources. Disabling TSC.\n");
+			std::fprintf(stderr, "[TSC calibration] Could not determine available clock sources. Disabling TSC.\n");
 			return 0;
 		}
 
@@ -1020,11 +1020,11 @@ static const bool s_tsc_freq_evaluated = []() -> bool
 
 		if (file.fail())
 		{
-			printf("[TSC calibration] Could not read the available clock sources on this system. Disabling TSC.\n");
+			std::fprintf(stderr, "[TSC calibration] Could not read the available clock sources on this system. Disabling TSC.\n");
 			return 0;
 		}
 
-		printf("[TSC calibration] Available clock sources: '%s'\n", clock_sources.c_str());
+		std::fprintf(stderr, "[TSC calibration] Available clock sources: '%s'\n", clock_sources.c_str());
 
 		// Check if the Kernel has blacklisted the TSC
 		const auto available_clocks = fmt::split_sv(clock_sources, { " " });
@@ -1032,11 +1032,11 @@ static const bool s_tsc_freq_evaluated = []() -> bool
 
 		if (!tsc_reliable)
 		{
-			printf("[TSC calibration] TSC is not a supported clock source on this system.\n");
+			std::fprintf(stderr, "[TSC calibration] TSC is not a supported clock source on this system.\n");
 			return 0;
 		}
 
-		printf("[TSC calibration] Kernel reports the TSC is reliable.\n");
+		std::fprintf(stderr, "[TSC calibration] Kernel reports the TSC is reliable.\n");
 #else
 		if (utils::get_cpu_brand().find("Ryzen") != umax)
 		{

@@ -3,6 +3,7 @@
 #include "StrFmt.h"
 
 #include <span>
+#include <stdexcept>
 #include <unordered_map>
 #include <algorithm>
 #include <cstring>
@@ -200,7 +201,7 @@ static fs::error to_error(int e)
 #if defined(__linux__)
 // Major numbers of the block devices an optical disc can be accessed through (see "Documentation/admin-guide/devices.txt")
 constexpr unsigned int s_scsi_cdrom_major = 11; // Optical drive (e.g. "/dev/sr0")
-constexpr unsigned int s_loopback_major = 7; // Disc image attached with "mount"/"losetup" (e.g. "/dev/loop0")
+constexpr unsigned int s_loopback_major = 7;    // Disc image attached with "mount"/"losetup" (e.g. "/dev/loop0")
 #endif
 
 // Check whether the provided device node is an optical drive (e.g. a Blu-Ray Disc drive) or a mounted disc image
@@ -515,7 +516,7 @@ namespace fs
 	{
 		HANDLE m_handle;
 		u64 m_raw_device_size; // Size of the raw device, 0 if it's not one: it never changes, so it's retrieved once when the file is opened
-		atomic_t<u64> m_pos {0};
+		atomic_t<u64> m_pos{0};
 
 	public:
 		windows_file(HANDLE handle, u64 raw_device_size = 0)
@@ -533,10 +534,10 @@ namespace fs
 
 		stat_t get_stat() override
 		{
-			FILE_BASIC_INFO basic_info {};
+			FILE_BASIC_INFO basic_info{};
 			ensure(GetFileInformationByHandleEx(m_handle, FileBasicInfo, &basic_info, sizeof(FILE_BASIC_INFO))); // "file::stat"
 
-			stat_t info {};
+			stat_t info{};
 			info.is_directory = (basic_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 			info.is_writable = (basic_info.FileAttributes & FILE_ATTRIBUTE_READONLY) == 0;
 			info.size = this->size();
@@ -557,7 +558,7 @@ namespace fs
 
 		bool trunc(u64 length) override
 		{
-			FILE_END_OF_FILE_INFO _eof {};
+			FILE_END_OF_FILE_INFO _eof{};
 			_eof.EndOfFile.QuadPart = length;
 
 			if (!SetFileInformationByHandle(m_handle, FileEndOfFileInfo, &_eof, sizeof(_eof)))
@@ -628,6 +629,21 @@ namespace fs
 
 		u64 write(const void* buffer, u64 count) override
 		{
+			return write_impl(buffer, count, false);
+		}
+		u64 write_checked(const void* buffer, u64 count) override
+		{
+			return write_impl(buffer, count, true);
+		}
+		bool sync_checked() override
+		{
+			if (FlushFileBuffers(m_handle))
+				return true;
+			g_tls_error = to_error(GetLastError());
+			return false;
+		}
+		u64 write_impl(const void* buffer, u64 count, bool checked)
+		{
 			u64 nwritten_sum = 0;
 
 			for (const char* data = static_cast<const char*>(buffer); count;)
@@ -639,7 +655,13 @@ namespace fs
 				const u64 pos = m_pos.fetch_add(size);
 				ovl.Offset = DWORD(pos);
 				ovl.OffsetHigh = DWORD(pos >> 32);
-				ensure(WriteFile(m_handle, data, size, &nwritten, &ovl)); // "file::write"
+				const bool ok = WriteFile(m_handle, data, size, &nwritten, &ovl) != 0;
+				if (checked && (!ok || nwritten != size))
+				{
+					g_tls_error = ok ? error::nospace : to_error(GetLastError());
+					return nwritten_sum + nwritten;
+				}
+				ensure(ok); // "file::write"
 				ensure(nwritten == size);
 				nwritten_sum += nwritten;
 
@@ -665,7 +687,8 @@ namespace fs
 			const s64 new_pos =
 				whence == fs::seek_set ? offset :
 				whence == fs::seek_cur ? offset + m_pos :
-				whence == fs::seek_end ? offset + size() : -1;
+				whence == fs::seek_end ? offset + size() :
+										 -1;
 
 			if (new_pos < 0)
 			{
@@ -702,7 +725,7 @@ namespace fs
 			file_id id{"windows_file"};
 			id.data.resize(sizeof(FILE_ID_INFO));
 
-			FILE_ID_INFO info {};
+			FILE_ID_INFO info{};
 
 			if (!GetFileInformationByHandleEx(m_handle, FileIdInfo, &info, sizeof(info)))
 			{
@@ -749,9 +772,9 @@ namespace fs
 			struct ::stat file_info;
 			ensure(::fstat(m_fd, &file_info) == 0); // "file::stat"
 
-			stat_t info {};
+			stat_t info{};
 			info.is_directory = S_ISDIR(file_info.st_mode);
-			info.is_writable = !m_raw_device_size && (file_info.st_mode & 0200); // HACK: approximation
+			info.is_writable = !m_raw_device_size && (file_info.st_mode & 0200);                     // HACK: approximation
 			info.size = m_raw_device_size ? m_raw_device_size : static_cast<u64>(file_info.st_size); // A raw device reports no size through "fstat()"
 			info.atime = file_info.st_atime;
 			info.mtime = file_info.st_mtime;
@@ -818,11 +841,33 @@ namespace fs
 
 		u64 write(const void* buffer, u64 count) override
 		{
+			return write_impl(buffer, count, false);
+		}
+		u64 write_checked(const void* buffer, u64 count) override
+		{
+			return write_impl(buffer, count, true);
+		}
+		bool sync_checked() override
+		{
+			if (::fsync(m_fd) == 0)
+				return true;
+			g_tls_error = to_error(errno);
+			return false;
+		}
+		u64 write_impl(const void* buffer, u64 count, bool checked)
+		{
 			u64 result = 0;
 
 			// For safety; see read()
 			while (auto r = ::write(m_fd, buffer, count))
 			{
+				if (checked && r < 0)
+				{
+					if (errno == EINTR)
+						continue;
+					g_tls_error = to_error(errno);
+					return result;
+				}
 				ensure(r > 0); // "file::write"
 				count -= r;
 				result += r;
@@ -843,7 +888,8 @@ namespace fs
 
 			const int mode =
 				whence == seek_set ? SEEK_SET :
-				whence == seek_cur ? SEEK_CUR : SEEK_END;
+				whence == seek_cur ? SEEK_CUR :
+									 SEEK_END;
 
 			const auto result = ::lseek(m_fd, offset, mode);
 
@@ -916,7 +962,7 @@ namespace fs
 		}
 	};
 #endif
-}
+} // namespace fs
 
 shared_ptr<fs::device_base> fs::device_manager::get_device(const std::string& path)
 {
@@ -1114,7 +1160,10 @@ bool fs::get_stat(const std::string& path, stat_t& info)
 	struct close_t
 	{
 		HANDLE handle;
-		~close_t() { FindClose(handle); }
+		~close_t()
+		{
+			FindClose(handle);
+		}
 	};
 
 	for (close_t find_manage{handle}; attrs.cFileName != wpath_view.substr(wpath_view.find_last_of(wdelim) + 1);)
@@ -1277,7 +1326,7 @@ bool fs::get_optical_raw_device(const std::string& path, std::string* raw_device
 	}
 
 	const std::string drive_letter = path.substr(0, drive_delim_pos + 1); // e.g. "E:"
-	const std::string drive_path = drive_letter + "\\"; // e.g. "E:\"
+	const std::string drive_path = drive_letter + "\\";                   // e.g. "E:\"
 
 	if (GetDriveTypeA(drive_path.c_str()) == DRIVE_CDROM)
 	{
@@ -1716,7 +1765,7 @@ bool fs::copy_file(const std::string& from, const std::string& to, bool overwrit
 	if (::fcopyfile(input, output, 0, COPYFILE_ALL))
 #elif defined(__linux__) || defined(__sun)
 	// sendfile will work with non-socket output (i.e. regular file) on Linux 2.6.33+
-	struct ::stat fileinfo = { 0 };
+	struct ::stat fileinfo = {0};
 	bool result = ::fstat(input, &fileinfo) != -1;
 	if (result)
 	{
@@ -1756,7 +1805,7 @@ bool fs::copy_file(const std::string& from, const std::string& to, bool overwrit
 	}
 
 	std::ifstream in{from, std::ios::binary};
-	std::ofstream out{to,  std::ios::binary};
+	std::ofstream out{to, std::ios::binary};
 
 	if (!in.good() || !out.good())
 	{
@@ -1961,15 +2010,18 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 
 #ifdef _WIN32
 	DWORD access = 0;
-	if (mode & fs::read) access |= GENERIC_READ;
-	if (mode & fs::write) access |= DELETE | (mode & fs::append ? FILE_APPEND_DATA : GENERIC_WRITE);
+	if (mode & fs::read)
+		access |= GENERIC_READ;
+	if (mode & fs::write)
+		access |= DELETE | (mode & fs::append ? FILE_APPEND_DATA : GENERIC_WRITE);
 
 	DWORD disp = 0;
 	if (mode & fs::create)
 	{
 		disp =
-			mode & fs::excl ? CREATE_NEW :
-			mode & fs::trunc ? CREATE_ALWAYS : OPEN_ALWAYS;
+			mode & fs::excl  ? CREATE_NEW :
+			mode & fs::trunc ? CREATE_ALWAYS :
+							   OPEN_ALWAYS;
 	}
 	else
 	{
@@ -2067,14 +2119,21 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 
 	int flags = O_CLOEXEC; // Ensures all files are closed on execl for auto updater
 
-	if (mode & fs::read && mode & fs::write) flags |= O_RDWR;
-	else if (mode & fs::read) flags |= O_RDONLY;
-	else if (mode & fs::write) flags |= O_WRONLY;
+	if (mode & fs::read && mode & fs::write)
+		flags |= O_RDWR;
+	else if (mode & fs::read)
+		flags |= O_RDONLY;
+	else if (mode & fs::write)
+		flags |= O_WRONLY;
 
-	if (mode & fs::append) flags |= O_APPEND;
-	if (mode & fs::create) flags |= O_CREAT;
-	if (mode & fs::trunc && !(mode & fs::lock)) flags |= O_TRUNC;
-	if (mode & fs::excl) flags |= O_EXCL;
+	if (mode & fs::append)
+		flags |= O_APPEND;
+	if (mode & fs::create)
+		flags |= O_CREAT;
+	if (mode & fs::trunc && !(mode & fs::lock))
+		flags |= O_TRUNC;
+	if (mode & fs::excl)
+		flags |= O_EXCL;
 
 	int perm = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
 
@@ -2140,8 +2199,6 @@ fs::file::file(const std::string& path, bs_t<open_mode> mode)
 #endif
 }
 
-
-
 fs::file fs::file::from_native_handle(native_handle handle)
 {
 	fs::file result;
@@ -2166,8 +2223,7 @@ fs::file::file(const void* ptr, usz size)
 
 	public:
 		memory_stream(const void* ptr, u64 size)
-			: m_ptr(static_cast<const char*>(ptr))
-			, m_size(size)
+			: m_ptr(static_cast<const char*>(ptr)), m_size(size)
 		{
 		}
 
@@ -2221,7 +2277,8 @@ fs::file::file(const void* ptr, usz size)
 			const s64 new_pos =
 				whence == fs::seek_set ? offset :
 				whence == fs::seek_cur ? offset + m_pos :
-				whence == fs::seek_end ? offset + size() : -1;
+				whence == fs::seek_end ? offset + size() :
+										 -1;
 
 			if (new_pos < 0)
 			{
@@ -2404,7 +2461,7 @@ bool fs::dir::open(const std::string& path)
 
 			if (::fstatat(::dirfd(m_dd), found->d_name, &file_info, 0) != 0)
 			{
-				//failed metadata (broken symlink?), ignore and skip to next file
+				// failed metadata (broken symlink?), ignore and skip to next file
 				return read(info);
 			}
 
@@ -2472,11 +2529,11 @@ std::string fs::get_executable_path()
 #else
 		if (const char* appimage_path = ::getenv("APPIMAGE"))
 		{
-			std::cout << "Found AppImage path: " << appimage_path << std::endl;
+			std::cerr << "Found AppImage path: " << appimage_path << std::endl;
 			return std::string(appimage_path);
 		}
 
-		std::cout << "No AppImage path found, checking for executable" << std::endl;
+		std::cerr << "No AppImage path found, checking for executable" << std::endl;
 
 		char exe_path[PATH_MAX]{};
 		const ssize_t len = ::readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
@@ -2488,7 +2545,7 @@ std::string fs::get_executable_path()
 		}
 
 		exe_path[len] = '\0';
-		std::cout << "Found exec path: " << exe_path << std::endl;
+		std::cerr << "Found exec path: " << exe_path << std::endl;
 
 		return std::string(exe_path);
 #endif
@@ -2606,7 +2663,6 @@ const std::string& fs::get_resources_dir()
 #else
 		return exe_dir + "../share/rpcs3/";
 #endif
-
 	}();
 
 	return s_dir;
@@ -2675,6 +2731,17 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
 
 		dir.resize(dir.rfind('/') + 1);
 #else
+#ifdef __linux__
+		if (const char* isolated = ::getenv("RPCS3_CONFIG_DIR"); isolated && *isolated)
+		{
+			// The launcher uses the same executable-like sentinel as Windows; its parent owns this profile.
+			if (*isolated != '/')
+				throw std::runtime_error("RPCS3_CONFIG_DIR must be absolute");
+			dir = isolated;
+			dir.resize(dir.rfind('/') + 1);
+			return dir;
+		}
+#endif
 
 #ifdef __APPLE__
 		if (const char* home = ::getenv("HOME"))
@@ -2692,13 +2759,20 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
 
 		if (!create_path(dir))
 		{
-			std::printf("Failed to create configuration directory '%s' (%d).\n", dir.c_str(), errno);
+			std::fprintf(stderr, "Failed to create configuration directory '%s' (%d).\n", dir.c_str(), errno);
 		}
 #endif
 
 		return dir;
 	}();
 
+#if defined(__linux__)
+	if (get_config_subdirectory && ::getenv("RPCS3_CONFIG_DIR") && *::getenv("RPCS3_CONFIG_DIR"))
+	{
+		static const std::string subdir = s_dir + "config/";
+		return subdir;
+	}
+#endif
 #ifdef _WIN32
 	if (get_config_subdirectory)
 	{
@@ -2723,6 +2797,10 @@ const std::string& fs::get_cache_dir()
 #ifdef _WIN32
 		dir = get_config_dir();
 #else
+#ifdef __linux__
+		if (const char* isolated = ::getenv("RPCS3_CONFIG_DIR"); isolated && *isolated)
+			return get_config_dir();
+#endif
 
 #ifdef __APPLE__
 		if (const char* home = ::getenv("HOME"))
@@ -2742,7 +2820,7 @@ const std::string& fs::get_cache_dir()
 
 		if (!create_path(dir))
 		{
-			std::printf("Failed to create configuration directory '%s' (%d).\n", dir.c_str(), errno);
+			std::fprintf(stderr, "Failed to create configuration directory '%s' (%d).\n", dir.c_str(), errno);
 		}
 #endif
 
@@ -2759,6 +2837,13 @@ const std::string& fs::get_log_dir()
 	static const std::string s_dir = fs::get_config_dir() + "log/";
 	return s_dir;
 #else
+#ifdef __linux__
+	if (const char* isolated = ::getenv("RPCS3_CONFIG_DIR"); isolated && *isolated)
+	{
+		static const std::string isolated_log = fs::get_config_dir() + "log/";
+		return isolated_log;
+	}
+#endif
 	return fs::get_cache_dir();
 #endif
 }
@@ -2948,11 +3033,11 @@ fs::file fs::make_gather(std::vector<fs::file> files)
 						files[it->second].seek(pos - it->first, fs::seek_end);
 
 						const u64 count = std::min<u64>(it->first - pos, buf_max);
-						const u64 read  = files[it->second].read(buf_out, count);
+						const u64 read = files[it->second].read(buf_out, count);
 
 						buf_out += count;
 						buf_max -= count;
-						pos     += read;
+						pos += read;
 
 						if (read < count || buf_max == 0)
 						{
@@ -2982,11 +3067,11 @@ fs::file fs::make_gather(std::vector<fs::file> files)
 					for (auto it = ends.upper_bound(pos); it != ends.end(); ++it)
 					{
 						const u64 count = std::min<u64>(it->first - pos, buf_max);
-						const u64 read  = files[it->second].read_at(files[it->second].size() + pos - it->first, buf_out, count);
+						const u64 read = files[it->second].read_at(files[it->second].size() + pos - it->first, buf_out, count);
 
 						buf_out += count;
 						buf_max -= count;
-						pos     += read;
+						pos += read;
 
 						if (read < count || buf_max == 0)
 						{
@@ -3011,7 +3096,8 @@ fs::file fs::make_gather(std::vector<fs::file> files)
 			const s64 new_pos =
 				whence == fs::seek_set ? offset :
 				whence == fs::seek_cur ? offset + pos :
-				whence == fs::seek_end ? offset + end : -1;
+				whence == fs::seek_end ? offset + end :
+										 -1;
 
 			if (new_pos < 0)
 			{
@@ -3038,7 +3124,7 @@ std::string fs::generate_neighboring_path(std::string_view source, [[maybe_unuse
 {
 	// Seed is currently not used
 
-	return fmt::format(u8"%s/＄%s.%s.tmp", get_parent_dir(source), source.substr(source.find_last_of(fs::delim) + 1), fmt::base57(utils::get_unique_tsc()));
+	return fmt::format(u8"%s/ï¼„%s.%s.tmp", get_parent_dir(source), source.substr(source.find_last_of(fs::delim) + 1), fmt::base57(utils::get_unique_tsc()));
 }
 
 bool fs::pending_file::open(std::string_view path)
@@ -3074,8 +3160,7 @@ bool fs::pending_file::open(std::string_view path)
 		}
 
 		m_path.clear();
-	}
-	while (fs::g_tls_error == fs::error::exist); // Only retry if failed due to existing file
+	} while (fs::g_tls_error == fs::error::exist); // Only retry if failed due to existing file
 
 	return file.operator bool();
 }
@@ -3090,7 +3175,7 @@ fs::pending_file::~pending_file()
 	}
 }
 
-bool fs::pending_file::commit(bool overwrite)
+bool fs::pending_file::commit(bool overwrite, bool checked)
 {
 	if (m_path.empty())
 	{
@@ -3102,7 +3187,13 @@ bool fs::pending_file::commit(bool overwrite)
 #ifndef _WIN32
 	if (file)
 	{
-		file.sync();
+		if (checked)
+		{
+			if (!file.sync_checked())
+				return false;
+		}
+		else
+			file.sync();
 	}
 #endif
 
@@ -3112,15 +3203,20 @@ bool fs::pending_file::commit(bool overwrite)
 		// Disable auto-delete
 		FILE_DISPOSITION_INFO disp;
 		disp.DeleteFileW = false;
-		ensure(SetFileInformationByHandle(file.get_handle(), FileDispositionInfo, &disp, sizeof(disp)));
+		const bool changed = SetFileInformationByHandle(file.get_handle(), FileDispositionInfo, &disp, sizeof(disp)) != 0;
+		if (checked && !changed)
+		{
+			g_tls_error = to_error(GetLastError());
+			return false;
+		}
+		ensure(changed);
 	}
 
 	std::vector<std::wstring> hardlink_paths;
 
 	const auto ws1 = to_wchar(m_path);
 
-	const HANDLE file_handle = !overwrite ? INVALID_HANDLE_VALUE
-		: CreateFileW(ws1.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	const HANDLE file_handle = !overwrite ? INVALID_HANDLE_VALUE : CreateFileW(ws1.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 
 	while (file_handle != INVALID_HANDLE_VALUE)
 	{
@@ -3227,8 +3323,7 @@ bool fs::pending_file::commit(bool overwrite)
 
 					break;
 				}
-			}
-			while (fs::g_tls_error == fs::error::exist); // Only retry if failed due to existing file
+			} while (fs::g_tls_error == fs::error::exist); // Only retry if failed due to existing file
 
 			if (write_temp_path)
 			{
@@ -3280,23 +3375,23 @@ stx::generator<fs::dir_entry&> fs::list_dir_recursively(const std::string& path)
 	}
 }
 
-template<>
+template <>
 void fmt_class_string<fs::seek_mode>::format(std::string& out, u64 arg)
 {
 	format_enum(out, arg, [](auto arg)
-	{
-		switch (arg)
 		{
-		STR_CASE(fs::seek_mode::seek_set);
-		STR_CASE(fs::seek_mode::seek_cur);
-		STR_CASE(fs::seek_mode::seek_end);
-		}
+			switch (arg)
+			{
+				STR_CASE(fs::seek_mode::seek_set);
+				STR_CASE(fs::seek_mode::seek_cur);
+				STR_CASE(fs::seek_mode::seek_end);
+			}
 
-		return unknown;
-	});
+			return unknown;
+		});
 }
 
-template<>
+template <>
 void fmt_class_string<fs::error>::format(std::string& out, u64 arg)
 {
 	if (arg == static_cast<u64>(fs::error::unknown))
@@ -3311,30 +3406,30 @@ void fmt_class_string<fs::error>::format(std::string& out, u64 arg)
 	}
 
 	format_enum(out, arg, [](auto arg)
-	{
-		switch (arg)
 		{
-		case fs::error::ok: return "OK";
+			switch (arg)
+			{
+			case fs::error::ok: return "OK";
 
-		case fs::error::inval: return "Invalid arguments";
-		case fs::error::noent: return "Not found";
-		case fs::error::exist: return "Already exists";
-		case fs::error::acces: return "Access violation";
-		case fs::error::notempty: return "Not empty";
-		case fs::error::readonly: return "Read only";
-		case fs::error::isdir: return "Is a directory";
-		case fs::error::notdir: return "Not a directory";
-		case fs::error::toolong: return "Path too long";
-		case fs::error::nospace: return "Not enough space on the device";
-		case fs::error::xdev: return "Device mismatch";
-		case fs::error::unknown: return "Unknown system error";
-		}
+			case fs::error::inval: return "Invalid arguments";
+			case fs::error::noent: return "Not found";
+			case fs::error::exist: return "Already exists";
+			case fs::error::acces: return "Access violation";
+			case fs::error::notempty: return "Not empty";
+			case fs::error::readonly: return "Read only";
+			case fs::error::isdir: return "Is a directory";
+			case fs::error::notdir: return "Not a directory";
+			case fs::error::toolong: return "Path too long";
+			case fs::error::nospace: return "Not enough space on the device";
+			case fs::error::xdev: return "Device mismatch";
+			case fs::error::unknown: return "Unknown system error";
+			}
 
-		return unknown;
-	});
+			return unknown;
+		});
 }
 
-template<>
+template <>
 void fmt_class_string<fs::file_id>::format(std::string& out, u64 arg)
 {
 	const fs::file_id& id = get_object(arg);

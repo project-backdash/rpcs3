@@ -4,13 +4,15 @@
 #include "Emu/emu_callbacks.h"
 #include "Emu/IdManager.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
+#include "Emu/PBD/core/session/pbd_output_gain.h"
+#include "Emu/PBD/emulator/session/pbd_player_volume.h"
 #include <cmath>
 
 namespace audio
 {
 	f32 get_volume()
 	{
-		return g_fxo->get<audio_fxo>().audio_muted ? 0.0f : g_cfg.audio.volume / 100.0f;
+		return g_fxo->get<audio_fxo>().audio_muted ? 0.0f : pbd::output_gain::level(pbd::player_volume::output());
 	}
 
 	void toggle_mute()

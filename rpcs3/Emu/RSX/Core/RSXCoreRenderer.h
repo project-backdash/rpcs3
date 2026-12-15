@@ -3,6 +3,8 @@
 #include <util/types.hpp>
 #include "Emu/RSX/Utils/rsx_utils.h"
 #include "RSXGraphEngine.h"
+#include "Emu/RSX/Program/RSXFragmentProgram.h"
+#include "Emu/PBD/core/display/pbd_stage_blur.h"
 
 namespace rsx
 {
@@ -39,6 +41,9 @@ namespace rsx
 		// Renderer configuration has changed. Replace the backend.
 		void on_renderer_changed();
 
+		// The guest's stage and scene words at a frame end, read on the renderer thread for the stage blur option.
+		void stage_blur_frame_end(bool enabled, ::pbd::stage_blur::frame_words words);
+
 	private:
 		context* m_ctx = nullptr;
 
@@ -47,6 +52,13 @@ namespace rsx
 
 		// Partial draw clause completion before device lost event
 		bool m_draw_lost = false;
+
+		// Stage blur option: the stage whose resolve pass loses its blur, and the host copy of that pass's ucode for its draw.
+		::pbd::stage_blur::frame_gate m_pbd_stage_blur;
+		::pbd::stage_blur::resolve_ucode m_pbd_sharpened{};
+		RSXFragmentProgram::data_storage_helper m_pbd_guest_ucode{};
+
+		bool pbd_sharpen_resolve();
 
 		bool should_skip_draw() const;
 		void decode_draw_state();

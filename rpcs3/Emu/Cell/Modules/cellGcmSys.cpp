@@ -11,6 +11,8 @@
 #include "sysPrxForUser.h"
 
 #include "util/asm.hpp"
+#include "Emu/PBD/core/rollback/pbd_owner_timeline.h"
+#include "Emu/PBD/core/session/pbd_session_mode.h"
 
 LOG_CHANNEL(cellGcmSys);
 
@@ -195,6 +197,12 @@ u64 cellGcmGetTimeStamp(u32 index)
 		cellGcmSys.error("cellGcmGetTimeStamp: Wrong local index (%d)", index);
 	}
 
+	// PBD: host GPU timestamps would make the game's frame-load measurement, and so its random draws, depend on the PC.
+	if (pbd::session_mode::gpu_timestamps_constant())
+	{
+		return 0;
+	}
+
 	const u32 address = _cellGcmGetContext()->fw.label_addr + ::offset32(&RsxReports::report) + index * 0x10;
 	return *vm::get_super_ptr<u64>(address);
 }
@@ -268,6 +276,11 @@ u64 cellGcmGetTimeStampLocation(ppu_thread& ppu, u32 index, u32 location)
 	cellGcmSys.trace("cellGcmGetTimeStampLocation(index=%d, location=%d)", index, location);
 
 	vm::ptr<CellGcmReportData> report = cellGcmGetReportDataAddressLocation(ppu, index, location);
+
+	if (pbd::session_mode::gpu_timestamps_constant())
+	{
+		return 0; // PBD: see cellGcmGetTimeStamp
+	}
 
 	// Timestamp reports don't need host GPU access and are much faster to emulate
 	return vm::get_super_ptr<CellGcmReportData>(report.addr())->timer;
@@ -1527,6 +1540,12 @@ s32 cellGcmCallback(ppu_thread& ppu, vm::ptr<CellGcmContextData> context, u32 co
 	context->current.set(newCommandBuffer.first);
 	context->end.set(newCommandBuffer.second);
 
+	// PBD owner timeline (diagnostic, PBD_OWNER_TIMELINE=1): kind 6 = segment-full callback entered (a = new segment offset),
+	// kind 7 = RSX released it (b = busy-wait iterations). The busy wait below is on-CPU time for the calling PPU.
+	const bool pbd_timeline = pbd::owner_timeline::enabled && ppu.id == pbd::owner_timeline::owner_id;
+	u64 pbd_spins = 0;
+	if (pbd_timeline) [[unlikely]]
+		pbd::owner_timeline::record(6, offset, count);
 	// Wait for rsx to "release" the new command buffer
 	while (true)
 	{
@@ -1540,8 +1559,11 @@ s32 cellGcmCallback(ppu_thread& ppu, vm::ptr<CellGcmContextData> context, u32 co
 		}
 
 		busy_wait();
+		pbd_spins++;
 	}
 
+	if (pbd_timeline) [[unlikely]]
+		pbd::owner_timeline::record(7, offset, pbd_spins);
 	return CELL_OK;
 }
 

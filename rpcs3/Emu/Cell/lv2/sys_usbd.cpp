@@ -452,47 +452,51 @@ void usb_handler_thread::perform_scan()
 
 usb_handler_thread::usb_handler_thread()
 {
-#if LIBUSB_API_VERSION >= 0x0100010A
-	libusb_init_option log_lv_opt{};
-	log_lv_opt.option = LIBUSB_OPTION_LOG_LEVEL;
-	log_lv_opt.value.ival = LIBUSB_LOG_LEVEL_WARNING;// You can also set the LIBUSB_DEBUG env variable instead
-
-	libusb_init_option log_cb_opt{};
-	log_cb_opt.option = LIBUSB_OPTION_LOG_CB;
-	log_cb_opt.value.log_cbval = &log_cb;
-
-	std::vector<libusb_init_option> options = {
-		std::move(log_lv_opt),
-		std::move(log_cb_opt)
-	};
-
-	if (int res = libusb_init_context(&ctx, options.data(), static_cast<int>(options.size())); res < 0)
-#else
-	if (int res = libusb_init(&ctx); res < 0)
-#endif
+	// Host enumeration can wait on a device driver. Emulated USB devices need no host context.
+	if (g_cfg.io.usb_passthrough)
 	{
-		sys_usbd.error("Failed to initialize sys_usbd: %s", libusb_error_name(res));
-		return;
-	}
+#if LIBUSB_API_VERSION >= 0x0100010A
+		libusb_init_option log_lv_opt{};
+		log_lv_opt.option = LIBUSB_OPTION_LOG_LEVEL;
+		log_lv_opt.value.ival = LIBUSB_LOG_LEVEL_WARNING;// You can also set the LIBUSB_DEBUG env variable instead
+
+		libusb_init_option log_cb_opt{};
+		log_cb_opt.option = LIBUSB_OPTION_LOG_CB;
+		log_cb_opt.value.log_cbval = &log_cb;
+
+		std::vector<libusb_init_option> options = {
+			std::move(log_lv_opt),
+			std::move(log_cb_opt)
+		};
+
+		if (int res = libusb_init_context(&ctx, options.data(), static_cast<int>(options.size())); res < 0)
+#else
+		if (int res = libusb_init(&ctx); res < 0)
+#endif
+		{
+			sys_usbd.error("Failed to initialize sys_usbd: %s", libusb_error_name(res));
+			return;
+		}
 
 #if SYS_USBD_HOTPLUG_SUPPORTED
-	if (libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG))
-	{
-		if (int res = libusb_hotplug_register_callback(ctx, static_cast<libusb_hotplug_event>(LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED |
-			LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT), static_cast<libusb_hotplug_flag>(0), LIBUSB_HOTPLUG_MATCH_ANY, LIBUSB_HOTPLUG_MATCH_ANY,
-			LIBUSB_HOTPLUG_MATCH_ANY, static_cast<libusb_hotplug_callback_fn>(hotplug_callback), nullptr,
-			&callback_handle); res < 0)
+		if (libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG))
 		{
-			sys_usbd.error("Failed to initialize sys_usbd hotplug: %s", libusb_error_name(res));
+			if (int res = libusb_hotplug_register_callback(ctx, static_cast<libusb_hotplug_event>(LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED |
+				LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT), static_cast<libusb_hotplug_flag>(0), LIBUSB_HOTPLUG_MATCH_ANY, LIBUSB_HOTPLUG_MATCH_ANY,
+				LIBUSB_HOTPLUG_MATCH_ANY, static_cast<libusb_hotplug_callback_fn>(hotplug_callback), nullptr,
+				&callback_handle); res < 0)
+			{
+				sys_usbd.error("Failed to initialize sys_usbd hotplug: %s", libusb_error_name(res));
+			}
+			else
+			{
+				hotplug_supported = true;
+			}
 		}
-		else
-		{
-			hotplug_supported = true;
-		}
-	}
 #elif defined(_WIN32)
-	hotplug_supported = true;
+		hotplug_supported = true;
 #endif
+	}
 
 	for (u32 index = 0; index < MAX_SYS_USBD_TRANSFERS; index++)
 	{
@@ -537,7 +541,8 @@ usb_handler_thread::usb_handler_thread()
 		sys_usbd.notice("Buzz config=\n", g_cfg_buzz.to_string());
 	}
 
-	perform_scan();
+	if (ctx)
+		perform_scan();
 
 	// Set up emulated devices for any devices that are not already being passed through
 	std::map<usb_allow_list_entry, int> passthrough_usb_device_counts;
@@ -661,10 +666,10 @@ void usb_handler_thread::operator()()
 	{
 		usb_hotplug_timeout = get_system_time() + 4'000'000ull;
 	}
-	while (ctx && thread_ctrl::state() != thread_state::aborting)
+	while (thread_ctrl::state() != thread_state::aborting)
 	{
 		const u64 now = get_system_time();
-		if (now > usb_hotplug_timeout)
+		if (ctx && now > usb_hotplug_timeout)
 		{
 			// If we did the hotplug scan each cycle the game performance was significantly degraded, so we only perform this scan
 			// every 4 seconds.
@@ -674,7 +679,8 @@ void usb_handler_thread::operator()()
 		}
 
 		// Process asynchronous requests that are pending
-		libusb_handle_events_timeout_completed(ctx, &lusb_tv, nullptr);
+		if (ctx)
+			libusb_handle_events_timeout_completed(ctx, &lusb_tv, nullptr);
 
 		u64 delay = 1'000;
 

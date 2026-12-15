@@ -1,7 +1,12 @@
 #include "device.h"
+#include "device_create.h"
 #include "instance.h"
 #include "util/logs.hpp"
 #include "Emu/system_config.h"
+#include "Emu/PBD/core/session/pbd_setup_capture.h"
+#include "Emu/PBD/platform/pbd_setup_exit.h"
+#include "pbd_present_wait.h"
+#include <cstdio>
 #include <vulkan/vulkan_core.h>
 #ifdef __APPLE__
 #include <vulkan/vulkan_beta.h>
@@ -37,6 +42,8 @@ namespace vk
 		VkPhysicalDeviceMultiDrawFeaturesEXT multidraw_info{};
 		VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex_info{};
 		VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_info{};
+		VkPhysicalDevicePresentIdFeaturesKHR present_id_info{};
+		VkPhysicalDevicePresentWaitFeaturesKHR present_wait_info{};
 
 		// Core features
 		shader_support_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -101,7 +108,21 @@ namespace vk
 			features2.pNext             = &provoking_vertex_info;
 		}
 
+		// PBD: present-to-screen timing is a diagnostic; the features are not even queried without its switch.
+		const bool present_wait_query = pbd::present_wait::requested() &&
+		                                device_extensions.is_supported(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+		                                device_extensions.is_supported(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+		if (present_wait_query)
+		{
+			present_id_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+			present_id_info.pNext = features2.pNext;
+			present_wait_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
+			present_wait_info.pNext = &present_id_info;
+			features2.pNext = &present_wait_info;
+		}
+
 		vkGetPhysicalDeviceFeatures2(dev, &features2);
+		optional_features_support.present_wait = present_wait_query && present_id_info.presentId && present_wait_info.presentWait;
 
 		shader_types_support.allow_float64 = !!features2.features.shaderFloat64;
 		shader_types_support.allow_float16 = !!shader_support_info.shaderFloat16;
@@ -144,6 +165,11 @@ namespace vk
 
 		optional_features_support.debug_utils              = instance_extensions.is_supported(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 		optional_features_support.surface_capabilities_2   = instance_extensions.is_supported(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+#ifdef _WIN32
+		// The extension's surface query goes through VK_KHR_get_surface_capabilities2, which the instance enables when supported.
+		optional_features_support.full_screen_exclusive = optional_features_support.surface_capabilities_2 &&
+		                                                  device_extensions.is_supported(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+#endif
 
 		// Post-initialization checks
 		if (!custom_border_color_support.swizzle_extension_supported)
@@ -609,7 +635,19 @@ namespace vk
 		{
 			requested_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
 		}
-		
+
+		// PBD: Enable and Disable ask for full-screen exclusive mode through structures that are valid only with this
+		// extension enabled (swapchain.cpp); Automatic attaches nothing and leaves the choice to the driver.
+		m_full_screen_exclusive = false;
+#ifdef _WIN32
+		if (pgpu->optional_features_support.full_screen_exclusive &&
+			g_cfg.video.vk.exclusive_fullscreen_mode != vk_exclusive_fs_mode::unspecified)
+		{
+			requested_extensions.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+			m_full_screen_exclusive = true;
+		}
+#endif
+
 #ifdef __APPLE__
 		if (pgpu->optional_features_support.portability)
 		{
@@ -871,11 +909,48 @@ namespace vk
 			device.pNext = &provoking_vertex_info;
 		}
 
-		if (auto error = vkCreateDevice(*pgpu, &device, nullptr, &dev))
+		VkPhysicalDevicePresentIdFeaturesKHR present_id_features{};
+		VkPhysicalDevicePresentWaitFeaturesKHR present_wait_features{};
+		if (pgpu->optional_features_support.present_wait)
 		{
-			dump_debug_info(requested_extensions, enabled_features);
-			vk::die_with_error(error);
+			requested_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+			requested_extensions.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+			device.enabledExtensionCount = ::size32(requested_extensions);
+			device.ppEnabledExtensionNames = requested_extensions.data();
+			present_id_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+			present_id_features.presentId = VK_TRUE;
+			present_id_features.pNext = const_cast<void*>(device.pNext);
+			present_wait_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
+			present_wait_features.presentWait = VK_TRUE;
+			present_wait_features.pNext = &present_id_features;
+			device.pNext = &present_wait_features;
 		}
+
+		const auto creation = create_logical_device(*pgpu, device, dev);
+		if (creation.dropped_exclusive)
+		{
+			m_full_screen_exclusive = false;
+			requested_extensions.pop_back();
+			rsx_log.warning("Retried device creation without VK_EXT_full_screen_exclusive");
+		}
+		if (creation.result != VK_SUCCESS)
+		{
+			const auto message = fmt::format("vkCreateDevice failed (VkResult %d)", static_cast<s32>(creation.result));
+			rsx_log.error("%s", message);
+			dump_debug_info(requested_extensions, enabled_features);
+			// Setup can report the refusal directly. The renderer does not exist yet.
+			if (pbd::setup_capture::verification_requested())
+			{
+				constexpr int setup_refused = 81;
+				std::fprintf(stderr, "PBD: %s (exit %d)\n", message.c_str(), setup_refused);
+				std::fflush(stderr);
+				logs::listener::sync_all();
+				pbd::platform::exit_failed_setup(setup_refused);
+			}
+			vk::die_with_error(creation.result);
+		}
+
+		m_present_wait = pgpu->optional_features_support.present_wait && pbd::present_wait::tracer::get().start(dev);
 
 		// Dump some diagnostics to the log
 		rsx_log.notice("%u extensions loaded:", ::size32(requested_extensions));

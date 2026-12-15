@@ -58,7 +58,7 @@ namespace rsx
 		m_frame = frame;
 	}
 
-	f64 display_output::refresh_rate() const
+	::pbd::display_rate::sample display_output::refresh_rate() const
 	{
 		if (m_frame)
 		{
@@ -66,6 +66,6 @@ namespace rsx
 		}
 
 		// Minimum
-		return 20.;
+		return {20., "no game window (minimum 20 Hz)"};
 	}
 }

@@ -107,6 +107,8 @@ namespace vk
 			bool portability = false;
 			bool provoking_vertex_last = false;
 			bool shader_draw_parameters = false;
+			bool full_screen_exclusive = false;
+			bool present_wait = false; // VK_KHR_present_id and VK_KHR_present_wait, queried only for PBD_PRESENT_WAIT_TRACE
 		} optional_features_support;
 
 		friend class render_device;
@@ -160,6 +162,8 @@ namespace vk
 		// GPU reset and recovery
 		mutable atomic_t<bool> m_is_lost = false;
 		std::function<void()> m_error_handler{};
+		bool m_full_screen_exclusive = false;
+		bool m_present_wait = false;
 
 		void dump_debug_info(
 			const std::vector<const char*>& requested_extensions,
@@ -201,6 +205,16 @@ namespace vk
 		bool get_texture_compression_bc_support() const { return pgpu->optional_features_support.texture_compression_bc; }
 		bool get_provoking_vertex_last_support() const { return pgpu->optional_features_support.provoking_vertex_last; }
 		bool get_shader_draw_parameters_support() const { return pgpu->optional_features_support.shader_draw_parameters; }
+		// VK_EXT_full_screen_exclusive is enabled on this device (Windows, supported, and the setting is not Automatic).
+		bool get_full_screen_exclusive_support() const
+		{
+			return m_full_screen_exclusive;
+		}
+		// Present ids and waits are enabled (PBD_PRESENT_WAIT_TRACE, supported) and the trace is writing.
+		bool get_present_wait_support() const
+		{
+			return m_present_wait;
+		}
 
 		u64 get_descriptor_update_after_bind_support() const { return pgpu->descriptor_indexing_support.update_after_bind_mask; }
 		u32 get_descriptor_max_draw_calls() const { return pgpu->descriptor_max_draw_calls; }

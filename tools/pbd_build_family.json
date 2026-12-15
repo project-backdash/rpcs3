@@ -1,0 +1,5 @@
+{
+  "schema": "pbd-native-family-v1",
+  "sessionRules": 1,
+  "replayFormat": "pbd-replay-v2:2:draft-2"
+}

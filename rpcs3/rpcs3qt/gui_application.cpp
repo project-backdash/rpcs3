@@ -15,6 +15,7 @@
 #include "qt_music_handler.h"
 #include "rpcs3_version.h"
 #include "display_sleep_control.h"
+#include "pbd_qt_shell.h"
 
 #ifdef WITH_DISCORD_RPC
 #include "_discord_utils.h"
@@ -30,6 +31,7 @@
 #include "Emu/Io/Null/null_music_handler.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/vfs_config.h"
+#include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "util/init_mutex.hpp"
 #include "util/console.h"
 #include "qt_video_source.h"
@@ -78,6 +80,10 @@ s32 gui_application::m_language_id = static_cast<s32>(CELL_SYSUTIL_LANG_ENGLISH_
 gui_application::gui_application(int& argc, char** argv) : QApplication(argc, argv)
 {
 	std::setlocale(LC_NUMERIC, "C"); // On linux Qt changes to system locale while initializing QCoreApplication
+#ifdef _WIN32
+	if (pbd::game_host::qt_shell_requested())
+		m_shell_filter = std::make_unique<pbd::game_host::qt_shell_filter>(*this);
+#endif
 }
 
 gui_application::~gui_application()
@@ -597,8 +603,9 @@ void gui_application::InitializeConnects()
 
 std::unique_ptr<gs_frame> gui_application::get_gs_frame()
 {
-	// Load AppIcon
-	const QIcon app_icon = gui::utils::get_app_icon_from_path(Emu.GetBoot(), Emu.GetTitleID());
+	// PBD: the game window is the product's window, so its taskbar, title bar and Alt+Tab icon is the Project Backdash
+	// app icon (the exe's own icon, embedded as :/rpcs3.ico) rather than the disc's artwork, also with --no-gui.
+	const QIcon app_icon(QStringLiteral(":/rpcs3.ico"));
 
 	if (m_game_window)
 	{
@@ -696,10 +703,15 @@ std::unique_ptr<gs_frame> gui_application::get_gs_frame()
 		// Center above main window or inside screen if the saved geometry is invalid
 		frame_geometry = gui::utils::create_centered_window_geometry(screen, base_geometry, w, h);
 	}
-	else if (resize_game_window)
+	else
 	{
-		// Apply size override to our saved geometry if needed
-		frame_geometry.setSize(QSize(w, h));
+		if (resize_game_window)
+		{
+			// Apply size override to our saved geometry if needed
+			frame_geometry.setSize(QSize(w, h));
+		}
+		// Saved positions and sizes may no longer fit after a monitor or scaling change.
+		frame_geometry = gui::utils::create_centered_window_geometry(screen, frame_geometry, frame_geometry.width(), frame_geometry.height());
 	}
 
 	gui_log.notice("gui_application: game window geometry: x=%d, y=%d, w=%d, h=%d, screen=%d, resize=%d, manually=%d", frame_geometry.left(), frame_geometry.top(), frame_geometry.width(), frame_geometry.height(), screen_index, resize_game_window, resize_manually);
@@ -1136,7 +1148,8 @@ void gui_application::create_callbacks()
 
 void gui_application::StartPlaytime(bool start_playtime = true)
 {
-	if (!start_playtime)
+	// Game-only mode has no playtime view. Its keyboard input queue must not wait on statistics-file flushes.
+	if (!start_playtime || !m_show_gui || (m_game_window && m_game_window->hosted_by_launcher()))
 	{
 		return;
 	}
@@ -1389,7 +1402,10 @@ void gui_application::OnAppStateChanged(Qt::ApplicationState state)
 	// Invalidate previous delayed pause call (even when the setting is off because it is dynamic)
 	m_pause_delayed_tag++;
 
-	if (!g_cfg.misc.autopause)
+	// In a session (pbd_session_mode.h) the game runs in lockstep with another PC: a pause on focus loss would stop this PC
+	// alone, so the session would stall and end. The game keeps running while a player switches to another window, as with the
+	// pause shortcut, which the game window ignores there too.
+	if (!g_cfg.misc.autopause || pbd::session_mode::active())
 	{
 		return;
 	}

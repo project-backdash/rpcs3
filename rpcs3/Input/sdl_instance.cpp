@@ -107,6 +107,10 @@ bool sdl_instance::initialize_impl()
 	set_hint(SDL_HINT_JOYSTICK_HIDAPI_LG4FF, "0");
 #endif
 
+	// Keep the default SIGINT and SIGTERM actions. SDL would otherwise turn them into quit events, which the emulator never
+	// reads, and a signal sent to end the process would leave it running.
+	set_hint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+
 	if (!SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_HAPTIC | SDL_INIT_CAMERA))
 	{
 		sdl_log.error("Could not initialize! SDL Error: %s", SDL_GetError());

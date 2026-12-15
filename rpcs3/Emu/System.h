@@ -13,6 +13,16 @@
 #include <vector>
 #include <set>
 
+namespace pbd::setup_capture
+{
+	enum class save_answer;
+}
+
+namespace pbd::test
+{
+	struct held_match_fixture;
+}
+
 void init_fxo_for_exec(utils::serial*, bool);
 
 enum class video_renderer;
@@ -70,6 +80,14 @@ constexpr bool is_error(game_boot_result res)
 	return res != game_boot_result::no_errors;
 }
 
+struct pbd_checkpoint_boot_identity
+{
+	std::string path;
+	std::string sha256;
+	u64 bytes = 0;
+	u64 emulation_generation = 0;
+};
+
 namespace utils
 {
 	struct serial;
@@ -82,6 +100,8 @@ struct emu_precompilation_option_t
 
 class Emulator final
 {
+	friend struct pbd::test::held_match_fixture;
+
 	atomic_t<system_state> m_state{system_state::stopped};
 
 	atomic_t<u64> m_pause_start_time{0}; // set when paused
@@ -103,6 +123,7 @@ class Emulator final
 	std::string m_path_old;
 	std::string m_path_original;
 	std::string m_path_real;
+	std::optional<pbd_checkpoint_boot_identity> m_pbd_checkpoint_boot_identity;
 	std::string m_title_id;
 	std::string m_title;
 	std::string m_localized_title;
@@ -408,8 +429,25 @@ public:
 	bool Pause(bool freeze_emulation = false, bool show_resume_message = true);
 	void Resume();
 	void GracefulShutdown(bool allow_autoexit = true, bool async_op = false, bool savestate = false, bool continuous_mode = false);
-	void Kill(bool allow_autoexit = true, bool savestate = false, savestate_stage* stage = nullptr);
+	using savestate_admission_callback = std::function<void(pbd::setup_capture::save_answer, std::string)>;
+	void Kill(bool allow_autoexit = true, bool savestate = false, savestate_stage* stage = nullptr, savestate_admission_callback admission = {});
 	game_boot_result Restart(bool graceful = true, bool reset_path = true);
+	// Inspection savestate at a validated input entry (PBD_NATIVE_PROBE_OUTPUT); saves and stops, no reload. Player builds
+	// have no inspection probe.
+#ifdef PBD_DIAGNOSTIC_BUILD
+	void PBDInspectCheckpoint();
+#else
+	void PBDInspectCheckpoint()
+	{
+	}
+#endif
+
+	std::optional<pbd_checkpoint_boot_identity> PBDGetCheckpointBootIdentity() const
+	{
+		if (!m_pbd_checkpoint_boot_identity || m_pbd_checkpoint_boot_identity->emulation_generation != static_cast<u64>(GetEmulationIdentifier()))
+			return std::nullopt;
+		return m_pbd_checkpoint_boot_identity;
+	}
 	bool Quit(bool force_quit);
 	static void CleanUp();
 
@@ -419,6 +457,10 @@ public:
 	bool IsStopped(bool test_fully = false) const { return test_fully ? m_state == system_state::stopped : m_state <= system_state::stopping; }
 	bool IsReady()   const { return m_state == system_state::ready; }
 	bool IsStarting() const { return m_state == system_state::starting; }
+	bool IsStateClosePending() const
+	{
+		return m_emu_state_close_pending;
+	}
 	void WaitReady() const { m_state.wait(system_state::ready); }
 	auto GetStatus(bool fixup = true) const { system_state state = m_state; return fixup && state == system_state::frozen ? system_state::paused : fixup && state == system_state::stopping ? system_state::stopped : state; }
 

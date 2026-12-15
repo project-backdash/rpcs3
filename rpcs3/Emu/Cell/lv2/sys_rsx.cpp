@@ -1,4 +1,6 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/session/pbd_ordinary_metrics.h"
+#include "Emu/PBD/core/util/pbd_env.h"
 #include "sys_rsx.h"
 
 #include "Emu/System.h"
@@ -17,6 +19,75 @@
 #include "sys_vm.h"
 
 LOG_CHANNEL(sys_rsx);
+
+// Report a long context-lock or full-queue wait without changing its scheduling or acquiring another guest lock.
+// The log prefix identifies the waiting thread; a vblank sender and a PPU context call can expose a circular wait.
+struct pbd_rsx_wait_probe
+{
+	u64 started = 0;
+	bool reported = false;
+
+	void observe(u32 context_id, u32 package_id, u32 event_port = 0, u64 event_flags = 0)
+	{
+#ifdef PBD_DIAGNOSTIC_BUILD
+		// PBD_RSX_WAIT_DIAGNOSTICS=0 silences the report.
+		static const bool enabled = []
+		{
+			const char* value = pbd::env::find("PBD_RSX_WAIT_DIAGNOSTICS");
+			return !value || std::string_view(value) != "0";
+		}();
+		if (!enabled)
+			return;
+#endif
+		if (reported)
+			return;
+		const u64 now = get_system_time();
+		if (!started)
+			started = now;
+		if (now - started < 500'000)
+			return;
+		reported = true;
+		sys_rsx.warning("PBD RSX wait: %s for %u us, context=0x%x package=0x%x port=0x%x events=0x%llx",
+			event_port ? "event queue full" : "context mutex", now - started, context_id, package_id, event_port, event_flags);
+	}
+};
+
+#include <mutex>
+// PBD: flip completions are counted, not levelled. The guest's present polls bit 31 of head[1].flipFlags, resets it and
+// only then flushes its own flip command, so one completion normally meets one reset. When the renderer runs a flip
+// while the bit is still set for the previous one, a level bit would absorb the second completion; the single reset
+// would clear both and the next present would poll forever. Instead a completion that finds the bit set is owed, and the
+// reset that would clear the bit re-delivers it.
+static std::mutex s_pbd_flip_mtx;
+static u32 s_pbd_flip_owed = 0; // guarded by the mutex
+std::atomic<u32> g_pbd_flip_double_done{0}, g_pbd_flip_redelivered{0}, g_pbd_flip_dropped{0}, g_pbd_flip_resets{0};
+#ifdef PBD_DIAGNOSTIC_BUILD
+// PBD_TEST_FLIP_RESET_DELAY_US=<us> sleeps in the reset while a rollback window re-executes, to widen that race.
+static const u32 s_pbd_test_reset_delay_us = []() -> u32
+{
+#ifdef _WIN32
+	const wchar_t* v = pbd::env::find_wide("PBD_TEST_FLIP_RESET_DELAY_US");
+	return v && *v ? static_cast<u32>(std::wcstoul(v, nullptr, 10)) : 0u;
+#else
+	return 0;
+#endif
+}();
+#endif
+extern std::atomic<bool> g_pbd_replay_timing;
+// A reused game starts its next match with no completion owed from the last one.
+void pbd_flip_forget_owed()
+{
+	std::lock_guard lock(s_pbd_flip_mtx);
+	s_pbd_flip_owed = 0;
+}
+std::string pbd_flip_debug_state()
+{
+	std::unique_lock lock(s_pbd_flip_mtx, std::try_to_lock);
+	if (!lock)
+		return "flip completion summary unavailable: lock busy";
+	return fmt::format("completions absorbed %u, re-delivered %u, dropped %u, resets %u, owed %u, counting 1",
+		g_pbd_flip_double_done.load(), g_pbd_flip_redelivered.load(), g_pbd_flip_dropped.load(), g_pbd_flip_resets.load(), s_pbd_flip_owed);
+}
 
 // Unknown error code returned by sys_rsx_context_attribute
 enum sys_rsx_error : s32
@@ -122,7 +193,7 @@ static void _sys_rsx_close_event_queue(ppu_thread& ppu, u32 event_port, u32 queu
 
 // Every sys_rsx_context_* call holds sys_rsx_mtx so that a context cannot be freed while a call uses it.
 // Lock order: sys_rsx_mtx > rsx::reservation_lock > vm::writer_lock > rsx::eng_lock.
-static bool _sys_rsx_lock_context_calls(rsx::thread* render, std::unique_lock<shared_mutex>& lock)
+static bool _sys_rsx_lock_context_calls(rsx::thread* render, std::unique_lock<shared_mutex>& lock, u32 context_id, u32 package_id)
 {
 	if (render->is_current_thread())
 	{
@@ -130,8 +201,10 @@ static bool _sys_rsx_lock_context_calls(rsx::thread* render, std::unique_lock<sh
 		return true;
 	}
 
+	pbd_rsx_wait_probe probe;
 	while (!lock.try_lock())
 	{
+		probe.observe(context_id, package_id);
 		if (thread_ctrl::state() == thread_state::aborting)
 		{
 			return false;
@@ -200,8 +273,10 @@ static void set_rsx_dmactl(rsx::thread* render, rsx::context* ctx, u64 get_put)
 	}
 }
 
-bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3)
+bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 data3, std::unique_lock<shared_mutex>* context_lock)
 {
+	const u32 context_id = ctx->id();
+
 	if (!ctx->fw.driver_info)
 	{
 		// Not a lv2 context?
@@ -220,8 +295,10 @@ bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 
 
 	auto error = sys_event_port_send(ctx->fw.rsx_event_port, data1, event_flags, data3);
 
+	pbd_rsx_wait_probe probe;
 	while (error + 0u == CELL_EBUSY)
 	{
+		probe.observe(ctx->id(), 0, ctx->fw.rsx_event_port, event_flags);
 		auto cpu = get_current_cpu_thread();
 
 		if (cpu && cpu->get_class() == thread_class::ppu)
@@ -230,8 +307,22 @@ bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 
 			lv2_obj::sleep(*cpu, 100);
 		}
 
+		// The queue drains through the guest's event handler, which makes context calls of its own; holding their lock
+		// here (vblank does, for package 0xFED) would keep the queue full for good.
+		const bool released = context_lock && context_lock->owns_lock();
+		if (released)
+		{
+			context_lock->unlock();
+		}
+
 		// Wait a bit before resending event
 		thread_ctrl::wait_for(100);
+
+		if (released && (!_sys_rsx_lock_context_calls(this, *context_lock, context_id, 0) || _sys_rsx_get_lv2_context(this, context_id) != ctx))
+		{
+			// Stopping, or the context was destroyed while unlocked: there is no queue left to deliver to.
+			return true;
+		}
 
 		if (cpu && cpu->get_class() == thread_class::rsx)
 			cpu->cpu_wait({});
@@ -796,7 +887,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 	const auto render = rsx::get_current_renderer();
 
 	std::unique_lock lock(render->sys_rsx_mtx, std::defer_lock);
-	if (!_sys_rsx_lock_context_calls(render, lock))
+	if (!_sys_rsx_lock_context_calls(render, lock, context_id, package_id))
 	{
 		// The calling thread is stopping
 		return CELL_EAGAIN;
@@ -836,6 +927,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 	case 0x102: // Display flip
 	{
 		u32 flip_idx = ~0u;
+		render->pbd_note_flip_head(static_cast<u32>(a4)); // PBD: no-op unless PBD_PRESENT_IDENTITY_QUEUE_TAG=1
 
 		// high bit signifys grabbing a queued buffer
 		// otherwise it contains a display buffer offset
@@ -896,7 +988,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		driverInfo.head[a3].flipFlags |= 0x40000000 | (1 << a4);
 
 		render->on_frame_end(ctx, static_cast<u32>(a4));
-		if (!render->send_event(ctx, 0, SYS_RSX_EVENT_QUEUE_BASE << a3, 0))
+		if (!render->send_event(ctx, 0, SYS_RSX_EVENT_QUEUE_BASE << a3, 0, &lock))
 		{
 			break;
 		}
@@ -966,10 +1058,28 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		// NOTE: There currently seem to only be 2 active heads on PS3
 		ensure(a3 < 2);
 
-		driverInfo.head[a3].flipFlags.atomic_op([&](be_t<u32>& flipStatus)
+
+#ifdef PBD_DIAGNOSTIC_BUILD
+		if (s_pbd_test_reset_delay_us && g_pbd_replay_timing.load(std::memory_order_relaxed))
+			std::this_thread::sleep_for(std::chrono::microseconds(s_pbd_test_reset_delay_us)); // test switch: widen the race
+#endif
+		std::lock_guard pbd_flip_lock(s_pbd_flip_mtx);
+		u32 pbd_redeliver = 0;
+		if (a3 == 1 && !(a4 & 0x80000000ull) && !(a5 & 0x80000000ull))
 		{
-			flipStatus = (flipStatus & static_cast<u32>(a4)) | static_cast<u32>(a5);
-		});
+			// The guest clears DONE. A completion absorbed since the last reset is delivered now instead.
+			g_pbd_flip_resets++;
+			if (s_pbd_flip_owed)
+			{
+				s_pbd_flip_owed--;
+				pbd_redeliver = 0x80000000u;
+				g_pbd_flip_redelivered++;
+			}
+		}
+		driverInfo.head[a3].flipFlags.atomic_op([&](be_t<u32>& flipStatus)
+			{
+				flipStatus = (flipStatus & static_cast<u32>(a4)) | static_cast<u32>(a5) | pbd_redeliver;
+			});
 		break;
 	}
 	case 0x10b:
@@ -1159,13 +1269,32 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 	case 0xFEC: // hack: flip event notification
 	{
 		// we only ever use head 1 for now
-		driverInfo.head[1].flipFlags |= 0x80000000;
+		{
+			std::lock_guard pbd_flip_lock(s_pbd_flip_mtx);
+			const bool was_done = driverInfo.head[1].flipFlags.atomic_op([](be_t<u32>& f)
+				{
+					const bool d = (f & 0x80000000u) != 0u;
+					f = f | 0x80000000u;
+					return d;
+				});
+			if (was_done)
+			{
+				g_pbd_flip_double_done++;
+				// At most 2 owed: a present path that never resets (none is known in this game) cannot bank more than two frames
+				// of un-throttled presents for the path that does.
+				if (s_pbd_flip_owed < 2)
+					s_pbd_flip_owed++;
+				else
+					g_pbd_flip_dropped++;
+			}
+		}
 		driverInfo.head[1].lastFlipTime = _sys_rsx_get_timestamp(); // should rsxthread set this?
 		driverInfo.head[1].flipBufferId = static_cast<u32>(a3);
 
 		// seems gcmSysWaitLabel uses this offset, so lets set it to 0 every flip
 		// NOTE: Realhw resets 16 bytes of this semaphore for some reason
 		vm::_ptr<atomic_t<u128>>(ctx->fw.label_addr + 0x10)->store(u128{});
+		pbd::ordinary_metrics::producer("flip_label_cleared", ctx->fw.label_addr + 0x10, 16, a3);
 
 		render->send_event(ctx, 0, SYS_RSX_EVENT_FLIP_BASE << 1, 0);
 		break;
@@ -1197,13 +1326,14 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		driverInfo.head[a3].lastVTimeHigh = static_cast<u32>(current_time >> 32);
 
 		driverInfo.head[a3].vBlankCount++;
+		pbd::ordinary_metrics::producer("vblank_driver_written", vm::get_addr(&driverInfo.head[a3]), sizeof(driverInfo.head[a3]), a4);
 
 		u64 event_flags = SYS_RSX_EVENT_VBLANK;
 
 		if (render->enable_second_vhandler)
 			event_flags |= SYS_RSX_EVENT_SECOND_VBLANK_BASE << a3; // second vhandler
 
-		render->send_event(ctx, 0, event_flags, 0);
+		render->send_event(ctx, 0, event_flags, 0, &lock);
 		break;
 	}
 

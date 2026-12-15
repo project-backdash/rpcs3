@@ -4,6 +4,7 @@
 #include "vkutils/device.h"
 #include "Utilities/Thread.h"
 #include "Emu/system_config.h"
+#include "Emu/PBD/core/display/pbd_shader_precompile_close.h"
 
 #include "util/sysinfo.hpp"
 
@@ -14,6 +15,7 @@ namespace vk
 	int g_num_pipe_compilers = 0;
 	atomic_t<int> g_compiler_index{};
 	VkPipelineCache g_pipeline_cache = VK_NULL_HANDLE;
+	static atomic_t<bool> g_discard_pipe_compiler_jobs{false};
 
 	pipe_compiler::pipe_compiler()
 	{
@@ -40,22 +42,36 @@ namespace vk
 		{
 			for (auto&& job : m_work_queue.pop_all())
 			{
+				if (g_discard_pipe_compiler_jobs || pbd::shader_precompile_close::exit_requested())
+				{
+					return;
+				}
+
 				if (!job.is_graphics_job)
 				{
 					auto compiled = int_compile_compute_pipe(job.compute_data, job.inputs, job.flags);
-					job.callback_func(compiled);
+					if (!pbd::shader_precompile_close::exit_requested())
+					{
+						job.callback_func(compiled);
+					}
 					continue;
 				}
 
 				if (job.create_info_func)
 				{
 					auto compiled = int_compile_graphics_pipe(job.create_info_func, job.inputs, {}, job.flags);
-					job.callback_func(compiled);
+					if (!pbd::shader_precompile_close::exit_requested())
+					{
+						job.callback_func(compiled);
+					}
 					continue;
 				}
 
 				auto compiled = int_compile_graphics_pipe(job.graphics_data, job.graphics_modules, job.inputs, {}, job.flags);
-				job.callback_func(compiled);
+				if (!pbd::shader_precompile_close::exit_requested())
+				{
+					job.callback_func(compiled);
+				}
 			}
 
 			thread_ctrl::wait_on(m_work_queue);
@@ -353,7 +369,10 @@ namespace vk
 
 	void destroy_pipe_compiler()
 	{
+		// A worker may already own a whole batch. Let its current Vulkan call finish before discarding the rest.
+		g_discard_pipe_compiler_jobs = true;
 		g_pipe_compilers.reset();
+		g_discard_pipe_compiler_jobs = false;
 
 		if (g_pipeline_cache)
 		{

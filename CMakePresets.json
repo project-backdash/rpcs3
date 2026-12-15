@@ -66,6 +66,30 @@
           ]
         }
       }
+    },
+    {
+      "name": "pbd-linux",
+      "displayName": "PBD Linux x64 qualification",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "gcc-13",
+        "CMAKE_CXX_COMPILER": "g++-13",
+        "CMAKE_CXX_STANDARD_LIBRARIES": "-l:libstdc++.so.6",
+        "BUILD_LLVM": "ON",
+        "LLVM_TARGETS_TO_BUILD": "X86",
+        "PBD_EXPECT_LLVM_VERSION": "22.1.8",
+        "PBD_DIAGNOSTIC_BUILD": "OFF",
+        "BUILD_RPCS3_TESTS": "ON",
+        "RUN_RPCS3_TESTS": "OFF",
+        "USE_NATIVE_INSTRUCTIONS": "OFF",
+        "USE_LTO": "OFF",
+        "USE_SDL": "ON",
+        "USE_SYSTEM_SDL": "OFF",
+        "USE_SYSTEM_FFMPEG": "ON",
+        "USE_SYSTEM_CURL": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -78,6 +102,15 @@
       "name": "msvc-release",
       "configurePreset": "msvc",
       "configuration": "Release"
+    },
+    {
+      "name": "pbd-linux",
+      "configurePreset": "pbd-linux",
+      "targets": [
+        "rpcs3",
+        "rpcs3_test"
+      ],
+      "jobs": 2
     }
   ]
 }

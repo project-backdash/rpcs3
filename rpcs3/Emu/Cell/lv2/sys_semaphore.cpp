@@ -2,6 +2,9 @@
 #include "sys_semaphore.h"
 
 #include "Emu/IdManager.h"
+#include "Emu/System.h"
+#include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+#include "Emu/PBD/emulator/session/pbd_loader_observation.h"
 
 #include "Emu/Cell/ErrorCodes.h"
 #include "Emu/Cell/PPUThread.h"
@@ -118,6 +121,11 @@ error_code sys_semaphore_wait(ppu_thread& ppu, u32 sem_id, u64 timeout)
 	ppu.state += cpu_flag::wait;
 
 	sys_semaphore.trace("sys_semaphore_wait(sem_id=0x%x, timeout=0x%llx)", sem_id, timeout);
+
+	// Only the archive reader and decoder wait sites contribute to the transition witness.
+	if (ppu.cia == 0x9ab4c || ppu.cia == 0x1ebaf4)
+		pbd::loader_observation::workers[ppu.cia == 0x1ebaf4].wait(static_cast<u64>(Emu.GetEmulationIdentifier()), sem_id,
+			pbd::fn_hook::current_tick.load(std::memory_order_relaxed));
 
 	const auto sem = idm::get<lv2_obj, lv2_sema>(sem_id, [&, notify = lv2_obj::notify_all_t()](lv2_sema& sema)
 	{

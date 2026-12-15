@@ -816,9 +816,17 @@ void compressed_zstd_serialization_file_handler::initialize(utils::serial& ar)
 		// Limit thread count in order to make sure memory limits are under control (TODO: scale with RAM size)
 		const usz thread_count = std::min<u32>(std::max<u32>(utils::get_thread_count(), 2) - 1, 32);
 
+		// A worker can start inside the thread constructor. Give it a live slot before launching it.
+		m_input_buffer_index = 0;
+		m_compression_threads.resize(thread_count);
+
 		for (usz i = 0; i < thread_count; i++)
 		{
-			m_compression_threads.emplace_back().m_thread = std::make_unique<named_thread<std::function<void()>>>(fmt::format("CompressedPrepare Thread %d", i + 1), [this]() { this->stream_data_prepare_thread_op(); });
+			auto& context = m_compression_threads[i];
+			context.m_thread = std::make_unique<named_thread<std::function<void()>>>(fmt::format("CompressedPrepare Thread %d", i + 1), [this, &context]()
+			{
+				stream_data_prepare_thread_op(context);
+			});
 		}
 
 		m_file_writer_thread = std::make_unique<named_thread<std::function<void()>>>("CompressedWriter Thread"sv, [this]() { this->file_writer_thread_op(); });
@@ -1209,20 +1217,18 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 	m_file->sync();
 }
 
-void compressed_zstd_serialization_file_handler::stream_data_prepare_thread_op()
+void compressed_zstd_serialization_file_handler::stream_data_prepare_thread_op(compression_thread_context_t& context)
 {
 	ZSTD_CCtx* m_zc = ZSTD_createCCtx();
 
 	std::vector<u8> stream_data;
 
 	const stx::shared_ptr<std::vector<u8>> null_ptr = stx::null_ptr;
-	const usz thread_index = m_thread_buffer_index++;
+	auto& input = context.m_input;
+	auto& output = context.m_output;
 
 	while (true)
 	{
-		auto& input = m_compression_threads[thread_index].m_input;
-		auto& output = m_compression_threads[thread_index].m_output;
-
 		while (!input)
 		{
 			input.wait(nullptr);
@@ -1256,10 +1262,7 @@ void compressed_zstd_serialization_file_handler::stream_data_prepare_thread_op()
 			thread_ctrl::wait_for(1000);
 		}
 
-		//if (m_output_buffer_index % m_compression_threads.size() == thread_index)
-		{
-			output.notify_all();
-		}
+		output.notify_all();
 	}
 
 	ZSTD_freeCCtx(m_zc);

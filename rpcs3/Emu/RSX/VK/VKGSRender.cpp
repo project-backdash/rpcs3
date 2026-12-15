@@ -1,5 +1,8 @@
 #include "Emu/RSX/VK/vkutils/descriptors.h"
 #include "stdafx.h"
+#include "Emu/PBD/core/session/pbd_stall_metrics.h"
+#include "Emu/PBD/core/display/pbd_shader_build.h"
+#include "Emu/PBD/core/display/pbd_shader_precompile_close.h"
 #include "../Overlays/overlay_compile_notification.h"
 #include "../Overlays/Shaders/shader_loading_dialog_native.h"
 
@@ -480,6 +483,9 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	{
 		swapchain_unavailable = true;
 	}
+	// PBD: logged here, on the thread that made the first swapchain and read the window's size for it.
+	m_pbd_monitor = pbd_window_monitor();
+	pbd_log_window(swapchain_unavailable ? "first, not made" : "first");
 
 	// create command buffer...
 	m_command_buffer_pool.create((*m_device), m_device->get_graphics_queue_family());
@@ -579,7 +585,9 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		rsx_log.warning("Current driver may crash due to memory limitations (%uk)", m_texbuffer_view_size / 1024);
 	}
 
-	m_max_async_frames = m_swapchain->get_swap_image_count();
+	// PBD: a swapchain that could not be made yet has no images; one frame context still serves the draws until flip()
+	// makes the swapchain.
+	m_max_async_frames = std::max(m_swapchain->get_swap_image_count(), 1u);
 	m_frame_context_storage.resize(m_max_async_frames);
 	m_current_frame = &m_frame_context_storage[0];
 
@@ -609,7 +617,9 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		}
 	);
 
-	m_shaders_cache = std::make_unique<vk::shader_cache>(*m_prog_buffer, "vulkan", "v1.95");
+	// PBD: a cached pipeline holds its render pass, depth format included, and is built from it as it stands. A GPU without
+	// D24S8 renders depth as D32S8, so it keeps its own folder and never builds a pass recorded on a GPU that has D24S8.
+	m_shaders_cache = std::make_unique<vk::shader_cache>(*m_prog_buffer, m_device->get_formats_support().d24_unorm_s8 ? "vulkan" : "vulkan-d32s8", "v1.95");
 
 	for (u32 i = 0; i < m_swapchain->get_swap_image_count(); ++i)
 	{
@@ -809,6 +819,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 
 VKGSRender::~VKGSRender()
 {
+	m_clip_copies.stop();
 	if (m_device == VK_NULL_HANDLE)
 	{
 		//Initialization failed
@@ -817,6 +828,11 @@ VKGSRender::~VKGSRender()
 
 	//Wait for device to finish up with resources
 	vkDeviceWaitIdle(*m_device);
+	m_clip_readbacks.clear();
+	// Readback buffers free their memory through the device's allocator, which the swapchain destroys below with the device.
+	m_pbd_screen_slots.clear();
+	m_pbd_bp_slots.clear();
+	m_pbd_photo_slots.clear();
 
 	// Globals. TODO: Refactor lifetime management
 	if (auto async_scheduler = g_fxo->try_get<vk::AsyncTaskScheduler>())
@@ -1295,6 +1311,10 @@ void VKGSRender::on_init()
 	if (Emu.GetBootMode() == boot_mode::application)
 	{
 		preload_shaders();
+		if (pbd::shader_precompile_close::abandoned())
+		{
+			return;
+		}
 	}
 
 	// Now we properly initialize the pipe compiler as per the user's configuration
@@ -1315,8 +1335,19 @@ void VKGSRender::preload_shaders()
 		std::unique_ptr<rsx::shader_loading_dialog> dlg = RSX(m_ctx)->overlay_manager()
 			? std::make_unique<rsx::shader_loading_dialog_native>(RSX(m_ctx))
 			: std::make_unique<rsx::shader_loading_dialog>();
+		const bool initial_precompile = !RSX(m_ctx)->is_initialized && Emu.IsStarting();
+		if (initial_precompile)
+		{
+			pbd::shader_precompile_close::begin();
+		}
 		m_shader_interpreter.preload(dlg.get());
 		dlg->close();
+		if (initial_precompile && pbd::shader_precompile_close::finish())
+		{
+			// Vulkan workers can still hold the device, shader modules and shared pipeline cache.
+			pbd::shader_precompile_close::abandon();
+			return;
+		}
 	}
 
 	if (g_cfg.video.shadermode != shader_mode::interpreter_only)
@@ -1334,6 +1365,23 @@ void VKGSRender::preload_shaders()
 			// TODO: Handle window resize messages during loading on GPUs without OUT_OF_DATE_KHR support
 			m_shaders_cache->load(&dlg);
 		}
+	}
+
+	// PBD: each set is a new process, so every interpreter variant a fight needs was built again at its first draw. The
+	// builder thread builds the variants draws ask for, off the RSX thread. The variants draws needed are recorded beside
+	// the pipeline cache, in the same per-depth-format folders, and built again while the game boots, parks and loads.
+	if (g_cfg.video.shadermode == shader_mode::async_with_interpreter)
+	{
+		std::string record_dir;
+		if (!g_cfg.video.disable_on_disk_shader_cache)
+		{
+			if (const std::string cache_path = rpcs3::cache::get_ppu_cache(); !cache_path.empty())
+			{
+				record_dir = cache_path + "shaders_cache/interpreter/" + (m_device->get_formats_support().d24_unorm_s8 ? "vulkan" : "vulkan-d32s8") + "/v1/";
+			}
+		}
+
+		m_shader_interpreter.start_builder(std::move(record_dir));
 	}
 }
 
@@ -1414,6 +1462,7 @@ void VKGSRender::on_unbind_context(rsx::context* ctx)
 
 void VKGSRender::on_shutdown()
 {
+	m_shader_interpreter.stop_builder();
 	// Flush DMA queue
 	while (!g_fxo->get<rsx::dma_manager>().sync())
 	{
@@ -1602,6 +1651,7 @@ void VKGSRender::clear()
 
 void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 {
+	::pbd::stall_metrics::scope measure_flush("vulkan_flush_command_queue", 0, hard_sync, true, 200000);
 	close_and_submit_command_buffer();
 
 	if (hard_sync)
@@ -1841,6 +1891,7 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 
 bool VKGSRender::load_program()
 {
+	::pbd::stall_metrics::scope measure_program("vulkan_load_program", 0, 0, true, 200000);
 	const auto shadermode = g_cfg.video.shadermode.get();
 
 	// TODO: EXT_dynamic_state should get rid of this sillyness soon (kd)
@@ -1981,18 +2032,25 @@ bool VKGSRender::load_program()
 
 	if (shadermode == shader_mode::async_with_interpreter || shadermode == shader_mode::interpreter_only)
 	{
-		const bool is_interpreter = !m_program;
+		bool is_interpreter = !m_program;
 		const bool was_interpreter = m_shader_interpreter.is_interpreter(m_prev_program);
 
 		// First load the next program if not available
 		if (!m_program)
 		{
+			vk::shader_interpreter::variant_request request{};
 			m_program = m_shader_interpreter.get(
 				m_pipeline_properties,
 				m_ctx->program.fp_metadata,
 				m_ctx->program.vp_metadata,
 				m_ctx->program.vertex_program.ctrl,
-				m_ctx->program.fragment_program.ctrl);
+				m_ctx->program.fragment_program.ctrl,
+				shadermode == shader_mode::async_with_interpreter ? &request : nullptr);
+
+			if (request.pending)
+			{
+				is_interpreter = wait_for_program(request);
+			}
 
 			// Program has changed, reupload
 			m_interpreter_state.set(rsx::draw_state_t::group::programs);
@@ -2023,6 +2081,79 @@ bool VKGSRender::load_program()
 	}
 
 	return m_program != nullptr;
+}
+
+// PBD: the draw's compiled program is still building on the compile workers and its interpreter variant on the interpreter
+// builder thread. Waits for whichever is ready first, so the draw runs as it would have with either and in the same order; only how long this thread
+// waits changes. Building the variant here instead held this thread, and the game's main thread waiting on it, for the
+// driver's whole compile of the interpreter: seconds on slow drivers, many times the compiled program it stood in for.
+// Returns whether the draw uses the interpreter, or no program at all when emulation stops first.
+bool VKGSRender::wait_for_program(const vk::shader_interpreter::variant_request& request)
+{
+	const u32 vp_id = m_vertex_prog ? m_vertex_prog->id : 0;
+	const u32 fp_id = m_fragment_prog ? m_fragment_prog->id : 0;
+	rsx_log.warning("Shader wait start: vp %u fp %u have no compiled program yet and their interpreter variant (options 0x%04x, state %016llx) is building",
+		vp_id, fp_id, request.options, request.state_hash);
+
+	const auto start = std::chrono::steady_clock::now();
+	std::string_view used = "no program (emulation stopped)";
+	bool interpreter = true;
+	{
+		::pbd::shader_build::scope build(::pbd::shader_build::renderer(), ::pbd::shader_build::kind::wait, request.options, request.state_hash, vp_id, fp_id);
+
+		while (!RSX(m_ctx)->is_stopped() && !Emu.IsStopped() && !m_device->is_lost())
+		{
+			std::this_thread::sleep_for(1ms);
+
+			// A copy: the lookup narrows the color write masks of the state it is given, and the variant's key must stay the
+			// one requested.
+			vk::pipeline_props properties = m_pipeline_properties;
+			vk::enter_uninterruptible();
+			const auto [program, vertex_prog, fragment_prog] = m_prog_buffer->get_graphics_pipeline(
+				&m_ctx->program.cache_hint,
+				m_ctx->program.vertex_program,
+				m_ctx->program.fragment_program,
+				properties,
+				true, true);
+			vk::leave_uninterruptible();
+
+			if (program)
+			{
+				m_program = program;
+				m_vertex_prog = vertex_prog;
+				m_fragment_prog = fragment_prog;
+				used = "compiled program";
+				interpreter = false;
+				break;
+			}
+
+			vk::shader_interpreter::variant_request again{};
+			m_program = m_shader_interpreter.get(
+				m_pipeline_properties,
+				m_ctx->program.fp_metadata,
+				m_ctx->program.vp_metadata,
+				m_ctx->program.vertex_program.ctrl,
+				m_ctx->program.fragment_program.ctrl,
+				&again);
+
+			if (m_program)
+			{
+				used = "interpreter";
+				break;
+			}
+
+			if (!again.pending)
+			{
+				// Not reachable: the draw's state does not change while it waits.
+				break;
+			}
+		}
+	}
+
+	m_shader_interpreter.end_wait();
+	rsx_log.warning("Shader wait end after %u ms: vp %u fp %u drew with the %s",
+		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(), vp_id, fp_id, used);
+	return interpreter;
 }
 
 void VKGSRender::load_program_env()

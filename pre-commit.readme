@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# git pre-commit hook that run git-clang-format when committing.
-# To use it install clang-format and python 2.7 then copy this
-# file to .git/hooks/ and remove the extension
+# Inherited optional RPCS3 hook example; installing it is not part of the PBD workflow.
+# Its commands can rewrite the index. For current Python 3 and clang-format 20.1.8
+# checks, follow README.md and CHECKS.md instead.
 
 git clang-format --style=file --diff > style.patch
 git apply --index style.patch

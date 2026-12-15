@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "sys_ppu_thread.h"
+#include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+#include "Emu/PBD/emulator/session/pbd_boot_request.h"
 
 #include "Emu/System.h"
 #include "Emu/IdManager.h"
@@ -74,6 +76,7 @@ void ppu_thread_exit(ppu_thread& ppu, ppu_opcode_t, be_t<u32>*, struct ppu_intrp
 		ppu_log.notice("HLE/LV2 history: %s", ppu.syscall_history);
 		ppu.syscall_history.index = 0;
 	}
+	pbd::boot_request::thread_exited(ppu);
 }
 
 constexpr u32 c_max_ppu_name_size = 28;
@@ -272,6 +275,10 @@ error_code sys_ppu_thread_detach(ppu_thread& ppu, u32 thread_id)
 	ppu.state += cpu_flag::wait;
 
 	sys_ppu_thread.trace("sys_ppu_thread_detach(thread_id=0x%x)", thread_id);
+	// Count attempts before validation, retaining caller and tick context to attribute thread lifetime changes.
+	if (const u32 n = ++pbd::fn_hook::thread_detaches; n <= 16)
+		sys_ppu_thread.warning("PBD: sys_ppu_thread_detach(thread_id=0x%x) by %s at 0x%x lr 0x%x (attempt #%u for this guest; tick %u replay %u)",
+			thread_id, ppu.get_name(), ppu.cia, ppu.lr, n, pbd::fn_hook::current_tick.load(), pbd::fn_hook::current_pass.load());
 
 	CellError result = CELL_ESRCH;
 

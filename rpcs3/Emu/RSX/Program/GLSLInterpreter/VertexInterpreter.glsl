@@ -474,27 +474,34 @@ void main()
 		else if (vec_opcode != RSX_VEC_OPCODE_NOP)
 		{
 			vec4 value = read_src(0);
+			// Share operand decoding across the cases without touching registers the opcode does not read.
+			bool reads_second = (vec_opcode >= RSX_VEC_OPCODE_MUL && vec_opcode <= RSX_VEC_OPCODE_SGE &&
+				vec_opcode != RSX_VEC_OPCODE_ADD) || vec_opcode == RSX_VEC_OPCODE_SEQ ||
+				(vec_opcode >= RSX_VEC_OPCODE_SGT && vec_opcode <= RSX_VEC_OPCODE_SNE);
+			bool reads_third = vec_opcode == RSX_VEC_OPCODE_ADD || vec_opcode == RSX_VEC_OPCODE_MAD;
+			vec4 second = reads_second ? read_src(1) : vec4(0.0);
+			vec4 third = reads_third ? read_src(2) : vec4(0.0);
 			switch (vec_opcode)
 			{
 			case RSX_VEC_OPCODE_MOV: break;
-			case RSX_VEC_OPCODE_MUL: value *= read_src(1); break;
-			case RSX_VEC_OPCODE_ADD: value += read_src(2); break;
-			case RSX_VEC_OPCODE_MAD: value = fma(value, read_src(1), read_src(2)); break;
-			case RSX_VEC_OPCODE_DP3: value = vec4(dot(value.xyz, read_src(1).xyz)); break;
-			case RSX_VEC_OPCODE_DPH: value = vec4(dot(vec4(value.xyz, 1.0), read_src(1))); break;
-			case RSX_VEC_OPCODE_DP4: value = vec4(dot(value, read_src(1))); break;
-			case RSX_VEC_OPCODE_DST: value = _distance(value, read_src(1)); break;
-			case RSX_VEC_OPCODE_MIN: value = min(value, read_src(1)); break;
-			case RSX_VEC_OPCODE_MAX: value = max(value, read_src(1)); break;
-			case RSX_VEC_OPCODE_SLT: value = vec4(lessThan(value, read_src(1))); break;
-			case RSX_VEC_OPCODE_SGE: value = vec4(greaterThanEqual(value, read_src(1))); break;
+			case RSX_VEC_OPCODE_MUL: value *= second; break;
+			case RSX_VEC_OPCODE_ADD: value += third; break;
+			case RSX_VEC_OPCODE_MAD: value = fma(value, second, third); break;
+			case RSX_VEC_OPCODE_DP3: value = vec4(dot(value.xyz, second.xyz)); break;
+			case RSX_VEC_OPCODE_DPH: value = vec4(dot(vec4(value.xyz, 1.0), second)); break;
+			case RSX_VEC_OPCODE_DP4: value = vec4(dot(value, second)); break;
+			case RSX_VEC_OPCODE_DST: value = _distance(value, second); break;
+			case RSX_VEC_OPCODE_MIN: value = min(value, second); break;
+			case RSX_VEC_OPCODE_MAX: value = max(value, second); break;
+			case RSX_VEC_OPCODE_SLT: value = vec4(lessThan(value, second)); break;
+			case RSX_VEC_OPCODE_SGE: value = vec4(greaterThanEqual(value, second)); break;
 			case RSX_VEC_OPCODE_FRC: value = fract(value); break;
 			case RSX_VEC_OPCODE_FLR: value = floor(value); break;
-			case RSX_VEC_OPCODE_SEQ: value = vec4(equal(value, read_src(1))); break;
+			case RSX_VEC_OPCODE_SEQ: value = vec4(equal(value, second)); break;
 			case RSX_VEC_OPCODE_SFL: value = vec4(0); break;
-			case RSX_VEC_OPCODE_SGT: value = vec4(greaterThan(value, read_src(1))); break;
-			case RSX_VEC_OPCODE_SLE: value = vec4(lessThanEqual(value, read_src(1))); break;
-			case RSX_VEC_OPCODE_SNE: value = vec4(notEqual(value, read_src(1))); break;
+			case RSX_VEC_OPCODE_SGT: value = vec4(greaterThan(value, second)); break;
+			case RSX_VEC_OPCODE_SLE: value = vec4(lessThanEqual(value, second)); break;
+			case RSX_VEC_OPCODE_SNE: value = vec4(notEqual(value, second)); break;
 			case RSX_VEC_OPCODE_STR: value = vec4(1); break;
 			case RSX_VEC_OPCODE_SSG: value = sign(value); break;
 			}

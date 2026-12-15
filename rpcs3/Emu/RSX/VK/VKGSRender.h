@@ -15,6 +15,9 @@
 #include "VKFormats.h"
 #include "VKOverlays.h"
 #include "VKProgramBuffer.h"
+#include "util/pbd_frame_copy.h"
+#include "Emu/PBD/core/display/pbd_screen_check.h"
+#include "Emu/PBD/core/display/pbd_swapchain_rebuild.h"
 #include "VKFramebuffer.h"
 #include "VKShaderInterpreter.h"
 #include "VKQueryPool.h"
@@ -241,6 +244,71 @@ private:
 
 	vk::viewable_image* get_present_source(vk::present_surface_info* info, const rsx::avconf& avconfig);
 
+	// Black-frame probe (PBD_BLACK_PROBE=<abs path .jsonl>, record only): a sparse 32x18 grid of the presented
+	// source is copied into a small host-visible buffer per frame context and read when that context's swap command buffer has
+	// completed (frame_context_cleanup), so the probe never stalls the renderer it is diagnosing.
+	struct pbd_black_probe_slot
+	{
+		std::unique_ptr<vk::buffer> buf;
+		bool pending = false;
+		u32 kind = 0, marker = 0, index = 0, w = 0, h = 0, fmt = 0, src = 0, samples = 0;
+		u64 flip = 0, t_ns = 0;
+	};
+	std::vector<pbd_black_probe_slot> m_pbd_bp_slots;
+	u32 m_pbd_present_src = 0; // 1 surface store, 2 texture cache, 3 upload from guest memory; +10 = force-cast copy
+	void pbd_black_probe_record(const rsx::display_flip_info_t& info, vk::viewable_image* image, u32 w, u32 h, u64 flip);
+	void pbd_black_probe_resolve(vk::frame_context_t* ctx);
+	struct pbd_photo_slot
+	{
+		std::unique_ptr<vk::buffer> buffer;
+		u64 ticket = 0, generation = 0, flip = 0;
+		u32 width = 0, height = 0;
+		bool bgra = false;
+	};
+	std::vector<pbd_photo_slot> m_pbd_photo_slots;
+	void pbd_photo_record(vk::image* image, u32 width, u32 height, u64 ticket, u64 generation, u64 flip);
+	void pbd_photo_resolve(vk::frame_context_t* ctx);
+	// On-screen check (Emu/PBD/core/display/pbd_screen_check.h): when the game host asks, the check's 16 points of the image about to
+	// be presented, overlays included, are copied into a small host-visible buffer and answered once the frame has
+	// completed.
+	struct pbd_screen_check_slot
+	{
+		std::unique_ptr<vk::buffer> buf;
+		bool pending = false, bgra = false;
+		pbd::screen_check::frame_colours colours;
+	};
+	std::vector<pbd_screen_check_slot> m_pbd_screen_slots;
+	void pbd_screen_check_record(VkImage target, VkImageLayout& layout, const VkImageSubresourceRange& range);
+	void pbd_screen_check_resolve(vk::frame_context_t* ctx);
+	// A surface the driver reported lost is created again for the same window before the next swapchain.
+	bool m_pbd_surface_lost = false;
+	// Rebuilds that only a suboptimal report asks for, for an unchanged window, are bounded (Emu/PBD/core/display/pbd_swapchain_rebuild.h).
+	pbd::swapchain_rebuild::rule m_pbd_rebuilds;
+	u32 m_pbd_swapchain_number = 1; // the swapchains made so far, the first one included, to tell them apart in the log
+	u64 m_pbd_status_count = 0;     // present and acquire results other than success in this session
+	u32 m_pbd_failed_rebuilds = 0;  // rebuilds that made no swapchain in this session
+	uptr m_pbd_monitor = 0;         // the monitor the window was on when the current swapchain was made (Windows)
+	uptr pbd_window_monitor() const;
+	void pbd_suboptimal();
+	void pbd_log_status(const char* call, VkResult status);
+	void pbd_log_window(std::string_view made_for);
+	bool pbd_rebuild_swapchain();
+	struct clip_readback
+	{
+		std::unique_ptr<vk::buffer> pixels;
+		const void* mapped = nullptr;
+		std::shared_ptr<std::atomic<bool>> copying = std::make_shared<std::atomic<bool>>(false);
+		const vk::frame_context_t* frame = nullptr; // The frame context whose completion makes the copy readable.
+		u32 width = 0, height = 0;
+		bool pending = false, bgra = false;
+		u64 time_us = 0;
+		~clip_readback() { if (mapped && pixels) pixels->unmap(); }
+	};
+	std::vector<std::unique_ptr<clip_readback>> m_clip_readbacks;
+	pbd::clips::frame_copy m_clip_copies;
+	bool clips_record(vk::image* image, u32 width, u32 height);
+	void clips_resolve(vk::frame_context_t* ctx);
+
 	void begin_render_pass();
 	void close_render_pass();
 	VkRenderPass get_render_pass();
@@ -256,6 +324,7 @@ private:
 	void preload_shaders();
 
 	bool load_program();
+	bool wait_for_program(const vk::shader_interpreter::variant_request& request);
 	void load_program_env();
 	void update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_info);
 	void upload_transform_constants(const rsx::io_buffer& buffer);

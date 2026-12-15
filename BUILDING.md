@@ -1,202 +1,95 @@
 # Building
 
-Only Windows and Linux are officially supported for building. However, various other platforms are capable of building RPCS3.
-Other instructions may be found [here](https://wiki.rpcs3.net/index.php?title=Building).
+## PROJECT BACKDASH
 
-## Setup your environment
+Build from a Git clone: the scripts check that upstream RPCS3 commit `47599599a4cea37f350eb0936d7c5e4de6f7bf57` is
+in its history and fetch the submodules, so a ZIP download cannot build. Keep the clone apart from an installed game
+and its user data.
 
-### Windows 10 or later
+The steps below build the player flavour. For the diagnostic flavour, configure a separate build directory with
+`-DPBD_DIAGNOSTIC_BUILD=ON` (CMake) or pass `/p:PbdDiagnosticBuild=true` to MSBuild.
 
-The following tools are required to build RPCS3 on Windows 10 or later:
-- [Visual Studio 2022/2026](https://visualstudio.microsoft.com/thank-you-downloading-visual-studio/?sku=Community)
-- **Optional** - [CMake 3.28.0+](https://www.cmake.org/download/) (add to PATH)
+### Windows x64
 
-  **NOTES:**
-  - **Visual Studio 2026** needs at least **CMake 4.2.0+**.
-  - **Visual Studio 2022/2026** integrates **CMake 3.29+** and it also supports both the `sln` solution (`.sln`, `.vcxproj`) and `CMake` solution (`CMakeLists.txt`, `CMakePresets.json`).
-    See sections [Building with Visual Studio sln solution](#building-with-visual-studio-sln-solution) and [Building with Visual Studio CMake solution](#building-with-visual-studio-cmake-solution)
-    on how to build the project with **Visual Studio**.
-  - Install and use this standalone **CMake** tool just in case of your preference. See section [Building with standalone CMake tool](#building-with-standalone-cmake-tool) on how to build the project
-    with standalone **CMake** tool.
+Requirements:
 
-- [Python 3.6+](https://www.python.org/downloads/) (add to PATH)
-- [Qt 6.12.0](https://www.qt.io/download-qt-installer) In case you can't download from the official installer, you can use [Another Qt installer](https://github.com/miurahr/aqtinstall) (In that case you will need to manually add the "qtmultimedia" module when installing Qt)
-- [Vulkan SDK 1.4.341.1](https://vulkan.lunarg.com/sdk/home) (see "Install the SDK" [here](https://vulkan.lunarg.com/doc/sdk/latest/windows/getting_started.html)). Note that future SDKs may not work.
+- Visual Studio 2026 with the C++ x64 tools, MSBuild, CMake and Ninja. Release builds use MSVC 14.51.
+- Git and Python 3 on PATH.
+- About 22 GB free on the clone's drive: a 10 GiB reserve plus 12 GiB for the build.
+- A clone path of at most 80 characters, such as `C:\src\pbd`, so the linker's paths stay within their limit.
 
-The `sln` solution available only on **Visual Studio** is the preferred building solution. It easily allows to build the **RPCS3** application in `Release` and `Debug` mode.
-
-In order to build **RPCS3** with the `sln` solution (with **Visual Studio**), **Qt** libs need to be detected. To detect the libs:
-- add and set the `QTDIR` environment variable, e.g. `<QtInstallFolder>\6.12.0\msvc2022_64\`
-- or use the [Visual Studio Qt Plugin](https://marketplace.visualstudio.com/items?itemName=TheQtCompany.QtVisualStudioTools2022)
-
-  **NOTE:** If you have issues with the **Visual Studio Qt Plugin**, you may want to uninstall it and install the [Legacy Qt Plugin](https://marketplace.visualstudio.com/items?itemName=TheQtCompany.LEGACYQtVisualStudioTools2022) instead.
-
-In order to build **RPCS3** with the `CMake` solution (with both **Visual Studio** and standalone **CMake** tool):
-- add and set the `Qt6_ROOT` environment variable to the **Qt** libs path, e.g. `<QtInstallFolder>\6.12.0\msvc2022_64\`
-
-### Linux
-
-These are the essentials tools to build RPCS3 on Linux. Some of them can be installed through your favorite package manager:
-- Clang 17+ or GCC 13+
-- [CMake 3.28.0+](https://www.cmake.org/download/)
-- [Qt 6.12.0](https://www.qt.io/download-qt-installer)
-- [Vulkan SDK 1.4.341.1](https://vulkan.lunarg.com/sdk/home) (See "Install the SDK" [here](https://vulkan.lunarg.com/doc/sdk/latest/linux/getting_started.html)). Note that future SDKs may not work.
-- [SDL3](https://github.com/libsdl-org/SDL/releases) (for the FAudio backend)
-
-**If you have an NVIDIA GPU, you may need to install the libglvnd package.**
-
-#### Arch Linux
-
-    sudo pacman -S glew openal cmake ninja vulkan-validation-layers qt6-base qt6-declarative qt6-multimedia qt6-svg sdl3 sndio jack2 base-devel
-
-#### Debian & Ubuntu
-
-    sudo apt-get install build-essential ninja-build libasound2-dev libpulse-dev libopenal-dev libglew-dev zlib1g-dev libedit-dev libvulkan-dev libudev-dev git libevdev-dev libsdl3-dev libjack-dev libsndio-dev libcurl4-openssl-dev qt6-base-dev qt6-base-private-dev qt6-multimedia-dev qt6-svg-dev libxkbcommon-dev
-
-Ubuntu is usually horrendously out of date, and some packages need to be downloaded by hand. This part is for Qt, GCC, Vulkan, and CMake
-
-##### Qt PPA
-
-Ubuntu usually does not have a new enough Qt package to suit rpcs3's needs. There is currently no PPA available to work around this.
-
-##### GCC 13.x installation
-
-If the `gcc-13` package is not available on your system, use the following commands
-```
-sudo add-apt-repository ppa:ubuntu-toolchain-r/test
-sudo apt-get update
-sudo apt-get install gcc-13 g++-13
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\pbd\setup-dependencies.ps1
+powershell -ExecutionPolicy Bypass -File tools\pbd\build-rpcs3.ps1 -CheckOnly
+powershell -ExecutionPolicy Bypass -File tools\pbd\build-rpcs3.ps1 -Jobs 4
 ```
 
-You can either use `update-alternatives` to setup `gcc-13`/`g++-13` as your default compilers or prefix the `cmake` build file generation command by `CXX=g++-13 CC=gcc-13` to use it.
+The setup script restores the archives in [dependencies.lock.json](tools/pbd/dependencies.lock.json), checks their
+sizes and SHA-256 hashes, and initializes the submodules. It restores Vulkan SDK 1.4.341.1 into
+`build\deps\VulkanSDK\1.4.341.1`; `-VulkanSdk <folder>` selects another. `-CheckOnly` checks the prerequisites
+without building. Both scripts check free space first.
 
-##### Vulkan SDK
+The Windows lock includes prebuilt LLVM 22.1.8, Qt 6.12.0 for MSVC, GoogleTest, 7-Zip and ccache. Setup skips
+the LLVM, FAudio and Feral GameMode submodules. It puts the dependencies under `build\` and `packages\`.
+The build writes `bin\rpcs3.exe` and logs under `build\pbd-logs`. See [SOURCE.md](SOURCE.md#building) to
+compare a checkout with a release.
 
-For Ubuntu systems, it is strongly recommended to use the official [Linux Tarball Vulkan SDK](https://vulkan.lunarg.com/doc/view/1.4.341.0/linux/getting_started.html) which will provide a compatible Vulkan SDK to compile RPCS3. If your Vulkan SDK is older, it can lead to compilation errors.
+### Linux x64
 
-##### CMake
+Requirements: GCC and G++ 13, CMake 3.28 or newer, Ninja, Qt 6.7.0 or newer, the Vulkan headers and the
+[host libraries](#linux-host-libraries). The preset builds LLVM from its submodule, which takes a while the first time.
+Install the Qt GUI private headers from the same kit as Qt itself. For Qt 6.10 and later, CMake also needs
+the kit's `Qt6::GuiPrivate` target.
 
-```
-. /etc/os-release
-wget -O - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | sudo apt-key add -
-sudo apt-add-repository "deb https://apt.kitware.com/ubuntu/ $UBUNTU_CODENAME main"
-sudo apt-get update
-sudo apt-get install kitware-archive-keyring
-sudo apt-key --keyring /etc/apt/trusted.gpg del C1F34CDD40CD72DA
-sudo apt-get install cmake
-```
-
-#### Fedora
-
-    sudo dnf install alsa-lib-devel cmake ninja-build glew glew-devel libatomic libevdev-devel libudev-devel openal-soft-devel qt6-qtbase-devel qt6-qtbase-private-devel vulkan-devel pipewire-jack-audio-connection-kit-devel qt6-qtmultimedia-devel qt6-qtsvg-devel llvm-devel libcurl-devel
-
-#### OpenSUSE
-
-    sudo zypper install git cmake ninja libasound2 libpulse-devel openal-soft-devel glew-devel zlib-devel libedit-devel vulkan-devel libudev-devel libqt6-qtbase-devel libqt6-qtmultimedia-devel libqt6-qtsvg-devel libQt6Gui-private-headers-devel libevdev-devel libsndio7_1 libjack-devel
-
-## Setup the project
-
-Clone and initialize the repository
-
-```bash
-git clone --recurse-submodules https://github.com/RPCS3/rpcs3.git
-cd rpcs3
-git submodule sync
-# This is automatically done by `git clone --recurse-submodules`,
-# but in case you forgot it, you can manually fetch submodules this way:
+```sh
 git submodule update --init --recursive
+cmake --preset pbd-linux
+cmake --build --preset pbd-linux
 ```
 
-### Windows
+The build writes `build/linux/bin/rpcs3` and the test program `build/linux/bin/rpcs3_test`.
 
-#### Building with Visual Studio sln solution
-
-Start **Visual Studio**, click on `Open a project or solution` and select the `rpcs3.sln` file inside the RPCS3's root folder
-
-##### Configuring the Qt Plugin (if used)
-
-1) go to `Extensions->Qt VS Tools->Qt Versions`
-2) add the path to your Qt installation with compiler e.g. `<QtInstallFolder>\6.12.0\msvc2022_64`, version will fill in automatically
-3) go to `Extensions->Qt VS Tools->Options->Legacy Project Format`. (Only available in the **Legacy Qt Plugin**)
-4) set `Build: Run pre-build setup` to `true`. (Only available in the **Legacy Qt Plugin**)
-
-##### Building the projects
-
-**NOTE:** The recommended build configuration is `Release`. (On older revisions: `Release - LLVM`)
-
-To speed up the compilation time, you may want to download and extract to `<rpcs3_root>\build\lib_ext\<$(Configuration)>-x64` (e.g. `c:\rpcs3\build\lib_ext\Release-x64`; the path needs to be created) the following precompiled lib:
-- [LLVM libs](https://github.com/RPCS3/llvm-mirror/releases/download/custom-build-win-22.1.8/llvmlibs_mt.7z)
-
-**NOTES:**
-- `<$(Configuration)>` can assume values `Release` or `Debug`.
-- Unoptimised/debug libs are currently not available precompiled for **LLVM**. Trying to use it when building the **RPCS3** application in `Debug` mode will provide a `cannot open file` error.
-
-If you're not using the precompiled libs, those dependency libs need to be compiled first. From the `Solution Explorer` panel:
-1) expand `__BUILD_BEFORE`
-2) from the `Solution Configurations` drop-down menu, select `Release` (select `Debug` if you want to build in `Debug` mode)
-3) right-click one of the following projects and then click on `Build` to build the selected lib:
-   - `llvm_build`
-   - or `llvm_build_clang_cl` (if you have also the **clang** compiler installed on VS)
-
-**NOTE:** Compiled dependency libs have priority over precompiled libs, if installed. It means that they will always be referenced and linked in case the precompiled libs are also available.
-
-In order to build the **RPCS3** application:
-1) from the `Solution Configurations` drop-down menu, select `Release` (select `Debug` if you want to build in `Debug` mode)
-
-   **NOTE:** In case you previously compiled the dependency libs under `__BUILD_BEFORE`, you have also to select the same build configuration (e.g. `Release`, if you compiled the dependency libs in `Release` mode)
-
-2) click on `Build` menu and then on `Build Solution`
-3) once the build is completed, the **RPCS3** application will be available under the `<rpcs3_root>\bin` folder
-
-#### Building with Visual Studio CMake solution
-
-Start **Visual Studio**, click on `Open a local folder` and select the RPCS3's root folder
-
-Once the project is open on VS, from the `Solution Explorer` panel:
-1) right-click on `rpcs3` and then click on `Switch to CMake Targets View`
-2) from the `Configuration` drop-down menu, select `msvc-release` (select `msvc-debug` if you want to build in `Debug` mode)
-3) right-click on `CMakeLists.txt Project` and then click on `Configure Cache`
-4) once the cache is created, the `rpcs3 project` will be available
-5) right-click on `rpcs3 Project` and then click on `Build All`, or click on `Build` menu and then on `Build All`
-6) once the build is completed, the **RPCS3** application will be available under the `<rpcs3_root>\build-msvc\bin` folder
-
-#### Building with standalone CMake tool
-
-In case you preferred to install and use the standalone **CMake** tool:
-1) move on the RPCS3's root folder
-2) execute the following commands to create the cache and to build the application (for the build, use `--preset msvc-debug` if you want to build in `Debug` mode), respectively:
-
-   ```
-   cmake --preset msvc
-   cmake --build --preset msvc-release
-   ```
-3) once the build is completed, the **RPCS3** application will be available under the `<rpcs3_root>\build-msvc\bin` folder
-
-#### Building with the PowerShell script
-
-As an alternative to building through Visual Studio, run the PowerShell helper from the repository root:
+### Tests
 
 ```powershell
-.\scripts\win_build.ps1
+.\build\lib\Release-x64\rpcs3_test.exe --gtest_filter=Pbd*
 ```
 
-The script locates a supported Visual Studio installation, finds Qt from `Qt6_ROOT` or a standard `C:\Qt` installation, configures a Release Ninja Multi-Config build, and then builds it. Pass `-Cores <count>` to set the parallel build count; by default it uses all logical processors:
+On Linux run `build/linux/bin/rpcs3_test --gtest_filter='Pbd*'`. The tests are listed in
+`rpcs3/tests/pbd/pbd_tests.props` and `pbd_tests.cmake`. The Ranked notice tests read
+`rpcs3/tests/pbd/fixtures/notices` relative to the working directory, so run from the clone root or copy that folder
+beside the program. [CHECKS.md](CHECKS.md) lists the other checks.
 
-```powershell
-.\scripts\win_build.ps1 -Cores 8
-```
+## Linux host libraries
 
-The resulting application is placed in `<rpcs3_root>\build\bin`.
+The preset builds SDL and uses the system FFmpeg and curl libraries. If your NVIDIA driver needs it, also install `libglvnd`.
+Where GCC 13 has different program names, supply the compiler paths on the first configure command.
+For example, if `gcc` and `g++` are version 13, run
+`cmake --preset pbd-linux -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++`.
 
-### Linux
+Debian and Ubuntu:
 
-While still in the project root:
+    sudo apt-get install build-essential ninja-build libasound2-dev libpulse-dev libopenal-dev libglew-dev zlib1g-dev libedit-dev libvulkan-dev libudev-dev git libevdev-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libjack-dev libsndio-dev libcurl4-openssl-dev qt6-base-dev qt6-base-private-dev qt6-multimedia-dev qt6-svg-dev libxkbcommon-dev
 
-1) `cmake -B build -G Ninja` to generate build files with the default compiler (override the compiler by prepending e.g. `CC=clang CXX=clang++`)
-2) `cmake --build build` to compile
-3) run RPCS3 with `build/bin/rpcs3`
+On Ubuntu, `gcc-13` may come from `ppa:ubuntu-toolchain-r/test`, and a current CMake from `apt.kitware.com`.
+Ubuntu 22.04 and 24.04 ship Qt versions below 6.7.0. Use the [Qt Online Installer](https://www.qt.io/download-open-source/)
+to install a compatible desktop GCC kit with Multimedia and SVG. Add the kit's
+[CMake prefix](https://doc.qt.io/qt-6/cmake-making-qt-available.html) to the configure command, for example
+`-DCMAKE_PREFIX_PATH="$HOME/Qt/6.8.9/gcc_64"`, using your installed version.
 
-If compiling for ARM, pass the flag `-DUSE_NATIVE_INSTRUCTIONS=OFF` to the first `cmake` command. This resolves some NEON errors when compiling our SIMD headers.
+Arch Linux:
 
-When using GDB, configure it to ignore SIGSEGV signal (`handle SIGSEGV nostop noprint`).
-If desired, use the various build options in [CMakeLists](https://github.com/RPCS3/rpcs3/blob/master/CMakeLists.txt).
+    sudo pacman -S ffmpeg curl glew openal cmake ninja vulkan-headers qt6-base qt6-declarative qt6-multimedia qt6-svg sndio jack2 base-devel git
+
+Fedora:
+
+    sudo dnf install ffmpeg-free-devel alsa-lib-devel cmake ninja-build glew glew-devel libatomic libevdev-devel libudev-devel openal-soft-devel qt6-qtbase-devel qt6-qtbase-private-devel vulkan-devel pipewire-jack-audio-connection-kit-devel qt6-qtmultimedia-devel qt6-qtsvg-devel llvm-devel libcurl-devel
+
+openSUSE:
+
+    sudo zypper install git cmake ninja libcurl-devel 'pkgconfig(libavcodec)' 'pkgconfig(libavformat)' 'pkgconfig(libavutil)' 'pkgconfig(libswresample)' 'pkgconfig(libswscale)' libasound2 libpulse-devel openal-soft-devel glew-devel zlib-devel libedit-devel vulkan-devel libudev-devel libqt6-qtbase-devel libqt6-qtmultimedia-devel libqt6-qtsvg-devel libQt6Gui-private-headers-devel libevdev-devel libsndio7_1 libjack-devel
+
+## Core target
+
+[docs/core-target.md](docs/core-target.md) builds the core headers, an example host and the core tests without
+configuring the emulator.

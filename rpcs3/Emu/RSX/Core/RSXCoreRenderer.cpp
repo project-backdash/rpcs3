@@ -417,8 +417,25 @@ namespace rsx
 			resolve_programs();
 			resolve_pipeline_state();
 
+			const bool sharpened = pbd_sharpen_resolve();
+
 			const auto renderer = RSX(m_ctx)->renderer();
 			const bool ended = renderer->end_draw();
+
+			if (sharpened)
+			{
+				// Later draws read the guest's ucode again.
+				m_ctx->program.fragment_program.data = std::move(m_pbd_guest_ucode);
+
+				if (ended && m_pbd_stage_blur.first_sharpened_draw())
+				{
+					// Once per fight: the backend drew the pass with the centre sample alone, in place of the stage's weights.
+					const auto guest = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
+					const auto weights = ::pbd::stage_blur::decode(std::span<const u8, 16>(guest + ::pbd::stage_blur::weight_offsets[0], 16));
+					rsx_log.notice("Stage blur: stage %u's resolve pass drew with its centre sample alone (the stage's weights: centre %g, outer %g)",
+						m_pbd_stage_blur.active_stage(), f64{weights[1]}, f64{weights[0]});
+				}
+			}
 
 			if (renderer->check_device_status() != device_status::ok)
 			{
@@ -435,9 +452,81 @@ namespace rsx
 			{
 				execute_nop_draw();
 			}
+
+			if (sharpened)
+			{
+				// The next draw uploads the guest's constants (and, for the shader interpreter, its ucode) again.
+				m_ctx->draw_state.dirty.set(draw_state_t::group::fragment_constants);
+				m_ctx->draw_state.dirty.set(draw_state_t::group::fragment_program);
+			}
 		}
 
 		post_draw_hook();
+	}
+
+	void core_renderer::stage_blur_frame_end(bool enabled, ::pbd::stage_blur::frame_words words)
+	{
+		const u32 before = m_pbd_stage_blur.active_stage();
+		m_pbd_stage_blur.frame_end(enabled, words);
+		if (const u32 after = m_pbd_stage_blur.active_stage(); after != before)
+		{
+			if (m_pbd_stage_blur.active())
+				rsx_log.notice("Stage blur: on for the fight on stage %u", after);
+			else
+				rsx_log.notice("Stage blur: the resolve pass draws as the game sets it");
+		}
+	}
+
+	bool core_renderer::pbd_sharpen_resolve()
+	{
+		// Cheap checks first: the gate is closed outside the listed stages' fights, and the pass's ucode has one length.
+		auto& fp = m_ctx->program.fragment_program;
+		if (!m_pbd_stage_blur.active() || !fp.valid || fp.ucode_length != ::pbd::stage_blur::resolve_ucode_length || !fp.get_data())
+		{
+			return false;
+		}
+
+		auto& regs = *REGS(m_ctx);
+		auto& clause = regs.current_draw_clause;
+		u32 elements = 0;
+		if (clause.command == rsx::draw_command::array || clause.command == rsx::draw_command::indexed)
+		{
+			// Walking the ranges leaves the clause as begin() does before the backend draws it.
+			clause.begin();
+			do
+			{
+				elements += clause.get_elements_count();
+			}
+			while (clause.next());
+		}
+
+		const auto& descriptors = RSX(m_ctx)->renderer()->fragment_sampler_descriptors();
+		::pbd::stage_blur::draw_facts draw;
+		draw.fragment_hash = program_hash_util::fragment_program_utils::get_fragment_program_ucode_hash(fp);
+		draw.vertex_hash = program_hash_util::vertex_program_utils::get_vertex_program_ucode_hash(m_ctx->program.vertex_program);
+		draw.fragment_ucode = {static_cast<const u8*>(fp.get_data()), fp.ucode_length};
+		draw.elements = elements;
+		draw.triangle_strip = clause.primitive == rsx::primitive_type::triangle_strip;
+		draw.target_width = m_ctx->fb.layout.width;
+		draw.target_height = m_ctx->fb.layout.height;
+		draw.depth_target = m_ctx->fb.layout.zeta_address != 0;
+		draw.depth_test = regs.depth_test_enabled();
+		draw.blend = regs.blend_enabled();
+		draw.texture_units = m_ctx->program.fp_metadata.referenced_textures_mask;
+		draw.samples_render_target = descriptors[0] && descriptors[0]->upload_context == rsx::texture_upload_context::framebuffer_storage;
+		if (!::pbd::stage_blur::matches(draw))
+		{
+			return false;
+		}
+
+		// The backend uploads the fragment constants from this copy, and the shader interpreter its ucode; the guest's ucode
+		// stays as the game wrote it.
+		m_pbd_sharpened = ::pbd::stage_blur::sharpened(draw.fragment_ucode);
+		m_pbd_guest_ucode = std::move(fp.data);
+		fp.data = RSXFragmentProgram::data_storage_helper(m_pbd_sharpened.data());
+		m_ctx->draw_state.dirty.set(draw_state_t::group::fragment_constants);
+		m_ctx->draw_state.dirty.set(draw_state_t::group::fragment_program);
+		return true;
 	}
 
 	void core_renderer::on_renderer_changed()

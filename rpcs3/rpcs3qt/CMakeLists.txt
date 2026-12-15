@@ -50,6 +50,11 @@ add_library(rpcs3_ui STATIC
     gui_application.cpp
     gl_gs_frame.cpp
     gs_frame.cpp
+    pbd_clips_controller.cpp
+    pbd_game_host.cpp
+    pbd_game_window.cpp
+    pbd_game_window_settings.cpp
+    pbd_settings_devices.cpp
     gui_game_info.cpp
     gui_settings.cpp
     infinity_dialog.cpp
@@ -177,6 +182,11 @@ add_library(rpcs3_ui STATIC
     ../Input/mm_joystick_handler.cpp
     ../Input/mouse_gyro_handler.cpp
     ../Input/pad_thread.cpp
+    ../Input/pbd_controller_backend.cpp
+    ../Input/pbd_controller_ports.cpp
+    ../Input/pbd_pad_session.cpp
+    ../Input/pbd_pad_spectator.cpp
+    ../Input/pbd_pad_takeover.cpp
     ../Input/product_info.cpp
     ../Input/ps_move_calibration.cpp
     ../Input/ps_move_config.cpp
@@ -194,6 +204,15 @@ add_library(rpcs3_ui STATIC
 
     "../resources.qrc"
 )
+
+# PBD adapters handle host, device and session failures in their owning sources.
+get_target_property(RPCS3_UI_SOURCES rpcs3_ui SOURCES)
+foreach(source IN LISTS RPCS3_UI_SOURCES)
+    if(source MATCHES "(^|/)PBD/.*\\.(cpp|cc|cxx)$" OR source MATCHES "(^|/)pbd_[^/]*\\.(cpp|cc|cxx)$")
+        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>")
+        set_source_files_properties("${source}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    endif()
+endforeach()
 
 if(HAS_MEMORY_BREAKPOINTS)
     target_compile_definitions(rpcs3_ui PRIVATE RPCS3_HAS_MEMORY_BREAKPOINTS)
@@ -240,3 +259,7 @@ target_link_libraries(rpcs3_ui
         3rdparty::libpng
         3rdparty::7zip
         3rdparty::rtmidi)
+
+if(TARGET PkgConfig::XKBCOMMON_X11)
+    target_link_libraries(rpcs3_ui PRIVATE PkgConfig::XKBCOMMON_X11)
+endif()

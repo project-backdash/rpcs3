@@ -642,7 +642,7 @@ template <typename T>
 constexpr T max_v;
 
 template <UnsignedInt T>
-constexpr std::common_type_t<T> max_v<T> = -1;
+constexpr std::common_type_t<T> max_v<T> = static_cast<std::common_type_t<T>>(-1);
 
 template <SignedInt T>
 constexpr std::common_type_t<T> max_v<T> = static_cast<std::common_type_t<T>>(~min_v<T>);
@@ -854,7 +854,7 @@ constexpr u64 operator""_u64(const char* s, usz len)
 #if !defined(__INTELLISENSE__) && !__has_builtin(__builtin_COLUMN) && !defined(_MSC_VER)
 constexpr unsigned __builtin_COLUMN()
 {
-	return -1;
+	return static_cast<unsigned>(-1);
 }
 #endif
 
@@ -1183,14 +1183,26 @@ namespace stx
 		explicit exact_t(T&& _obj) : obj(std::forward<T>(_obj)) {}
 		exact_t& operator=(const exact_t&) = delete;
 
-		template <typename U> requires (std::is_same_v<U&, T>)
-		operator U&() const noexcept { return obj; };
+		template <typename U>
+			requires(std::is_same_v<U&, T>)
+		operator U&() const noexcept
+		{
+			return obj;
+		}
 
-		template <typename U> requires (std::is_same_v<const U&, T>)
-		operator const U&() const noexcept { return obj; };
+		template <typename U>
+			requires(std::is_same_v<const U&, T>)
+		operator const U&() const noexcept
+		{
+			return obj;
+		}
 
-		template <typename U> requires (std::is_same_v<U, T> && std::is_copy_constructible_v<T>)
-		operator U() const noexcept { return obj; };
+		template <typename U>
+			requires(std::is_same_v<U, T> && std::is_copy_constructible_v<T>)
+		operator U() const noexcept
+		{
+			return obj;
+		}
 	};
 
 	template <typename T>

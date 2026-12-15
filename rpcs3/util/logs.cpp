@@ -1,5 +1,7 @@
 #include "util/logs.hpp"
 #include "Utilities/File.h"
+#include "Emu/PBD/core/session/pbd_diagnostic_file.h"
+#include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "Utilities/mutex.h"
 #include "Utilities/Thread.h"
 #include "Utilities/StrFmt.h"
@@ -78,11 +80,54 @@ namespace logs
 	constexpr u64 s_log_size = 32 * 1024 * 1024;
 	static_assert(s_log_size * s_log_size > s_log_size && (s_log_size & (s_log_size - 1)) == 0); // Assert on an overflowing value
 
+	// A player run charges profile logs to the same budget as its run-directory diagnostics. Other emulator uses
+	// retain their normal log allowance; both paths report failed writes instead of invoking the fatal file checks.
+	class output_file
+	{
+		fs::file regular;
+		std::unique_ptr<pbd::diagnostics::file> bounded;
+
+	public:
+		bool open(const std::string& name, bs_t<fs::open_mode> mode)
+		{
+			const auto root = pbd::session_mode::ordinary_output();
+			if (!root.empty() && root.is_absolute())
+			{
+				bounded = std::make_unique<pbd::diagnostics::file>();
+				return bounded->open(name, true);
+			}
+			return regular.open(name, mode);
+		}
+		explicit operator bool() const noexcept
+		{
+			return bounded ? static_cast<bool>(*bounded) : static_cast<bool>(regular);
+		}
+		void close() noexcept
+		{
+			if (bounded)
+				bounded->close();
+			else
+				regular.close();
+		}
+		u64 write_checked(const void* bytes, u64 size)
+		{
+			return bounded ? bounded->write(bytes, static_cast<std::size_t>(size)) : regular.write_checked(bytes, size);
+		}
+		bool sync_checked()
+		{
+			return bounded ? bounded->sync() : regular.sync_checked();
+		}
+		fs::native_handle get_handle() const
+		{
+			return bounded ? bounded->get_handle() : regular.get_handle();
+		}
+	};
+
 	class file_writer
 	{
 		std::thread m_writer{};
-		fs::file m_fout{};
-		fs::file m_fout2{};
+		output_file m_fout{};
+		output_file m_fout2{};
 		u64 m_max_size{};
 
 		std::unique_ptr<uchar[]> m_fptr{};
@@ -573,7 +618,7 @@ logs::file_writer::~file_writer()
 			m_zs.avail_out = sizeof(m_zout);
 			m_zs.next_out  = m_zout;
 
-			if (deflate(&m_zs, Z_FINISH) == Z_STREAM_ERROR || m_fout2.write(m_zout, sizeof(m_zout) - m_zs.avail_out) != sizeof(m_zout) - m_zs.avail_out)
+			if (deflate(&m_zs, Z_FINISH) == Z_STREAM_ERROR || m_fout2.write_checked(m_zout, sizeof(m_zout) - m_zs.avail_out) != sizeof(m_zout) - m_zs.avail_out)
 			{
 				break;
 			}
@@ -609,8 +654,9 @@ bool logs::file_writer::flush(u64 bufv)
 		const u64 size = std::min<u64>(end - read_pos, sizeof(m_zout) / 2);
 
 		// Write uncompressed
-		if (m_fout && m_fout.write(m_fptr.get() + out_index, size) != size)
+		if (m_fout && m_fout.write_checked(m_fptr.get() + out_index, size) != size)
 		{
+			fprintf(stderr, "output stopped: log write_failed\n");
 			m_fout.close();
 		}
 
@@ -625,9 +671,10 @@ bool logs::file_writer::flush(u64 bufv)
 				m_zs.avail_out = sizeof(m_zout);
 				m_zs.next_out  = m_zout;
 
-				if (deflate(&m_zs, Z_NO_FLUSH) == Z_STREAM_ERROR || m_fout2.write(m_zout, sizeof(m_zout) - m_zs.avail_out) != sizeof(m_zout) - m_zs.avail_out)
+				if (deflate(&m_zs, Z_NO_FLUSH) == Z_STREAM_ERROR || m_fout2.write_checked(m_zout, sizeof(m_zout) - m_zs.avail_out) != sizeof(m_zout) - m_zs.avail_out)
 				{
 					deflateEnd(&m_zs);
+					fprintf(stderr, "output stopped: compressed log write_failed\n");
 					m_fout2.close();
 					break;
 				}
@@ -736,12 +783,21 @@ void logs::file_writer::sync()
 	// Ensure written to disk
 	if (m_fout)
 	{
-		m_fout.sync();
+		if (!m_fout.sync_checked())
+		{
+			fprintf(stderr, "output stopped: log sync_failed\n");
+			m_fout.close();
+		}
 	}
 
 	if (m_fout2)
 	{
-		m_fout2.sync();
+		if (!m_fout2.sync_checked())
+		{
+			fprintf(stderr, "output stopped: compressed log sync_failed\n");
+			deflateEnd(&m_zs);
+			m_fout2.close();
+		}
 	}
 }
 
@@ -767,7 +823,7 @@ void logs::file_writer::close_prematurely()
 			m_zs.avail_out = sizeof(m_zout);
 			m_zs.next_out  = m_zout;
 
-			if (deflate(&m_zs, Z_FINISH) == Z_STREAM_ERROR || m_fout2.write(m_zout, sizeof(m_zout) - m_zs.avail_out) != sizeof(m_zout) - m_zs.avail_out)
+			if (deflate(&m_zs, Z_FINISH) == Z_STREAM_ERROR || m_fout2.write_checked(m_zout, sizeof(m_zout) - m_zs.avail_out) != sizeof(m_zout) - m_zs.avail_out)
 			{
 				break;
 			}

@@ -15,6 +15,13 @@
 
 #include "Emu/Cell/ErrorCodes.h"
 #include "Emu/Cell/PPUThread.h"
+#include "Emu/PBD/emulator/display/pbd_frame_presentation.h"
+#include "Emu/PBD/core/display/pbd_shader_precompile_close.h"
+#include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+#include "Emu/Cell/Modules/pbd_input_script_runtime.h"
+#include "Emu/PBD/core/replay/pbd_match_recording.h"
+#include "Emu/PBD/core/session/pbd_setup_capture.h"
+#include "Emu/PBD/core/session/pbd_stop_request.h"
 #include "Emu/Cell/PPUDisAsm.h"
 #include "Emu/Cell/PPUAnalyser.h"
 #include "Emu/Cell/SPUThread.h"
@@ -46,13 +53,25 @@
 #include "Utilities/StrUtil.h"
 
 #include "../Crypto/unself.h"
+#include "../Crypto/sha256.h"
 #include "util/logs.hpp"
 #include "util/init_mutex.hpp"
 #include "util/sysinfo.hpp"
 #include "util/cctype.hpp"
 
+#include <cstdlib>
 #include <memory>
 #include <shared_mutex>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <Windows.h>
+#endif
+
+#include "Emu/PBD/core/session/pbd_session_mode.h"
 
 #include "Utilities/JIT.h"
 
@@ -69,6 +88,39 @@
 #endif
 
 LOG_CHANNEL(sys_log, "SYS");
+
+namespace
+{
+	// Normalized path, size and SHA-256 of a checkpoint file; empty unless read completely and unchanged.
+	std::optional<pbd::checkpoint_file> pbd_checkpoint_identity(const std::string& path)
+	{
+		std::error_code ec;
+		const auto normalized = std::filesystem::weakly_canonical(std::filesystem::path(std::u8string(path.begin(), path.end())), ec).u8string();
+		if (ec)
+			return std::nullopt;
+		pbd::checkpoint_file result{std::string(normalized.begin(), normalized.end())};
+		fs::file file(result.path, fs::read + fs::isfile);
+		if (!file)
+			return std::nullopt;
+		result.bytes = file.size();
+		mbedtls_sha256_context ctx;
+		mbedtls_sha256_init(&ctx);
+		bool ok = mbedtls_sha256_starts_ret(&ctx, 0) == 0;
+		std::vector<u8> buffer(1 << 20);
+		for (u64 remaining = result.bytes; ok && remaining;)
+		{
+			const u64 chunk = file.read(buffer.data(), static_cast<usz>(std::min<u64>(buffer.size(), remaining)));
+			ok = chunk && mbedtls_sha256_update_ret(&ctx, buffer.data(), static_cast<usz>(chunk)) == 0;
+			remaining -= chunk;
+		}
+		u8 extra = 0;
+		ok = ok && file.read(&extra, 1) == 0 && file.size() == result.bytes && mbedtls_sha256_finish_ret(&ctx, result.sha256.data()) == 0;
+		mbedtls_sha256_free(&ctx);
+		if (!ok)
+			return std::nullopt;
+		return result;
+	}
+} // namespace
 
 // Preallocate 32 MiB
 stx::manual_typemap<void, 0x20'00000, 128> g_fixed_typemap;
@@ -1070,6 +1122,15 @@ game_boot_result Emulator::GetElfPathFromDir(std::string& elf_path, const std::s
 
 game_boot_result Emulator::BootGame(const std::string& path, const std::string& title_id, bool direct, cfg_mode config_mode, const std::string& config_path, const std::optional<std::string>& db_config)
 {
+	// This boot's PBD readers see the switches as they stand now, including a warm return's new ones.
+	pbd::configuration::capture_boot();
+	// From here until this boot's session takes it, the boot answers STOP, then the boot watch (pbd_stop_request.h).
+	const pbd::stop_request::boot_scope stop_scope{IsStopped(true)};
+	if (pbd::stop_request::requested())
+	{
+		sys_log.notice("Boot cancelled by the launcher's STOP request.");
+		return game_boot_result::no_errors;
+	}
 	sys_log.notice("Emulator::BootGame: path='%s', title_id='%s', direct=%d, config_mode='%s', config_path='%s', db_config=(set=%d, valid=%d)", path, title_id, direct, config_mode, config_path, db_config.has_value(), db_config && !db_config->empty());
 
 	if (m_restrict_emu_state_change)
@@ -1205,6 +1266,8 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 	{
 		return game_boot_result::still_running;
 	}
+	if (recursion_count == 0)
+		m_pbd_checkpoint_boot_identity.reset();
 
 	struct cleanup_t
 	{
@@ -1228,6 +1291,17 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 	} cleanup{this, recursion_count};
 
 	ensure(recursion_count != 0 || m_state.compare_and_swap_test(system_state::stopped, system_state::loading));
+
+	const auto cancel_boot = [this]()
+	{
+		if (!pbd::stop_request::requested())
+			return false;
+		sys_log.notice("Boot cancelled by the launcher's STOP request.");
+		// Before ready, cleanup_t releases the reader. After memory/object initialization, use normal native teardown.
+		if (!IsStopped())
+			Kill();
+		return true;
+	};
 
 	const auto guard = MakeEmulationStateGuard();
 
@@ -1257,11 +1331,27 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		}
 		else
 		{
+			std::optional<pbd::checkpoint_file> replay_boot_identity;
+			// A lobby set admits its first game only with this identity, so every lobby set takes it.
+			if (recursion_count == 0 && (pbd::match_recording::replay_recording_requested() || pbd::session_mode::spectator() ||
+				pbd::session_mode::lobby_set()))
+				replay_boot_identity = pbd_checkpoint_identity(m_path);
 			m_ar = make_savestate_reader(m_path);
+			if (m_ar && replay_boot_identity)
+			{
+				std::string digest;
+				for (const u8 byte : replay_boot_identity->sha256)
+					digest += fmt::format("%02x", byte);
+				m_pbd_checkpoint_boot_identity = pbd_checkpoint_boot_identity{replay_boot_identity->path, std::move(digest),
+					replay_boot_identity->bytes, static_cast<u64>(GetEmulationIdentifier())};
+			}
 
 			m_boot_source_type = CELL_GAME_GAMETYPE_SYS;
 		}
 	}
+
+	if (cancel_boot())
+		return game_boot_result::no_errors;
 
 	if (!title_id.empty())
 	{
@@ -2598,6 +2688,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 		}
 
+		if (cancel_boot())
+			return game_boot_result::no_errors;
+
 		m_state = system_state::ready;
 
 		ppu_prx_object ppu_prx;
@@ -2613,6 +2706,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			{
 				vm::load(*m_ar);
 			}
+
+			if (cancel_boot())
+				return game_boot_result::no_errors;
 
 			// Mount /host_root/ if necessary (special value)
 			if (g_cfg.vfs.host_root)
@@ -2844,6 +2940,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				return game_boot_result::firmware_missing;
 			}
 		}
+
+		if (cancel_boot())
+			return game_boot_result::no_errors;
 
 		const bool autostart = m_ar || (std::exchange(m_force_boot, false) || g_cfg.misc.autostart);
 
@@ -3327,9 +3426,17 @@ void Emulator::GracefulShutdown(bool allow_autoexit, bool async_op, bool savesta
 
 	const u64 read_counter = get_sysutil_cb_manager_read_count();
 
-	const bool force_termination = old_state == system_state::frozen || savestate;
+	// PBD: a netplay session ends at once when the player closes the game window. The stock exit reaction would
+	// run for up to 6 s inside the lockstep session (it changes scene and waits at a session barrier for the peer).
+	const bool pbd_session = pbd::session_mode::active();
 
-	if (!force_termination)
+	const bool force_termination = old_state == system_state::frozen || savestate || pbd_session;
+
+	if (pbd_session)
+	{
+		sys_log.notice("PBD session: stopping at once (no exit request to the game).");
+	}
+	else if (!force_termination)
 	{
 		sys_log.notice("Requesting game to exit...");
 	}
@@ -3467,17 +3574,23 @@ void Emulator::GracefulShutdown(bool allow_autoexit, bool async_op, bool savesta
 extern bool check_if_vdec_contexts_exist();
 extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool revert_lock = false, std::vector<std::pair<shared_ptr<named_thread<spu_thread>>, u32>>* out_list = nullptr);
 
-void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_stage)
+void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_stage, savestate_admission_callback admission)
 {
 	static const auto make_ptr = [](auto ptr)
 	{
 		return std::shared_ptr<std::remove_pointer_t<decltype(ptr)>>(ptr);
 	};
 
+	using pbd::setup_capture::save_answer;
+	if (savestate && IsStopped() && admission)
+		admission(save_answer::stopped, {});
+
 	if (!IsStopped() && savestate)
 	{
 		if (IsStarting())
 		{
+			if (admission)
+				admission(save_answer::starting, {});
 			return;
 		}
 
@@ -3485,114 +3598,160 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 		{
 			if (m_emu_state_close_pending.exchange(true))
 			{
+				if (admission)
+					admission(save_answer::close_pending, {});
 				return;
 			}
 
 			std::shared_ptr<std::shared_ptr<void>> pause_thread = std::make_shared<std::shared_ptr<void>>();
 
-			*pause_thread = make_ptr(new named_thread("Savestate Prepare Thread"sv, [pause_thread, allow_autoexit, this]() mutable
-			{
-				struct scoped_success_guard
+			*pause_thread = make_ptr(new named_thread("Savestate Prepare Thread"sv, [pause_thread, allow_autoexit, this, admission = std::move(admission)]() mutable
 				{
-					bool save_state_success = false;
-					~scoped_success_guard()
+					// Declared before the cleanup guard so refusal is delivered only after cleanup has completed.
+					struct scoped_admission_reply
 					{
-						if (!save_state_success)
+						savestate_admission_callback callback;
+						save_answer result = save_answer::prepare_aborted;
+						std::string open_hle;
+						void send()
 						{
-							// Reset continuous mode on savestate error
-							Emu.SetContinuousMode(false);
-
-							// Reset after_kill_callback (which is usually used for Emu.Restart in combination with savestates)
-							Emu.after_kill_callback = nullptr;
+							if (auto notify = std::exchange(callback, {}))
+								notify(result, std::move(open_hle));
 						}
-					}
-				} success_guard {};
+						~scoped_admission_reply()
+						{
+							send();
+						}
+					} reply{std::move(admission)};
 
-				std::vector<std::pair<shared_ptr<named_thread<spu_thread>>, u32>> paused_spus;
-
-				if (!try_lock_spu_threads_in_a_state_compatible_with_savestates(false, &paused_spus))
-				{
-					sys_log.error("Failed to savestate: failed to lock SPU threads execution.");
-
-					if (!g_cfg.savestate.compatible_mode)
+					struct scoped_success_guard
 					{
-						rsx::overlays::queue_message(localized_string_id::SAVESTATE_FAILED_DUE_TO_MISSING_SPU_SETTING);
-						sys_log.error("Enabling SPU Savestates-Compatible Mode in Advanced tab may fix this.");
-					}
-					else
+						bool save_state_success = false;
+						~scoped_success_guard()
+						{
+							if (!save_state_success)
+							{
+								// Reset continuous mode on savestate error
+								Emu.SetContinuousMode(false);
+
+								// Reset after_kill_callback (which is usually used for Emu.Restart in combination with savestates)
+								Emu.after_kill_callback = nullptr;
+							}
+						}
+					} success_guard{};
+
+					std::vector<std::pair<shared_ptr<named_thread<spu_thread>>, u32>> paused_spus;
+
+					if (!try_lock_spu_threads_in_a_state_compatible_with_savestates(false, &paused_spus))
 					{
-						rsx::overlays::queue_message(localized_string_id::SAVESTATE_FAILED_DUE_TO_SPU);
+						sys_log.error("Failed to savestate: failed to lock SPU threads execution.");
+
+						if (!g_cfg.savestate.compatible_mode)
+						{
+							rsx::overlays::queue_message(localized_string_id::SAVESTATE_FAILED_DUE_TO_MISSING_SPU_SETTING);
+							sys_log.error("Enabling SPU Savestates-Compatible Mode in Advanced tab may fix this.");
+						}
+						else
+						{
+							rsx::overlays::queue_message(localized_string_id::SAVESTATE_FAILED_DUE_TO_SPU);
+						}
+
+						m_emu_state_close_pending = false;
+						reply.result = save_answer::spu_busy;
+
+						CallFromMainThread([pause = std::move(pause_thread)]()
+							{
+								// Join thread
+							},
+							nullptr, false);
+
+						return;
 					}
 
-					m_emu_state_close_pending = false;
+					bool savedata_error = false;
+					bool vdec_error = false;
+
+					bool hle_finalized = false;
+
+					// A short HLE transaction may already be finishing when the save request
+				    // closes admission. Give it time to release its guard; new guarded calls
+				    // observe the pending close and cannot keep the save starved.
+					for (u32 attempt = 0; attempt < 100 && !vdec_error; attempt++)
+					{
+						hle_finalized = g_fxo->get<hle_locks_t>().try_finalize([&]()
+							{
+								// List of conditions required for emulation to save properly
+								vdec_error = check_if_vdec_contexts_exist();
+								return !vdec_error;
+							});
+
+						if (hle_finalized)
+						{
+							break;
+						}
+
+						thread_ctrl::wait_for(1'000);
+					}
+
+					if (!hle_finalized)
+					{
+						// Unlock SPUs
+						try_lock_spu_threads_in_a_state_compatible_with_savestates(true);
+
+						savedata_error = !vdec_error; // For now it is implied a savedata error
+
+						if (vdec_error)
+						{
+							rsx::overlays::queue_message(localized_string_id::SAVESTATE_FAILED_DUE_TO_VDEC);
+
+							sys_log.error("Failed to savestate: HLE VDEC (video decoder) context(s) exist."
+										  "\nLLE libvdec.sprx by selecting it in Advanced tab -> Firmware Libraries."
+										  "\nYou need to close the game for it to take effect."
+										  "\nIf you cannot close the game due to losing important progress, your best chance is to skip the current cutscenes if any are played and retry.");
+						}
+
+						if (savedata_error)
+						{
+							rsx::overlays::queue_message(localized_string_id::SAVESTATE_FAILED_DUE_TO_SAVEDATA);
+
+							sys_log.error("Failed to savestate: Savedata operation is active."
+										  "\nYour best chance is to wait for the current game saving operation to finish and retry."
+										  "\nThe game is probably displaying a saving cicrle or other gesture to indicate that it is saving.");
+						}
+
+						m_emu_state_close_pending = false;
+						reply.result = vdec_error ? save_answer::vdec : save_answer::guarded_hle;
+						if (!vdec_error)
+							reply.open_hle = g_fxo->get<hle_locks_t>().open_calls();
+
+						CallFromMainThread([pause = std::move(pause_thread)]()
+							{
+								// Join thread
+							},
+							nullptr, false);
+
+						return;
+					}
+
+					success_guard.save_state_success = true;
+					reply.result = save_answer::accepted;
+					// The admitted save can now stop the PPU; publish its answer before scheduling that stop.
+					reply.send();
+
+					CallFromMainThread([allow_autoexit, this, paused_spus]()
+						{
+							savestate_stage stage{};
+							stage.prepared = true;
+							stage.paused_spus = paused_spus;
+							Kill(allow_autoexit, true, &stage);
+						});
 
 					CallFromMainThread([pause = std::move(pause_thread)]()
-					{
-						// Join thread
-					}, nullptr, false);
-
-					return;
-				}
-
-				bool savedata_error = false;
-				bool vdec_error = false;
-
-				if (!g_fxo->get<hle_locks_t>().try_finalize([&]()
-				{
-					// List of conditions required for emulation to save properly
-					vdec_error = check_if_vdec_contexts_exist();
-					return !vdec_error;
-				}))
-				{
-					// Unlock SPUs
-					try_lock_spu_threads_in_a_state_compatible_with_savestates(true);
-
-					savedata_error = !vdec_error; // For now it is implied a savedata error
-
-					if (vdec_error)
-					{
-						rsx::overlays::queue_message(localized_string_id::SAVESTATE_FAILED_DUE_TO_VDEC);
-
-						sys_log.error("Failed to savestate: HLE VDEC (video decoder) context(s) exist."
-							"\nLLE libvdec.sprx by selecting it in Advanced tab -> Firmware Libraries."
-							"\nYou need to close the game for it to take effect."
-							"\nIf you cannot close the game due to losing important progress, your best chance is to skip the current cutscenes if any are played and retry.");
-					}
-
-					if (savedata_error)
-					{
-						rsx::overlays::queue_message(localized_string_id::SAVESTATE_FAILED_DUE_TO_SAVEDATA);
-
-						sys_log.error("Failed to savestate: Savedata operation is active."
-							"\nYour best chance is to wait for the current game saving operation to finish and retry."
-							"\nThe game is probably displaying a saving cicrle or other gesture to indicate that it is saving.");
-					}
-
-					m_emu_state_close_pending = false;
-
-					CallFromMainThread([pause = std::move(pause_thread)]()
-					{
-						// Join thread
-					}, nullptr, false);
-
-					return;
-				}
-
-				success_guard.save_state_success = true;
-
-				CallFromMainThread([allow_autoexit, this, paused_spus]()
-				{
-					savestate_stage stage{};
-					stage.prepared = true;
-					stage.paused_spus = paused_spus;
-					Kill(allow_autoexit, true, &stage);
-				});
-
-				CallFromMainThread([pause = std::move(pause_thread)]()
-				{
-					// Join thread
-				}, nullptr, false);
-			}));
+						{
+							// Join thread
+						},
+						nullptr, false);
+				}));
 
 			return;
 		}
@@ -3806,8 +3965,24 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 		sys_log.notice("All threads have been stopped.");
 
 		std::string path;
+		std::string pbd_native_output;
+#ifdef _WIN32
+		if (savestate)
+		{
+			const auto output = pbd::setup_capture::checkpoint_output();
+			if (output && *output)
+			{
+				const std::filesystem::path requested(output);
+				const auto text = requested.u8string();
+				// Scoped to the unique harness capture directory. No overwrite or cleanup.
+				if (requested.is_absolute())
+					pbd_native_output.assign(text.begin(), text.end());
+			}
+		}
+#endif
 
 		static_cast<void>(init_mtx->init());
+
 
 		// Call explcit semi-destructors (free memory before savestate)
 		for (const auto& [type, data] : *g_fxo)
@@ -3816,6 +3991,25 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			{
 				type.thread_op(data, thread_state::destroying_context);
 			}
+		}
+
+		if (pbd::shader_precompile_close::abandoned())
+		{
+			*stop_watchdog = thread_state::finished;
+			CallFromMainThread([join_thread = std::move(join_thread)]()
+			{
+				// Session writers have closed and Qt settings were saved before stopping the guest.
+				// Leave Vulkan objects alive until process exit because the driver is still using them.
+				g_emu_callbacks.enable_display_sleep(true);
+				if (g_cfg.misc.enable_gamemode)
+				{
+					g_emu_callbacks.enable_gamemode(false);
+				}
+				sys_log.notice("Closing during Vulkan shader precompile after saving session state.");
+				logs::listener::sync_all();
+				std::_Exit(0);
+			}, nullptr, false);
+			return;
 		}
 
 		auto set_progress_message = [&](std::string_view text)
@@ -3834,6 +4028,16 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			constexpr std::string_view save = ".SAVESTAT";
 			path.resize(path.rfind(save) + save.size());
 			path += ".zst";
+			if (!pbd_native_output.empty())
+			{
+				path = pbd_native_output;
+				if (fs::exists(path))
+				{
+					sys_log.error("PBD checkpoint refuses existing destination: %s", path);
+					savestate = false;
+					break;
+				}
+			}
 
 			if (!fs::create_path(fs::get_parent_dir(path)))
 			{
@@ -3850,6 +4054,10 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			}
 
 			auto serial_ptr = stx::make_single<utils::serial>();
+			// An explicit PBD inspection destination without .zst stays uncompressed.
+			if (!pbd_native_output.empty() && !pbd_native_output.ends_with(".zst"))
+				serial_ptr->m_file_handler = make_uncompressed_serialization_file_handler(file.file);
+			else
 			serial_ptr->m_file_handler = make_compressed_zstd_serialization_file_handler(file.file);
 			*to_ar = std::move(serial_ptr);
 
@@ -4054,7 +4262,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				reset.set_init();
 			}
 
-			if (!file.commit() || !fs::get_stat(path, file_stat))
+			if (!file.commit(pbd_native_output.empty()) || !fs::get_stat(path, file_stat))
 			{
 				sys_log.error("Failed to write savestate to file! (path='%s', %s)", path, fs::g_tls_error);
 				savestate = false;
@@ -4067,13 +4275,13 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				old_path2.insert(old_path.find_last_of(fs::delim) + 1, "old-"sv);
 				old_path.insert(old_path.find_last_of(fs::delim) + 1, "used_"sv);
 
-				if (fs::remove_file(old_path))
+				if (pbd_native_output.empty() && fs::remove_file(old_path))
 				{
 					sys_log.success("Old savestate has been removed: path='%s'", old_path);
 				}
 
 				// For backwards compatibility - avoid having loose files
-				if (fs::remove_file(old_path2))
+				if (pbd_native_output.empty() && fs::remove_file(old_path2))
 				{
 					sys_log.success("Old savestate has been removed: path='%s'", old_path2);
 				}
@@ -4091,7 +4299,8 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				const u64 max_files = g_cfg.savestate.max_files;
 				const u64 max_files_size_mb = g_cfg.savestate.max_files_size;
 
-				clean_savestates(m_title_id, m_path, max_files, max_files_size_mb << 20);
+				if (pbd_native_output.empty())
+					clean_savestates(m_title_id, m_path, max_files, max_files_size_mb << 20);
 			}
 		}
 
@@ -4320,6 +4529,50 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 	}));
 }
 
+#ifdef PBD_DIAGNOSTIC_BUILD
+void Emulator::PBDInspectCheckpoint()
+{
+#ifdef _WIN32
+	// Posted by the validated owner at the probe input entry: save, stop, never reload.
+	const auto output_env = pbd::setup_capture::probe_output();
+	const auto evidence_env = pbd::setup_capture::probe_evidence();
+	if (!output_env || !*output_env || !evidence_env || !*evidence_env || IsStopped() || after_kill_callback)
+	{
+		sys_log.error("PBD probe rejected before save");
+		Kill(false);
+		return;
+	}
+	const std::filesystem::path output(output_env), evidence_path(evidence_env);
+	const auto utf8 = [](const std::filesystem::path& p)
+	{
+		const auto s = p.u8string();
+		return std::string(s.begin(), s.end());
+	};
+	auto evidence = std::make_shared<fs::file>(utf8(evidence_path), fs::write_new + fs::isfile);
+	if (!output.is_absolute() || !evidence_path.is_absolute() || !*evidence || !utf8(output).ends_with(".SAVESTAT") ||
+		fs::exists(utf8(output)) || g_cfg.savestate.suspend_emu || GetTitleID() != pbd::supported_game::title_id ||
+		!pbd::setup_capture::set_checkpoint_output(output.c_str()))
+	{
+		sys_log.error("PBD probe destination/configuration rejected");
+		Kill(false);
+		return;
+	}
+	const auto row = fmt::format("{\"event\":\"probe_requested\",\"generation\":%u,\"flip_base\":%u}\n",
+		static_cast<u64>(GetEmulationIdentifier()), pbd::frame_presentation::flip_base.load());
+	evidence->write(row.data(), row.size());
+	after_kill_callback = [this, output, evidence, utf8]() mutable
+	{
+		const bool saved = IsStopped(true) && fs::is_file(utf8(output));
+		pbd::setup_capture::set_checkpoint_output(L"");
+		const auto done = fmt::format("{\"event\":\"probe_saved\",\"success\":%s}\n", saved ? "true" : "false");
+		evidence->write(done.data(), done.size());
+		evidence->close();
+	};
+	Kill(false, true);
+#endif
+}
+#endif
+
 game_boot_result Emulator::Restart(bool graceful, bool reset_path)
 {
 	if (m_state == system_state::stopping)
@@ -4350,6 +4603,7 @@ game_boot_result Emulator::Restart(bool graceful, bool reset_path)
 		m_restrict_emu_state_change = 0;
 
 		// Reload with prior configs.
+		pbd::configuration::capture_boot();
 		if (const auto error = Load(m_title_id); error != game_boot_result::no_errors)
 		{
 			sys_log.error("Restart failed: %s", error);

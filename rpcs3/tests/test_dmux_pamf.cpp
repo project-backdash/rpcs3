@@ -65,11 +65,14 @@ INSTANTIATE_TEST_SUITE_P(TimeStampSignExtended, DmuxPamfSinglePack, Values
 
 // Tests buggy behavior: if there is no Pack Start Code at the beginning of the current stream section, LLE will search for the code.
 // However, if it finds one, it will not set the reading position to where the code was found. It continues reading from the beginning of the stream section instead.
-// Test disabled since this is not currently implemented
-INSTANTIATE_TEST_SUITE_P(DISABLED_PackStartCodeNotAtBeginning, DmuxPamfSinglePack, Values
-(
-	std::tuple{ 0xe0, 0x00, true, 0x800, []() { auto pack = AVC_SINGLE_PACK_STREAM; std::copy_n(pack.begin(), 4, pack.begin() + 0x93); std::fill_n(pack.begin(), 4, 0); return pack; }(), AVC_SINGLE_PACK_EXPECTED_AU_1, AVC_SINGLE_PACK_EXPECTED_AU_2 }
-));
+INSTANTIATE_TEST_SUITE_P(PackStartCodeNotAtBeginning, DmuxPamfSinglePack, Values(std::tuple{0xe0, 0x00, true, 0x800, []()
+																			  {
+																				  auto pack = AVC_SINGLE_PACK_STREAM;
+																				  std::copy_n(pack.begin(), 4, pack.begin() + 0x93);
+																				  std::fill_n(pack.begin(), 4, 0);
+																				  return pack;
+																			  }(),
+																			  AVC_SINGLE_PACK_EXPECTED_AU_1, AVC_SINGLE_PACK_EXPECTED_AU_2}));
 
 struct DmuxPamfMultiplePackSingleAu : DmuxPamfTest, WithParamInterface<std::tuple<u8, u8, bool, u32, std::vector<u8>, AccessUnit>> {};
 
@@ -136,11 +139,25 @@ INSTANTIATE_TEST_SUITE_P(SizeMismatch, DmuxPamfMultiplePackSingleAu, Values
 
 // Tests buggy behavior: if an M2V sequence end code is found, it should be included in the current access unit, unlike all other delimiters.
 // If the sequence end code is split across two packs, LLE isn't properly including it in the access unit.
-// Disabled because this behavior isn't properly implemented currently
-INSTANTIATE_TEST_SUITE_P(DISABLED_M2vSequenceEndSplit, DmuxPamfMultiplePackSingleAu, Values
+INSTANTIATE_TEST_SUITE_P(M2vSequenceEndSplit, DmuxPamfMultiplePackSingleAu, Values
 (
 	std::tuple{ 0xe0, 0x00, false, 0x1000, M2V_SEQUENCE_END_SPLIT_STREAM, M2V_SEQUENCE_END_SPLIT_EXPECTED_AU }
 ));
+
+TEST_F(DmuxPamfTest, M2vSequenceEndSplitStaysInsideATruncatedPack)
+{
+	auto stream = M2V_SEQUENCE_END_SPLIT_STREAM;
+	constexpr usz pes = 0x800 + 0xe;
+	const usz length = (usz{stream[pes + 4]} << 8) | stream[pes + 5];
+	stream.resize(pes + 6 + length);
+	const auto& au = M2V_SEQUENCE_END_SPLIT_EXPECTED_AU;
+	EXPECT_CALL(demuxer, on_au_found(0xe0, 0, 0x12345678, ElementsAre(0, 0, 1, 0, 0xb7),
+		au.pts, au.dts, au.rap, au.specific_info_size, au.specific_info_buf)).WillOnce(Return(true));
+	demuxer.enable_es(0xe0, 0, false, au_queue_buffer, 0x1000, false, 0x12345678);
+	demuxer.set_stream(stream, false);
+	demuxer.process_next_pack();
+	demuxer.process_next_pack();
+}
 
 struct DmuxPamfSplitDelimiter : DmuxPamfTest, WithParamInterface<std::tuple<u32, u32, bool, u32, std::array<u8, 0x2000>, AccessUnit, AccessUnit, AccessUnit, AccessUnit>> {};
 

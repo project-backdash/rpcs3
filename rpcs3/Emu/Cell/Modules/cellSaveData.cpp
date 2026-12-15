@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Emu/emu_callbacks.h"
+#include "Emu/PBD/emulator/customs/pbd_custom_editor.h"
 #include "Emu/System.h"
 #include "Emu/VFS.h"
 #include "Emu/IdManager.h"
@@ -719,6 +720,10 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 {
 	const u64 op_start_time = get_guest_system_time();
 
+	if (pbd::custom_editor::blocks_saves(static_cast<u64>(Emu.GetEmulationIdentifier())) &&
+		operation != SAVEDATA_OP_AUTO_LOAD && operation != SAVEDATA_OP_LIST_AUTO_LOAD &&
+		operation != SAVEDATA_OP_LIST_LOAD && operation != SAVEDATA_OP_FIXED_LOAD)
+		return CELL_SAVEDATA_ERROR_BUSY;
 	if (setList)
 	{
 		if (const auto& [ok, list] = setList.try_read(); ok)

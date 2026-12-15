@@ -18,6 +18,9 @@
 
 #include "rpcs3qt/gui_application.h"
 #include "rpcs3qt/fatal_error_dialog.h"
+#include "rpcs3qt/pbd_qt_shell.h"
+#include "Emu/PBD/core/session/pbd_environment_snapshot.h"
+#include "Emu/PBD/core/session/pbd_stop_request.h"
 #include "rpcs3qt/curl_handle.h"
 #include "rpcs3qt/main_window.h"
 #include "rpcs3qt/uuid.h"
@@ -29,6 +32,7 @@
 #include "util/asm.hpp"
 #include "Crypto/decrypt_binaries.h"
 #ifdef _WIN32
+#include "Utilities/pbd_owned_process.h"
 #include "module_verifier.hpp"
 #include "util/dyn_lib.hpp"
 #include <shellapi.h>
@@ -247,6 +251,12 @@ std::set<std::string> get_one_drive_paths()
 
 	static auto show_report = [is_html, include_help_text](std::string_view text)
 	{
+#ifdef _WIN32
+		// Fatal reporting can use a fresh plain QApplication in a separate process, before gui_application exists.
+		std::unique_ptr<pbd::game_host::qt_shell_filter> shell;
+		if (pbd::game_host::qt_shell_requested())
+			shell = std::make_unique<pbd::game_host::qt_shell_filter>(*QCoreApplication::instance());
+#endif
 		fatal_error_dialog dlg(text, is_html, include_help_text);
 		dlg.exec();
 	};
@@ -275,7 +285,10 @@ std::set<std::string> get_one_drive_paths()
 		std::vector<wchar_t> buffer(size);
 		GetModuleFileNameW(nullptr, buffer.data(), size);
 		const std::wstring arg(text.cbegin(), text.cend()); // ignore unicode for now
-		_wspawnl(_P_WAIT, buffer.data(), buffer.data(), L"--error", arg.c_str(), nullptr);
+		pbd::process::owned_child report;
+		if (report.start(buffer.data(), pbd::process::quote_argument(buffer.data()) +
+											L" --error " + pbd::process::quote_argument(arg)))
+			report.wait();
 #else
 		pid_t pid;
 		std::vector<char> data(text.data(), text.data() + text.size() + 1);
@@ -560,8 +573,106 @@ void run_platform_sanity_checks()
 #endif
 }
 
+#include "Input/pbd_controller_backend.h"
+#include "util/pbd_install_argument.h"
+#include "util/pbd_clips.h"
+#include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
+#include "Emu/PBD/core/game/pbd_features.h"
+#include "Emu/PBD/core/util/pbd_host.h"
+
+static QString install_path(const wchar_t* option, const QString& fallback)
+{
+#ifdef _WIN32
+	int count = 0;
+	wchar_t** words = CommandLineToArgvW(GetCommandLineW(), &count);
+	if (!words) return fallback;
+	std::vector<std::wstring_view> args;
+	args.reserve(count);
+	for (int i = 0; i < count; ++i) args.emplace_back(words[i]);
+	const auto value = pbd::install_argument(args, option);
+	const QString path = value ? QString::fromWCharArray(value->data(), static_cast<qsizetype>(value->size())) : fallback;
+	LocalFree(words);
+	return path;
+#else
+	(void)option;
+	return fallback;
+#endif
+}
+
+static QStringList unicode_qt_arguments(const QStringList& retained, std::span<const QString> original)
+{
+#ifdef _WIN32
+	// Qt can rebuild arguments from the CRT's lossy ANSI argv after it consumes its own switches.
+	// Restore the surviving argument positions from Windows' original UTF-16 command line, retaining Qt's filtering.
+	const auto indices = pbd::retained_argument_indices(original, std::span<const QString>(retained.constData(), retained.size()));
+	if (!indices) return retained;
+	int count = 0;
+	wchar_t** words = CommandLineToArgvW(GetCommandLineW(), &count);
+	if (!words) return retained;
+	QStringList result;
+	if (static_cast<std::size_t>(count) >= original.size())
+	{
+		for (const auto index : *indices) result.push_back(QString::fromWCharArray(words[index]));
+	}
+	LocalFree(words);
+	return result.size() == retained.size() ? result : retained;
+#else
+	(void)original;
+	return retained;
+#endif
+}
+
+// The boot watch's timer for a command-line run with PBD_STOP_FILE (pbd_stop_request.h).
+static QTimer* s_boot_stop_watch = nullptr;
+
+// One look by the boot watch. True when it took the launcher's STOP, so the run ends through it.
+static bool answer_boot_stop()
+{
+	using pbd::stop_request::watch_action;
+	const auto action = pbd::stop_request::watch_step(Emu.IsStopped(true), Emu.GetStatus(false) == system_state::stopping);
+	if (action != watch_action::wait && s_boot_stop_watch)
+		s_boot_stop_watch->stop();
+	// The command-line boot runs before the event loop starts, where a quit is lost: the loop quits once it runs.
+	if (action == watch_action::quit)
+		QTimer::singleShot(0, QCoreApplication::instance(), []()
+			{
+				Emu.Quit(true);
+			});
+	else if (action == watch_action::kill)
+		Emu.Kill();
+	return action == watch_action::join || action == watch_action::quit || action == watch_action::kill;
+}
+
 int run_rpcs3(int argc, char** argv)
 {
+	// Every PBD switch is read from this snapshot until a boot or the process's own write refreshes it.
+	pbd::configuration::capture_boot();
+	if (argc > 1 && std::string_view(argv[1]) == "--pbd-clips-probe")
+	{
+		std::printf("{\"schema\":\"pbd-clips-probe-1\",\"available\":%s}\n", pbd::clips::hardware_available() ? "true" : "false");
+		return 0;
+	}
+	// The host this build runs on and what the calls the game makes often cost there (pbd_host.h); the launcher asks under Wine only.
+	if (argc > 1 && std::string_view(argv[1]) == "--pbd-host-info")
+	{
+		const auto measured = pbd::host::probe();
+		std::printf("%s\n", pbd::host::info_json(pbd::host::current(), measured).c_str());
+		return 0;
+	}
+	// The lobby features this build speaks beyond its launcher's first contract (pbd::features).
+	if (argc > 1 && std::string_view(argv[1]) == "--pbd-features")
+	{
+		std::printf("%.*s\n", static_cast<int>(pbd::features::answer.size()), pbd::features::answer.data());
+		return 0;
+	}
+	// Reads only this process's environment: how the game objects of a run with it would be named, without booting.
+	if (argc > 1 && std::string_view(argv[1]) == "--pbd-ppu-codegen")
+	{
+		std::printf("{\"schema\":\"pbd-ppu-codegen-1\",\"identity\":\"%s\"}\n", pbd::ppu_object_name::run_identity().c_str());
+		return 0;
+	}
+	if (argc > 1 && std::string_view(argv[1]) == "--pbd-controller-stream")
+		return pbd::controllers::run_controller_stream(argc, argv);
 #ifdef _WIN32
 	ULONG64 intro_cycles{};
 	QueryThreadCycleTime(GetCurrentThread(), &intro_cycles);
@@ -646,7 +757,18 @@ int run_rpcs3(int argc, char** argv)
 #ifdef _WIN32
 	if (!SetProcessWorkingSetSize(GetCurrentProcess(), 0x80000000, 0xC0000000)) // 2-3 GiB
 	{
-		report_fatal_error("Not enough memory for RPCS3 process.");
+		const DWORD error = GetLastError();
+		// A restricted launch token can lack the privilege to raise working-set
+		// bounds. This reservation is a paging hint, not a memory allocation.
+		// Keep the OS-managed bounds and the normal allocation failure checks.
+		if (error == ERROR_PRIVILEGE_NOT_HELD)
+		{
+			sys_log.warning("Working-set reservation unavailable (Win32 error %u); retaining OS-managed working-set bounds", error);
+		}
+		else
+		{
+			report_fatal_error(fmt::format("Not enough memory for RPCS3 process (working-set error=%u).", error));
+		}
 	}
 
 	WSADATA wsa_data{};
@@ -716,6 +838,9 @@ int run_rpcs3(int argc, char** argv)
 #ifdef ARCH_ARM64
 	utils::init_arm_timer_scale();
 #endif
+
+	if (const auto& host = pbd::host::current(); host.host == pbd::host::kind::wine)
+		sys_log.notice("Host: Wine %s on %s %s (build %s, seen %s)", host.version, host.system, host.release, host.build, pbd::host::name(host.seen));
 
 #ifdef _WIN32
 	sys_log.notice("Initialization times before main(): %fGc", intro_cycles / 1000000000.);
@@ -800,6 +925,8 @@ int run_rpcs3(int argc, char** argv)
 	// but I haven't found an implicit way to check for style yet, so we naively check them both here for now.
 	const bool use_cli_style = find_arg(arg_style, qt_argv) != -1 || find_arg(arg_stylesheet, qt_argv) != -1;
 
+	std::vector<QString> original_qt_arguments;
+	for (const auto argument : qt_argv) original_qt_arguments.push_back(QString::fromLocal8Bit(argument));
 	QScopedPointer<QCoreApplication> app(create_application(qt_argv));
 	app->setApplicationVersion(QString::fromStdString(rpcs3::get_version().to_string()));
 	app->setApplicationName("RPCS3");
@@ -858,7 +985,7 @@ int run_rpcs3(int argc, char** argv)
 
 	parser.addOption(QCommandLineOption("N/A", "Arguments after \"--\" are considered emulation arguments."));
 
-	parser.process(app->arguments());
+	parser.process(unicode_qt_arguments(app->arguments(), original_qt_arguments));
 
 	for (const auto& opt : parser.optionNames())
 	{
@@ -1145,6 +1272,8 @@ int run_rpcs3(int argc, char** argv)
 	// Force install firmware or pkg first if specified through command-line
 	if (parser.isSet(arg_installfw) || parser.isSet(arg_installpkg))
 	{
+		const QString firmware_path = install_path(L"--installfw", parser.value(installfw_option));
+		const QString package_path = install_path(L"--installpkg", parser.value(installpkg_option));
 		if (auto gui_app = qobject_cast<gui_application*>(app.data()))
 		{
 			if (s_no_gui)
@@ -1160,11 +1289,11 @@ int run_rpcs3(int argc, char** argv)
 				}
 				else if (parser.isSet(arg_installfw))
 				{
-					main_window::InstallPup(gui_app->m_main_window, parser.value(installfw_option));
+					main_window::InstallPup(gui_app->m_main_window, firmware_path);
 				}
 				else
 				{
-					main_window::InstallPackages(gui_app->m_main_window, {parser.value(installpkg_option)});
+					main_window::InstallPackages(gui_app->m_main_window, {package_path});
 				}
 			}
 			else
@@ -1174,17 +1303,19 @@ int run_rpcs3(int argc, char** argv)
 		}
 		else
 		{
+			bool installed = true;
 			if (parser.isSet(arg_installfw))
 			{
-				main_window::InstallPup(nullptr, parser.value(installfw_option));
+				main_window::InstallPup(nullptr, firmware_path);
 			}
 
 			if (parser.isSet(arg_installpkg))
 			{
-				main_window::InstallPackages(nullptr, {parser.value(installpkg_option)});
+				installed = main_window::InstallPackages(nullptr, {package_path});
 			}
 
-			return 0;
+			Emu.Quit(true);
+			return installed ? 0 : 1;
 		}
 	}
 
@@ -1339,24 +1470,44 @@ int run_rpcs3(int argc, char** argv)
 			spath = QFileInfo(::at32(args, 0)).absoluteFilePath().toStdString();
 		}
 
+		// Idle until a boot with PBD_STOP_FILE starts it, here or when a held game is booted again; it stops once that boot's
+		// session takes STOP, so nothing polls for it during play.
+		s_boot_stop_watch = new QTimer(app.data());
+		s_boot_stop_watch->setInterval(25);
+		QObject::connect(s_boot_stop_watch, &QTimer::timeout, app.data(), []()
+			{
+				answer_boot_stop();
+			});
+		pbd::stop_request::watch_starter().store(+[]()
+			{
+				QMetaObject::invokeMethod(s_boot_stop_watch, []()
+					{
+						s_boot_stop_watch->start();
+					});
+			});
+
 		// Postpone startup to main event loop
 		Emu.CallFromMainThread([path = std::move(spath), rpcs3_argv = std::move(rpcs3_argv), config_path = std::move(config_path)]() mutable
-		{
-			Emu.argv = std::move(rpcs3_argv);
-			Emu.SetForceBoot(true);
-
-			const cfg_mode config_mode = config_path.empty() ? cfg_mode::custom : cfg_mode::config_override;
-
-			if (const game_boot_result error = Emu.BootGame(path, "", false, config_mode, config_path); error != game_boot_result::no_errors)
 			{
-				sys_log.error("Booting '%s' with cli argument failed: reason: %s", path, error);
+				Emu.argv = std::move(rpcs3_argv);
+				Emu.SetForceBoot(true);
 
-				if (g_headless || s_no_gui)
+				const cfg_mode config_mode = config_path.empty() ? cfg_mode::custom : cfg_mode::config_override;
+
+				const auto error = Emu.BootGame(path, "", false, config_mode, config_path);
+				// STOP that arrived during boot ends the run here, and is no boot error.
+				if (answer_boot_stop())
+					return;
+				if (error != game_boot_result::no_errors)
 				{
-					report_fatal_error(fmt::format("Booting '%s' failed!\n\nReason: %s", path, error));
+					sys_log.error("Booting '%s' with cli argument failed: reason: %s", path, error);
+
+					if (g_headless || s_no_gui)
+					{
+						report_fatal_error(fmt::format("Booting '%s' failed!\n\nReason: %s", path, error));
+					}
 				}
-			}
-		});
+			});
 	}
 	else if (g_headless || s_no_gui)
 	{
@@ -1377,9 +1528,9 @@ int run_rpcs3(int argc, char** argv)
 	else if (g_cfg.misc.start_big_picture_mode || parser.isSet(arg_big_picture))
 	{
 		Emu.CallFromMainThread([]()
-		{
-			Emu.BootBigPictureMode();
-		});
+			{
+				Emu.BootBigPictureMode();
+			});
 	}
 
 	// run event loop (maybe only needed for the gui application)

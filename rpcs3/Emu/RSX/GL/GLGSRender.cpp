@@ -540,6 +540,11 @@ void GLGSRender::on_unbind_context(rsx::context* ctx)
 
 void GLGSRender::on_shutdown()
 {
+	m_clip_copies.stop();
+	if (m_clip_readbacks[0])
+		glFinish();
+	for (auto& slot : m_clip_readbacks)
+		slot.reset();
 	destroy_frame_context();
 
 	// Globals

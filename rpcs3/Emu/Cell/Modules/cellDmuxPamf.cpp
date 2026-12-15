@@ -199,6 +199,12 @@ u32 dmux_pamf_base::elementary_stream::parse_audio_stream_header(std::span<const
 	return extra_header_size_unk + sizeof(u32);
 }
 
+std::span<const u8> dmux_pamf_base::elementary_stream::pack_window(std::span<const u8> chunk) const
+{
+	ensure(ctx.stream && ctx.stream->data() >= chunk.data() + chunk.size(), "PES data must stay inside its containing pack");
+	return {chunk.data(), static_cast<usz>(ctx.stream->data() - chunk.data())};
+}
+
 bool dmux_pamf_base::elementary_stream::process_pes_packet_data()
 {
 	ensure(pes_packet_data, "set_pes_packet_data() should be used before process_stream()");
@@ -319,7 +325,8 @@ u32 dmux_pamf_base::video_stream<avc>::parse_stream(std::span<const u8> stream)
 					if (!avc && code == M2V_SEQUENCE_END)
 					{
 						cellDmuxPamf.warning("M2V sequence end code in cache");
-						stream_it += std::min(sizeof(u32), stream.size()); // Not accurate, LLE always increments by four, regardless of the stream size
+						const auto window = pack_window(stream);
+						stream_it = window.first(std::min(sizeof(u32), window.size())).end();
 					}
 
 					current_au.state = access_unit::state::complete;
@@ -703,7 +710,18 @@ bool dmux_pamf_base::process_next_pack()
 			// While LLE is actually searching the entire section for a pack start code or program end code,
 			// it doesn't set its current reading position to the address where it found the code, so it would bug out if there isn't one at the start of the section
 
-			if (const be_t<u32> code = read_from_ptr<be_t<u32>>(pack); code == PACK_START)
+			const auto code = [&]
+			{
+				for (usz offset = 0; offset <= pack.size() - sizeof(u32); ++offset)
+				{
+					const auto found = read_from_ptr<be_t<u32>>(pack, offset);
+					if (found == PACK_START || found == PROG_END)
+						return found;
+				}
+				return be_t<u32>{};
+			}();
+
+			if (code == PACK_START)
 			{
 				break;
 			}

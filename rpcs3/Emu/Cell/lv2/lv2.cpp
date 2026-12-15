@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/session/pbd_ordinary_metrics.h"
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/Memory/vm_ptr.h"
@@ -9,6 +10,8 @@
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/ErrorCodes.h"
+#include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
+#include <chrono>
 #include "sys_sync.h"
 #include "sys_lwmutex.h"
 #include "sys_lwcond.h"
@@ -1311,10 +1314,19 @@ extern void ppu_execute_syscall(ppu_thread& ppu, u64 code)
 
 	if (code < g_ppu_syscall_table.size())
 	{
+		pbd_takeover_note_syscall(code);
 		g_fxo->get<named_thread<ppu_syscall_usage>>().stat[code]++;
 
 		if (const auto func = g_ppu_syscall_table[code].first)
 		{
+			if (g_pbd_replay_timing.load(std::memory_order_relaxed) && ppu.id == pbd::supported_game::main_ppu_id && pbd_replay_syscall_timing()) [[unlikely]]
+			{
+				// PBD diagnostic: wall time of this syscall inside a re-executed window tick (owner only).
+				const auto begin = std::chrono::steady_clock::now();
+				func(ppu, {}, vm::_ptr<u32>(ppu.cia), nullptr);
+				pbd_replay_syscall_time(code, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
+			}
+			else
 			func(ppu, {}, vm::_ptr<u32>(ppu.cia), nullptr);
 			ppu_log.trace("Syscall '%s' (%llu) finished, r3=0x%llx", ppu_syscall_code(code), code, ppu.gpr[3]);
 			return;
@@ -1342,6 +1354,12 @@ std::string ppu_get_syscall_name(u64 code)
 	}
 
 	return fmt::format("syscall_%u", code);
+}
+
+// The name in the syscall table, without a copy; empty when the code has none.
+std::string_view ppu_syscall_name_view(u64 code) noexcept
+{
+	return code < g_ppu_syscall_table.size() ? g_ppu_syscall_table[code].second : std::string_view{};
 }
 
 DECLARE(lv2_obj::g_mutex);
@@ -2153,6 +2171,7 @@ waitpkg_func static void __tpause(u32 cycles, u32 cstate)
 
 bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep)
 {
+	pbd::ordinary_metrics::scope measure_wait(3, "lv2_wait_timeout", true, 10'000'000);
 	static_assert(u64{umax} / max_timeout >= 100, "max timeout is not valid for scaling");
 
 	const u64 start_time = get_system_time();

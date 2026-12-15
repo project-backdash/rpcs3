@@ -76,6 +76,7 @@ PVS/*
 x64/*
 rpcs3/x64/*
 rpcs3/git-version.h
+/rpcs3/pbd-build-family.h
 
 # cmake
 Makefile

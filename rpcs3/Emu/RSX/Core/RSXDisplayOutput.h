@@ -2,6 +2,7 @@
 
 #include <util/types.hpp>
 #include "Emu/system_config_types.h"
+#include "Emu/PBD/core/display/pbd_display_rate.h"
 
 class GSFrameBase;
 
@@ -34,6 +35,6 @@ namespace rsx
 		void prepare_game_window(video_renderer type);
 
 		// Refresh rate of the display the window is on.
-		f64 refresh_rate() const;
+		::pbd::display_rate::sample refresh_rate() const;
 	};
 }

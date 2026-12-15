@@ -10,9 +10,13 @@ public:
 
 	std::string_view GetName() const override { return "Null"sv; }
 
-	bool Open(std::string_view /* dev_id */, AudioFreq /* freq */, AudioSampleSize /* sample_size */, AudioChannelCnt /* ch_cnt */, audio_channel_layout /*layout*/) override
+	bool Open(std::string_view /* dev_id */, AudioFreq freq, AudioSampleSize sample_size, AudioChannelCnt ch_cnt, audio_channel_layout layout) override
 	{
 		Close();
+		m_sampling_rate = freq;
+		m_sample_size = sample_size;
+		m_layout = layout == audio_channel_layout::automatic ? default_layout(static_cast<u32>(ch_cnt)) : layout;
+		m_channels = layout_channel_count(static_cast<u32>(ch_cnt), m_layout);
 		return true;
 	}
 	void Close() override { m_playing = false; }
