@@ -186,7 +186,8 @@ namespace pbd::practice::walls
 
 	// Places the restart pair on the wall normal or tangent; foreground or background depends only on the wall's side
 	// of P1. Both centres must pass contains(), and the general reading also pair_clear().
-	inline std::optional<pair_placement> place(const boundary& arena, position target, float clearance, float separation)
+	inline std::optional<pair_placement> place(const boundary& arena, position target, float clearance, float separation,
+		std::optional<std::array<float, 2>> spot_clearance = {})
 	{
 		if (static_cast<unsigned>(target) > static_cast<unsigned>(position::background) ||
 			!std::isfinite(clearance) || !std::isfinite(separation) || clearance <= 0 || separation <= 0)
@@ -218,11 +219,46 @@ namespace pbd::practice::walls
 				out.forward = target == position::background ? point{hit->inward.z, -hit->inward.x} : point{-hit->inward.z, hit->inward.x};
 				out.actors = {add(anchor, out.forward, -separation * .5f), add(anchor, out.forward, separation * .5f)};
 			}
-			if (!contains(arena, out.actors[0], clearance) || !contains(arena, out.actors[1], clearance))
-				continue;
-			if (arena.general && !pair_clear(arena, out.actors))
-				continue;
-			return out;
+			const auto fits = [&](const pair_placement& pair)
+			{
+				return contains(arena, pair.actors[0], clearance) && contains(arena, pair.actors[1], clearance) &&
+				       (!arena.general || pair_clear(arena, pair.actors));
+			};
+			if (fits(out))
+				return out;
+
+			// A foreground ray can land on the joint between two panels. Move the pair onto the
+			// selected face before retreating from it, leaving room at the joint for the nearer body.
+			if (spot_clearance && step == 0 && target == position::foreground)
+			{
+				for (const auto& wall : arena.walls)
+				{
+					if (wall.inward.x != hit->inward.x || wall.inward.z != hit->inward.z)
+						continue;
+					const float a = dot(subtract(wall.a, hit->position), out.forward);
+					const float b = dot(subtract(wall.b, hit->position), out.forward);
+					if (std::min(distance(wall.a, hit->position), distance(wall.b, hit->position)) > .01f)
+						continue;
+					const float extent = std::abs(a) > std::abs(b) ? a : b;
+					// On a short face the second spot can extend onto the next panel. Start at
+					// the joint and slide only as far as needed to clear the preceding panel.
+					const float length = std::abs(extent);
+					const float start = length >= separation + clearance ? clearance : 0.f;
+					for (unsigned n = 0; n <= general_inset_steps; ++n)
+					{
+						const float offset = start + static_cast<float>(n) * general_inset_step;
+						if (offset > std::min(length, clearance))
+							break;
+						auto along = out;
+						const float shift = std::copysign(separation * .5f + offset, extent);
+						for (auto& centre : along.actors)
+							centre = add(centre, out.forward, shift);
+						if (contains(arena, along.actors[0], (*spot_clearance)[0]) &&
+							contains(arena, along.actors[1], (*spot_clearance)[1]) && pair_clear(arena, along.actors))
+							return along;
+					}
+				}
+			}
 		}
 		return {};
 	}

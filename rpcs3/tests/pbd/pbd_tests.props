@@ -334,6 +334,7 @@
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)watch_view_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\stblib\stb;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)portable_parser_random_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>

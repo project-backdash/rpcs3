@@ -1,6 +1,11 @@
 #include "pbd_test.h"
 
+#include "stdafx.h"
+#include "Emu/RSX/Overlays/pbd/pbd_overlays.h"
+#include "Emu/RSX/Overlays/pbd/pbd_score_strip_drawing.h"
 #include "Emu/PBD/core/display/pbd_watch_view.h"
+#include "Emu/PBD/core/match/pbd_spectator_ui.h"
+#include "Emu/PBD/core/replay/pbd_replay_viewer_menu.h"
 
 #include <array>
 #include <string>
@@ -147,4 +152,58 @@ PBD_TEST(PbdWatchView, TheClickThatFocusesTheWindowIsNotAClickOnThePicture)
 	check(!fresh.pointer(true, false));
 	check(!fresh.pointer(false, true));
 	check(fresh.pointer(true, true));
+}
+
+PBD_TEST(PbdWatchView, ScoreStripCoversBothGameLabels)
+{
+	namespace hud = rsx::overlays::pbd;
+	namespace tabs = hud::score_strip;
+	pbd::replay_viewer::snapshot replay;
+	replay.enabled = 1;
+	replay.strip = {"Koi", "Rook", 3, 1, 2};
+	pbd::spectator_ui::view watch;
+	watch.present = watch.shown = watch.strip = true;
+	const auto& band = tabs::art::get().band;
+	for (const auto v : {view::full, view::overlay, view::controls, view::clean})
+	{
+		hud::layer layer;
+		const bool visible = pbd::replay_viewer::parts(replay, v, false).strip;
+		check(pbd::spectator_ui::parts(watch, v, false, false).strip == visible);
+		// Isolate the backing from the text, which needs the running game's font manager.
+		if (visible)
+			for (const bool right : {false, true})
+				tabs::fill(layer, hud::layer::b_under, band, tabs::look::band, right);
+		rsx::overlays::compiled_resource out;
+		layer.flush(out);
+		if (v == view::controls || v == view::clean)
+		{
+			check(out.draw_commands.empty());
+			continue;
+		}
+		check(out.draw_commands.size() == 1);
+		const auto& command = out.draw_commands.front();
+		check(command.config.external_data_ref == &band && command.config.color.a == 1.f);
+		const auto& vertices = command.verts;
+		check(vertices.size() == 16);
+		// Both titles, including their outlines, fit these bounds on the 1280 x 720 canvas.
+		for (const float x : {80.f, 275.f, 1005.f, 1200.f})
+			for (const float y : {27.f, 42.f})
+			{
+				bool covered = false;
+				for (usz i = 0; i < vertices.size(); i += 4)
+				{
+					const auto side = [&](usz a, usz b)
+					{
+						const auto& p = vertices[i + a];
+						const auto& q = vertices[i + b];
+						return (q.values[0] - p.values[0]) * (y - p.values[1]) - (q.values[1] - p.values[1]) * (x - p.values[0]);
+					};
+					const auto a = side(0, 1), b = side(1, 2), c = side(2, 0);
+					covered |= std::min({a, b, c}) >= 0.f || std::max({a, b, c}) <= 0.f;
+				}
+				check(covered, "Game label not covered");
+			}
+		for (usz i = 3; i < band.pixels.size(); i += 4)
+			check(band.pixels[i] == 255, "Translucent backing");
+	}
 }

@@ -252,7 +252,14 @@ namespace pbd::game_lifecycle::detail
 		for (u32 retry = 0; retry <= retries; ++retry)
 		{
 			const float wanted = retry == retries ? wall_menu_clearance : clearance + 50.f + static_cast<float>(retry) * 25.f;
-			const auto placed = place(arena.geometry, target, wanted, wall_pair_separation);
+			// Each centre needs its own reach at a neighbouring panel. Keep the shared normal
+			// inset and verify every oriented sphere below, including at the adjoining wall.
+			auto spots = reach;
+			if (command.variant.switched)
+				std::swap(spots[0], spots[1]);
+			for (auto& spot : spots)
+				spot = retry == retries ? wanted : spot + (wanted - clearance);
+			const auto placed = place(arena.geometry, target, wanted, wall_pair_separation, spots);
 			if (!placed)
 				continue;
 			const auto pair = standing(*placed);

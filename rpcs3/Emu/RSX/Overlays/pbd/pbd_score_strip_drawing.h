@@ -1,7 +1,7 @@
 #pragma once
 
-// The tournament score strip (the launcher's "scoreStrip"): each player's tab hangs from the top of the picture over the inner
-// half of their own life bar, the name in display caps on a deep band warmed by a red field and finished with a silver lip,
+// The tournament score strip (the launcher's "scoreStrip"): each player's tab hangs from the top of the picture over the length
+// of their own life bar, the name in display caps on a deep band warmed by a red field and finished with a silver lip,
 // the set score in a crimson block over the bar's inner end; over the timer between them a small crest carries the PBD mark and
 // the set's length in gold. The design was drawn over a 1920 x 1080 picture of the game: every number of the strip is in
 // `look`, its positions and sizes in that picture's pixels, scaled to the canvas in one place, and the right tab is the left
@@ -31,26 +31,25 @@ namespace rsx::overlays::pbd::score_strip
 		// The right tab is the left one mirrored, x -> mirror - x: about the middle of the gap between the two life bars.
 		static constexpr f32 mirror = 1922.f;
 
-		// The tab, x 250..864 and 56 deep: its foot spans most of the life bar, so a full name fits; its inner edge drops in line with the
-		// bar's inner end and its outer edge leans 1:2. A deep fill runs down it under a red field: an ellipse centred at 86 %
-		// across its top edge, 62 % of the tab wide and 140 % of it deep.
-		static constexpr std::array<shape_point, 4> band{{{250.f, 0.f}, {864.f, 0.f}, {864.f, 56.f}, {278.f, 56.f}}};
-		static constexpr std::array<raw_rgba::stop, 3> band_fill{{{0.f, 0x18070A, .95f}, {.62f, 0x0B0304, .95f}, {1.f, 0x060102, .96f}}};
+		// On the 1280 x 720 game canvas the outlined titles reach x 80 and 1200, y 42. End the opaque tabs at y 44,
+		// above the life bars at y 46. The 1:2 slant leaves the outer corners at x 74 and 1207 even at the foot.
+		static constexpr std::array<shape_point, 4> band{{{78.f, 0.f}, {864.f, 0.f}, {864.f, 66.f}, {111.f, 66.f}}};
+		static constexpr std::array<raw_rgba::stop, 3> band_fill{{{0.f, 0x18070A, 1.f}, {.62f, 0x0B0304, 1.f}, {1.f, 0x060102, 1.f}}};
 		static constexpr std::array<raw_rgba::stop, 3> band_glow{{{0.f, 0x5A0E18, .95f}, {.48f, 0x2F0810, .55f}, {1.f, 0x140608, 0.f}}};
 		static constexpr f32 band_glow_u = .86f, band_glow_v = 0.f, band_glow_width = .62f, band_glow_depth = 1.4f;
 
 		// The silver lip along the foot, the bars' chrome rim, brightening toward the score.
-		static constexpr std::array<shape_point, 4> lip{{{277.f, 54.f}, {809.f, 54.f}, {809.f, 56.f}, {277.f, 56.f}}};
+		static constexpr std::array<shape_point, 4> lip{{{110.f, 64.f}, {814.f, 64.f}, {814.f, 66.f}, {111.f, 66.f}}};
 		static constexpr std::array<raw_rgba::stop, 3> lip_fill{{{0.f, 0xE9EEED, 0.f}, {.55f, 0xE9EEED, .28f}, {1.f, 0xE9EEED, .7f}}};
 
 		// The crimson score block over the bar's inner end: its outer edge parallel to the tab's, its timer-side foot corner cut 8.
 		// Its foot catches the lip's light a shade warmer, and a dark seam parts it from the band.
-		static constexpr std::array<shape_point, 5> score{{{780.f, 0.f}, {864.f, 0.f}, {864.f, 48.f}, {856.f, 56.f}, {808.f, 56.f}}};
+		static constexpr std::array<shape_point, 5> score{{{780.f, 0.f}, {864.f, 0.f}, {864.f, 58.f}, {856.f, 66.f}, {813.f, 66.f}}};
 		static constexpr std::array<raw_rgba::stop, 3> score_fill{{{0.f, 0xF0506C, 1.f}, {.46f, 0xE3304F, 1.f}, {1.f, 0xBE213D, 1.f}}};
-		static constexpr std::array<shape_point, 4> score_foot{{{807.f, 54.f}, {858.f, 54.f}, {856.f, 56.f}, {808.f, 56.f}}};
+		static constexpr std::array<shape_point, 4> score_foot{{{812.f, 64.f}, {858.f, 64.f}, {856.f, 66.f}, {813.f, 66.f}}};
 		static constexpr u32 score_foot_rgb = 0xFF96A8;
 		static constexpr f32 score_foot_alpha = .75f;
-		static constexpr std::array<shape_point, 4> seam{{{778.f, 0.f}, {781.f, 0.f}, {809.f, 56.f}, {806.f, 56.f}}};
+		static constexpr std::array<shape_point, 4> seam{{{778.f, 0.f}, {781.f, 0.f}, {814.f, 66.f}, {811.f, 66.f}}};
 		static constexpr u32 seam_rgb = 0x060102;
 		static constexpr f32 seam_alpha = .9f;
 

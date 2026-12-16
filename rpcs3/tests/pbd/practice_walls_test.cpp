@@ -475,3 +475,44 @@ PBD_TEST(PbdPractice, WallChecks)
 	notched_room_enclosure(ground);
 	floor_level_obstacles(ring);
 }
+
+PBD_TEST(PbdPractice, ForegroundPairFitsAlongEitherFaceOfACorner)
+{
+	using namespace pbd::practice::walls;
+	const segment left{{-5760, 4320}, {0, 6000}, {.28f, -.96f}, -5760};
+	const segment right{{0, 6000}, {5760, 4320}, {-.28f, -.96f}, -5760};
+	for (bool general : {false, true})
+	{
+		boundary arena{true, general, {left, right}, {}};
+		for (int order = 0; order < 2; ++order)
+		{
+			const auto centred = place(arena, position::foreground, 400.f, 1600.f);
+			check(centred && std::abs(dot(subtract(centred->actors[0], point{0, 6000}), centred->forward) + 800.f) < .1f &&
+					  nearest_wall(arena, centred->actors[1]) > 400.f,
+				"random placement must retain the original inward search");
+			const auto pair = place(arena, position::foreground, 400.f, 1600.f, std::array{400.f, 400.f});
+			const auto hit = intersect(arena, {0, 1});
+			check(pair && hit && wall_pair_oriented(position::foreground, *pair, *hit) &&
+					  std::abs(distance(pair->actors[0], pair->actors[1]) - 1600.f) < .1f,
+				"a corner start must preserve the selected face and spacing");
+			for (const auto centre : pair->actors)
+				check(contains(arena, centre, 400.f) && nearest_wall(arena, centre) < 401.f,
+					"a long panel must fit both centres alongside the wall without an inward retreat");
+			std::swap(arena.walls[0], arena.walls[1]);
+		}
+	}
+}
+
+PBD_TEST(PbdPractice, ForegroundPairCanSpanAdjacentPanels)
+{
+	using namespace pbd::practice::walls;
+	const segment left{{-5760, 4320}, {0, 6000}, {.28f, -.96f}, -5760};
+	const segment face{{0, 6000}, {960, 5720}, {-.28f, -.96f}, -5760};
+	const segment next{{960, 5720}, {4960, 2720}, {-.6f, -.8f}, -5152};
+	const boundary arena{true, true, {face, left, next}, {}};
+	const auto pair = place(arena, position::foreground, 500.f, 1400.f, std::array{500.f, 200.f});
+	check(pair && distance_to(face, pair->actors[0]) < 501.f && contains(arena, pair->actors[0], 500.f) &&
+			  contains(arena, pair->actors[1], 200.f) && pair_clear(arena, pair->actors) &&
+			  std::abs(distance(pair->actors[0], pair->actors[1]) - 1400.f) < .1f,
+		"the longer reach must stay on the selected short face while the other fits the next panel");
+}

@@ -11,7 +11,7 @@ project, and the RPCS3 team does not support it. Please report problems with it 
 
 - Upstream: RPCS3 commit [`47599599a4cea37f350eb0936d7c5e4de6f7bf57`](https://github.com/RPCS3/rpcs3/commit/47599599a4cea37f350eb0936d7c5e4de6f7bf57) (2026-11-08, "atomic: Treat EPERM from the futex_waitv probe as unsupported"), unchanged,
   as the base of the fork.
-- Changes on top of it: 968 files (812 added, 150 changed, 6 deleted, 0 renamed), 184648 lines added and 1587 removed,
+- Changes on top of it: 968 files (812 added, 150 changed, 6 deleted, 0 renamed), 184791 lines added and 1587 removed,
   excluding this generated inventory.
 
 ## Comparing the fork with upstream
@@ -282,7 +282,7 @@ Practice mode: the dummy's recordings and movement, wall positions, the Practice
 | `rpcs3/Emu/PBD/core/practice/pbd_practice_wakeup_reading.h` | 150 |
 | `rpcs3/Emu/PBD/core/practice/pbd_practice_wall_classification.h` | 307 |
 | `rpcs3/Emu/PBD/core/practice/pbd_practice_wall_geometry.h` | 99 |
-| `rpcs3/Emu/PBD/core/practice/pbd_practice_walls.h` | 229 |
+| `rpcs3/Emu/PBD/core/practice/pbd_practice_walls.h` | 265 |
 | `rpcs3/Emu/PBD/core/practice/pbd_throw_break.h` | 132 |
 | `rpcs3/Emu/PBD/core/practice/pbd_throw_break_moves.h` | 432 |
 | `rpcs3/Emu/PBD/core/practice/pbd_throw_break_record.h` | 73 |
@@ -295,7 +295,7 @@ Practice mode: the dummy's recordings and movement, wall positions, the Practice
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_boundary_commands.cpp` | 124 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_callback_owner.h` | 36 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_choice_options.h` | 406 |
-| `rpcs3/Emu/PBD/emulator/practice/pbd_practice_collision.cpp` | 332 |
+| `rpcs3/Emu/PBD/emulator/practice/pbd_practice_collision.cpp` | 339 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_commands.cpp` | 85 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_commands.h` | 22 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_control_steps.cpp` | 536 |
@@ -529,7 +529,7 @@ Frame presentation and its pacing, in-game settings, the in-game menus and overl
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_overlays.h` | 250 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_practice_menu_drawing.h` | 468 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_practice_overlay.cpp` | 264 |
-| `rpcs3/Emu/RSX/Overlays/pbd/pbd_score_strip_drawing.h` | 363 |
+| `rpcs3/Emu/RSX/Overlays/pbd/pbd_score_strip_drawing.h` | 362 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_settings_overlay.cpp` | 368 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_spectator_overlay.cpp` | 534 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_status_overlay.cpp` | 504 |
@@ -756,7 +756,7 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/package_path_test.cpp` | 14 |
 | `rpcs3/tests/pbd/pbd_test.h` | 81 |
 | `rpcs3/tests/pbd/pbd_tests.cmake` | 157 |
-| `rpcs3/tests/pbd/pbd_tests.props` | 439 |
+| `rpcs3/tests/pbd/pbd_tests.props` | 440 |
 | `rpcs3/tests/pbd/peer_auth_test.cpp` | 1117 |
 | `rpcs3/tests/pbd/peer_endpoint_test.cpp` | 155 |
 | `rpcs3/tests/pbd/peer_key_pipe_test.cpp` | 301 |
@@ -797,7 +797,7 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/practice_streak_test.cpp` | 215 |
 | `rpcs3/tests/pbd/practice_throw_escape_test.cpp` | 76 |
 | `rpcs3/tests/pbd/practice_wakeup_test.cpp` | 497 |
-| `rpcs3/tests/pbd/practice_walls_test.cpp` | 477 |
+| `rpcs3/tests/pbd/practice_walls_test.cpp` | 518 |
 | `rpcs3/tests/pbd/prediction_limit_test.cpp` | 131 |
 | `rpcs3/tests/pbd/presentation_rows_test.cpp` | 116 |
 | `rpcs3/tests/pbd/random_caller_test.cpp` | 108 |
@@ -852,7 +852,7 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/undo_restore_test.cpp` | 377 |
 | `rpcs3/tests/pbd/versus_test.cpp` | 454 |
 | `rpcs3/tests/pbd/vs_cards_test.cpp` | 144 |
-| `rpcs3/tests/pbd/watch_view_test.cpp` | 150 |
+| `rpcs3/tests/pbd/watch_view_test.cpp` | 209 |
 | `rpcs3/tests/pbd/window_geometry_test.cpp` | 65 |
 
 ### Documentation, build scripts and generators
