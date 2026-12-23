@@ -33,8 +33,7 @@ namespace pbd::rank_screens
 		}
 	};
 
-	// The test switch's names, and whether each names promotions. A replay refuses to start while either is set
-	//.
+	// The test switch's names, and whether each names promotions. A replay refuses to start while either is set.
 	inline constexpr std::array<std::pair<const char*, bool>, 2> test_switch{{{"PBD_TEST_RANK_STAKE", false}, {"PBD_TEST_RANK_PROMOTE", true}}};
 
 	// Refuse malformed offline overrides. Ignore them in sessions, where forced values would differ from peers or recordings.

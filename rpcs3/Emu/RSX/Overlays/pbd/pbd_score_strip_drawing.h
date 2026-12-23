@@ -217,8 +217,7 @@ namespace rsx::overlays::pbd::score_strip
 			if (notices::bundled(look::label_font))
 			{
 				out.label = fontmgr::get(look::label_font, look::label_pt);
-				f32 x = 0.f, y = 0.f;
-				out.label->get_char(U'A', x, y);
+				out.label->preload(U'A');
 			}
 			return out;
 		}();

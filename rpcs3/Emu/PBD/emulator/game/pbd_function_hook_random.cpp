@@ -2,9 +2,12 @@
 #include "pbd_function_hook_event.h"
 #include "Emu/PBD/core/game/pbd_random_caller.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
+#include "Emu/PBD/core/session/pbd_session_policy.h"
 
 namespace pbd::fn_hook::detail
 {
+	namespace random_core = pbd::supported_game::random_core;
+
 	random_state& random_runtime() noexcept
 	{
 		static random_state instance;
@@ -33,7 +36,7 @@ namespace pbd::fn_hook::detail
 
 	void random_event::inspect_mt()
 	{
-		if (address == 0x66950 && !replay)
+		if (address == random_core::twister && !replay)
 		{
 			// MT in fights (see random_state::mt_in_fight): owner thread, live pass, battle scene. The core is always reached through a wrapper,
 			// so its caller's return address is the one the wrapper saved in ITS caller's frame (back chain + 0x10).
@@ -57,7 +60,7 @@ namespace pbd::fn_hook::detail
 
 	void random_event::inspect_keyed_replay()
 	{
-		if (c.keyed_draws && replay && address == 0x3afc3c && draw_statistics_active.load(std::memory_order_relaxed))
+		if (c.keyed_draws && replay && address == random_core::c_library && draw_statistics_active.load(std::memory_order_relaxed))
 		{
 			// Keyed-draw check (see pbd::fn_hook::keyed_in_replay).
 			if (keyed_in_replay.fetch_add(1) == 0)
@@ -85,24 +88,23 @@ namespace pbd::fn_hook::detail
 					wrapper = true;
 					break;
 				}
-			if (!wrapper && (address == 0x3afc3c || address == 0xe859c || address == 0x66950))
+			if (!wrapper && (address == random_core::c_library || address == random_core::passed_state || address == random_core::twister))
 			{
 				u32 caller = lr;
 				for (auto it = c.draw_stack.rbegin(); it != c.draw_stack.rend() && caller >= it->start && caller < it->end; ++it)
 					caller = it->lr;
-				u32 generator = address == 0x3afc3c ? 1u : address == 0x66950 ? 3u :
-				                                                                static_cast<u32>(ppu.gpr[3]);
+				u32 generator = address == random_core::c_library ? 1u : address == random_core::twister ? 3u : static_cast<u32>(ppu.gpr[3]);
 				std::array<u8, 8> state{};
 				const u32 r13 = static_cast<u32>(ppu.gpr[13]);
 				keyed_draw(caller, r13);
 				if (c.draw_diagnostics)
 				{
-					if (address == 0x3afc3c)
+					if (address == random_core::c_library)
 					{
 						vm::try_access(r13 - pbd::supported_game::random_tls::seed_before_r13, state.data(), 4, false);
 						vm::try_access(r13 + pbd::supported_game::random_tls::flag_after_r13, state.data() + 4, 1, false);
 					}
-					else if (address == 0xe859c)
+					else if (address == random_core::passed_state)
 						vm::try_access(generator, state.data(), 4, false);
 					auto& entry = draw_statistics[{generator, caller}];
 					entry.first++;
@@ -139,10 +141,9 @@ namespace pbd::fn_hook::detail
 				}
 				break;
 			}
-			if (address == 0x3afc3c || address == 0xe859c || address == 0x66950)
+			if (address == random_core::c_library || address == random_core::passed_state || address == random_core::twister)
 			{
-				const u32 bit = address == 0x3afc3c ? 1u : address == 0xe859c ? 2u :
-				                                                                4u;
+				const u32 bit = address == random_core::c_library ? 1u : address == random_core::passed_state ? 2u : 4u;
 				for (auto& f : c.audit_stack)
 					f.drew |= bit;
 			}
@@ -170,9 +171,9 @@ namespace pbd::fn_hook::detail
 
 	void random_event::seed_mobs()
 	{
-		if (address == 0xcb96c && c.stage_sync && c.match_seed_set)
+		if (address == pbd::session_policy::stage_check_end && c.stage_sync && c.match_seed_set)
 			initialize_wolf_motion(ppu);
-		if (address == 0xcb96c && c.stage_sync && c.match_seed_set && !replay)
+		if (address == pbd::session_policy::stage_check_end && c.stage_sync && c.match_seed_set && !replay)
 		{
 			// Mob batch sync (see random_state::epoch). Only outside the battle.
 			const u32 scene = vm::check_addr(pbd::supported_game::scene_address, vm::page_readable, 4) ? +vm::read32(pbd::supported_game::scene_address) : 17u;
@@ -193,7 +194,7 @@ namespace pbd::fn_hook::detail
 
 	void random_event::seed_stage()
 	{
-		if (address == 0x52298 && c.stage_sync && c.match_seed_set && !replay)
+		if (address == pbd::session_policy::stage_check_start && c.stage_sync && c.match_seed_set && !replay)
 		{
 			// Stage sync (see random_state::stage_sync). Only on scene 12's exit frame.
 			const u32 scene = vm::check_addr(pbd::supported_game::scene_address, vm::page_readable, 4) ? +vm::read32(pbd::supported_game::scene_address) : 0u;
@@ -210,7 +211,7 @@ namespace pbd::fn_hook::detail
 
 	void random_event::reseed_match()
 	{
-		if (address == 0x15a88)
+		if (address == pbd::session_policy::reseed_hook)
 		{
 			// Match seed (see random_state::match_seed_set), at the stock match-start reseed; `kind` is the mode reseeding (VS 2, arcade 8).
 			const u32 kind = static_cast<u32>(ppu.gpr[26]);
@@ -338,7 +339,7 @@ namespace pbd::fn_hook::detail
 
 	void random_event::keyed_draw(u32 caller, u32 r13)
 	{
-		if (c.keyed_draws && c.match_seed_set && address == 0x3afc3c && vm::check_addr(r13 - pbd::supported_game::random_tls::seed_before_r13, vm::page_writable, 4) && vm::check_addr(r13 + pbd::supported_game::random_tls::flag_after_r13, vm::page_writable, 1))
+		if (c.keyed_draws && c.match_seed_set && address == random_core::c_library && vm::check_addr(r13 - pbd::supported_game::random_tls::seed_before_r13, vm::page_writable, 4) && vm::check_addr(r13 + pbd::supported_game::random_tls::flag_after_r13, vm::page_writable, 1))
 		{
 			// Keyed draw (see pbd::fn_hook::keyed_segment): srand(key) state, then the stock rand() runs (cold init, draw).
 			const u32 count = keyed_counts[caller]++;

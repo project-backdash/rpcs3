@@ -226,8 +226,8 @@ PBD_TEST(PbdSpectatorChannel, PairedFirstFrameMustExecuteItsOriginalFullProof)
 	sample_document source(751);
 	const auto text = paired_fixture(0);
 	source.write("spectator-session.json", text);
-	auto parsed = read_manifest(source.directory);
-	check(parsed.value);
+	const auto parsed = read_manifest(source.directory);
+	check(parsed.value && parsed.value->watch_paired, "the watch starts from a verified paired manifest");
 	auto binding = *parsed.value;
 	binding.binding = identity().binding;
 	binding.generation = 123;
@@ -237,9 +237,9 @@ PBD_TEST(PbdSpectatorChannel, PairedFirstFrameMustExecuteItsOriginalFullProof)
 	std::array<std::uint8_t, 48> facts{};
 	check(pbd::json::parse_lower_hex(pair->find("proof")->find("factsHex")->text, facts));
 	const auto boundary = le32(facts.data()), segment = le32(facts.data() + 4), counter = le32(facts.data() + 8), scene = le32(facts.data() + 12);
-	// 0: unchanged proof. 1: a packet whose first frame is not the paired proof. 2: a fighter difference. 3: a background-only
-	// difference in exact mode. 4: the same without it, which a later game's start plays on through.
-	for (unsigned variant = 0; variant < 5; ++variant)
+	// Test the original proof, a substituted first packet, a fighter difference, an exact background difference,
+	// an allowed background difference in normal mode, and an input-history difference.
+	for (unsigned variant = 0; variant < 6; ++variant)
 	{
 		auto watched = binding;
 		watched.exact_hashes = variant == 3;
@@ -261,11 +261,24 @@ PBD_TEST(PbdSpectatorChannel, PairedFirstFrameMustExecuteItsOriginalFullProof)
 		std::array<u64, 3> combat{le64(facts.data() + 24), le64(facts.data() + 32), le64(facts.data() + 40)};
 		if (variant == 2)
 			combat[0] ^= 1;
-		if (variant >= 3)
+		if (variant == 3 || variant == 4)
 			combat[1] ^= 1;
-		check(f.input.verify_state(900, segment, scene, counter, 7, combat) == (variant == 0 || variant == 4));
-		if (variant == 2 || variant == 3)
-			check(f.input.reason() == "peer_sync_hash_mismatch");
+		if (variant == 5)
+			combat[2] ^= 1;
+		std::vector<u32> noted;
+		const auto note = [&noted](u32 region)
+		{
+			noted.push_back(region);
+		};
+		const bool may_continue = variant == 0 || variant == 4;
+		check(f.input.verify_state(900, segment, scene, counter, 7, combat, note) == may_continue);
+		if (!may_continue)
+			check(f.input.reason() == "peer_sync_hash_mismatch" && f.input.consumed() == binding.watch_first_frame,
+				"the required hash on a paired first frame cannot be skipped");
+		if (variant == 4)
+			check(noted == std::vector<u32>{pbd::replay_difference::background_region});
+		else
+			check(noted.empty(), "a matching or refused paired first frame does not report a continued difference");
 	}
 }
 
@@ -484,24 +497,53 @@ PBD_TEST(PbdSpectatorChannel, CapsuleStartCannotChangeItsAnchorOrSkipARequiredHa
 		check(f.input.set_native_anchor(5));
 		check(!f.input.set_native_anchor(6) && f.input.reason() == "capsule_native_anchor_changed");
 	}
+	const std::array<std::array<u64, 3>, 2> mismatches{{
+		{{99, 22, 33}},
+		{{11, 22, 99}},
+	}};
+	u32 fixture = 742;
+	for (const bool exact : {false, true})
 	{
-		sample_document f(302, false, m);
-		f.prepare();
-		check(f.input.set_native_anchor(5));
-		f.control("\"type\":\"begin_game\",\"gameNumber\":3,\"originBoundary\":100,\"originCounter\":2147483825,"
-				  "\"kind\":\"capsule_start\"," +
-				  fixed_picks + "\"roundsPerGame\":3");
-		f.packet(1, 3, 7, 107);
-		check(f.input.poll_input(test_hash) && f.input.reserve());
-		check(!f.input.verify_state(5, 1, 17, 0x8000004d + 107, 7, {99, 22, 33}));
-		check(f.input.consumed() == 7 && load_presentation(9).native_through == 0);
+		auto watched = m;
+		watched.exact_hashes = exact;
+		for (u32 i = 0; i < mismatches.size(); ++i)
+		{
+			sample_document f(fixture++, false, watched);
+			f.prepare();
+			check(f.input.set_native_anchor(5));
+			f.control("\"type\":\"begin_game\",\"gameNumber\":3,\"originBoundary\":100,\"originCounter\":2147483825,"
+					  "\"kind\":\"capsule_start\"," +
+					  fixed_picks + "\"roundsPerGame\":3");
+			f.packet(1, 3, 7, 107);
+			check(f.input.poll_input(test_hash) && f.input.reserve());
+			std::vector<u32> noted;
+			const auto note = [&noted](u32 region)
+			{
+				noted.push_back(region);
+			};
+			const bool proceeds = f.input.verify_state(5, 1, 17, 0x8000004d + 107, 7, mismatches[i], note);
+			if (exact)
+			{
+				check(!proceeds && f.input.reason() == "peer_sync_hash_mismatch" && noted.empty(),
+					"exact mode refuses the first difference without a continuation notice");
+				check(f.input.consumed() == 7 && load_presentation(9).native_through == 0);
+				continue;
+			}
+			check(proceeds && noted == std::vector<u32>{2 * i} && f.input.consumed() == 7,
+				"the first unpaired difference is reported before consuming its input");
+			check(f.input.commit(0x01000000, 0x12efc, 5, f.completed(), {0x40, 0x20}));
+			check(f.input.reserve() && f.input.verify_state(6, 1, 17, 0x8000004d + 108, 7, mismatches[i], note));
+			check(f.input.commit(0x01000000, 0x12efc, 6, f.completed(), {0x40, 0x20}));
+			check(f.input.healthy() && f.input.consumed() == 9 && noted == std::vector<u32>{2 * i},
+				"the second difference neither stops the watch nor reports another notice");
+		}
 	}
 }
 
-PBD_TEST(PbdSpectatorChannel, LaterGameStartPlaysOnThroughABackgroundOnlyDifference)
+PBD_TEST(PbdSpectatorChannel, LaterGameStartPlaysOnThroughLocalHashDifferences)
 {
 	// A watch that joins at a later game of its set starts from that game's start record, as a saved replay of it does.
-	// A difference only the background hash sees (a random draw, what the stage's animals do) plays on and is told once.
+	// Local hash-only differences after a capsule start play on, and only the first gets a diagnostic note.
 	// A fighter or input-history difference and a frame that no longer lines up still end the watch, and so does any
 	// difference in exact mode or in a watch that follows its set from the start.
 	const auto later_game = [](bool exact)
@@ -545,32 +587,33 @@ PBD_TEST(PbdSpectatorChannel, LaterGameStartPlaysOnThroughABackgroundOnlyDiffere
 				  number32(report.value->find("hashCheckedThrough"), 9, 9, checked),
 			"both frames are checked and executed");
 	}
-	struct refusal
+	const std::array<std::array<u64, 3>, 4> aggregates{{
+		{{99, 22, 33}},
+		{{99, 99, 33}},
+		{{11, 22, 99}},
+		{{11, 99, 99}},
+	}};
+	for (u32 i = 0; i < aggregates.size(); ++i)
 	{
-		std::array<u64, 3> combat;
-		u32 counter;
-		const char* reason;
-		const char* what;
-	};
-	const refusal refusals[]{
-		{{99, 22, 33}, 107, "peer_sync_hash_mismatch", "a fighter difference"},
-		{{99, 99, 33}, 107, "peer_sync_hash_mismatch", "a fighter difference with a background difference"},
-		{{11, 22, 99}, 107, "peer_sync_hash_mismatch", "an input-history difference"},
-		{{11, 99, 99}, 107, "peer_sync_hash_mismatch", "a background difference with an input-history difference"},
-		{{11, 99, 33}, 108, "native_coordinate_mismatch", "a frame that no longer lines up"},
-	};
-	for (u32 i = 0; i < std::size(refusals); ++i)
-	{
-		const auto& item = refusals[i];
 		sample_document f(321 + i, false, later_game(false));
 		start_watch(f);
-		bool told = false;
-		const auto note = [&told](u32)
+		std::vector<u32> noted;
+		const auto note = [&noted](u32 region)
 		{
-			told = true;
+			noted.push_back(region);
 		};
-		check(!f.input.verify_state(5, 1, 17, 0x8000004d + item.counter, 7, item.combat, note), item.what);
-		check(f.input.reason() == item.reason && !told && f.input.consumed() == 7, item.what);
+		check(f.input.verify_state(5, 1, 17, 0x8000004d + 107, 7, aggregates[i], note),
+			"local differences in the digest are not an ambiguity about the accepted input");
+		check(f.input.commit(0x01000000, 0x12efc, 5, f.completed(), {0x40, 0x20}));
+		check(f.input.healthy() && f.input.consumed() == 8 && noted.size() == 1,
+			"the accepted input still executes and the difference is logged once");
+	}
+	{
+		sample_document f(326, false, later_game(false));
+		start_watch(f);
+		check(!f.input.verify_state(5, 1, 17, 0x8000004d + 108, 7, {11, 99, 33}) &&
+				  f.input.reason() == "native_coordinate_mismatch" && f.input.consumed() == 7,
+			"a frame that no longer lines up still cannot be consumed");
 	}
 	{
 		sample_document f(330, false, later_game(true));

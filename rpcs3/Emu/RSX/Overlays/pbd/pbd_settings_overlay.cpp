@@ -3,6 +3,8 @@
 #include "overlay_pbd_draw.h"
 #include "overlay_pbd_button_layout.h"
 #include "overlay_pbd_versus.h"
+#include "overlay_pbd_notices.h"
+#include "Emu/PBD/core/match/pbd_set_notices.h"
 #include "pbd_clip_drawing.h"
 #include "Emu/PBD/core/input/pbd_controller_takeover.h"
 #include "Emu/PBD/core/match/pbd_player_seats.h"
@@ -70,9 +72,11 @@ namespace rsx
 				return {};
 			// The clip keys follow the device in use and the player's Clips settings.
 			const auto legend = ::pbd::clips::hud::legend_for(::pbd::clips::hud::load(), ::pbd::controllers::read_display());
-			if (view.revision != m_revision || m_compiled_scale != m_output_scale || legend != m_legend)
+			const u64 text_revision = font::text_revision();
+			if (view.revision != m_revision || text_revision != m_text_revision || m_compiled_scale != m_output_scale || legend != m_legend)
 			{
 				m_revision = view.revision;
+				m_text_revision = text_revision;
 				m_compiled_scale = m_output_scale;
 				m_legend = legend;
 				refresh(view);
@@ -338,8 +342,91 @@ namespace rsx
 				prompt_bar(chrome, atlas, type.caption, 56.f, 693.f, clips.shown ? clips_left - 26.f : 1224.f, prompts);
 			}
 
+			// An online set's own rows in the set panels' voice: the fight stays in view under the held frame, the room's kind as a
+			// gold tag over the MENU headline on this player's side, the rows as the game's name plates with the focused one
+			// gold, Input Delay's value between < and > (a padlock and no arrows when the set locks it), the controls at the
+			// foot and the connection line under the fight.
+			void online_top()
+			{
+				namespace at = ::pbd::set_notices::layout;
+				const bool right = view.side == 1;
+				const auto side = right ? notices::align::right : notices::align::left;
+				const auto edge = [right](f32 x)
+				{
+					return right ? 1280.f - x : x;
+				};
+				notices::held_frame(out, .28f, right ? 1 : 0);
+				const auto set = ::pbd::set_notices::load();
+				const bool current_set = set.active && set.generation == static_cast<u64>(Emu.GetEmulationIdentifier());
+				const std::string_view tag = !current_set                                     ? "Online" :
+				                             set.mode == ::pbd::set_notices::set_mode::ranked ? "Ranked" :
+				                             set.mode == ::pbd::set_notices::set_mode::quick  ? "Quick Match" :
+				                                                                                "Lobby";
+				const auto& f = notices::type();
+				const auto tag_words = utf8_to_u32string(::pbd::set_notices::upper(tag));
+				const f32 tag_y = at::between_headline_y - 34.f;
+				notices::tracked(&out, f.row, rgb(0x000000, .8f), edge(at::menu_x + 2.f) + 1.f, tag_y + 1.f, tag_words, 1.f, .24f, side);
+				notices::tracked(&out, f.row, gold, edge(at::menu_x + 2.f), tag_y, tag_words, 1.f, .24f, side);
+				notices::chrome(&out, edge(at::menu_x), at::between_headline_y, "MENU", at::headline_em, false, side);
+				const u32 count = static_cast<u32>(view.entries.size());
+				const u32 focus = count ? std::min(view.top_focus, count - 1) : 0;
+				const f32 x = right ? 1280.f - at::menu_x - at::row_w : at::menu_x;
+				for (u32 i = 0; i < count; ++i)
+				{
+					const bool delay = i == 0 && view.delay_row;
+					notices::row_view row;
+					row.label = view.entries[i];
+					row.enabled = !(delay && view.delay_locked) && (!view.leaving || i == focus);
+					row.focus = i == focus;
+					const f32 top = at::between_rows_top + at::row_h * static_cast<f32>(i);
+					notices::plate_row(out, atlas, row, x, top, at::row_w, side, view.side, i + 1 == count);
+					if (delay)
+						plate_delay(x, top, row.focus && row.enabled);
+				}
+				std::vector<prompt_item> items;
+				for (const auto& item : view.prompts)
+					items.push_back({item.keys, item.label});
+				notices::prompts(out, atlas, items, right);
+				const auto snap = ::pbd::live_stats::load();
+				if (snap.generation && snap.mode == ::pbd::live_stats::mode_session)
+					notices::net_line(&out, ::pbd::live_stats::net_bars(snap), ::pbd::live_stats::delay_text(snap), 640.f, at::net_y,
+						notices::align::centre, type.body);
+			}
+
+			// Input Delay's value at the far end of its plate, toward the screen's middle.
+			void plate_delay(f32 x, f32 top, bool focused)
+			{
+				namespace at = ::pbd::set_notices::layout;
+				const bool right = view.side == 1;
+				const color4f ink = focused ? notices::chosen_ink : view.delay_locked ? rgb(0xE9EEED, .38f) :
+				                                                                        notices::row_ink;
+				const f32 centre_x = right ? x + 64.f : x + at::row_w - 64.f;
+				const f32 centre_y = top + at::row_label_y;
+				const auto value = utf8_to_u32string(std::to_string(view.delay_value));
+				const f32 width = text_width(type.label, value);
+				out.text(type.label, ink, std::round(centre_x - width / 2.f), baseline(type.label, centre_y), value);
+				if (view.delay_locked)
+				{
+					const f32 lx = centre_x - width / 2.f - 22.f, body = centre_y - 2.f;
+					out.rect(layer::b_lines, ink, lx, body, 12.f, 9.f);
+					out.rect(layer::b_lines, ink, lx + 2.f, body - 6.f, 2.f, 6.f);
+					out.rect(layer::b_lines, ink, lx + 8.f, body - 6.f, 2.f, 6.f);
+					out.rect(layer::b_lines, ink, lx + 2.f, body - 8.f, 8.f, 2.f);
+					return;
+				}
+				out.sprite(atlas, pbd_glyphs::chevron_l, centre_x - 34.f, centre_y - 6.f);
+				out.sprite(atlas, pbd_glyphs::chevron_r, centre_x + 27.f, centre_y - 6.f);
+			}
+
 			void draw(compiled_resource& compiled)
 			{
+				if (view.top && view.online)
+				{
+					online_top();
+					compiled.clear();
+					out.flush(compiled);
+					return;
+				}
 				background();
 				if (view.top)
 					top_rows();

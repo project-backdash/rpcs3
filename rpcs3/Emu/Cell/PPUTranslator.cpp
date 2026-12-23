@@ -8,6 +8,7 @@
 #include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
 #include "Emu/PBD/core/game/pbd_code_digest.h"
 #include "PPUThread.h"
 #include "SPUThread.h"
@@ -427,6 +428,20 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 						// so every later use is dominated by it. Keep the r0-r2 LLVM arguments intact.
 						m_gpr[3] = nullptr;
 						RegLoad(m_gpr[3]);
+					}
+					// The display-shape sites replace one register (pbd_display_shape.h); it is reloaded the same way.
+					switch (pbd::display_shape::replaced_register(here))
+					{
+					case pbd::display_shape::replaced::gpr0:
+						m_gpr[0] = nullptr;
+						RegLoad(m_gpr[0]);
+						break;
+					case pbd::display_shape::replaced::fpr10:
+						m_fpr[10] = nullptr;
+						RegLoad(m_fpr[10]);
+						break;
+					case pbd::display_shape::replaced::none:
+						break;
 					}
 					const auto fatal_block = BasicBlock::Create(m_context, "pbd_fn_fatal", m_function);
 					const auto answer_block = BasicBlock::Create(m_context, "pbd_fn_answer", m_function);

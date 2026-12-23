@@ -184,6 +184,13 @@ std::optional<u32> pbd::session_runtime::practice_steps::apply_dummy_route(u32 i
 	else if (getup && !practice.reactions.wakeup_control.engaged && !practice.reactions.throw_escape_control.owns())
 		target = {pbd::practice::movement::getup_action(pbd::practice::guard_action(practice.native.route.action[0], practice.reactions.guard)),
 			pbd::practice::movement::getup_action(pbd::practice::guard_action(practice.native.route.action[1], practice.reactions.guard))};
+	else if (!getup && !practice.reactions.throw_escape_control.owns() && practice.dummy.state == dummy_state::playing &&
+	         practice.dummy.once && !practice.dummy.preview && practice.movement.started &&
+	         practice.offense.after == pbd::practice::after_contact::movement)
+	{
+		if (const auto action = pbd::practice::movement::reaction_guard_action(practice.offense.reaction_input))
+			target = {*action, *action};
+	}
 	actions = {target[0], target[1]};
 	std::array<be_t<u32>, 2> observed{};
 	if (vm::try_access(singleton + dummy_action_words, actions.data(), sizeof(actions), true) &&

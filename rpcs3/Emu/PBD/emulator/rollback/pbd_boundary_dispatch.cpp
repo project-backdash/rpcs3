@@ -37,7 +37,7 @@ bool pbd::session_runtime::boundary::prepare_live_boundary()
 {
 	if (diagnostic_hooks::saved_fighter_probe(*this))
 		return true;
-	if (engine.session.enabled && pc == pcs[0] && !engine.update_active && !engine.reexecution.active && !engine.direct_match.enabled() &&
+	if (engine.session.enabled && pc == pcs[0] && !engine.update_active && !engine.reexecution.active && !engine.direct_match.owns_game() &&
 		!pbd::character_rule::normalize(ppu, engine.generation))
 	{
 		match.peer.fault = "character_rule_unverified";

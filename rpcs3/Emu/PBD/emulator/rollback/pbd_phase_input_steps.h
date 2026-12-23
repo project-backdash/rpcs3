@@ -24,6 +24,20 @@ namespace pbd::session_runtime
 			if (match.peer.live.enabled && match.peer.phase_delay && engine.history.entry_sampled[index] && !engine.history.entry_assigned[index])
 			{
 				engine.history.entry_assigned[index] = 1;
+				physical = engine.history.entry_sample[index];
+				match.peer.live.suppress &= physical; // a masked button is free again once it has been released
+				sample = physical & ~match.peer.live.suppress;
+				if (sample != physical)
+					match.peer.live.suppressed_values++;
+				newest = match.peer.live.assigned_any ? engine.history.live_inputs[match.peer.live.assigned_through] : u16{0};
+				// A change takes effect before this boundary's delay is read: per seat at once, otherwise at the round call.
+				if (match.delay_changes() && !match.peer.delay_locked)
+				{
+					if (match.peer.seat_delay)
+						apply_delay_step();
+					else
+						apply_round_delay();
+				}
 				if (match.peer.input_delay == 0)
 				{
 					// Every sample up to this one has its tick or was dropped here, so none is left for entry_value() to merge.
@@ -45,14 +59,7 @@ namespace pbd::session_runtime
 				target = index + delay_here;
 				if (engine.live_stats)
 					engine.live_pub.delay_now(delay_here);
-				physical = engine.history.entry_sample[index];
-				match.peer.live.suppress &= physical; // a masked button is free again once it has been released
-				sample = physical & ~match.peer.live.suppress;
-				if (sample != physical)
-					match.peer.live.suppressed_values++;
-
 				bootstrap = match.peer.live.bootstrap_sample && !match.peer.live.assigned_any;
-				newest = match.peer.live.assigned_any ? engine.history.live_inputs[match.peer.live.assigned_through] : u16{0};
 
 				for_tick = target;
 				fill_unassigned_inputs();
@@ -86,6 +93,65 @@ namespace pbd::session_runtime
 
 		// With no input delay the round call names the round's first fight tick ahead, read on lockstep boundaries
 		// only; a wrong tick costs only this PC's own waits.
+		void apply_round_delay()
+		{
+			// The lockstep round call precedes actionable inputs. Let the ordinary phase transition
+			// fill or shrink the local queue, keeping every previously published tick fixed.
+			u32 scene = 0, phase = 0;
+			if (!lockstep || !pbd::session_runtime::read_word(pbd::supported_game::scene_address, scene) ||
+				!pbd::session_runtime::read_word(pending_phase_address, phase))
+				return;
+			if (!match.peer.delay_choice.round(scene == battle_scene && phase == round_call_phase, match.peer.input_delay))
+				return;
+			if (engine.live_stats)
+			{
+				engine.live_pub.input_delay(match.peer.input_delay);
+				engine.live_pub.next_delay(0);
+			}
+			publish_delay_board(match);
+			const auto text = fmt::format("{\"type\":\"round_delay_applied\",\"boundary\":%u,\"role\":%u,\"input_delay\":%u}\n",
+				index, match.peer.role, match.peer.input_delay);
+			match.peer.file.write(text.data(), text.size());
+		}
+
+		// Per-seat delay: a change lands one frame per boundary, where it moves no fixed word and stretches no press. A raise
+		// fills one tick with the newest fixed word, so it waits for a sample equal to that word with no carried or released
+		// edge pending; a lower waits until the queue sits at the current lead, so its sample either repeats a fixed frame and
+		// is dropped or keeps the old lead until the next repeat. A lockstep boundary queues its own larger lead, so there
+		// only D moves.
+		void apply_delay_step()
+		{
+			auto& choice = match.peer.delay_choice;
+			if (!choice.pending)
+				return;
+			const u32 from = match.peer.input_delay, want = std::max(choice.pending - 1, choice.floor);
+			if (want == from)
+			{
+				choice.pending = 0;
+				publish_delay_board(match);
+				return;
+			}
+			const bool raise = want > from;
+			if (!lockstep)
+			{
+				const bool settled = match.peer.live.assigned_any && match.peer.live.assigned_through + 1 == index + from;
+				if (raise ? sample != newest || match.peer.live.edge_carry || match.peer.live.released : !settled)
+					return;
+			}
+			const u32 to = raise ? from + 1 : from - 1;
+			match.peer.input_delay = to;
+			match.peer.delay_steps++;
+			engine.match_summary.delay_step(from, to);
+			if (to == want)
+				choice.pending = 0;
+			if (engine.live_stats)
+				engine.live_pub.input_delay(to);
+			publish_delay_board(match);
+			const auto text = fmt::format("{\"type\":\"input_delay_step\",\"boundary\":%u,\"role\":%u,\"from\":%u,\"to\":%u,\"lockstep\":%s}\n",
+				index, match.peer.role, from, to, lockstep ? "true" : "false");
+			match.peer.file.write(text.data(), text.size());
+		}
+
 		void observe_round_call()
 		{
 			if (match.peer.input_delay != 0 || match.peer.predict_fight_start || !lockstep)

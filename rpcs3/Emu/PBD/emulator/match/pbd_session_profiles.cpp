@@ -209,7 +209,7 @@ void pbd::session_runtime::profile_steps::write_custom_looks(u32 boundary, u32 s
 			}
 		}
 	}
-	else if (engine.direct_match.enabled())
+	else if (engine.direct_match.owns_game())
 	{
 		picks = engine.direct_match.player_looks();
 		active = picks[0] || picks[1];

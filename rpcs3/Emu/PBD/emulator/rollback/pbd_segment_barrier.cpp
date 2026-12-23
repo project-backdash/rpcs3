@@ -229,6 +229,12 @@ bool pbd::session_runtime::boundary::peer_segment_ready(u32 n, u32 k, u32& targe
 			match.peer.fault = "session_segment_index_invalid";
 			return true;
 		}
+		// Both frame counters move one a boundary, so they are no further apart than that. The larger one goes into both games.
+		if (std::uint64_t{engine.session.segments.peer_counter[n % 8]} > std::uint64_t{engine.session.segments.counter} + max_updates / 2)
+		{
+			match.peer.fault = "session_segment_counter_invalid";
+			return true;
+		}
 		// A segment edge is announced from confirmed execution only, comparing only frames before the other peer's exit
 		// from the previous segment.
 		const u32 check_end = std::min(k, engine.session.segments.peer_index[n % 8]);

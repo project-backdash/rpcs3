@@ -341,7 +341,7 @@ namespace pbd::game_host
 			if (m_state->external_overlay)
 				PostMessageW(m_state->render_window.load(), control_message, m_state->token, 7);
 			else
-				PostMessageW(m_state->parent, host_message, m_state->token, 2);
+				PostMessageW(m_state->parent, host_message, m_state->token, notice_toggle);
 
 #elif defined(__linux__)
 		if (managed())
@@ -387,7 +387,7 @@ namespace pbd::game_host
 		// do not opt in; a gone or unresponsive launcher never holds the close beyond this short paint budget.
 		if (m_state->painted_return && m_state->hosted && m_state->visible.load())
 		{
-			PostMessageW(m_state->parent, host_message, m_state->token, (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | 8);
+			PostMessageW(m_state->parent, host_message, m_state->token, game_notice(notice_closing));
 			const HANDLE waits[]{m_state->page_ready.value, m_state->launcher.value};
 			WaitForMultipleObjects(2, waits, FALSE, 350);
 		}

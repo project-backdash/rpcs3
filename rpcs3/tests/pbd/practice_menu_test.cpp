@@ -819,6 +819,19 @@ PBD_TEST(PbdPractice, ReactionInputs)
 	check(movement::after_contact_wait(movement::reaction_sequence(reaction_input::crouch)) == 60 && movement::reaction_sequence(reaction_input::crouch).held,
 		"Crouch holds down for one second");
 	check(movement::after_contact_wait(movement::reaction_sequence(reaction_input::sidewalk_left)) == 60, "a sidewalk walks for a second");
+	for (const auto input : {reaction_input::standing_block, reaction_input::low_block})
+	{
+		const auto block = movement::reaction_sequence(input);
+		std::uint32_t pos = 0, left = movement::after_contact_wait(block), extra = 0;
+		for (int i = 0; i <= 60; ++i)
+		{
+			const auto frame = movement::gap_word(block, pos, left, extra, movement::screen_side::right);
+			check(frame.done == (i == 60) && !frame.word, "guard for a second without walking or tapping back");
+		}
+		check(movement::reaction_guard_action(input) == (input == reaction_input::standing_block ? 1u : 3u),
+			"Standing Block and Low Block select the game's standing and crouching guards");
+	}
+	check(!movement::reaction_guard_action(reaction_input::crouch), "plain Crouch stays unguarded");
 	const auto duck = movement::reaction_sequence(reaction_input::fuzzy_duck);
 	check(duck.once && duck.frames.size() == movement::fuzzy_duck_frames && movement::fuzzy_duck_frames == 8 &&
 			  std::all_of(duck.frames.begin(), duck.frames.end(), [](std::uint16_t word)

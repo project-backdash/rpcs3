@@ -5,6 +5,7 @@
 #include "Emu/localized_string.h"
 
 #include <memory>
+#include <optional>
 #include <span>
 
 // Definitions for common UI controls and their routines
@@ -260,7 +261,7 @@ namespace rsx
 			virtual ~overlay_element() = default;
 
 			virtual void refresh();
-			virtual bool is_compiled() { return m_is_compiled; }
+			virtual bool is_compiled();
 			virtual void translate(s16 _x, s16 _y);
 			virtual void scale(f32 _x, f32 _y, bool origin_scaling);
 			virtual void set_pos(s16 _x, s16 _y);
@@ -297,6 +298,7 @@ namespace rsx
 
 		protected:
 			bool m_is_compiled = false; // Only use m_is_compiled as a getter in is_compiled() if possible
+			std::optional<u64> m_text_revision; // font::text_revision() the text was compiled at
 
 			void configure_sdf(compiled_resource::command_config& config, sdf_function func);
 		};

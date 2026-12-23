@@ -880,7 +880,7 @@ PBD_TEST(PbdPracticeStore, EveryDummyRowClampsOrDefaultsInvalidValues)
 			{
 				return static_cast<u32>(v.offense.reaction.kind);
 			}},
-		{"offense", "reactionInput", 0, 6, 0, [](const dummy_rows& v)
+		{"offense", "reactionInput", 0, 8, 0, [](const dummy_rows& v)
 			{
 				return static_cast<u32>(v.offense.reaction.input);
 			}},

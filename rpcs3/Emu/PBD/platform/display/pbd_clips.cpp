@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "util/pbd_clips.h"
 #include "Emu/PBD/core/display/pbd_clip_buffer.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
 #include "Utilities/StrUtil.h"
 
 #include <atomic>
@@ -54,7 +55,12 @@ namespace pbd::clips
 		std::mutex output_name_mutex;
 		using clock = std::chrono::steady_clock;
 		constexpr AVRational microseconds{1, 1'000'000};
-		constexpr unsigned width = 1280, height = 720;
+		// The encoded size follows this player's picture shape (pbd_display_shape.h), which is fixed for the process.
+		const display_shape::clip_size& clip_frame()
+		{
+			static const display_shape::clip_size size = display_shape::encoded_clip(display_shape::requested());
+			return size;
+		}
 		struct clip_error : std::exception
 		{
 		};
@@ -96,8 +102,8 @@ namespace pbd::clips
 					auto* codec = stream->codecpar;
 					codec->codec_type = AVMEDIA_TYPE_VIDEO;
 					codec->codec_id = AV_CODEC_ID_H264;
-					codec->width = width;
-					codec->height = height;
+					codec->width = clip_frame().width;
+					codec->height = clip_frame().height;
 					codec->extradata = static_cast<u8*>(av_mallocz(h264.size() + AV_INPUT_BUFFER_PADDING_SIZE));
 					require(codec->extradata);
 					std::copy(h264.begin(), h264.end(), codec->extradata);
@@ -366,7 +372,7 @@ namespace pbd::clips
 			check(raw->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
 			check(raw->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
 			check(raw->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-			check(MFSetAttributeSize(raw.Get(), MF_MT_FRAME_SIZE, width, height));
+			check(MFSetAttributeSize(raw.Get(), MF_MT_FRAME_SIZE, clip_frame().width, clip_frame().height));
 			check(MFSetAttributeRatio(raw.Get(), MF_MT_FRAME_RATE, 60, 1));
 			check(MFSetAttributeRatio(raw.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
 			// Textures go only to an encoder on the device's card, and only from the frame pool; otherwise frames go in system
@@ -402,7 +408,7 @@ namespace pbd::clips
 			check(encoded->SetUINT32(MF_MT_AVG_BITRATE, 8'000'000));
 			check(encoded->SetUINT32(MF_MT_MPEG2_PROFILE, 66)); // H.264 Baseline forbids reordered B pictures.
 			check(encoded->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-			check(MFSetAttributeSize(encoded.Get(), MF_MT_FRAME_SIZE, width, height));
+			check(MFSetAttributeSize(encoded.Get(), MF_MT_FRAME_SIZE, clip_frame().width, clip_frame().height));
 			check(MFSetAttributeRatio(encoded.Get(), MF_MT_FRAME_RATE, 60, 1));
 			check(MFSetAttributeRatio(encoded.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
 			check(encoder->SetOutputType(0, encoded.Get(), 0));
@@ -423,7 +429,7 @@ namespace pbd::clips
 				return true;
 			}
 			scaler = sws_getCachedContext(scaler, value.width, value.height, static_cast<AVPixelFormat>(value.av_pixel_format),
-				width, height, AV_PIX_FMT_NV12, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+				clip_frame().width, clip_frame().height, AV_PIX_FMT_NV12, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
 			require(scaler);
 			const u8* source[]{value.data.data(), nullptr, nullptr, nullptr};
 			const int stride[]{static_cast<int>(value.pitch), 0, 0, 0};
@@ -432,7 +438,7 @@ namespace pbd::clips
 			{
 				u8* target[]{luma, chroma, nullptr, nullptr};
 				const int pitches[]{static_cast<int>(pitch), static_cast<int>(pitch), 0, 0};
-				return sws_scale(scaler, source, stride, 0, value.height, target, pitches) == static_cast<int>(height);
+				return sws_scale(scaler, source, stride, 0, value.height, target, pitches) == static_cast<int>(clip_frame().height);
 			};
 			ptr<IMFSample> sample;
 			if (gpu_input)
@@ -444,12 +450,12 @@ namespace pbd::clips
 			}
 			else
 			{
-				constexpr DWORD size = width * height * 3 / 2;
+				const DWORD size = clip_frame().width * clip_frame().height * 3 / 2;
 				ptr<IMFMediaBuffer> bytes;
 				check(MFCreateMemoryBuffer(size, &bytes));
 				BYTE* data = nullptr;
 				check(bytes->Lock(&data, nullptr, nullptr));
-				const bool scaled = scale(data, data + width * height, width);
+				const bool scaled = scale(data, data + clip_frame().width * clip_frame().height, clip_frame().width);
 				bytes->Unlock();
 				require(scaled);
 				check(bytes->SetCurrentLength(size));

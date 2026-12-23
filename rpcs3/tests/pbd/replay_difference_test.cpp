@@ -85,6 +85,33 @@ PBD_TEST(PbdReplayDifference, NameChecks)
 		"an exact file's hash difference");
 }
 
+PBD_TEST(PbdReplayDifference, SavedWatcherHashChecks)
+{
+	const auto expected = recorded();
+	const auto plays = [&](const pbd::lobby_set::sync_facts& played, bool exact, bool restoring)
+	{
+		return saved_watch_plays_on(between(expected, played), expected, played.mask, played.combat, exact, restoring);
+	};
+
+	for (auto region : {0u, 1u, 2u})
+	{
+		auto played = expected;
+		played.combat[region] ^= 1;
+		check(plays(played, false, false), "normal saved playback continues on hash-only differences");
+		check(!plays(played, true, false), "exact playback still rejects any selected hash mismatch");
+		check(plays(played, false, true) == (region == background_region), "round restore keeps previous checks");
+	}
+
+	auto played = expected;
+	played.combat[0] ^= 1;
+	played.combat[1] ^= 1;
+	played.combat[2] ^= 1;
+	check(plays(played, false, false), "normal saved playback continues on combined hash differences");
+	check(!plays(played, false, true), "round restore still rejects a combined mismatch");
+	played.scene++;
+	check(!plays(played, false, false), "a scene mismatch is not a hash-only difference");
+}
+
 PBD_TEST(PbdReplayDifference, PlaysOnChecks)
 {
 	// A replay is its game's start and both players' inputs at the same frames. A difference only the background hash
@@ -133,12 +160,22 @@ PBD_TEST(PbdReplayDifference, PlaysOnChecks)
 	const std::array<std::uint32_t, 2> score{3, 1};
 	const auto mismatch = [&](const std::array<std::uint32_t, 2>& observed)
 	{
-		const char* refusal = terminal_refusal(score, observed, true);
-		return refusal && std::string_view(refusal) == "native_replay_final_score_mismatch";
+		const auto result = final_score_outcome(score, observed, true, true);
+		return result.refusal && std::string_view(result.refusal) == "native_replay_final_score_mismatch" && !result.differs;
 	};
-	check(terminal_refusal(score, score, true) == nullptr, "the recorded final score");
-	check(mismatch({2, 3}), "a different final score");
-	check(mismatch({3, 2}), "a different loser's score");
+	for (const bool exact : {false, true})
+	{
+		const auto result = final_score_outcome(score, score, true, exact);
+		check(!result.refusal && !result.differs, "the recorded final score");
+		const auto unreadable = final_score_outcome(score, {}, false, exact);
+		check(unreadable.refusal && std::string_view(unreadable.refusal) == "native_replay_final_score_unavailable" &&
+				  !unreadable.differs,
+			"an unreadable score must not claim that the score differed");
+	}
+	check(mismatch({2, 3}), "exact playback must refuse a changed winner");
+	check(mismatch({3, 2}), "exact playback must refuse a different loser's score");
+	const auto watch = final_score_outcome(score, {2, 3}, true, false);
+	check(!watch.refusal && watch.differs, "normal saved playback reports a different result without refusing");
 
 	check(exact_requested("1"), "PBD_REPLAY_EXACT=1");
 	for (const char* value : {static_cast<const char*>(nullptr), "", "0", "2", "11", "1 ", "true"})

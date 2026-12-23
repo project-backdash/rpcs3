@@ -2,9 +2,12 @@
 
 ## PROJECT BACKDASH
 
-Build from a Git clone: the scripts check that upstream RPCS3 commit `47599599a4cea37f350eb0936d7c5e4de6f7bf57` is
-in its history and fetch the submodules, so a ZIP download cannot build. Keep the clone apart from an installed game
-and its user data.
+Clone the [Project Backdash RPCS3 repository](https://github.com/project-backdash/rpcs3) to get the emulator source.
+For a particular launcher release, choose the emulator commit whose tree matches `sourceTree` in that release’s
+`runtime-source.json`. Run `git rev-parse "HEAD^{tree}"` in your checkout to verify the match.
+
+The build scripts need upstream RPCS3 commit `47599599a4cea37f350eb0936d7c5e4de6f7bf57` in the Git history and the pinned
+submodules. A GitHub source ZIP does not supply those. Keep the clone apart from an installed game and its user data.
 
 The steps below build the player flavour. For the diagnostic flavour, configure a separate build directory with
 `-DPBD_DIAGNOSTIC_BUILD=ON` (CMake) or pass `/p:PbdDiagnosticBuild=true` to MSBuild.
@@ -36,8 +39,8 @@ compare a checkout with a release.
 
 ### Linux x64
 
-Requirements: GCC and G++ 13, CMake 3.28 or newer, Ninja, Qt 6.7.0 or newer, the Vulkan headers and the
-[host libraries](#linux-host-libraries). The preset builds LLVM from its submodule, which takes a while the first time.
+Requirements: GCC and G++ 13, CMake 3.28 or newer, Ninja, Qt 6.7.0 or newer, Vulkan headers, GoogleTest and
+GoogleMock, and the [host libraries](#linux-host-libraries). The first build compiles LLVM from its submodule.
 Install the Qt GUI private headers from the same kit as Qt itself. For Qt 6.10 and later, CMake also needs
 the kit's `Qt6::GuiPrivate` target.
 
@@ -67,27 +70,32 @@ Where GCC 13 has different program names, supply the compiler paths on the first
 For example, if `gcc` and `g++` are version 13, run
 `cmake --preset pbd-linux -DCMAKE_C_COMPILER=/usr/bin/gcc -DCMAKE_CXX_COMPILER=/usr/bin/g++`.
 
-Debian and Ubuntu:
+Ubuntu 22.04 (Jammy):
 
-    sudo apt-get install build-essential ninja-build libasound2-dev libpulse-dev libopenal-dev libglew-dev zlib1g-dev libedit-dev libvulkan-dev libudev-dev git libevdev-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libjack-dev libsndio-dev libcurl4-openssl-dev qt6-base-dev qt6-base-private-dev qt6-multimedia-dev qt6-svg-dev libxkbcommon-dev
+    sudo apt-get install build-essential ninja-build libasound2-dev libpulse-dev libopenal-dev libglew-dev zlib1g-dev libedit-dev libvulkan-dev libudev-dev git libevdev-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libjack-dev libsndio-dev libcurl4-openssl-dev qt6-base-dev qt6-base-private-dev qt6-multimedia-dev libqt6svg6-dev libxkbcommon-dev libgtest-dev libgmock-dev
+
+Debian and other Ubuntu versions:
+
+    sudo apt-get install build-essential ninja-build libasound2-dev libpulse-dev libopenal-dev libglew-dev zlib1g-dev libedit-dev libvulkan-dev libudev-dev git libevdev-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libjack-dev libsndio-dev libcurl4-openssl-dev qt6-base-dev qt6-base-private-dev qt6-multimedia-dev qt6-svg-dev libxkbcommon-dev libgtest-dev libgmock-dev
 
 On Ubuntu, `gcc-13` may come from `ppa:ubuntu-toolchain-r/test`, and a current CMake from `apt.kitware.com`.
-Ubuntu 22.04 and 24.04 ship Qt versions below 6.7.0. Use the [Qt Online Installer](https://www.qt.io/download-open-source/)
-to install a compatible desktop GCC kit with Multimedia and SVG. Add the kit's
-[CMake prefix](https://doc.qt.io/qt-6/cmake-making-qt-available.html) to the configure command, for example
-`-DCMAKE_PREFIX_PATH="$HOME/Qt/6.8.9/gcc_64"`, using your installed version.
+Ubuntu 22.04 (Jammy) ships Qt 6.2.4, below the 6.7.0 minimum. Ubuntu 24.04 also ships Qt below 6.7.0.
+Use the [Qt Online Installer](https://www.qt.io/download-open-source/) to install one desktop GCC kit with Qt 6.7.0
+or later, including Core, GUI with private headers, Multimedia and SVG. Do not mix Jammy's Qt 6.2 headers with
+the newer kit. Select that kit with [CMAKE_PREFIX_PATH](https://doc.qt.io/qt-6/cmake-making-qt-available.html)
+on the configure command, for example `-DCMAKE_PREFIX_PATH="$HOME/Qt/6.8.9/gcc_64"`, using your installed version.
 
 Arch Linux:
 
-    sudo pacman -S ffmpeg curl glew openal cmake ninja vulkan-headers qt6-base qt6-declarative qt6-multimedia qt6-svg sndio jack2 base-devel git
+    sudo pacman -S ffmpeg curl glew openal cmake ninja vulkan-headers qt6-base qt6-declarative qt6-multimedia qt6-svg sndio jack2 base-devel git gtest
 
 Fedora:
 
-    sudo dnf install ffmpeg-free-devel alsa-lib-devel cmake ninja-build glew glew-devel libatomic libevdev-devel libudev-devel openal-soft-devel qt6-qtbase-devel qt6-qtbase-private-devel vulkan-devel pipewire-jack-audio-connection-kit-devel qt6-qtmultimedia-devel qt6-qtsvg-devel llvm-devel libcurl-devel
+    sudo dnf install ffmpeg-free-devel alsa-lib-devel cmake ninja-build glew glew-devel libatomic libevdev-devel libudev-devel openal-soft-devel qt6-qtbase-devel qt6-qtbase-private-devel vulkan-devel pipewire-jack-audio-connection-kit-devel qt6-qtmultimedia-devel qt6-qtsvg-devel llvm-devel libcurl-devel gtest-devel gmock-devel
 
 openSUSE:
 
-    sudo zypper install git cmake ninja libcurl-devel 'pkgconfig(libavcodec)' 'pkgconfig(libavformat)' 'pkgconfig(libavutil)' 'pkgconfig(libswresample)' 'pkgconfig(libswscale)' libasound2 libpulse-devel openal-soft-devel glew-devel zlib-devel libedit-devel vulkan-devel libudev-devel libqt6-qtbase-devel libqt6-qtmultimedia-devel libqt6-qtsvg-devel libQt6Gui-private-headers-devel libevdev-devel libsndio7_1 libjack-devel
+    sudo zypper install git cmake ninja libcurl-devel 'pkgconfig(libavcodec)' 'pkgconfig(libavformat)' 'pkgconfig(libavutil)' 'pkgconfig(libswresample)' 'pkgconfig(libswscale)' libasound2 libpulse-devel openal-soft-devel glew-devel zlib-devel libedit-devel vulkan-devel libudev-devel libqt6-qtbase-devel libqt6-qtmultimedia-devel libqt6-qtsvg-devel libQt6Gui-private-headers-devel libevdev-devel libsndio7_1 libjack-devel gtest gmock
 
 ## Core target
 

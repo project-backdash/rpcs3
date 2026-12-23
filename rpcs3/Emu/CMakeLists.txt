@@ -279,6 +279,7 @@ target_sources(rpcs3_emu PRIVATE
     PBD/emulator/game/pbd_function_hook_configuration.cpp
     PBD/emulator/game/pbd_function_hook_dispatch.cpp
     PBD/emulator/game/pbd_function_hook_gates.cpp
+    PBD/emulator/game/pbd_move_observer.cpp
     PBD/emulator/game/pbd_function_hook_random.cpp
     PBD/emulator/game/pbd_function_hook_report.cpp
     PBD/emulator/game/pbd_function_hook_voice.cpp
@@ -706,6 +707,7 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Overlays/overlay_debug_overlay.cpp
     RSX/Overlays/overlay_edit_text.cpp
     RSX/Overlays/overlay_fonts.cpp
+    RSX/Overlays/overlay_glyph_cells.cpp
     RSX/Overlays/overlay_list_view.cpp
     RSX/Overlays/overlay_manager.cpp
     RSX/Overlays/overlay_media_list_dialog.cpp

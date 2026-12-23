@@ -70,61 +70,40 @@ std::shared_ptr<const std::string> pbd_live_replay::game_start_record(u64 genera
 		return {};
 	}
 }
+namespace
+{
+	// Binds one optional recording source under the replay's lock. A failed lock leaves the previous binding intact;
+	// optional recording must not interrupt play.
+	template <typename State, typename Source>
+	void bind_source(State* data, Source State::*member, Source source) noexcept
+	{
+		try
+		{
+			if (!data)
+				return;
+			std::lock_guard lock(data->mutex);
+			data->*member = std::move(source);
+		}
+		catch (...)
+		{
+		}
+	}
+} // namespace
 void pbd_live_replay::record_throw_break(throw_break_source source) noexcept
 {
-	try
-	{
-		if (!data)
-			return;
-		std::lock_guard lock(data->mutex);
-		data->throw_break = std::move(source);
-	}
-	catch (...)
-	{
-		// A failed lock leaves the previous binding intact; optional recording must not interrupt play.
-	}
+	bind_source(data.get(), &state::throw_break, std::move(source));
 }
 void pbd_live_replay::record_player_names(names_source source) noexcept
 {
-	try
-	{
-		if (!data)
-			return;
-		std::lock_guard lock(data->mutex);
-		data->names = std::move(source);
-	}
-	catch (...)
-	{
-		// A failed lock leaves the previous binding intact; optional recording must not interrupt play.
-	}
+	bind_source(data.get(), &state::names, std::move(source));
 }
 void pbd_live_replay::record_player_stats(records_source source) noexcept
 {
-	try
-	{
-		if (!data)
-			return;
-		std::lock_guard lock(data->mutex);
-		data->records = std::move(source);
-	}
-	catch (...)
-	{
-		// A failed lock leaves the previous binding intact; optional recording must not interrupt play.
-	}
+	bind_source(data.get(), &state::records, std::move(source));
 }
 void pbd_live_replay::record_custom_looks(looks_source source) noexcept
 {
-	try
-	{
-		if (!data)
-			return;
-		std::lock_guard lock(data->mutex);
-		data->looks = std::move(source);
-	}
-	catch (...)
-	{
-		// A failed lock leaves the previous binding intact; optional recording must not interrupt play.
-	}
+	bind_source(data.get(), &state::looks, std::move(source));
 }
 pbd_live_replay::~pbd_live_replay()
 {

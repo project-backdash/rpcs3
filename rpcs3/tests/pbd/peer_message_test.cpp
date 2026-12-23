@@ -487,6 +487,38 @@ PBD_TEST(PbdPeerMessage, ReceiveAdmissionBoundsProofsFromTheCurrentSegmentAlignm
 	check(output == untouched);
 }
 
+// The other PC began segment 26 at 17048, ran its one tick and stands at the next barrier; this one waits at 26's since 16998.
+PBD_TEST(PbdPeerMessage, ReceiveAdmissionAlignsWithAPeerThatHasLeftTheSegmentAgain)
+{
+	auto input = empty_input();
+	input.confirmed = 17047;
+	input.combat = {11, 22, 33};
+	input.segment.number = 27;
+	input.segment.first_index = 17049;
+	input.segment.prev_first_index = 17048;
+	input.count = 1;
+	input.inputs[0] = {17049, 64};
+	const message::confirmed_window window{100, 100000, 16997, 16, 26};
+	auto output = full_input();
+	check(message::read_session_input(encode(input), 1, session_tag, window, output) == input_check::valid);
+	check(output == input);
+	input.confirmed = 17063;
+	check(message::read_session_input(encode(input), 1, session_tag, window, output) == input_check::valid);
+	const auto untouched = output;
+	const auto refused = [&](std::int32_t confirmed, std::uint32_t segment, std::uint32_t began, const char* what)
+	{
+		input.confirmed = confirmed;
+		input.segment.number = segment;
+		input.segment.prev_first_index = began;
+		check(message::read_session_input(encode(input), 1, session_tag, window, output) == input_check::bad_confirmed, what);
+		check(output == untouched, what);
+	};
+	refused(17064, 27, 17048, "a tick past the pending proofs of that start");
+	refused(17047, 28, 17048, "two segments ahead");
+	refused(17047, 27, 99, "a start before the retained ticks");
+	refused(17047, 27, 100000, "a start past the session's end");
+}
+
 PBD_TEST(PbdPeerMessage, ReceiveAdmissionDiscardsUnalignedProofsWhileThePreviousLoaderFinishes)
 {
 	auto input = empty_input();

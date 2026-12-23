@@ -1,9 +1,12 @@
 #pragma once
 
 #include "util/types.hpp"
+#include "overlay_glyph_cells.h"
 #include "overlay_utils.h"
 
+#include <bitset>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 // STB_IMAGE_IMPLEMENTATION and STB_TRUETYPE_IMPLEMENTATION defined externally
@@ -39,6 +42,7 @@ namespace rsx
 
 			std::vector<stbtt_packedchar> pack_info;
 			std::vector<u8> glyph_data;
+			std::bitset<char_count> has_glyph; // by low byte: the font file has the character
 			char32_t glyph_base = 0;
 			f32 sampler_z = 0.f;
 
@@ -55,7 +59,10 @@ namespace rsx
 			std::string font_name;
 
 			std::vector<std::pair<char32_t, std::unique_ptr<codepage>>> m_glyph_map;
+			// Pages no font file covers. They draw the fallback glyph rather than searching the font folders again every frame.
+			std::vector<char32_t> m_unavailable_pages;
 			bool initialized = false;
+			glyph_cells m_cells; // layer 0 of the texture; the pages follow it
 
 			struct
 			{
@@ -67,10 +74,36 @@ namespace rsx
 			static char32_t get_page_id(char32_t c) { return c >> 8; }
 			static language_class classify(char32_t codepage_id);
 			glyph_load_setup get_glyph_files(language_class class_) const;
-			codepage* initialize_codepage(char32_t c);
+			// Reads the font files of a class in order until `use` is done.
+			void read_font_files(language_class class_, const std::function<bool(std::vector<u8>& bytes, const std::string& path)>& use) const;
+			codepage* codepage_for(char32_t c);
+
+		protected:
+			// Reads the font file that covers c and packs the page holding it. Null when no font file is found.
+			virtual std::unique_ptr<codepage> load_codepage(char32_t c) const;
+			// Draws each character from the first font file that has it.
+			virtual std::vector<glyph_cells::glyph> draw_glyphs(const std::u32string& text) const;
+
 		public:
+			// Drawn for a character no font file has.
+			static constexpr char32_t fallback_glyph = U'?';
+
+			// Whether a block is packed whole, on a 1 MiB page: Latin, Latin Extended, Greek, Cyrillic and punctuation, whose
+			// text uses most of a block. The characters of any other block, and those a page's font file lacks, share the glyph
+			// cells.
+			static bool is_page(char32_t codepage_id);
+			// Moves when glyphs text waited for are ready and when a cell gets another character. Text kept compiled between frames
+			// is compiled again then.
+			static u64 text_revision();
 
 			font(std::string_view ttf_name, f32 size);
+			virtual ~font() = default;
+
+			// Starts a presented frame (glyph_cells::next_frame).
+			void next_frame();
+
+			// Packs the page holding c before the first frame needs it.
+			void preload(char32_t c);
 
 			stbtt_aligned_quad get_char(char32_t c, f32& x_advance, f32& y_advance);
 
@@ -87,8 +120,16 @@ namespace rsx
 			f32 get_em_size() const { return em_size; }
 
 			// Renderer info
-			size3u get_glyph_data_dimensions() const { return { codepage::bitmap_width, codepage::bitmap_height, ::size32(m_glyph_map) }; }
+			size3u get_glyph_data_dimensions() const
+			{
+				return {codepage::bitmap_width, codepage::bitmap_height, ::size32(m_glyph_map) + 1};
+			}
 			const std::vector<u8>& get_glyph_data() const;
+			// Layer 0, which changes while the texture keeps its size.
+			const glyph_cells& get_cells() const
+			{
+				return m_cells;
+			}
 		};
 
 		// TODO: Singletons are cancer
@@ -97,6 +138,7 @@ namespace rsx
 		private:
 			std::vector<std::unique_ptr<font>> fonts;
 			static fontmgr* m_instance;
+			static inline std::mutex m_mutex; // overlays look fonts up on other threads than the one that draws them
 
 			font* find(std::string_view name, int size)
 			{
@@ -124,10 +166,22 @@ namespace rsx
 
 			static font* get(std::string_view name, int size)
 			{
+				std::lock_guard lock(m_mutex);
 				if (m_instance == nullptr)
 					m_instance = new fontmgr;
 
 				return m_instance->find(name, size);
+			}
+
+			// Starts a presented frame, before its overlays are drawn.
+			static void next_frame()
+			{
+				std::lock_guard lock(m_mutex);
+				if (m_instance == nullptr)
+					return;
+
+				for (const auto& f : m_instance->fonts)
+					f->next_frame();
 			}
 		};
 	}

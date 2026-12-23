@@ -2,6 +2,7 @@
 
 #include "Emu/PBD/core/replay/pbd_replay_bank_offset.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -13,6 +14,13 @@ namespace pbd::replay_carry
 	{
 		std::uint32_t completed_games = 0;
 		std::array<std::uint16_t, 2> wins{};
+
+		// A recording does not name the drawn games: they are the completed games neither side won.
+		std::uint16_t drawn_games() const noexcept
+		{
+			const std::uint32_t won = std::uint32_t{wins[0]} + wins[1];
+			return completed_games > won ? static_cast<std::uint16_t>(std::min<std::uint32_t>(completed_games - won, 0xffff)) : 0;
+		}
 	};
 	// pbd_supported_game.h previous_game_flow, in that order.
 	struct previous_game_flow

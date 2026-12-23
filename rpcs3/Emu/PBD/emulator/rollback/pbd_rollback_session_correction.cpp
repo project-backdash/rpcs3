@@ -160,6 +160,7 @@ bool pbd::session_runtime::tick_dispatch::restore_window(bool roll_trigger)
 			rearm_correction_entry(entry);
 			start_corrected_execution(entry);
 			engine.match_summary.correction(engine.correction.depth);
+			match.peer.depth_current = std::max(match.peer.depth_current, engine.correction.depth);
 			if (resume_correction_clock(entry))
 				return true;
 			engine.correction.restore_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(session_clock::now() - restore_begin).count();

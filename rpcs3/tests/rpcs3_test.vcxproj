@@ -102,6 +102,7 @@
     <ClCompile Include="test_spu_analyser.cpp" />
     <ClCompile Include="test_fmt.cpp" />
     <ClCompile Include="test_rsx_cfg.cpp" />
+    <ClCompile Include="test_rsx_fifo.cpp" />
     <ClCompile Include="test_rsx_fp_asm.cpp" />
     <ClCompile Include="test_rsx_mm_queue.cpp" />
     <ClCompile Include="test_simple_array.cpp" />

@@ -496,6 +496,18 @@ namespace rsx
 			m_is_compiled = false;
 		}
 
+		bool overlay_element::is_compiled()
+		{
+			// Glyphs this text may have waited for are ready.
+			if (m_text_revision && *m_text_revision != font::text_revision())
+			{
+				m_text_revision.reset();
+				m_is_compiled = false;
+			}
+
+			return m_is_compiled;
+		}
+
 		font* overlay_element::get_font() const
 		{
 			return font_ref ? font_ref : fontmgr::get(g_cfg.video.ui.default_font.get(), 12);
@@ -506,6 +518,7 @@ namespace rsx
 			auto renderer = get_font();
 
 			const u16 clip_width = clip_text ? w : umax;
+			m_text_revision = font::text_revision();
 			std::vector<vertex> result = renderer->render_text(string, clip_width, wrap_text);
 
 			if (!result.empty())
@@ -811,7 +824,10 @@ namespace rsx
 
 		bool layout_container::is_compiled()
 		{
-			if (m_is_compiled && std::any_of(m_items.cbegin(), m_items.cend(), [](const auto& item){ return item && !item->is_compiled(); }))
+			if (overlay_element::is_compiled() && std::any_of(m_items.cbegin(), m_items.cend(), [](const auto& item)
+													  {
+														  return item && !item->is_compiled();
+													  }))
 			{
 				m_is_compiled = false;
 			}

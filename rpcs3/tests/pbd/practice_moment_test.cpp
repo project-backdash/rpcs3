@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "custom_catalogue_fixture.h"
 
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_menu_builder.h"
@@ -583,6 +584,113 @@ namespace pbd::test
 			check(row.raw[2 - side] == recorded[2 - side]);
 		}
 
+		// The stock game starts every match of a set through its match initializer. A spectator's loader starts only the
+		// first from a recording; a saved replay is one game, so a second start there is wrong.
+		void later_match_start(bool spectating)
+		{
+			auto& direct = runtime.m_engine->direct_match;
+			direct.data = std::make_unique<pbd_direct_match::state>();
+			auto& start = *direct.data;
+			start.generation = static_cast<u64>(Emu.GetEmulationIdentifier());
+			start.pbd_external_inputs = spectating;
+			start.started = start.handoff_seen = true;
+			pbd::direct_replay::active.store(&direct);
+			check(direct.owns_game(), "The loader starts the first game");
+			start.initializer_calls = 1;
+			start.anchor = 231;
+			start.redirected = true;
+			owner->gpr[2] = pbd::supported_game::toc;
+			owner->gpr[3] = 2;
+			check(direct.owns_game() == !spectating);
+			check(pbd_direct_match::function_event(*owner, pbd::replay_memory::match_initialize) == spectating,
+				spectating ? "The set's next game stopped its spectator" : "A replay went on into a second game");
+			check(direct.start_boundary() == (spectating ? 231u : ~0u));
+		}
+
+		// A spectator's first game wears the costumes its recording names, a later one those picked in its own select.
+		void later_game_looks()
+		{
+			using namespace pbd::custom_wire;
+			const custom_catalogue_scope catalogue;
+			auto& direct = runtime.m_engine->direct_match;
+			auto& match = *runtime.m_match;
+			auto& spectator = *runtime.m_spectator;
+			direct.data = std::make_unique<pbd_direct_match::state>();
+			direct.data->pbd_external_inputs = true;
+			direct.data->player_looks[0] = drawn{1, pack(look{first_fixture_row})};
+			pbd::spectator::manifest set;
+			set.in_game = set.custom_fields = true;
+			set.look_tables[0].assign(block_bytes, 0xff);
+			const auto costume = pack(look{second_fixture_row});
+			std::copy(costume.begin(), costume.end(), set.look_tables[0].begin() + look_bytes);
+			const auto picked = resolve({2, set.look_tables[0]}, second_fixture_row);
+			check(picked);
+			spectator.channel = std::make_unique<pbd::spectator::local_channel>(control_path.parent_path(), std::move(set));
+			match.lobby.look_slots = {2, 0};
+			session_runtime::profile_steps steps{*runtime.m_engine, match, spectator,
+				{[](u32 address, u32& row)
+					{
+						row = second_fixture_row;
+						return address == game_address::selected_rows[0];
+					},
+					[](u32, void*, u32, bool)
+					{
+						return true;
+					},
+					pbd_session_log}};
+			steps.write_custom_looks(1, 2);
+			check(match.lobby.looks_shown[0] == direct.data->player_looks[0]);
+			direct.data->redirected = true;
+			steps.write_custom_looks(7500, 2);
+			check(match.lobby.looks_shown[0] == picked, "The next game wore the first game's costume");
+		}
+
+		// The no-Jinpachi rule keeps him out of every select the set goes through. A spectator's first game has no select,
+		// so the rule starts with the next game. Here it shows by refusing a thread that is not the game's.
+		void later_game_select()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			struct rule
+			{
+				rule()
+				{
+					pbd::character_rule::configure(1, true);
+				}
+				~rule()
+				{
+					pbd::character_rule::configure(0, false);
+				}
+			} no_jinpachi;
+			engine.generation = 1;
+			engine.direct_match.data = std::make_unique<pbd_direct_match::state>();
+			engine.direct_match.data->pbd_external_inputs = true;
+			session_runtime::boundary call{engine, match, *runtime.m_playback, *runtime.m_practice, *runtime.m_spectator, *owner, pc};
+			check(!call.prepare_live_boundary());
+			engine.direct_match.data->redirected = true;
+			check(call.prepare_live_boundary(), "The next game's select went without the rule");
+			check(std::string_view(match.peer.fault) == "character_rule_unverified");
+		}
+
+		// The game counts its drawn games beside each side's wins, in the block the per-frame check hashes. A recorded start
+		// names the completed games and the wins, so the rest were drawn.
+		void start_after_draws()
+		{
+			const auto count = [](u32 completed, u16 left, u16 right)
+			{
+				vm::write16(pbd::replay_memory::drawn_games, 7);
+				check(pbd::replay_carry::write_vs_match_history({completed, {left, right}}));
+				check(vm::read32(pbd::replay_memory::completed_games) == completed &&
+					  vm::read16(pbd::replay_memory::left_wins) == left && vm::read16(pbd::replay_memory::right_wins) == right);
+				return u32{vm::read16(pbd::replay_memory::drawn_games)};
+			};
+			check(count(4, 1, 2) == 1, "The game after a drawn one started without the draw");
+			check(count(5, 3, 0) == 2);
+			check(count(3, 1, 2) == 0 && count(0, 0, 0) == 0);
+			// A start comes from another PC: counts that contradict each other must not wrap round.
+			check(count(1, 2, 2) == 0 && count(0xffffffff, 0, 0) == 0xffff);
+		}
+
 		void sync_refusal_precedes_host_stop()
 		{
 			struct stop_on_notice final : logs::listener
@@ -799,6 +907,34 @@ namespace pbd::test
 			menu.move_list();
 			check(shown.lines[1].name == "Jab" && shown.help.find("at random") != std::string::npos,
 				"Offense's multiple-move picker changed");
+		}
+
+		void step_after_block(pbd::practice::movement::reaction_input input)
+		{
+			using namespace pbd::practice;
+			auto& practice = *runtime.m_practice;
+			session_runtime::boundary call{*runtime.m_engine, *runtime.m_match, *runtime.m_playback,
+				practice, *runtime.m_spectator, *owner, pc};
+			session_runtime::practice_steps steps{call};
+			practice.native.screen = 0;
+			practice.native.pause_valid = practice.dummy.enabled = true;
+			practice.native.paused = false;
+			practice.training_mode = training_mode::offense;
+			practice.offense.after = after_contact::movement;
+			practice.offense.reaction_input = input;
+			steps.practice_movement_refresh();
+			practice.dummy.rest = true;
+			practice.dummy.facing.verdict = movement::facing::toward;
+			practice.contact.ready = true;
+			steps.practice_offense_begin(0);
+			for (u32 frame = 0; frame < 25; ++frame)
+			{
+				// The fighter starts moving on release and returns to rest after the step.
+				practice.dummy.rest = frame < 3 || frame >= 24;
+				const auto word = steps.practice_dummy_word(frame);
+				check(frame < 3 ? word == 0x1000 || word == 0x4000 : word == 0, "only the tap supplies direction");
+				check(practice.dummy_route().driven == (frame < 24), "restore Standing Guard only after sidestep recovery");
+			}
 		}
 
 		void action_intervals()
@@ -1141,6 +1277,27 @@ PBD_TEST(PbdReplayTakeover, RetryBridgeUsesRecordedInputsForEitherSide)
 		pbd::test::practice_moment_fixture{}.replay_retry_bridge(side);
 }
 
+PBD_TEST(PbdSpectate, TheSetsNextGameStartsAfterARecordedStart)
+{
+	for (const bool spectating : {true, false})
+		pbd::test::practice_moment_fixture{}.later_match_start(spectating);
+}
+
+PBD_TEST(PbdSpectate, TheSetsNextGameWearsItsOwnCostumes)
+{
+	pbd::test::practice_moment_fixture{}.later_game_looks();
+}
+
+PBD_TEST(PbdSpectate, TheSetsNextSelectKeepsTheCharacterRule)
+{
+	pbd::test::practice_moment_fixture{}.later_game_select();
+}
+
+PBD_TEST(PbdReplayCarry, AStartAfterADrawnGameCountsTheDraw)
+{
+	pbd::test::practice_moment_fixture{}.start_after_draws();
+}
+
 PBD_TEST(PbdReplayRefusal, SyncFailureKeepsReasonWhenHostStopsFromItsNotice)
 {
 	pbd::test::practice_moment_fixture{}.sync_refusal_precedes_host_stop();
@@ -1164,6 +1321,13 @@ PBD_TEST(PbdPracticeMoment, L3LoadsUnlessMappedAndSelectR3StillLoads)
 PBD_TEST(PbdPracticePrecision, InternalMoveTimingKeepsMovementToast)
 {
 	pbd::test::practice_moment_fixture{}.precision_keeps_movement_toast();
+}
+
+PBD_TEST(PbdPractice, SidestepKeepsControlUntilRecovery)
+{
+	using pbd::practice::movement::reaction_input;
+	for (const auto input : {reaction_input::sidestep_left, reaction_input::sidestep_right})
+		pbd::test::practice_moment_fixture{}.step_after_block(input);
 }
 
 PBD_TEST(PbdPractice, ShortActionIntervalKeepsOtherTimings)

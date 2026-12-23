@@ -3,6 +3,8 @@
 #include "Utilities/StrFmt.h"
 #include "util/asm.hpp"
 
+#include <optional>
+
 namespace rsx
 {
 	/**
@@ -90,16 +92,18 @@ namespace rsx
 			m_min_guard_size = min_guard_size;
 		}
 
+		// The block's offset, or nothing when the heap cannot hold it even after growing.
 		template<int Alignment>
-		usz alloc(usz size)
+		std::optional<usz> try_alloc(usz size)
 		{
 			const usz alloc_size = utils::align(size, Alignment);
 			const usz aligned_put_pos = utils::align(m_put_pos, Alignment);
 
-			if (!can_alloc<Alignment>(size) && !grow(alloc_size))
+			// A heap that grew only to its size limit can still be smaller than the block, which would then start at 0 and
+			// run past the end.
+			if ((!can_alloc<Alignment>(size) && !grow(alloc_size)) || alloc_size > m_size)
 			{
-				fmt::throw_exception("[%s] Working buffer not big enough, buffer_length=%d requested=%d guard=%d",
-					m_name, m_size, size, m_min_guard_size);
+				return std::nullopt;
 			}
 
 			const usz alloc_end = aligned_put_pos + alloc_size;
@@ -111,6 +115,19 @@ namespace rsx
 
 			m_put_pos = alloc_size;
 			return 0;
+		}
+
+		template <int Alignment>
+		usz alloc(usz size)
+		{
+			const auto offset = try_alloc<Alignment>(size);
+			if (!offset)
+			{
+				fmt::throw_exception("[%s] Working buffer not big enough, buffer_length=%d requested=%d guard=%d",
+					m_name, m_size, size, m_min_guard_size);
+			}
+
+			return *offset;
 		}
 
 		/*

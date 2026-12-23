@@ -148,7 +148,7 @@ namespace rsx
 		private:
 			compiled_resource m_compiled{};
 			f32 m_output_scale = 1.f, m_compiled_scale = 0.f;
-			u64 m_revision = ~u64{0}, m_costume_revision = ~u64{0};
+			u64 m_revision = ~u64{0}, m_costume_revision = ~u64{0}, m_text_revision = 0;
 			void refresh(const ::pbd::select_band::snapshot& band);
 		};
 
@@ -162,7 +162,7 @@ namespace rsx
 
 		private:
 			compiled_resource m_compiled{};
-			u64 m_revision = ~u64{0};
+			u64 m_revision = ~u64{0}, m_text_revision = 0;
 			bool m_over_cover = false;
 			void refresh(const ::pbd::vs_cards::snapshot& cards);
 		};
@@ -181,7 +181,7 @@ namespace rsx
 
 		private:
 			compiled_resource m_compiled{}, m_pill{};
-			u64 m_revision = ~u64{0};
+			u64 m_revision = ~u64{0}, m_text_revision = 0;
 			void refresh(const ::pbd::set_notices::snapshot& set);
 		};
 
@@ -222,7 +222,7 @@ namespace rsx
 		private:
 			compiled_resource m_compiled{};
 			f32 m_output_scale = 1.f, m_compiled_scale = 0.f;
-			u64 m_revision = 0;
+			u64 m_revision = 0, m_text_revision = 0;
 			// The clip keys its control bar ends with, as last drawn.
 			::pbd::clips::hud::legend m_legend{};
 			void refresh(const ::pbd::settings_menu::view& view);

@@ -28,8 +28,8 @@ namespace pbd::versus
 	{
 		// Throttle director steps across repeated port reads; intervening reads reuse the last output.
 		constexpr auto frame_gap = std::chrono::milliseconds(10);
-		// VS win halfwords: each player's streak, then the extra counter advanced by the right player's wins.
-		constexpr std::array<u32, 3> streak_words{pbd::replay_memory::left_wins, pbd::replay_memory::right_wins, game_address::streak_extra};
+		// VS result halfwords: each player's wins, then the drawn games.
+		constexpr std::array<u32, 3> streak_words{pbd::replay_memory::left_wins, pbd::replay_memory::right_wins, pbd::replay_memory::drawn_games};
 		// The save's stage-list flags: the table-of-contents slot that points at the save object, the object's field holding
 		// their address, and the flag that puts the original stages in the stage list.
 		constexpr u32 stage_list_owner = 0x46ee04, stage_list_field = 0x230;

@@ -131,6 +131,10 @@ bool pbd_direct_match::begun() const noexcept
 {
 	return data && data->redirected;
 }
+bool pbd_direct_match::owns_game() const noexcept
+{
+	return data && !(data->pbd_external_inputs && data->redirected);
+}
 pbd_replay_cursor pbd_direct_match::capture_cursor() const noexcept
 {
 	const auto* owner = get_current_cpu_thread<ppu_thread>();

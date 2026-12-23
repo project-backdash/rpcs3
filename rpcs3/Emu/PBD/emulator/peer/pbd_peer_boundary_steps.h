@@ -32,6 +32,7 @@ namespace pbd::session_runtime
 				wait_inputs();
 				if (finish_peer_hold())
 					return true;
+				check_locked_lead();
 				if (resolve_peer_inputs())
 					return true;
 			}
@@ -62,6 +63,9 @@ namespace pbd::session_runtime
 			// The session's first ticks (the long first hold below) can wait for the other PC to finish loading; later holds
 			// are pacing and draw nothing. Leave is offered there after 30 s, as at every other sync point.
 			session_wait_modal waiting{session_wait_leave()};
+			// A PC that sends one input at a time restarts each hold, but not the panel's clock or a Leave being held.
+			waiting.from = hold_from - match.peer.stall.enter(index);
+			waiting.leave_read = match.peer.stall.leave;
 			const u32 limit = prediction_limit();
 			for (;;)
 			{
@@ -88,6 +92,9 @@ namespace pbd::session_runtime
 				if (hold_and_poll(waiting))
 					break;
 			}
+			match.peer.stall.leave = waiting.leave_read;
+			if (held)
+				match.peer.stall.add(session_clock::now() - hold_from);
 			waiting.end();
 		}
 
@@ -130,10 +137,39 @@ namespace pbd::session_runtime
 			}
 		}
 
+		// A locked set: on rollback boundaries once the delay is in effect, the other seat's newest word must lead its newest
+		// boundary by the agreed delay. A resend after a stalled confirmation can carry an older window for one boundary, so only
+		// a lead short on two boundaries in a row counts. Counted only; the first is logged.
+		void check_locked_lead()
+		{
+			if (!match.peer.delay_locked || lockstep || (match.peer.delay_auto && !match.peer.delay_applied) || match.peer.remote_newest < 0 ||
+				!match.peer.sync.remote_boundary_us || match.peer.lead_checked == index)
+				return;
+			match.peer.lead_checked = index;
+			const s64 lead = s64{match.peer.remote_newest} - s64{match.peer.sync.remote_boundary};
+			if (lead >= s64{match.peer.input_delay})
+			{
+				match.peer.lead_short_run = 0;
+				return;
+			}
+			if (++match.peer.lead_short_run < 2)
+				return;
+			if (!match.peer.lead_short++)
+			{
+				const auto text = fmt::format("{\"type\":\"peer_lead_short\",\"boundary\":%u,\"agreed\":%u,\"lead\":%d}\n", index,
+					match.peer.input_delay, static_cast<s32>(lead));
+				match.peer.file.write(text.data(), text.size());
+			}
+		}
+
 		bool wait_for_fresh_input()
 		{
-			// With no input delay the remote word belongs to this same boundary. Predict instead of spending its frame budget waiting.
-			if (match.peer.input_delay == 0)
+			// With no input delay on the other seat its word belongs to this same boundary. Predict instead of spending its
+			// frame budget waiting. With one shared delay that is this seat's; per seat it is the other's latest report.
+			const u32 other = !match.peer.seat_delay     ? match.peer.input_delay :
+			                  match.peer.remote_reported ? match.peer.remote_reported - 1 :
+			                                               match.peer.opponent_delay;
+			if (other == 0)
 				return false;
 			bool want_current = match.peer.wait_ns && engine.history.peer_remote_arrival[index] < 0 &&
 			                    session_clock::now() - hold_from < std::chrono::nanoseconds(match.peer.wait_ns);
@@ -190,7 +226,12 @@ namespace pbd::session_runtime
 				engine.correction.peer_held_index = index;
 				vm::temporary_unlock(ppu);
 			}
-			if ((index <= match.peer.window_begin || match.peer.link.recovery.traffic().recovering) && waiting.poll())
+			// A PC still heard can hold the game as surely as a lost one, by sending no inputs.
+			const auto now = session_clock::now();
+			const auto frame = now - hold_from;
+			const bool away = index <= match.peer.window_begin || match.peer.link.recovery.traffic().recovering;
+			const bool shown = (away && frame >= pbd::session_wait::show_after) || pbd::session_wait::input_stall::shows(frame, now - waiting.from);
+			if (shown && waiting.poll())
 			{
 				left_waiting = true;
 				return true;

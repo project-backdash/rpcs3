@@ -69,8 +69,12 @@ namespace pbd::session_policy
 	// Points the emulator observes: where the game reseeds its random generator, where a stage's readiness check starts
 	// and finishes, and where each of the two loading state-slot steps starts and finishes.
 	inline constexpr std::uint32_t reseed_hook = 0x15a88;
-	inline constexpr std::array<std::uint32_t, 2> stage_hooks{0x52298, 0xcb96c};
-	inline constexpr std::array<std::uint32_t, 4> gate_hooks{0x52288, 0x52290, 0x117c70, 0x117c78};
+	inline constexpr std::uint32_t stage_check_start = 0x52298, stage_check_end = 0xcb96c;
+	inline constexpr std::array<std::uint32_t, 2> stage_hooks{stage_check_start, stage_check_end};
+	// The first slot step runs in scene 12, the second in scene 8.
+	inline constexpr std::uint32_t slot_step_start = 0x52288, slot_step_end = 0x52290;
+	inline constexpr std::uint32_t second_slot_step_start = 0x117c70, second_slot_step_end = 0x117c78;
+	inline constexpr std::array<std::uint32_t, 4> gate_hooks{slot_step_start, slot_step_end, second_slot_step_start, second_slot_step_end};
 
 	// Draws not repeated on re-executed frames while exact withholding hides them; the player and stage-camera gates
 	// still run draws whose effects a live frame can read.

@@ -8,6 +8,24 @@ namespace pbd::game_host
 	{
 		constexpr UINT host_message = WM_APP + 0x42;
 		constexpr UINT control_message = WM_APP + 0x43;
+		// What a host_message tells the launcher, in its low byte; a notice about this game carries its process id above it.
+		enum host_notice : LPARAM
+		{
+			notice_hosted = 1, // the game draws in the launcher's window
+			notice_toggle = 2, // the player pressed the menu key
+			notice_returned_with_focus = 3, // the game gave the window up and handed back the foreground
+			notice_frame_shown = 4, // the game's first frame is on screen
+			notice_standalone = 5, // the game runs in its own window
+			notice_returned = 6, // the game gave the window up without the foreground
+			notice_frame_notices = 7, // this game announces its first frame
+			notice_closing = 8, // the game is ending itself
+			notice_own_window = 9, // the game moved to its own window over the launcher
+			notice_player_escape = 10, // Shift+F11 in a game already in its own window
+		};
+		inline LPARAM game_notice(host_notice notice)
+		{
+			return (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | notice;
+		}
 		const int geometry_event = QEvent::registerEventType();
 		const int recovery_event = QEvent::registerEventType();
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
+#include "Emu/PBD/emulator/rollback/pbd_rollback_engine.h"
 #include "Emu/PBD/core/session/pbd_freeze_probe.h"
 #include "Emu/PBD/core/session/pbd_foreign_writes.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
@@ -18,16 +19,15 @@ namespace pbd::session_runtime
 		// the callback drain. No checkpoint, transport, Practice or replay control state is writable through this view.
 		struct source
 		{
-			u32 start_index, extent;
-			bool session_enabled, quiet, tick, practice_continuous, history_rolling;
+			u32 start_index;
+			bool session_enabled, quiet, tick;
 			const u32& menu_hash_mask;
 			std::filesystem::path directory;
 			session_clock::time_point origin;
-			const pbd::session_history::buffer<update_sample, max_updates>& samples;
-			const pbd::session_history::buffer<tick_sample, max_updates>& ticks;
-			const pbd::session_history::buffer<u8, max_updates>& matches;
-			const pbd::practice::rolling::window<2048>& window;
-			const pbd::session_runtime::practice_prefix& rewind_prefix;
+			// Read when used, not copied at startup: a held replay game bound to a live set makes its history
+			// continuous and rolling at its first boundary, after the writer starts and before any row is published.
+			const history_state& history;
+			const std::vector<pbd::update_inputs>& inputs;
 			const std::atomic<u32>& published;
 			std::atomic<u32>& written_through;
 			pbd::session_runtime::trace_buffer* trace;
@@ -56,21 +56,21 @@ namespace pbd::session_runtime
 			const u32& rewind_pages;
 			const std::array<char, 16>& rewind_action;
 
-			usz slot(u32 index) const noexcept
+			u32 extent() const noexcept
 			{
-				return practice_continuous ? window.slot(index) : index;
+				return history.extent(inputs);
 			}
 			const update_sample& sample_at(u32 index) const noexcept
 			{
-				return samples[slot(index)];
+				return history.samples[history.slot(index)];
 			}
 			const tick_sample& tick_at(u32 index) const noexcept
 			{
-				return ticks[slot(index)];
+				return history.ticks[history.slot(index)];
 			}
 			u8 match_at(u32 index) const noexcept
 			{
-				return matches[slot(index)];
+				return history.match_ticks[history.slot(index)];
 			}
 			// The battle flag of the owner's latest published boundary, read from its history rather than from the last row
 			// written, so it stays current after trace output stops.
@@ -81,7 +81,7 @@ namespace pbd::session_runtime
 			}
 			bool history_contains(u32 index) const noexcept
 			{
-				return practice_continuous ? window.owns(index) : index < extent && (!history_rolling || pbd::session_history::buffer<u8, max_updates>::retained(index, published.load(std::memory_order_acquire)));
+				return history.contains(index, inputs, published);
 			}
 			u64 now_ns() const noexcept
 			{
@@ -116,7 +116,7 @@ namespace pbd::session_runtime
 		bool disposable() const noexcept
 		{
 			// Finite verification runs still require their complete output.
-			return data.practice_continuous || data.trace;
+			return data.history.practice_continuous || data.trace;
 		}
 
 		void run()
@@ -334,12 +334,12 @@ namespace pbd::session_runtime
 		bool rewind_rows(u32 rewind_request)
 		{
 			const u32 to = data.rewind_to, from = data.rewind_from;
-			if (data.practice_continuous)
+			if (data.history.practice_continuous)
 			{
-				completed = data.rewind_prefix.completed;
-				injected_total = data.rewind_prefix.injected;
+				completed = data.history.practice_rewind_prefix.completed;
+				injected_total = data.history.practice_rewind_prefix.injected;
 			}
-			for (u32 t = to; !data.practice_continuous && t < from && t < data.extent; t++)
+			for (u32 t = to; !data.history.practice_continuous && t < from && t < data.extent(); t++)
 			{
 				const auto& old = data.sample_at(t);
 				completed -= old.completed;
@@ -368,7 +368,7 @@ namespace pbd::session_runtime
 				return false;
 			// Stop can arrive between port probes. After the gate drains, the
 			// inactive producer cannot touch its unfinished row; emit it explicitly.
-			if (!data.trace && data.update_active && (data.practice_continuous || written < data.extent))
+			if (!data.trace && data.update_active && (data.history.practice_continuous || written < data.extent()))
 			{
 				if (!write_row(written, reason_text(reason)))
 				{
@@ -377,7 +377,7 @@ namespace pbd::session_runtime
 				}
 				written++;
 			}
-			const u32 requested = data.end_index && !data.taken ? data.end_index : static_cast<u32>(data.extent);
+			const u32 requested = data.end_index && !data.taken ? data.end_index : data.extent();
 			const bool complete = reason == update_limit && completed == requested - data.start_index && (!data.trace || !data.trace->dropped());
 			const auto end = fmt::format(
 				"{\"type\":\"end\",\"observed_updates\":%u,\"completed_updates\":%u,\"injected_ports\":%u,\"status\":\"%s\",\"reason\":\"%s\"}\n",

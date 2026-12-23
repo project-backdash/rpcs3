@@ -23,8 +23,11 @@ One line per open item. [CHECKS.md](CHECKS.md) lists what CI runs.
 
 - Linux play, and Windows-versus-Linux matches, are not released yet.
 - Linux has no raw keyboard, clip encoding or audio identity, and no Windows-style counter or process metrics.
-- Platform `#if` blocks remain outside `platform/`: `pbd_frame_presentation.h`, `pbd_present_identity.h`,
-  `pbd_input_live.h`, `pbd_lobby_command_steps.h`, `hid_pad_handler.cpp`, `main_window.cpp` and the peer socket
-  `.inc` files.
+- Platform `#if` blocks remain outside `rpcs3/Emu/PBD/platform/`: 71 lines in 31 files under `rpcs3/Emu/PBD`,
+  including in presentation, rollback and input. Examples include `pbd_environment_snapshot.h`, `pbd_env.h`,
+  `pbd_peer_match.cpp`, `pbd_stall_metrics_impl.h` and session setup, plus `hid_pad_handler.cpp` and
+  `main_window.cpp` outside `rpcs3/Emu/PBD`. Peer socket setup is shared in
+  `rpcs3/Emu/PBD/platform/pbd_peer_socket_setup.inc`. The
+  [Windows dependency inventory](docs/platform-dependencies.md) lists Windows API uses separately.
 - macOS has no PBD build: it needs key delivery, endpoint and route selection, process, window and input
   integration, and packaging.

@@ -191,3 +191,61 @@ PBD_TEST(PbdMatchBind, ReturnIdentity)
 	check(!parse(make("42", std::string(64, 'a'), checkpoint, ",\"PBD_PEER_ROLE\":\"0\"")));
 	check(!parse(make("42", std::string(64, 'a'), checkpoint, ",\"PATH\":\"other\"")));
 }
+
+// peer.delayRules: a locked set, or per-seat delay with the other seat's opening delay and this seat's floor. Sent only with
+// the bind's delay, and read back in the bound record the launcher compares.
+PBD_TEST(PbdMatchBind, DelayRulesNeedTheReadyCapability)
+{
+	const pbd::match_bind::identity identity{42, std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c')};
+	const auto make = [&](std::string rules, bool delay = true)
+	{
+		return "{\"schema\":\"pbd-match-bind-1\",\"nativeGeneration\":\"42\",\"checkpointSha256\":" + pbd::json::quoted(identity.checkpoint) +
+		       ",\"emulatorSha256\":" + pbd::json::quoted(identity.emulator) + ",\"recipeSha256\":" + pbd::json::quoted(identity.recipe) +
+		       ",\"setId\":\"set-1\",\"seed\":1,\"spectatorFromStart\":false" +
+		       ",\"peer\":{\"role\":0,\"session\":7,\"localPort\":5000,\"remotePort\":5001,\"address\":\"127.0.0.1\"" +
+		       (delay ? ",\"inputDelay\":1,\"predictionBound\":8" : "") + rules + "}}";
+	};
+	const auto ready = pbd::json::detail::json_parser(pbd::match_bind::ready_text(identity)).parse();
+	std::uint32_t capability = 0;
+	check(ready.value && pbd::json::detail::number32(ready.value->find("delayRulesAtBind"), 1, 1, capability));
+	const auto locked = pbd::match_bind::parse(make(",\"delayRules\":{\"locked\":true}"), identity);
+	check(locked.value && locked.value->delay_rules && locked.value->delay_rules->locked && !locked.value->delay_rules->opponent);
+	const auto seat = pbd::match_bind::parse(make(",\"delayRules\":{\"locked\":false,\"opponentDelay\":3,\"floor\":1}"), identity);
+	check(seat.value && seat.value->delay_rules && !seat.value->delay_rules->locked && seat.value->delay_rules->opponent == 3u &&
+		  seat.value->delay_rules->floor == 1);
+	for (const auto rules : {"null", "{}", "{\"locked\":1}", "{\"locked\":true,\"opponentDelay\":3}", "{\"locked\":false,\"opponentDelay\":6,\"floor\":1}",
+			 "{\"locked\":false,\"opponentDelay\":3,\"floor\":6}", "{\"locked\":false,\"floor\":1}", "{\"locked\":false,\"opponentDelay\":3,\"floor\":1,\"extra\":0}"})
+		check(!pbd::match_bind::parse(make(std::string(",\"delayRules\":") + rules), identity).value);
+	check(!pbd::match_bind::parse(make(",\"delayRules\":{\"locked\":true}", false), identity).value, "the rules come with the bind's delay");
+}
+
+PBD_TEST(PbdMatchBind, BindsWithoutDelayRulesStillParse)
+{
+	const pbd::match_bind::identity identity{42, std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c')};
+	const auto text = "{\"schema\":\"pbd-match-bind-1\",\"nativeGeneration\":\"42\",\"checkpointSha256\":" + pbd::json::quoted(identity.checkpoint) +
+	                  ",\"emulatorSha256\":" + pbd::json::quoted(identity.emulator) + ",\"recipeSha256\":" + pbd::json::quoted(identity.recipe) +
+	                  ",\"setId\":\"set-1\",\"seed\":1,\"spectatorFromStart\":false,\"peer\":{\"role\":1,\"session\":7,\"localPort\":5000," +
+	                  "\"remotePort\":5001,\"address\":\"127.0.0.1\",\"inputDelay\":2,\"predictionBound\":8}}";
+	const auto result = pbd::match_bind::parse(text, identity);
+	check(result.value && !result.value->delay_rules);
+	check(pbd::match_bind::bound_text(identity, "set-1", &*result.value).find("delayRules") == std::string::npos);
+}
+
+PBD_TEST(PbdMatchBind, BoundTextNamesTheDelayRules)
+{
+	const pbd::match_bind::identity identity{42, std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c')};
+	pbd::match_bind::configuration seat;
+	seat.prediction_bound = 8;
+	seat.input_delay = 1;
+	seat.delay_rules = pbd::match_bind::configuration::delay_rule_set{false, 3u, 1};
+	auto bound = pbd::json::detail::json_parser(pbd::match_bind::bound_text(identity, "set-1", &seat)).parse();
+	check(bound.value);
+	const auto* rules = bound.value->find("delayRules");
+	std::uint32_t number = 0;
+	check(rules && rules->fields.size() == 3 && !rules->find("locked")->truth && pbd::json::detail::number32(rules->find("opponentDelay"), 3, 3, number) &&
+		  pbd::json::detail::number32(rules->find("floor"), 1, 1, number));
+	seat.delay_rules = pbd::match_bind::configuration::delay_rule_set{true, std::nullopt, 0};
+	bound = pbd::json::detail::json_parser(pbd::match_bind::bound_text(identity, "set-1", &seat)).parse();
+	rules = bound.value ? bound.value->find("delayRules") : nullptr;
+	check(rules && rules->fields.size() == 1 && rules->find("locked")->truth);
+}

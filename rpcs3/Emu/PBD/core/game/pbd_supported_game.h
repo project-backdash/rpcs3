@@ -57,6 +57,14 @@ namespace pbd::supported_game
 		inline constexpr std::uint32_t words_after_r13 = 0x9098;
 		inline constexpr std::uint32_t tail_bytes = 0x8c;
 	} // namespace random_tls
+	// The game's three random generators, by the entry of each core routine and its exit: the C library's (its state in
+	// random_tls), one whose state its caller passes in r3, and the Mersenne Twister.
+	namespace random_core
+	{
+		inline constexpr std::uint32_t c_library = 0x3afc3c, c_library_exit = 0x3afd48;
+		inline constexpr std::uint32_t passed_state = 0xe859c, passed_state_exit = 0xe85c4;
+		inline constexpr std::uint32_t twister = 0x66950, twister_exit = 0x66af8;
+	} // namespace random_core
 	namespace wolf_motion
 	{
 		// Motion initialization acts only where these four code words match the supported executable.
@@ -90,13 +98,14 @@ namespace pbd::replay_memory
 	inline constexpr std::uint32_t toc = supported_game::toc;
 	inline constexpr std::uint32_t match_initialize = 0x159f0;
 
-	// The VS flow object holds the mode and the set's history: the completed games and each side's wins, which the game
-	// advances as each game ends.
+	// The VS flow object holds the mode and the set's history: the completed games, each side's wins and the drawn games,
+	// which the game advances as each game ends.
 	inline constexpr std::uint32_t flow_mode = supported_game::game_mode_address;
 	inline constexpr std::uint32_t flow_toc_slot = toc - 0x7560;
 	inline constexpr std::uint32_t completed_games = 0x1008ebe0;
 	inline constexpr std::uint32_t left_wins = 0x1008ebf4;
 	inline constexpr std::uint32_t right_wins = 0x1008ebf8;
+	inline constexpr std::uint32_t drawn_games = 0x1008ebfc;
 	// Flow words a finished game leaves and the next game keeps; without them a fresh boot draws randomness a different
 	// number of times on its first frame.
 	inline constexpr std::array<std::uint32_t, 5> previous_game_flow = {

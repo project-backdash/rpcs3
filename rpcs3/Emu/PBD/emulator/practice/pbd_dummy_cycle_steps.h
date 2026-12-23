@@ -125,9 +125,9 @@ namespace pbd::session_runtime
 			}
 			else if (!pause_capped && practice.dummy.caps < rollback_engine::settle_distrust_caps)
 				practice.dummy.caps = 0;
-			if (practice_dummy_reacting())
+			if (practice.dummy.once)
 			{
-				// Offense's Dummy Action after a contact has played and the dummy has recovered from it.
+				// Both a recorded response and a sidestep finish when the dummy recovers.
 				end_reaction("after_contact_done");
 				return give(0);
 			}
@@ -178,6 +178,10 @@ namespace pbd::session_runtime
 					practice.movement.started = true;
 					practice.dummy.turn.reset();
 				}
+				// Releasing the tap starts the sidestep. Keep the controller neutral through
+				// recovery so restoring Standing Guard cannot cancel the step.
+				if (practice.dummy.once && loop.tap && practice.movement.pos == loop.frames.size())
+					practice.dummy.phase = dummy_recover;
 				return give(frame.word);
 			}
 			if (frame.flow)

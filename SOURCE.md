@@ -11,7 +11,7 @@ project, and the RPCS3 team does not support it. Please report problems with it 
 
 - Upstream: RPCS3 commit [`47599599a4cea37f350eb0936d7c5e4de6f7bf57`](https://github.com/RPCS3/rpcs3/commit/47599599a4cea37f350eb0936d7c5e4de6f7bf57) (2026-11-08, "atomic: Treat EPERM from the futex_waitv probe as unsupported"), unchanged,
   as the base of the fork.
-- Changes on top of it: 968 files (812 added, 150 changed, 6 deleted, 0 renamed), 184791 lines added and 1587 removed,
+- Changes on top of it: 991 files (827 added, 158 changed, 6 deleted, 0 renamed), 190288 lines added and 1681 removed,
   excluding this generated inventory.
 
 ## Comparing the fork with upstream
@@ -33,7 +33,7 @@ Native environment, storage, transport, input, window, encoding and audio implem
 
 | File | Lines |
 |---|---|
-| `rpcs3/Emu/PBD/platform/display/pbd_clips.cpp` | 1057 |
+| `rpcs3/Emu/PBD/platform/display/pbd_clips.cpp` | 1063 |
 | `rpcs3/Emu/PBD/platform/input/pbd_controller_backend.cpp` | 526 |
 | `rpcs3/Emu/PBD/platform/linux/pbd_game_host.h` | 216 |
 | `rpcs3/Emu/PBD/platform/linux/pbd_host_channel.h` | 230 |
@@ -43,7 +43,6 @@ Native environment, storage, transport, input, window, encoding and audio implem
 | `rpcs3/Emu/PBD/platform/linux/pbd_peer_key_pipe.inc` | 62 |
 | `rpcs3/Emu/PBD/platform/linux/pbd_peer_key_transport.h` | 80 |
 | `rpcs3/Emu/PBD/platform/linux/pbd_peer_local_route.h` | 60 |
-| `rpcs3/Emu/PBD/platform/linux/pbd_peer_socket_setup.inc` | 74 |
 | `rpcs3/Emu/PBD/platform/pbd_diagnostic_file.cpp` | 170 |
 | `rpcs3/Emu/PBD/platform/pbd_environment.cpp` | 50 |
 | `rpcs3/Emu/PBD/platform/pbd_file_host.cpp` | 206 |
@@ -52,25 +51,26 @@ Native environment, storage, transport, input, window, encoding and audio implem
 | `rpcs3/Emu/PBD/platform/pbd_peer_endpoint.h` | 46 |
 | `rpcs3/Emu/PBD/platform/pbd_peer_key_pipe.cpp` | 139 |
 | `rpcs3/Emu/PBD/platform/pbd_peer_local_route.h` | 6 |
+| `rpcs3/Emu/PBD/platform/pbd_peer_socket_setup.inc` | 74 |
 | `rpcs3/Emu/PBD/platform/pbd_process_watch.h` | 83 |
 | `rpcs3/Emu/PBD/platform/pbd_setup_exit.h` | 20 |
 | `rpcs3/Emu/PBD/platform/pbd_socket.h` | 157 |
 | `rpcs3/Emu/PBD/platform/qt/pbd_clips_controller.cpp` | 370 |
 | `rpcs3/Emu/PBD/platform/qt/pbd_game_host.cpp` | 426 |
 | `rpcs3/Emu/PBD/platform/qt/pbd_game_host_keys.h` | 22 |
-| `rpcs3/Emu/PBD/platform/qt/pbd_game_window_settings.cpp` | 721 |
+| `rpcs3/Emu/PBD/platform/qt/pbd_game_window_settings.cpp` | 732 |
 | `rpcs3/Emu/PBD/platform/qt/pbd_settings_devices.cpp` | 100 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_audio_session_identity.h` | 146 |
+| `rpcs3/Emu/PBD/platform/windows/pbd_background_speed.h` | 67 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_clip_frames.h` | 194 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_controller_backend_state.h` | 574 |
-| `rpcs3/Emu/PBD/platform/windows/pbd_game_host_platform.h` | 187 |
+| `rpcs3/Emu/PBD/platform/windows/pbd_game_host_platform.h` | 205 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_game_host_shell.h` | 40 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_game_host_surface.h` | 27 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_game_host_visibility.h` | 216 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_game_host_window.h` | 1084 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_peer_endpoint.h` | 102 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_peer_local_route.h` | 64 |
-| `rpcs3/Emu/PBD/platform/windows/pbd_peer_socket_setup.inc` | 76 |
 | `rpcs3/Emu/PBD/platform/windows/pbd_raw_keyboard.h` | 389 |
 
 ### Standalone core
@@ -83,7 +83,7 @@ The independent header target, example host and selected behavior fixtures.
 | `core/example.cpp` | 46 |
 | `core/example_host.cpp` | 46 |
 | `core/test_main.cpp` | 7 |
-| `core/tests.cmake` | 45 |
+| `core/tests.cmake` | 47 |
 
 ### Rollback
 
@@ -99,38 +99,38 @@ The game's frame boundary, input delay, checkpoints of guest state, restore and 
 | `rpcs3/Emu/PBD/core/rollback/pbd_skip_guard.h` | 204 |
 | `rpcs3/Emu/PBD/core/rollback/pbd_undo_restore.h` | 87 |
 | `rpcs3/Emu/PBD/core/rollback/pbd_update_script.h` | 141 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_boundary.h` | 264 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_boundary_completion.cpp` | 223 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_boundary.h` | 263 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_boundary_completion.cpp` | 231 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_boundary_dispatch.cpp` | 317 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_checkpoint_capture.h` | 137 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_checkpoint_memory.h` | 135 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_checkpoint_restore.h` | 48 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_checkpoint_setup.cpp` | 240 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_correction_execution.cpp` | 93 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_correction_execution.cpp` | 97 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_correction_memory.cpp` | 224 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_diagnostic_session.cpp` | 819 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_diagnostic_session.h` | 231 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_owner_flags.h` | 37 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_phase_input_steps.h` | 246 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_engine.h` | 618 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session.cpp` | 473 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session.h` | 230 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_phase_input_steps.h` | 312 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_engine.h` | 617 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session.cpp` | 475 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session.h` | 233 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_capture.cpp` | 300 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_common.h` | 447 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_configure.cpp` | 380 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_configure.cpp` | 389 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_configure_link.cpp` | 202 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_correction.cpp` | 173 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_correction.cpp` | 174 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_lobby.cpp` | 455 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_replay.cpp` | 357 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_rewind.cpp` | 528 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_rows.cpp` | 529 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_rows.cpp` | 535 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_run.cpp` | 388 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_run_steps.cpp` | 147 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_takeover.cpp` | 287 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_tick.cpp` | 381 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_tick_record.cpp` | 66 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_tick_dispatch.h` | 123 |
-| `rpcs3/Emu/PBD/emulator/rollback/pbd_segment_barrier.cpp` | 412 |
+| `rpcs3/Emu/PBD/emulator/rollback/pbd_segment_barrier.cpp` | 418 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_session_boundary_templates.h` | 93 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_spu_checkpoint.h` | 17 |
 | `rpcs3/Emu/PBD/emulator/rollback/pbd_tick_checkpoint.cpp` | 175 |
@@ -153,16 +153,17 @@ The peer protocol over UDP: message layout, authentication, endpoints, timing an
 | `rpcs3/Emu/PBD/core/peer/pbd_peer_input_trace.h` | 59 |
 | `rpcs3/Emu/PBD/core/peer/pbd_peer_key_pipe.h` | 72 |
 | `rpcs3/Emu/PBD/core/peer/pbd_peer_log.h` | 173 |
-| `rpcs3/Emu/PBD/core/peer/pbd_peer_message.h` | 430 |
-| `rpcs3/Emu/PBD/core/peer/pbd_peer_recovery.h` | 477 |
+| `rpcs3/Emu/PBD/core/peer/pbd_peer_message.h` | 433 |
+| `rpcs3/Emu/PBD/core/peer/pbd_peer_recovery.h` | 508 |
 | `rpcs3/Emu/PBD/core/peer/pbd_prediction_limit.h` | 51 |
-| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_boundary_steps.h` | 350 |
-| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_configuration.h` | 335 |
-| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_match.cpp` | 491 |
-| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_match.h` | 284 |
-| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_poll.h` | 435 |
-| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_receiver.h` | 135 |
-| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_timing.cpp` | 139 |
+| `rpcs3/Emu/PBD/core/peer/pbd_set_delay.h` | 165 |
+| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_boundary_steps.h` | 391 |
+| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_configuration.h` | 388 |
+| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_match.cpp` | 498 |
+| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_match.h` | 332 |
+| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_poll.h` | 485 |
+| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_receiver.h` | 139 |
+| `rpcs3/Emu/PBD/emulator/peer/pbd_peer_timing.cpp` | 153 |
 
 ### Replays
 
@@ -171,16 +172,16 @@ Recording games as input and replaying them with pause, frame step, speed and ta
 | File | Lines |
 |---|---|
 | `rpcs3/Emu/PBD/core/replay/pbd_match_recording.h` | 336 |
-| `rpcs3/Emu/PBD/core/replay/pbd_replay_actor_records.h` | 292 |
+| `rpcs3/Emu/PBD/core/replay/pbd_replay_actor_records.h` | 303 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_background.h` | 114 |
-| `rpcs3/Emu/PBD/core/replay/pbd_replay_bank_offset.h` | 143 |
+| `rpcs3/Emu/PBD/core/replay/pbd_replay_bank_offset.h` | 154 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_capture.h` | 39 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_carry_codec.h` | 501 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_carry_fields.h` | 120 |
-| `rpcs3/Emu/PBD/core/replay/pbd_replay_carry_types.h` | 181 |
+| `rpcs3/Emu/PBD/core/replay/pbd_replay_carry_types.h` | 189 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_checkpoint.h` | 155 |
-| `rpcs3/Emu/PBD/core/replay/pbd_replay_control_buttons.h` | 94 |
-| `rpcs3/Emu/PBD/core/replay/pbd_replay_difference.h` | 100 |
+| `rpcs3/Emu/PBD/core/replay/pbd_replay_control_buttons.h` | 96 |
+| `rpcs3/Emu/PBD/core/replay/pbd_replay_difference.h` | 119 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_entry.h` | 32 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_game_file.h` | 390 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_journal.h` | 112 |
@@ -198,10 +199,10 @@ Recording games as input and replaying them with pause, frame step, speed and ta
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_viewer_model.h` | 299 |
 | `rpcs3/Emu/PBD/core/replay/pbd_replay_viewer_presentation.h` | 219 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_direct_replay_configuration.cpp` | 202 |
-| `rpcs3/Emu/PBD/emulator/replay/pbd_direct_replay_input.cpp` | 273 |
+| `rpcs3/Emu/PBD/emulator/replay/pbd_direct_replay_input.cpp` | 277 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_direct_replay_rounds.cpp` | 192 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_direct_replay_state.h` | 552 |
-| `rpcs3/Emu/PBD/emulator/replay/pbd_live_replay.cpp` | 342 |
+| `rpcs3/Emu/PBD/emulator/replay/pbd_live_replay.cpp` | 321 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_live_replay.h` | 62 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_live_replay_capture.h` | 71 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_live_replay_state.h` | 257 |
@@ -209,8 +210,8 @@ Recording games as input and replaying them with pause, frame step, speed and ta
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_boot.cpp` | 87 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_boot.h` | 33 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_capsule_start.h` | 189 |
-| `rpcs3/Emu/PBD/emulator/replay/pbd_replay_carry.cpp` | 477 |
-| `rpcs3/Emu/PBD/emulator/replay/pbd_replay_carry.h` | 82 |
+| `rpcs3/Emu/PBD/emulator/replay/pbd_replay_carry.cpp` | 487 |
+| `rpcs3/Emu/PBD/emulator/replay/pbd_replay_carry.h` | 84 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_carry_actor.h` | 340 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_carry_guard.h` | 12 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_control_boundary.cpp` | 149 |
@@ -221,7 +222,7 @@ Recording games as input and replaying them with pause, frame step, speed and ta
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_playback.h` | 196 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_reaction.cpp` | 120 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_reaction_result.cpp` | 208 |
-| `rpcs3/Emu/PBD/emulator/replay/pbd_replay_resource_cursor.cpp` | 272 |
+| `rpcs3/Emu/PBD/emulator/replay/pbd_replay_resource_cursor.cpp` | 275 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_restore.cpp` | 111 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_restore.h` | 68 |
 | `rpcs3/Emu/PBD/emulator/replay/pbd_replay_retained_terms.cpp` | 130 |
@@ -244,7 +245,7 @@ Practice mode: the dummy's recordings and movement, wall positions, the Practice
 | `rpcs3/Emu/PBD/core/practice/pbd_move_readiness.h` | 497 |
 | `rpcs3/Emu/PBD/core/practice/pbd_move_readiness_impl.h` | 195 |
 | `rpcs3/Emu/PBD/core/practice/pbd_movement_observation.h` | 265 |
-| `rpcs3/Emu/PBD/core/practice/pbd_movement_presets.h` | 246 |
+| `rpcs3/Emu/PBD/core/practice/pbd_movement_presets.h` | 268 |
 | `rpcs3/Emu/PBD/core/practice/pbd_movement_recovery.h` | 171 |
 | `rpcs3/Emu/PBD/core/practice/pbd_movement_sequence.h` | 294 |
 | `rpcs3/Emu/PBD/core/practice/pbd_movement_transitions.h` | 228 |
@@ -283,18 +284,18 @@ Practice mode: the dummy's recordings and movement, wall positions, the Practice
 | `rpcs3/Emu/PBD/core/practice/pbd_practice_wall_classification.h` | 307 |
 | `rpcs3/Emu/PBD/core/practice/pbd_practice_wall_geometry.h` | 99 |
 | `rpcs3/Emu/PBD/core/practice/pbd_practice_walls.h` | 265 |
-| `rpcs3/Emu/PBD/core/practice/pbd_throw_break.h` | 132 |
+| `rpcs3/Emu/PBD/core/practice/pbd_throw_break.h` | 139 |
 | `rpcs3/Emu/PBD/core/practice/pbd_throw_break_moves.h` | 432 |
 | `rpcs3/Emu/PBD/core/practice/pbd_throw_break_record.h` | 73 |
 | `rpcs3/Emu/PBD/core/practice/pbd_throw_break_rule.h` | 537 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_dummy_contact_observation.cpp` | 229 |
-| `rpcs3/Emu/PBD/emulator/practice/pbd_dummy_cycle_steps.h` | 360 |
+| `rpcs3/Emu/PBD/emulator/practice/pbd_dummy_cycle_steps.h` | 364 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_dummy_move_runtime.h` | 376 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_dummy_move_state.h` | 42 |
-| `rpcs3/Emu/PBD/emulator/practice/pbd_dummy_native_route.cpp` | 205 |
+| `rpcs3/Emu/PBD/emulator/practice/pbd_dummy_native_route.cpp` | 212 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_boundary_commands.cpp` | 124 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_callback_owner.h` | 36 |
-| `rpcs3/Emu/PBD/emulator/practice/pbd_practice_choice_options.h` | 406 |
+| `rpcs3/Emu/PBD/emulator/practice/pbd_practice_choice_options.h` | 409 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_collision.cpp` | 339 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_commands.cpp` | 85 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_commands.h` | 22 |
@@ -331,7 +332,7 @@ Practice mode: the dummy's recordings and movement, wall positions, the Practice
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_sets.cpp` | 170 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_sets.h` | 340 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_start.h` | 169 |
-| `rpcs3/Emu/PBD/emulator/practice/pbd_practice_state.h` | 667 |
+| `rpcs3/Emu/PBD/emulator/practice/pbd_practice_state.h` | 666 |
 | `rpcs3/Emu/PBD/emulator/practice/pbd_practice_steps.h` | 205 |
 
 ### Matches
@@ -359,10 +360,10 @@ What surrounds a match between two players: the channel to the launcher for a se
 | `rpcs3/Emu/PBD/core/match/pbd_set_channel_model.h` | 503 |
 | `rpcs3/Emu/PBD/core/match/pbd_set_commands.h` | 403 |
 | `rpcs3/Emu/PBD/core/match/pbd_set_event_payload.h` | 197 |
-| `rpcs3/Emu/PBD/core/match/pbd_set_notices.h` | 575 |
+| `rpcs3/Emu/PBD/core/match/pbd_set_notices.h` | 635 |
 | `rpcs3/Emu/PBD/core/match/pbd_set_publication.h` | 158 |
 | `rpcs3/Emu/PBD/core/match/pbd_spectator_channel_controls.h` | 356 |
-| `rpcs3/Emu/PBD/core/match/pbd_spectator_channel_input.h` | 241 |
+| `rpcs3/Emu/PBD/core/match/pbd_spectator_channel_input.h` | 246 |
 | `rpcs3/Emu/PBD/core/match/pbd_spectator_channel_model.h` | 416 |
 | `rpcs3/Emu/PBD/core/match/pbd_spectator_channel_publication.h` | 215 |
 | `rpcs3/Emu/PBD/core/match/pbd_spectator_local_channel.h` | 336 |
@@ -374,8 +375,8 @@ What surrounds a match between two players: the channel to the launcher for a se
 | `rpcs3/Emu/PBD/core/match/pbd_vs_cards.h` | 133 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_character_rule_native.cpp` | 192 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_character_rule_native.h` | 19 |
-| `rpcs3/Emu/PBD/emulator/match/pbd_direct_match.cpp` | 223 |
-| `rpcs3/Emu/PBD/emulator/match/pbd_direct_match.h` | 126 |
+| `rpcs3/Emu/PBD/emulator/match/pbd_direct_match.cpp` | 227 |
+| `rpcs3/Emu/PBD/emulator/match/pbd_direct_match.h` | 129 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_hidden_selection.cpp` | 208 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_hidden_selection.h` | 361 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_lobby_command_steps.h` | 197 |
@@ -384,11 +385,11 @@ What surrounds a match between two players: the channel to the launcher for a se
 | `rpcs3/Emu/PBD/emulator/match/pbd_pick_transition.h` | 60 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_profile_steps.h` | 38 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_rank_screens.cpp` | 187 |
-| `rpcs3/Emu/PBD/emulator/match/pbd_rank_screens.h` | 107 |
+| `rpcs3/Emu/PBD/emulator/match/pbd_rank_screens.h` | 106 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_rematch_native.cpp` | 166 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_rematch_native.h` | 52 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_session_profiles.cpp` | 347 |
-| `rpcs3/Emu/PBD/emulator/match/pbd_spectator_boundary_steps.h` | 305 |
+| `rpcs3/Emu/PBD/emulator/match/pbd_spectator_boundary_steps.h` | 311 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_spectator_session.cpp` | 270 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_spectator_standby.h` | 122 |
 | `rpcs3/Emu/PBD/emulator/match/pbd_spectator_state.h` | 28 |
@@ -414,9 +415,10 @@ Custom costume records, their catalogue and wire shape, the costume select, and 
 | `rpcs3/Emu/PBD/core/customs/pbd_custom_wire.h` | 239 |
 | `rpcs3/Emu/PBD/core/customs/pbd_fight_money.h` | 108 |
 | `rpcs3/Emu/PBD/core/customs/pbd_picture_facing.h` | 32 |
+| `rpcs3/Emu/PBD/emulator/customs/pbd_catalogue_profile.h` | 38 |
 | `rpcs3/Emu/PBD/emulator/customs/pbd_costume_panel.h` | 115 |
 | `rpcs3/Emu/PBD/emulator/customs/pbd_costume_select.h` | 206 |
-| `rpcs3/Emu/PBD/emulator/customs/pbd_custom_catalogue_native.cpp` | 209 |
+| `rpcs3/Emu/PBD/emulator/customs/pbd_custom_catalogue_native.cpp` | 237 |
 | `rpcs3/Emu/PBD/emulator/customs/pbd_custom_catalogue_native.h` | 11 |
 | `rpcs3/Emu/PBD/emulator/customs/pbd_custom_editor.cpp` | 465 |
 | `rpcs3/Emu/PBD/emulator/customs/pbd_custom_editor.h` | 126 |
@@ -447,11 +449,11 @@ Scripted and live controller input, controller settings and takeover, the pad ha
 | `rpcs3/Emu/PBD/core/input/pbd_input_script.h` | 204 |
 | `rpcs3/Emu/PBD/core/input/pbd_input_script_format.h` | 95 |
 | `rpcs3/Emu/PBD/core/input/pbd_input_taps.h` | 137 |
-| `rpcs3/Emu/PBD/core/input/pbd_match_bind.h` | 124 |
+| `rpcs3/Emu/PBD/core/input/pbd_match_bind.h` | 155 |
 | `rpcs3/Emu/PBD/core/input/pbd_match_pad.h` | 67 |
 | `rpcs3/Emu/PBD/core/input/pbd_physical_key.h` | 47 |
 | `rpcs3/Emu/PBD/emulator/input/pbd_input_selection.cpp` | 254 |
-| `rpcs3/Emu/PBD/emulator/input/pbd_local_input.h` | 194 |
+| `rpcs3/Emu/PBD/emulator/input/pbd_local_input.h` | 211 |
 | `rpcs3/Input/pbd_controller_backend.cpp` | 2 |
 | `rpcs3/Input/pbd_controller_backend.h` | 42 |
 | `rpcs3/Input/pbd_controller_backend_state.h` | 2 |
@@ -475,28 +477,29 @@ Frame presentation and its pacing, in-game settings, the in-game menus and overl
 | `rpcs3/Emu/PBD/core/display/pbd_clip_buffer.h` | 301 |
 | `rpcs3/Emu/PBD/core/display/pbd_clip_hud.h` | 247 |
 | `rpcs3/Emu/PBD/core/display/pbd_display_rate.h` | 19 |
-| `rpcs3/Emu/PBD/core/display/pbd_game_overlay.h` | 165 |
+| `rpcs3/Emu/PBD/core/display/pbd_display_shape.h` | 150 |
+| `rpcs3/Emu/PBD/core/display/pbd_game_overlay.h` | 161 |
 | `rpcs3/Emu/PBD/core/display/pbd_game_overlay_fields.h` | 210 |
 | `rpcs3/Emu/PBD/core/display/pbd_game_overlay_model.h` | 422 |
 | `rpcs3/Emu/PBD/core/display/pbd_game_overlay_parser.h` | 415 |
 | `rpcs3/Emu/PBD/core/display/pbd_held_presentation.h` | 217 |
-| `rpcs3/Emu/PBD/core/display/pbd_live_stats.h` | 385 |
-| `rpcs3/Emu/PBD/core/display/pbd_live_stats_publisher.h` | 433 |
-| `rpcs3/Emu/PBD/core/display/pbd_live_stats_state.h` | 90 |
+| `rpcs3/Emu/PBD/core/display/pbd_live_stats.h` | 415 |
+| `rpcs3/Emu/PBD/core/display/pbd_live_stats_publisher.h` | 448 |
+| `rpcs3/Emu/PBD/core/display/pbd_live_stats_state.h` | 92 |
 | `rpcs3/Emu/PBD/core/display/pbd_presentation_rows.h` | 89 |
 | `rpcs3/Emu/PBD/core/display/pbd_screen_check.h` | 97 |
-| `rpcs3/Emu/PBD/core/display/pbd_settings_controller.h` | 404 |
-| `rpcs3/Emu/PBD/core/display/pbd_settings_input.h` | 248 |
-| `rpcs3/Emu/PBD/core/display/pbd_settings_model.h` | 552 |
+| `rpcs3/Emu/PBD/core/display/pbd_settings_controller.h` | 429 |
+| `rpcs3/Emu/PBD/core/display/pbd_settings_input.h` | 250 |
+| `rpcs3/Emu/PBD/core/display/pbd_settings_model.h` | 613 |
 | `rpcs3/Emu/PBD/core/display/pbd_settings_runtime.h` | 388 |
-| `rpcs3/Emu/PBD/core/display/pbd_settings_view.h` | 266 |
+| `rpcs3/Emu/PBD/core/display/pbd_settings_view.h` | 280 |
 | `rpcs3/Emu/PBD/core/display/pbd_shader_build.h` | 265 |
 | `rpcs3/Emu/PBD/core/display/pbd_shader_precompile_close.h` | 50 |
 | `rpcs3/Emu/PBD/core/display/pbd_stage_blur.h` | 157 |
 | `rpcs3/Emu/PBD/core/display/pbd_swapchain_rebuild.h` | 116 |
 | `rpcs3/Emu/PBD/core/display/pbd_watch_view.h` | 235 |
 | `rpcs3/Emu/PBD/emulator/display/pbd_frame_presentation.h` | 524 |
-| `rpcs3/Emu/PBD/emulator/display/pbd_overlay_controls.h` | 292 |
+| `rpcs3/Emu/PBD/emulator/display/pbd_overlay_controls.h` | 307 |
 | `rpcs3/Emu/PBD/emulator/display/pbd_present_identity.h` | 277 |
 | `rpcs3/Emu/PBD/emulator/display/pbd_present_pacing.h` | 153 |
 | `rpcs3/Emu/PBD/emulator/display/pbd_presentation_journal.h` | 120 |
@@ -506,11 +509,13 @@ Frame presentation and its pacing, in-game settings, the in-game menus and overl
 | `rpcs3/Emu/RSX/Overlays/PbdFonts/OFL-Barlow.txt` | 93 |
 | `rpcs3/Emu/RSX/Overlays/PbdFonts/OFL-PBD.txt` | 93 |
 | `rpcs3/Emu/RSX/Overlays/PbdFonts/PBDDisplay.otf` | binary |
+| `rpcs3/Emu/RSX/Overlays/overlay_glyph_cells.cpp` | 126 |
+| `rpcs3/Emu/RSX/Overlays/overlay_glyph_cells.h` | 91 |
 | `rpcs3/Emu/RSX/Overlays/pbd/overlay_pbd_button_layout.h` | 144 |
 | `rpcs3/Emu/RSX/Overlays/pbd/overlay_pbd_costume.h` | 115 |
 | `rpcs3/Emu/RSX/Overlays/pbd/overlay_pbd_draw.h` | 439 |
 | `rpcs3/Emu/RSX/Overlays/pbd/overlay_pbd_lettering.h` | 368 |
-| `rpcs3/Emu/RSX/Overlays/pbd/overlay_pbd_notices.h` | 625 |
+| `rpcs3/Emu/RSX/Overlays/pbd/overlay_pbd_notices.h` | 628 |
 | `rpcs3/Emu/RSX/Overlays/pbd/overlay_pbd_versus.h` | 328 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_challenger_drawing.h` | 97 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_clip_drawing.h` | 223 |
@@ -521,18 +526,18 @@ Frame presentation and its pacing, in-game settings, the in-game menus and overl
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas_x1_5.h` | 298 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas_x2.h` | 364 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas_x3.h` | 504 |
-| `rpcs3/Emu/RSX/Overlays/pbd/pbd_lobby_panel_drawing.h` | 368 |
-| `rpcs3/Emu/RSX/Overlays/pbd/pbd_lobby_set_overlay.cpp` | 474 |
+| `rpcs3/Emu/RSX/Overlays/pbd/pbd_lobby_panel_drawing.h` | 380 |
+| `rpcs3/Emu/RSX/Overlays/pbd/pbd_lobby_set_overlay.cpp` | 480 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_menu_overlay.cpp` | 123 |
-| `rpcs3/Emu/RSX/Overlays/pbd/pbd_overlay_canvas.h` | 466 |
-| `rpcs3/Emu/RSX/Overlays/pbd/pbd_overlays.cpp` | 189 |
+| `rpcs3/Emu/RSX/Overlays/pbd/pbd_overlay_canvas.h` | 467 |
+| `rpcs3/Emu/RSX/Overlays/pbd/pbd_overlays.cpp` | 191 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_overlays.h` | 250 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_practice_menu_drawing.h` | 468 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_practice_overlay.cpp` | 264 |
-| `rpcs3/Emu/RSX/Overlays/pbd/pbd_score_strip_drawing.h` | 362 |
-| `rpcs3/Emu/RSX/Overlays/pbd/pbd_settings_overlay.cpp` | 368 |
+| `rpcs3/Emu/RSX/Overlays/pbd/pbd_score_strip_drawing.h` | 361 |
+| `rpcs3/Emu/RSX/Overlays/pbd/pbd_settings_overlay.cpp` | 455 |
 | `rpcs3/Emu/RSX/Overlays/pbd/pbd_spectator_overlay.cpp` | 534 |
-| `rpcs3/Emu/RSX/Overlays/pbd/pbd_status_overlay.cpp` | 504 |
+| `rpcs3/Emu/RSX/Overlays/pbd/pbd_status_overlay.cpp` | 513 |
 | `rpcs3/Emu/RSX/Utils/pbd_render_scale.h` | 44 |
 | `rpcs3/Emu/RSX/VK/vkutils/device_create.h` | 29 |
 | `rpcs3/Emu/RSX/VK/vkutils/pbd_present_wait.h` | 181 |
@@ -570,22 +575,22 @@ Supported-profile identifiers: addresses and digests compared with the loaded ga
 | `rpcs3/Emu/PBD/core/game/pbd_code_digest.h` | 130 |
 | `rpcs3/Emu/PBD/core/game/pbd_features.h` | 10 |
 | `rpcs3/Emu/PBD/core/game/pbd_function_hook_config.h` | 67 |
-| `rpcs3/Emu/PBD/core/game/pbd_game_addresses.h` | 386 |
+| `rpcs3/Emu/PBD/core/game/pbd_game_addresses.h` | 384 |
 | `rpcs3/Emu/PBD/core/game/pbd_game_profile.h` | 181 |
 | `rpcs3/Emu/PBD/core/game/pbd_hle_pinned_order.inc` | 3877 |
 | `rpcs3/Emu/PBD/core/game/pbd_memory_dump.h` | 219 |
 | `rpcs3/Emu/PBD/core/game/pbd_random_caller.h` | 31 |
-| `rpcs3/Emu/PBD/core/game/pbd_supported_game.h` | 333 |
+| `rpcs3/Emu/PBD/core/game/pbd_supported_game.h` | 342 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_anchor_dump.cpp` | 186 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_anchor_dump.h` | 20 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_fighter_side.cpp` | 112 |
-| `rpcs3/Emu/PBD/emulator/game/pbd_fn_hook.cpp` | 300 |
+| `rpcs3/Emu/PBD/emulator/game/pbd_fn_hook.cpp` | 383 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_fn_hook.h` | 124 |
-| `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_configuration.cpp` | 508 |
+| `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_configuration.cpp` | 521 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_dispatch.cpp` | 422 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_event.h` | 55 |
-| `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_gates.cpp` | 355 |
-| `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_random.cpp` | 434 |
+| `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_gates.cpp` | 357 |
+| `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_random.cpp` | 435 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_report.cpp` | 335 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_state.h` | 477 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_function_hook_voice.cpp` | 534 |
@@ -594,9 +599,11 @@ Supported-profile identifiers: addresses and digests compared with the loaded ga
 | `rpcs3/Emu/PBD/emulator/game/pbd_guest_code.h` | 47 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_memory_dump_native.cpp` | 56 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_memory_dump_native.h` | 19 |
+| `rpcs3/Emu/PBD/emulator/game/pbd_move_observer.cpp` | 248 |
+| `rpcs3/Emu/PBD/emulator/game/pbd_move_observer.h` | 38 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_native_call.h` | 65 |
 | `rpcs3/Emu/PBD/emulator/game/pbd_ppu_object_name.cpp` | 101 |
-| `rpcs3/Emu/PBD/emulator/game/pbd_ppu_object_name.h` | 255 |
+| `rpcs3/Emu/PBD/emulator/game/pbd_ppu_object_name.h` | 260 |
 
 ### Session
 
@@ -610,7 +617,7 @@ One run of the game from boot to exit: the boot request, mode and options, the a
 | `rpcs3/Emu/PBD/core/session/pbd_diagnostic_harness.h` | 75 |
 | `rpcs3/Emu/PBD/core/session/pbd_diagnostic_slot.h` | 31 |
 | `rpcs3/Emu/PBD/core/session/pbd_emulator_identity.h` | 52 |
-| `rpcs3/Emu/PBD/core/session/pbd_environment_names.h` | 295 |
+| `rpcs3/Emu/PBD/core/session/pbd_environment_names.h` | 301 |
 | `rpcs3/Emu/PBD/core/session/pbd_environment_snapshot.h` | 284 |
 | `rpcs3/Emu/PBD/core/session/pbd_fight_tape.h` | 60 |
 | `rpcs3/Emu/PBD/core/session/pbd_fight_timing.h` | 197 |
@@ -620,7 +627,7 @@ One run of the game from boot to exit: the boot request, mode and options, the a
 | `rpcs3/Emu/PBD/core/session/pbd_freeze_probe.h` | 137 |
 | `rpcs3/Emu/PBD/core/session/pbd_freeze_rematch.h` | 25 |
 | `rpcs3/Emu/PBD/core/session/pbd_match_return.h` | 55 |
-| `rpcs3/Emu/PBD/core/session/pbd_match_summary.h` | 166 |
+| `rpcs3/Emu/PBD/core/session/pbd_match_summary.h` | 185 |
 | `rpcs3/Emu/PBD/core/session/pbd_mismatch_bundle.h` | 66 |
 | `rpcs3/Emu/PBD/core/session/pbd_output_gain.h` | 155 |
 | `rpcs3/Emu/PBD/core/session/pbd_player_audio.h` | 25 |
@@ -628,10 +635,10 @@ One run of the game from boot to exit: the boot request, mode and options, the a
 | `rpcs3/Emu/PBD/core/session/pbd_session_health.h` | 149 |
 | `rpcs3/Emu/PBD/core/session/pbd_session_history.h` | 86 |
 | `rpcs3/Emu/PBD/core/session/pbd_session_mode.h` | 148 |
-| `rpcs3/Emu/PBD/core/session/pbd_session_policy.h` | 106 |
+| `rpcs3/Emu/PBD/core/session/pbd_session_policy.h` | 110 |
 | `rpcs3/Emu/PBD/core/session/pbd_session_start.h` | 78 |
 | `rpcs3/Emu/PBD/core/session/pbd_session_trace.h` | 57 |
-| `rpcs3/Emu/PBD/core/session/pbd_session_wait.h` | 276 |
+| `rpcs3/Emu/PBD/core/session/pbd_session_wait.h` | 316 |
 | `rpcs3/Emu/PBD/core/session/pbd_setup_capture.h` | 186 |
 | `rpcs3/Emu/PBD/core/session/pbd_setup_capture_record.h` | 38 |
 | `rpcs3/Emu/PBD/core/session/pbd_setup_digest.h` | 98 |
@@ -641,7 +648,7 @@ One run of the game from boot to exit: the boot request, mode and options, the a
 | `rpcs3/Emu/PBD/core/session/pbd_transition_witness.h` | 159 |
 | `rpcs3/Emu/PBD/core/session/pbd_voice_health.h` | 36 |
 | `rpcs3/Emu/PBD/emulator/session/pbd_boot_dispatch.cpp` | 226 |
-| `rpcs3/Emu/PBD/emulator/session/pbd_boot_request.cpp` | 250 |
+| `rpcs3/Emu/PBD/emulator/session/pbd_boot_request.cpp` | 253 |
 | `rpcs3/Emu/PBD/emulator/session/pbd_boot_request.h` | 17 |
 | `rpcs3/Emu/PBD/emulator/session/pbd_boot_request_state.h` | 201 |
 | `rpcs3/Emu/PBD/emulator/session/pbd_diagnostic_output.h` | 22 |
@@ -678,7 +685,7 @@ JSON, the `PBD_*` environment switches, and what the program learns about the sy
 | `rpcs3/Emu/PBD/core/util/pbd_host.h` | 152 |
 | `rpcs3/Emu/PBD/core/util/pbd_host_timing.h` | 125 |
 | `rpcs3/Emu/PBD/core/util/pbd_json.h` | 150 |
-| `rpcs3/Emu/PBD/core/util/pbd_json_reader.h` | 495 |
+| `rpcs3/Emu/PBD/core/util/pbd_json_reader.h` | 499 |
 | `rpcs3/Emu/PBD/core/util/pbd_platform.h` | 21 |
 | `rpcs3/Emu/PBD/core/util/pbd_types.h` | 11 |
 | `rpcs3/util/pbd_install_argument.h` | 44 |
@@ -691,8 +698,9 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 |---|---|
 | `rpcs3/tests/pbd/advantage_tone_test.cpp` | 41 |
 | `rpcs3/tests/pbd/atrac_failure_test.cpp` | 292 |
+| `rpcs3/tests/pbd/background_speed_test.cpp` | 45 |
 | `rpcs3/tests/pbd/boot_stop_test.cpp` | 193 |
-| `rpcs3/tests/pbd/catalogue_builder_test.cpp` | 166 |
+| `rpcs3/tests/pbd/catalogue_builder_test.cpp` | 233 |
 | `rpcs3/tests/pbd/character_rule_test.cpp` | 191 |
 | `rpcs3/tests/pbd/checkpoint_versions_test.cpp` | 50 |
 | `rpcs3/tests/pbd/clip_buffer_test.cpp` | 215 |
@@ -709,6 +717,7 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/custom_online_test.cpp` | 394 |
 | `rpcs3/tests/pbd/diagnostic_file_test.cpp` | 540 |
 | `rpcs3/tests/pbd/direct_fallback_test.cpp` | 166 |
+| `rpcs3/tests/pbd/display_shape_test.cpp` | 170 |
 | `rpcs3/tests/pbd/env_parse_test.cpp` | 140 |
 | `rpcs3/tests/pbd/env_test.cpp` | 178 |
 | `rpcs3/tests/pbd/fight_money_test.cpp` | 266 |
@@ -726,7 +735,7 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/freeze_rematch_test.cpp` | 36 |
 | `rpcs3/tests/pbd/function_hook_config_test.cpp` | 646 |
 | `rpcs3/tests/pbd/game_host_test.cpp` | 643 |
-| `rpcs3/tests/pbd/game_overlay_test.cpp` | 780 |
+| `rpcs3/tests/pbd/game_overlay_test.cpp` | 822 |
 | `rpcs3/tests/pbd/game_profile_test.cpp` | 135 |
 | `rpcs3/tests/pbd/game_window_lifetime_test.cpp` | 21 |
 | `rpcs3/tests/pbd/held_match_test.cpp` | 482 |
@@ -738,32 +747,34 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/input_taps_direction_test.cpp` | 89 |
 | `rpcs3/tests/pbd/input_taps_test.cpp` | 250 |
 | `rpcs3/tests/pbd/install_argument_test.cpp` | 33 |
-| `rpcs3/tests/pbd/json_reader_randomized_test.cpp` | 237 |
+| `rpcs3/tests/pbd/json_reader_randomized_test.cpp` | 255 |
 | `rpcs3/tests/pbd/json_test.cpp` | 49 |
 | `rpcs3/tests/pbd/linux_game_host_test.cpp` | 175 |
 | `rpcs3/tests/pbd/linux_keyboard_test.cpp` | 68 |
 | `rpcs3/tests/pbd/lobby_continuation_checks.h` | 134 |
 | `rpcs3/tests/pbd/lobby_set_driver_model.h` | 183 |
 | `rpcs3/tests/pbd/lobby_set_driver_test.cpp` | 1826 |
-| `rpcs3/tests/pbd/match_bind_test.cpp` | 193 |
+| `rpcs3/tests/pbd/match_bind_test.cpp` | 251 |
 | `rpcs3/tests/pbd/match_recording_test.cpp` | 141 |
-| `rpcs3/tests/pbd/match_summary_test.cpp` | 251 |
+| `rpcs3/tests/pbd/match_summary_test.cpp` | 273 |
 | `rpcs3/tests/pbd/memory_dump_test.cpp` | 191 |
+| `rpcs3/tests/pbd/move_capture_test.cpp` | 262 |
 | `rpcs3/tests/pbd/null_audio_backend_test.cpp` | 39 |
 | `rpcs3/tests/pbd/output_gain_test.cpp` | 539 |
+| `rpcs3/tests/pbd/overlay_text_pages_test.cpp` | 420 |
 | `rpcs3/tests/pbd/owned_process_test.cpp` | 127 |
 | `rpcs3/tests/pbd/owner_flags_test.cpp` | 119 |
 | `rpcs3/tests/pbd/package_path_test.cpp` | 14 |
 | `rpcs3/tests/pbd/pbd_test.h` | 81 |
-| `rpcs3/tests/pbd/pbd_tests.cmake` | 157 |
-| `rpcs3/tests/pbd/pbd_tests.props` | 440 |
-| `rpcs3/tests/pbd/peer_auth_test.cpp` | 1117 |
+| `rpcs3/tests/pbd/pbd_tests.cmake` | 161 |
+| `rpcs3/tests/pbd/pbd_tests.props` | 453 |
+| `rpcs3/tests/pbd/peer_auth_test.cpp` | 1162 |
 | `rpcs3/tests/pbd/peer_endpoint_test.cpp` | 155 |
 | `rpcs3/tests/pbd/peer_key_pipe_test.cpp` | 301 |
 | `rpcs3/tests/pbd/peer_log_test.cpp` | 247 |
 | `rpcs3/tests/pbd/peer_message_conformance_test.cpp` | 178 |
-| `rpcs3/tests/pbd/peer_message_test.cpp` | 566 |
-| `rpcs3/tests/pbd/peer_wait_test.cpp` | 1650 |
+| `rpcs3/tests/pbd/peer_message_test.cpp` | 598 |
+| `rpcs3/tests/pbd/peer_wait_test.cpp` | 2341 |
 | `rpcs3/tests/pbd/pick_transition_test.cpp` | 157 |
 | `rpcs3/tests/pbd/player_seats_test.cpp` | 133 |
 | `rpcs3/tests/pbd/portable_parser_random_test.cpp` | 205 |
@@ -778,8 +789,8 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/practice_menu_pointer_checks.h` | 211 |
 | `rpcs3/tests/pbd/practice_menu_reference_checks.h` | 296 |
 | `rpcs3/tests/pbd/practice_menu_settings_checks.h` | 260 |
-| `rpcs3/tests/pbd/practice_menu_test.cpp` | 1215 |
-| `rpcs3/tests/pbd/practice_moment_test.cpp` | 1197 |
+| `rpcs3/tests/pbd/practice_menu_test.cpp` | 1228 |
+| `rpcs3/tests/pbd/practice_moment_test.cpp` | 1361 |
 | `rpcs3/tests/pbd/practice_movement_presets_test.cpp` | 333 |
 | `rpcs3/tests/pbd/practice_movement_test.cpp` | 836 |
 | `rpcs3/tests/pbd/practice_precision_test.cpp` | 182 |
@@ -805,13 +816,13 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/rematch_json_test.cpp` | 98 |
 | `rpcs3/tests/pbd/rematch_test.cpp` | 193 |
 | `rpcs3/tests/pbd/render_scale_test.cpp` | 32 |
-| `rpcs3/tests/pbd/replay_actor_records_test.cpp` | 494 |
+| `rpcs3/tests/pbd/replay_actor_records_test.cpp` | 570 |
 | `rpcs3/tests/pbd/replay_background_test.cpp` | 348 |
-| `rpcs3/tests/pbd/replay_bank_offset_test.cpp` | 178 |
+| `rpcs3/tests/pbd/replay_bank_offset_test.cpp` | 230 |
 | `rpcs3/tests/pbd/replay_carry_codec_test.cpp` | 719 |
-| `rpcs3/tests/pbd/replay_difference_test.cpp` | 146 |
+| `rpcs3/tests/pbd/replay_difference_test.cpp` | 183 |
 | `rpcs3/tests/pbd/replay_entry_test.cpp` | 87 |
-| `rpcs3/tests/pbd/replay_game_file_parser_audit_test.cpp` | 720 |
+| `rpcs3/tests/pbd/replay_game_file_parser_audit_test.cpp` | 736 |
 | `rpcs3/tests/pbd/replay_projection_test.cpp` | 192 |
 | `rpcs3/tests/pbd/replay_resource_reference_test.cpp` | 75 |
 | `rpcs3/tests/pbd/replay_rewind_test.cpp` | 138 |
@@ -829,8 +840,8 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/session_start_test.cpp` | 177 |
 | `rpcs3/tests/pbd/set_channel_parser_audit_test.cpp` | 80 |
 | `rpcs3/tests/pbd/set_channel_test.cpp` | 1640 |
-| `rpcs3/tests/pbd/set_notices_test.cpp` | 572 |
-| `rpcs3/tests/pbd/settings_menu_test.cpp` | 1099 |
+| `rpcs3/tests/pbd/set_notices_test.cpp` | 729 |
+| `rpcs3/tests/pbd/settings_menu_test.cpp` | 1199 |
 | `rpcs3/tests/pbd/setup_capture_test.cpp` | 219 |
 | `rpcs3/tests/pbd/setup_digest_test.cpp` | 197 |
 | `rpcs3/tests/pbd/shader_build_test.cpp` | 241 |
@@ -838,7 +849,7 @@ GoogleTest tests of the pieces that need no running emulator, built into upstrea
 | `rpcs3/tests/pbd/socket_test.cpp` | 118 |
 | `rpcs3/tests/pbd/sound_options_test.cpp` | 180 |
 | `rpcs3/tests/pbd/spectator_channel_model.h` | 200 |
-| `rpcs3/tests/pbd/spectator_channel_test.cpp` | 1860 |
+| `rpcs3/tests/pbd/spectator_channel_test.cpp` | 1903 |
 | `rpcs3/tests/pbd/spectator_packet_random_test.cpp` | 177 |
 | `rpcs3/tests/pbd/spectator_parser_audit_test.cpp` | 175 |
 | `rpcs3/tests/pbd/spectator_presentation_checks.h` | 190 |
@@ -867,22 +878,23 @@ The fork's own pages, design notes, the build scripts and dependency lock, the s
 | `.github/workflows/pbd-checks.yml` | 174 |
 | `ARCHITECTURE.md` | 190 |
 | `CHECKS.md` | 36 |
-| `KNOWN-DEBT.md` | 30 |
+| `KNOWN-DEBT.md` | 33 |
 | `README.rpcs3.md` | 42 |
 | `Utilities/pbd_stage_names_gen.mjs` | 80 |
 | `docs/compatibility-identifiers.md` | 118 |
 | `docs/core-target.md` | 26 |
 | `docs/custom-costume-compatibility.md` | 85 |
 | `docs/custom-costume-records.md` | 87 |
+| `docs/design/display-shape.md` | 55 |
 | `docs/design/game-hosting.md` | 71 |
-| `docs/design/game-start-capsule.md` | 166 |
+| `docs/design/game-start-capsule.md` | 168 |
 | `docs/design/lobby-presentation.md` | 28 |
 | `docs/design/move-list-reader.md` | 37 |
-| `docs/design/native-network-recovery.md` | 52 |
+| `docs/design/native-network-recovery.md` | 55 |
 | `docs/design/netcode-fight-start-prediction.md` | 62 |
 | `docs/design/netcode-phase-delay.md` | 40 |
 | `docs/design/netcode-restore-clock.md` | 40 |
-| `docs/design/netcode-segment-barrier.md` | 54 |
+| `docs/design/netcode-segment-barrier.md` | 55 |
 | `docs/design/netcode-session-digests.md` | 42 |
 | `docs/design/netcode-time-sync.md` | 41 |
 | `docs/design/paired-game-start.md` | 24 |
@@ -893,11 +905,11 @@ The fork's own pages, design notes, the build scripts and dependency lock, the s
 | `docs/design/session-input-records.md` | 57 |
 | `docs/design/spectator-wire.md` | 64 |
 | `docs/diagnostic-records.md` | 71 |
-| `docs/environment-controls.md` | 182 |
+| `docs/environment-controls.md` | 186 |
 | `docs/pbd-build-family.md` | 29 |
 | `docs/pbd-hle-order.md` | 24 |
 | `docs/pbd-session-contract.md` | 229 |
-| `docs/platform-dependencies.md` | 27 |
+| `docs/platform-dependencies.md` | 28 |
 | `tools/atrac_au_replay.cpp` | 70 |
 | `tools/atrac_failure_packet.py` | 90 |
 | `tools/audio_session_identity_test.cpp` | 181 |
@@ -948,6 +960,9 @@ The fork's own pages, design notes, the build scripts and dependency lock, the s
 |---|---|
 | `Utilities/pbd_owned_process.h` | 99 |
 | `rpcs3/Emu/Memory/vm_read_once.h` | 49 |
+| `rpcs3/Emu/PBD/core/stats/pbd_move_capture.h` | 196 |
+| `rpcs3/Emu/PBD/core/stats/pbd_tick_rows.h` | 108 |
+| `rpcs3/tests/test_rsx_fifo.cpp` | 185 |
 
 ## Upstream files the fork changes
 
@@ -964,10 +979,10 @@ pages; upstream's README is kept as `README.rpcs3.md`. Every other upstream file
 | `3rdparty/CMakeLists.txt` | 8 | 2 |
 | `3rdparty/libsdl-org/CMakeLists.txt` | 7 | 0 |
 | `3rdparty/llvm/CMakeLists.txt` | 2 | 0 |
-| `BUILDING.md` | 62 | 169 |
+| `BUILDING.md` | 67 | 166 |
 | `CMakeLists.txt` | 11 | 0 |
 | `CMakePresets.json` | 33 | 0 |
-| `README.md` | 51 | 25 |
+| `README.md` | 54 | 25 |
 | `Utilities/File.cpp` | 179 | 84 |
 | `Utilities/File.h` | 20 | 1 |
 | `Utilities/JITLLVM.cpp` | 8 | 0 |
@@ -975,7 +990,7 @@ pages; upstream's README is kept as `README.rpcs3.md`. Every other upstream file
 | `buildfiles/msvc/common_default.props` | 18 | 1 |
 | `buildfiles/msvc/rpcs3_default.props` | 5 | 0 |
 | `pre-commit.readme` | 3 | 3 |
-| `rpcs3/CMakeLists.txt` | 34 | 2 |
+| `rpcs3/CMakeLists.txt` | 35 | 2 |
 | `rpcs3/Crypto/unpkg.cpp` | 2 | 6 |
 | `rpcs3/Emu/Audio/AudioBackend.cpp` | 41 | 2 |
 | `rpcs3/Emu/Audio/Cubeb/CubebBackend.cpp` | 19 | 6 |
@@ -984,7 +999,7 @@ pages; upstream's README is kept as `README.rpcs3.md`. Every other upstream file
 | `rpcs3/Emu/Audio/XAudio2/XAudio2Backend.cpp` | 6 | 138 |
 | `rpcs3/Emu/Audio/XAudio2/XAudio2Backend.h` | 1 | 19 |
 | `rpcs3/Emu/Audio/audio_utils.cpp` | 3 | 1 |
-| `rpcs3/Emu/CMakeLists.txt` | 174 | 4 |
+| `rpcs3/Emu/CMakeLists.txt` | 176 | 4 |
 | `rpcs3/Emu/CPU/CPUThread.cpp` | 22 | 0 |
 | `rpcs3/Emu/CPU/CPUThread.h` | 2 | 0 |
 | `rpcs3/Emu/Cell/Modules/cellAtracXdec.cpp` | 71 | 0 |
@@ -1001,7 +1016,7 @@ pages; upstream's README is kept as `README.rpcs3.md`. Every other upstream file
 | `rpcs3/Emu/Cell/PPUModule.h` | 12 | 3 |
 | `rpcs3/Emu/Cell/PPUThread.cpp` | 244 | 26 |
 | `rpcs3/Emu/Cell/PPUThread.h` | 16 | 0 |
-| `rpcs3/Emu/Cell/PPUTranslator.cpp` | 184 | 1 |
+| `rpcs3/Emu/Cell/PPUTranslator.cpp` | 199 | 1 |
 | `rpcs3/Emu/Cell/PPUTranslator.h` | 17 | 0 |
 | `rpcs3/Emu/Cell/SPUCommonRecompiler.cpp` | 7 | 4 |
 | `rpcs3/Emu/Cell/SPULLVMRecompiler.cpp` | 55 | 7 |
@@ -1022,6 +1037,7 @@ pages; upstream's README is kept as `README.rpcs3.md`. Every other upstream file
 | `rpcs3/Emu/GDB.h` | 25 | 16 |
 | `rpcs3/Emu/Memory/vm.cpp` | 53 | 2 |
 | `rpcs3/Emu/Memory/vm.h` | 8 | 0 |
+| `rpcs3/Emu/RSX/Common/ring_buffer_helper.h` | 21 | 4 |
 | `rpcs3/Emu/RSX/Core/RSXCoreRenderer.cpp` | 89 | 0 |
 | `rpcs3/Emu/RSX/Core/RSXCoreRenderer.h` | 12 | 0 |
 | `rpcs3/Emu/RSX/Core/RSXDisplay.h` | 30 | 4 |
@@ -1031,33 +1047,40 @@ pages; upstream's README is kept as `README.rpcs3.md`. Every other upstream file
 | `rpcs3/Emu/RSX/Core/RSXDisplayOutput.h` | 2 | 1 |
 | `rpcs3/Emu/RSX/GL/GLGSRender.cpp` | 5 | 0 |
 | `rpcs3/Emu/RSX/GL/GLGSRender.h` | 15 | 0 |
-| `rpcs3/Emu/RSX/GL/GLOverlays.cpp` | 3 | 2 |
-| `rpcs3/Emu/RSX/GL/GLOverlays.h` | 1 | 1 |
-| `rpcs3/Emu/RSX/GL/GLPresent.cpp` | 108 | 17 |
+| `rpcs3/Emu/RSX/GL/GLOverlays.cpp` | 11 | 2 |
+| `rpcs3/Emu/RSX/GL/GLOverlays.h` | 2 | 1 |
+| `rpcs3/Emu/RSX/GL/GLPresent.cpp` | 133 | 23 |
 | `rpcs3/Emu/RSX/GSFrameBase.h` | 7 | 1 |
 | `rpcs3/Emu/RSX/NV47/HW/nv406e.cpp` | 56 | 1 |
-| `rpcs3/Emu/RSX/Overlays/overlay_fonts.cpp` | 2 | 0 |
+| `rpcs3/Emu/RSX/Overlays/overlay_controls.cpp` | 17 | 1 |
+| `rpcs3/Emu/RSX/Overlays/overlay_controls.h` | 3 | 1 |
+| `rpcs3/Emu/RSX/Overlays/overlay_fonts.cpp` | 191 | 67 |
+| `rpcs3/Emu/RSX/Overlays/overlay_fonts.h` | 56 | 2 |
 | `rpcs3/Emu/RSX/Overlays/overlay_message.cpp` | 19 | 17 |
 | `rpcs3/Emu/RSX/Overlays/overlay_message.h` | 12 | 5 |
+| `rpcs3/Emu/RSX/Overlays/overlay_osk.cpp` | 3 | 1 |
+| `rpcs3/Emu/RSX/Overlays/overlay_osk.h` | 1 | 0 |
 | `rpcs3/Emu/RSX/Overlays/overlay_perf_metrics.cpp` | 6 | 0 |
 | `rpcs3/Emu/RSX/Overlays/overlays.h` | 7 | 0 |
 | `rpcs3/Emu/RSX/Program/GLSLInterpreter/VertexInterpreter.glsl` | 23 | 16 |
-| `rpcs3/Emu/RSX/RSXFIFO.cpp` | 30 | 0 |
+| `rpcs3/Emu/RSX/RSXFIFO.cpp` | 37 | 4 |
 | `rpcs3/Emu/RSX/RSXFIFO.h` | 5 | 0 |
 | `rpcs3/Emu/RSX/RSXThread.cpp` | 385 | 1 |
 | `rpcs3/Emu/RSX/RSXThread.h` | 67 | 2 |
 | `rpcs3/Emu/RSX/RSXZCULL.cpp` | 6 | 3 |
-| `rpcs3/Emu/RSX/Utils/rsx_utils.h` | 12 | 5 |
+| `rpcs3/Emu/RSX/Utils/rsx_utils.cpp` | 6 | 1 |
+| `rpcs3/Emu/RSX/Utils/rsx_utils.h` | 14 | 5 |
 | `rpcs3/Emu/RSX/VK/VKDMA.cpp` | 3 | 0 |
 | `rpcs3/Emu/RSX/VK/VKGSRender.cpp` | 135 | 4 |
 | `rpcs3/Emu/RSX/VK/VKGSRender.h` | 69 | 0 |
-| `rpcs3/Emu/RSX/VK/VKOverlays.cpp` | 3 | 2 |
-| `rpcs3/Emu/RSX/VK/VKOverlays.h` | 1 | 1 |
+| `rpcs3/Emu/RSX/VK/VKOverlays.cpp` | 27 | 8 |
+| `rpcs3/Emu/RSX/VK/VKOverlays.h` | 2 | 1 |
 | `rpcs3/Emu/RSX/VK/VKPipelineCompiler.cpp` | 22 | 3 |
-| `rpcs3/Emu/RSX/VK/VKPresent.cpp` | 744 | 58 |
+| `rpcs3/Emu/RSX/VK/VKPresent.cpp` | 768 | 62 |
 | `rpcs3/Emu/RSX/VK/VKShaderInterpreter.cpp` | 442 | 92 |
 | `rpcs3/Emu/RSX/VK/VKShaderInterpreter.h` | 57 | 1 |
 | `rpcs3/Emu/RSX/VK/VulkanAPI.h` | 1 | 1 |
+| `rpcs3/Emu/RSX/VK/vkutils/data_heap.cpp` | 6 | 0 |
 | `rpcs3/Emu/RSX/VK/vkutils/device.cpp` | 78 | 3 |
 | `rpcs3/Emu/RSX/VK/vkutils/device.h` | 14 | 0 |
 | `rpcs3/Emu/RSX/VK/vkutils/instance.cpp` | 18 | 1 |
@@ -1082,11 +1105,11 @@ pages; upstream's README is kept as `README.rpcs3.md`. Every other upstream file
 | `rpcs3/Input/sdl_pad_handler.cpp` | 12 | 0 |
 | `rpcs3/Input/sdl_pad_handler.h` | 2 | 0 |
 | `rpcs3/VKGSRender.vcxproj` | 3 | 1 |
-| `rpcs3/emucore.vcxproj` | 489 | 5 |
-| `rpcs3/emucore.vcxproj.filters` | 293 | 0 |
+| `rpcs3/emucore.vcxproj` | 495 | 5 |
+| `rpcs3/emucore.vcxproj.filters` | 299 | 0 |
 | `rpcs3/main.cpp` | 13 | 0 |
 | `rpcs3/module_verifier.cpp` | 32 | 5 |
-| `rpcs3/rpcs3.cpp` | 174 | 23 |
+| `rpcs3/rpcs3.cpp` | 185 | 23 |
 | `rpcs3/rpcs3.ico` | binary | binary |
 | `rpcs3/rpcs3.rc` | 3 | 0 |
 | `rpcs3/rpcs3.vcxproj` | 27 | 5 |
@@ -1098,7 +1121,7 @@ pages; upstream's README is kept as `README.rpcs3.md`. Every other upstream file
 | `rpcs3/rpcs3qt/gui_application.cpp` | 23 | 7 |
 | `rpcs3/rpcs3qt/gui_application.h` | 6 | 0 |
 | `rpcs3/rpcs3qt/qt_utils.cpp` | 5 | 15 |
-| `rpcs3/tests/rpcs3_test.vcxproj` | 1 | 0 |
+| `rpcs3/tests/rpcs3_test.vcxproj` | 2 | 0 |
 | `rpcs3/tests/test.cpp` | 5 | 1 |
 | `rpcs3/tests/test_dmux_pamf.cpp` | 24 | 7 |
 | `rpcs3/util/logs.cpp` | 64 | 8 |

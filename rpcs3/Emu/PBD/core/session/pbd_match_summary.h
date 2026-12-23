@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,6 +24,8 @@ namespace pbd::match_summary
 		std::uint64_t longest_corrected_ns = 0, longest_correction_ns = 0, holds = 0, hold_ns = 0, longest_hold_ns = 0;
 		std::int64_t lead_milliticks = 0;
 		std::uint64_t lead_samples = 0;
+		// This seat's delay changes during the game, and the lowest and highest delay they passed through.
+		std::uint32_t delay_steps = 0, delay_min = ~0u, delay_max = 0;
 
 		void start(std::uint32_t number, std::uint32_t stage_id, std::uint32_t p1, std::uint32_t p2) noexcept
 		{
@@ -89,6 +92,14 @@ namespace pbd::match_summary
 				longest_hold_ns = std::max(longest_hold_ns, elapsed);
 			}
 		}
+		void delay_step(std::uint32_t from, std::uint32_t to) noexcept
+		{
+			if (!active)
+				return;
+			++delay_steps;
+			delay_min = std::min({delay_min, from, to});
+			delay_max = std::max({delay_max, from, to});
+		}
 		void lead(std::int32_t milliticks) noexcept
 		{
 			if (active && previous_fight)
@@ -107,6 +118,10 @@ namespace pbd::match_summary
 		std::uint32_t rtt_count = 0;
 		std::string_view build;
 		foreign_writes::snapshot foreign;
+		// Per-seat delay: the other seat's opening delay (absent with one shared delay). A locked set's counts of reports of
+		// another delay and of short leads, and the push model's dropped samples, are this session's totals so far.
+		std::optional<std::uint32_t> opponent_delay;
+		std::uint32_t delay_mismatch = 0, lead_short = 0, forced = 0, predrops = 0;
 	};
 
 	// Only called after the game. RTT uses the session's existing last-128 sample ring, not a second fight-time sampler.
@@ -161,6 +176,10 @@ namespace pbd::match_summary
 		       ",\"rtt_p95_us\":" + (count ? number(f.rtt[(count * 95 + 99) / 100 - 1]) : "null") +
 		       ",\"lead_samples\":" + number(c.lead_samples) + ",\"mean_lead_milliticks\":" +
 		       (c.lead_samples ? decimal(double(c.lead_milliticks) / double(c.lead_samples)) : "null") +
-		       ",\"foreign_first_writes\":" + number(f.foreign.count) + ",\"foreign_first_writers\":[" + writers + "]}";
+		       ",\"foreign_first_writes\":" + number(f.foreign.count) + ",\"foreign_first_writers\":[" + writers + "]" +
+		       ",\"opponent_input_delay\":" + (f.opponent_delay ? number(*f.opponent_delay) : "null") + ",\"delay_steps\":" + number(c.delay_steps) +
+		       ",\"delay_min\":" + number(std::min(c.delay_min, f.delay)) + ",\"delay_max\":" + number(std::max(c.delay_max, f.delay)) +
+		       ",\"peer_delay_mismatch\":" + number(f.delay_mismatch) + ",\"peer_lead_short\":" + number(f.lead_short) +
+		       ",\"phase_delay_forced\":" + number(f.forced) + ",\"phase_delay_predrops\":" + number(f.predrops) + "}";
 	}
 } // namespace pbd::match_summary

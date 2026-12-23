@@ -22,6 +22,15 @@ namespace pbd::match_bind
 		std::optional<std::uint32_t> prediction_bound, input_delay;
 		// The set enables the rule; its lookahead follows the applied delay, including an automatic delay announced later.
 		std::optional<bool> throw_break;
+		// peer.delayRules from a launcher that learned delayRulesAtBind: a locked set (Ranked), or each seat at its own delay
+		// with the other seat's opening delay and this seat's floor. A held game takes these from the bind only.
+		struct delay_rule_set
+		{
+			bool locked = false;
+			std::optional<std::uint32_t> opponent;
+			std::uint32_t floor = 0;
+		};
+		std::optional<delay_rule_set> delay_rules;
 	};
 	inline json::result<configuration> parse(std::string_view text, const identity& expected)
 	{
@@ -38,6 +47,7 @@ namespace pbd::match_bind
 		const auto* delay = peer && peer->kind == json_kind::object ? peer->find("inputDelay") : nullptr;
 		const auto* prediction = peer && peer->kind == json_kind::object ? peer->find("predictionBound") : nullptr;
 		const auto* rule = peer && peer->kind == json_kind::object ? peer->find("throwBreak") : nullptr;
+		const auto* rules = peer && peer->kind == json_kind::object ? peer->find("delayRules") : nullptr;
 		configuration out;
 		out.relayed = detail::is(route, "relay");
 		out.activate = stream != nullptr;
@@ -49,7 +59,7 @@ namespace pbd::match_bind
 			!detail::is(value.find("emulatorSha256"), expected.emulator) ||
 			!detail::is(value.find("recipeSha256"), expected.recipe) ||
 			!detail::identifier(value.find("setId")) || !detail::number32(value.find("seed"), 1, 0xffffffffu, out.seed) ||
-			!peer || peer->kind != json_kind::object || peer->fields.size() != 5u + (route ? 1u : 0u) + (delay || prediction ? 2u : 0u) + (rule ? 1u : 0u) ||
+			!peer || peer->kind != json_kind::object || peer->fields.size() != 5u + (route ? 1u : 0u) + (delay || prediction ? 2u : 0u) + (rule ? 1u : 0u) + (rules ? 1u : 0u) ||
 			(route && !out.relayed && !detail::is(route, "direct")) ||
 			!detail::number32(peer->find("role"), 0, 1, out.role) ||
 			!detail::number32(peer->find("session"), 1, 0xffffffffu, out.session) ||
@@ -66,6 +76,21 @@ namespace pbd::match_bind
 				!enabled || enabled->kind != json_kind::boolean)
 				return {{}, "match_bind_throw_break_invalid"};
 			out.throw_break = enabled->truth;
+		}
+		if (rules)
+		{
+			configuration::delay_rule_set rule_set;
+			const auto* locked = rules->find("locked");
+			const auto* opponent = rules->find("opponentDelay");
+			const auto* floor = rules->find("floor");
+			std::uint32_t frames = 0;
+			if (!delay || !prediction || rules->kind != json_kind::object || rules->fields.size() != (opponent ? 3u : 1u) || !locked ||
+				locked->kind != json_kind::boolean || (opponent && (!detail::number32(opponent, 0, 5, frames) || !detail::number32(floor, 0, 5, rule_set.floor))))
+				return {{}, "match_bind_delay_rules_invalid"};
+			rule_set.locked = locked->truth;
+			if (opponent)
+				rule_set.opponent = frames;
+			out.delay_rules = rule_set;
 		}
 		if (delay || prediction)
 		{
@@ -91,7 +116,7 @@ namespace pbd::match_bind
 		       ",\"checkpointSha256\":" + json::quoted(value.checkpoint) + ",\"emulatorSha256\":" + json::quoted(value.emulator) +
 		       ",\"recipeSha256\":" + json::quoted(value.recipe) + ",\"origin\":0,\"scene\":3,\"subscene\":44,\"assignedSideAtBind\":" +
 		       (assigned_side_at_bind ? "true" : "false") + ",\"routeAtBind\":true,\"activationAtBind\":true,\"delayAtBind\":true,\"throwBreakAtBind\":" +
-		       std::to_string(throw_break::rule_version) + ",\"returnAtEnd\":true,\"watchAtBind\":true}\n";
+		       std::to_string(throw_break::rule_version) + ",\"delayRulesAtBind\":1,\"returnAtEnd\":true,\"watchAtBind\":true}\n";
 	}
 	inline std::string bound_text(const identity& value, std::string_view set, const configuration* peer = nullptr)
 	{
@@ -104,6 +129,12 @@ namespace pbd::match_bind
 												 "") +
 		       (peer && peer->throw_break ? ",\"throwBreak\":{\"version\":" + std::to_string(throw_break::rule_version) +
 												",\"enabled\":" + (*peer->throw_break ? "true" : "false") + "}" :
+											"") +
+		       (peer && peer->delay_rules ? ",\"delayRules\":{\"locked\":" + std::string(peer->delay_rules->locked ? "true" : "false") +
+												(peer->delay_rules->opponent ? ",\"opponentDelay\":" + std::to_string(*peer->delay_rules->opponent) +
+																				   ",\"floor\":" + std::to_string(peer->delay_rules->floor) :
+																			   "") +
+												"}" :
 											"") +
 		       "}\n";
 	}

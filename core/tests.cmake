@@ -5,6 +5,7 @@ set(PBD_CORE_TESTS
     peer_message_test.cpp
     peer_message_conformance_test.cpp
     prediction_limit_test.cpp
+    move_capture_test.cpp
     controller_takeover_test.cpp
     input_script_format_test.cpp
     input_taps_direction_test.cpp
@@ -30,6 +31,7 @@ set(PBD_CORE_TESTS
     setup_capture_test.cpp
     setup_digest_test.cpp
     clip_hud_test.cpp
+    display_shape_test.cpp
     practice_controls_test.cpp
     practice_input_delay_test.cpp
     practice_random_test.cpp

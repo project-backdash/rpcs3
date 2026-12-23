@@ -2180,7 +2180,7 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			ppu_loader.error("PBD probe configuration rejected; refusing guest launch");
 			pbd::fn_hook::reject_configuration_launch();
 		}
-		pbd::custom_catalogue::load_at_boot(elf);
+		pbd::custom_catalogue::load_at_boot(elf, elf_path);
 		pbd::custom_catalogue::prepare_at_setup(elf, elf_path, ar != nullptr);
 	}
 

@@ -222,8 +222,7 @@ namespace pbd::session_runtime
 		void prepare_lobby_clean_start(pbd::lobby_set::clean_start& clean, u32& counter);
 		bool accept_lobby_selection();
 
-		// A watcher's boundary: a standby's bind and its end, the clean start and the catch-up pace
-		//.
+		// A watcher's boundary: a standby's bind and its end, the clean start and the catch-up pace.
 		bool spectator_standby();
 		void watch_live_set();
 		bool end_spectator_standby(const std::filesystem::path& root, session_clock::time_point from, const char* reason, u32 how);

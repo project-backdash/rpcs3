@@ -4,6 +4,7 @@
 // boundary and the overlays draw it; nothing here touches input or game state.
 
 #include "Emu/PBD/core/display/pbd_game_overlay_model.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
 #include "Emu/PBD/core/match/pbd_rank_stakes.h"
 #include "Emu/PBD/core/game/pbd_game_profile.h"
 
@@ -346,6 +347,17 @@ namespace pbd::set_notices
 		       (relayed ? "Relay" : "Direct");
 	}
 
+	// Whether the connection line over the game draws. In the current set it shows only while a round is fought, over
+	// the round call and the fight. The compact line holds only the delays: through a fight it shows the local delay
+	// alone, and elsewhere it waits for a second value, the opponent's delay or a queued change.
+	inline constexpr bool connection_shown(bool current_set, screen now, bool compact, bool second_value) noexcept
+	{
+		const bool fighting = current_set && now == screen::fight;
+		if (current_set && now != screen::round_intro && !fighting)
+			return false;
+		return !compact || fighting || second_value;
+	}
+
 	// The leave chord's line while it is held: a Ranked set says the hold forfeits it; then "Leaving".
 	inline std::string leave_words(set_mode mode, bool set_complete, bool done)
 	{
@@ -516,6 +528,54 @@ namespace pbd::set_notices
 		inline constexpr float challenger_caption_y = 307.f, challenger_name_y = 333.f, challenger_plate_top = 343.f;
 		inline constexpr float challenger_rows_x = 470.f, challenger_rows_w = 340.f, challenger_rows_top = 440.f;
 		inline constexpr float challenger_pill_x = 490.f, challenger_pill_y = 500.f, challenger_pill_w = 300.f, challenger_pill_h = 120.f;
+
+		// The game picture on the 1280 x 720 canvas, and the places the lobby notices take from the game's fight HUD in it. At
+		// 16:9 the picture is the whole canvas and the places are the constants above. A 4:3 player sees the middle 960 x 720
+		// (the canvas fills the 16:9 area, the picture its full height, pbd_display_shape.h), and the game lays its fight HUD
+		// out for 4:3 there: shorter bars, rank plates 8/9 as wide, the rows lower. The 4:3 places were measured on the game's
+		// own 720 x 480 4:3 picture, which the 4:3 HUD matches: the rank plates' outer edges at 8.9 % and 90.4 % of the picture
+		// width and 6 lower, the names 8 lower, the bars at 8.4 % to 44.8 % and 54.6 % to 90.9 %.
+		struct picture_layout
+		{
+			float left, right;
+			// The life bar's plate box: the left plate's left edge, the right plate's right edge, the top of both.
+			float plate_left, plate_right, plate_top;
+			// Between games: the name bands where the life bars were (outer edges, width and top), the plates under them,
+			// the stake words under a threatened plate (outer edges and top).
+			float band_left, band_right, band_w, band_top, hud_plate_top;
+			float stake_left, stake_right, stake_top;
+
+			// The edges the cards, the prompts and the statuses keep `margin` inside.
+			constexpr float margin_left() const noexcept
+			{
+				return left + margin;
+			}
+			constexpr float margin_right() const noexcept
+			{
+				return right - margin;
+			}
+			// x measured `inset` in from one side's edge of the picture; `w` is the width of what starts there.
+			constexpr float from_side(bool right_side, float inset, float w = 0.f) const noexcept
+			{
+				return right_side ? right - inset - w : left + inset;
+			}
+			constexpr float width() const noexcept
+			{
+				return right - left;
+			}
+		};
+		inline constexpr picture_layout wide_picture{0.f, 1280.f, life_plate_left, life_plate_right, life_plate_top, margin, right_edge, band_w,
+			band_top, hud_plate_top, hud_stake_edge, 1280.f - hud_stake_edge, hud_stake_top};
+		inline constexpr picture_layout standard_picture{160.f, 1120.f, 241.f, 1034.f, 121.f, 241.f, 1032.f, 267.f, 92.f, 116.f, 250.f, 1025.f, 184.f};
+		constexpr const picture_layout& picture(display_shape::shape shown) noexcept
+		{
+			return shown == display_shape::shape::standard ? standard_picture : wide_picture;
+		}
+		// This process's picture.
+		inline const picture_layout& picture() noexcept
+		{
+			return picture(display_shape::requested());
+		}
 	} // namespace layout
 
 	// Once the lobby ends the set the picture fades to black while the launcher takes over; the fade adds no time.

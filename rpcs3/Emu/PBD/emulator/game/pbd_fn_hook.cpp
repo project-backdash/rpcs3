@@ -1,13 +1,20 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/session/pbd_loader_observation.h"
 #include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
 #include "Emu/PBD/emulator/game/pbd_function_hook_event.h"
 #include "Emu/PBD/core/session/pbd_setup_capture.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/util/pbd_json.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
+#include "Emu/PBD/emulator/game/pbd_guest_code.h"
+
+#include <bit>
 
 namespace pbd::fn_hook
 {
+	namespace random_core = pbd::supported_game::random_core;
+
 	using namespace detail;
 
 	bool keyed_draws_enabled() noexcept
@@ -35,7 +42,7 @@ namespace pbd::fn_hook
 			require("PBD_MATCH_SEED", 0x15a88);
 		if (!path("PBD_BOOT_WITNESS").empty() || !env_text("PBD_BOOT_TARGET").empty())
 			for (u32 address : {0x12d74u, 0x56258u, 0x56f20u, 0x1e9e8u, 0xafc64u, 0x5b0f0u, 0x5b0f8u, 0x159f0u, 0x15a9cu, 0x15ac4u,
-					 0x3afc3cu, 0x3afd48u, 0xe859cu, 0xe85c4u, 0x66950u, 0x66af8u, 0xcb96cu, 0x52298u})
+					 random_core::c_library, random_core::c_library_exit, random_core::passed_state, random_core::passed_state_exit, random_core::twister, random_core::twister_exit, 0xcb96cu, 0x52298u})
 				require("PBD_BOOT_WITNESS", address);
 		if (random.stage_sync)
 		{
@@ -58,7 +65,7 @@ namespace pbd::fn_hook
 					missing));
 		}
 		if (random.draw_diagnostics || random.keyed_draws)
-			for (u32 address : {0x3afc3cu, 0xe859cu, 0x66950u, 0x121de4u, 0xe85c8u, 0xe8674u,
+			for (u32 address : {random_core::c_library, random_core::passed_state, random_core::twister, 0x121de4u, 0xe85c8u, 0xe8674u,
 					 0x66b14u, 0x66b38u, 0x66bbcu, 0x66c40u, 0x66cd4u, 0x162204u})
 				require("Draw census/keyed draws", address);
 		if (c.blocking_loads)
@@ -274,12 +281,88 @@ namespace pbd::fn_hook
 		}
 		current_tick.store(tick, std::memory_order_relaxed);
 		current_pass.store(replay ? 1u : 0u, std::memory_order_relaxed);
+		if (pbd::move_observer::armed())
+			pbd::move_observer::begin_tick(tick);
 		if (auto& c = cfg(); c.skip_guard_record)
 			c.guard_history.boundary(tick, replay);
 	}
 
+	namespace
+	{
+		// Each display site's code is checked once: 0 unchecked, 1 matches, 2 differs (the site then changes nothing, so
+		// the camera reads the flag as stored and the picture stays the game's).
+		template <std::size_t N>
+		bool display_code_matches(std::atomic<u8>& state, const code_digest::site<N>& code, u32 address) noexcept
+		{
+			u8 value = state.load(std::memory_order_acquire);
+			if (!value)
+			{
+				value = static_cast<u8>(pbd::guest_code::matches(code) ? 1 : 2);
+				if (value == 2)
+					pbd_fn_log.error("Display shape: the code at 0x%x is not the supported game's; the site changes nothing.", address);
+				state.store(value, std::memory_order_release);
+			}
+			return value == 1;
+		}
+
+		std::optional<u32> guest_word(u32 address) noexcept
+		{
+			if (!address || !vm::check_addr(address, vm::page_readable, 4))
+				return std::nullopt;
+			return +vm::read32(address);
+		}
+
+		// The display-shape sites only substitute a value; they never stop or skip the guest. Returns whether `address`
+		// is one of them.
+		bool display_shape_event(ppu_thread& ppu, u32 address) noexcept
+		{
+			namespace shape = pbd::display_shape;
+			static std::atomic<u8> camera_state{0}, hud_state{0}, projection_state{0};
+			if (address == shape::camera_first_flag || address == shape::camera_second_flag)
+			{
+				if (!display_code_matches(camera_state, shape::camera_code, address))
+					return true;
+				// The camera always takes the 16:9 aspect. The stored flag follows this player's shape, for layout code.
+				ppu.gpr[0] = 1;
+				const u32 display = static_cast<u32>(ppu.gpr[3]);
+				const u8 wanted = shape::layout_flag_value(shape::requested());
+				if (display && vm::check_addr(display + shape::layout_flag, vm::page_writable, 1) && vm::read8(display + shape::layout_flag) != wanted)
+					vm::write8(display + shape::layout_flag, wanted);
+				return true;
+			}
+			if (address == shape::hud_x_scale_site)
+			{
+				if (!display_code_matches(hud_state, shape::hud_code, address))
+					return true;
+				const auto object = guest_word(shape::display_handle);
+				const auto serial = guest_word(shape::display_handle + 4);
+				const auto object_serial = object ? guest_word(*object + shape::object_serial) : std::nullopt;
+				const auto width = object ? guest_word(*object + shape::display_width) : std::nullopt;
+				if (serial && object_serial && *serial == *object_serial && width && *width)
+					ppu.fpr[10] = shape::hud_x_scale(*width);
+				return true;
+			}
+			if (address == shape::projection_copied)
+			{
+				if (!display_code_matches(projection_state, shape::projection_code, address))
+					return true;
+				const u32 context = static_cast<u32>(ppu.gpr[31]);
+				const auto x = guest_word(context + shape::projection_x_scale);
+				const auto y = guest_word(context + shape::projection_y_scale);
+				if (!x || !y || !vm::check_addr(context + shape::projection_y_scale, vm::page_writable, 4))
+					return true;
+				if (const auto standard = shape::standard_y_scale(std::bit_cast<f32>(*x), std::bit_cast<f32>(*y)))
+					vm::write32(context + shape::projection_y_scale, std::bit_cast<u32>(*standard));
+				return true;
+			}
+			return false;
+		}
+	} // namespace
+
 	hook_action event(ppu_thread& ppu, u32 address) noexcept
 	{
+		if (display_shape_event(ppu, address))
+			return hook_action::continue_guest;
 		// Read the actual syscall return and the byte the decoder poll loaded, never a second sample of the job.
 		if (ppu.id == pbd::supported_game::main_ppu_id)
 		{

@@ -175,6 +175,8 @@ namespace rsx
 		size2u video_frame_size() const;
 
 		areau aspect_convert_region(const size2u& image_dimensions, const size2u& output_dimensions) const;
+		// The same region for a display of `display_aspect` (PBD: the player's 4:3 presentation of a 16:9 game).
+		areau aspect_convert_region(const size2u& image_dimensions, const size2u& output_dimensions, double display_aspect) const;
 		size2u aspect_convert_dimensions(const size2u& image_dimensions) const;
 	};
 

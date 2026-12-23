@@ -291,8 +291,10 @@ namespace gl
 	gl::texture_view* ui_overlay_renderer::find_font(const rsx::overlays::font* font)
 	{
 		const auto font_size = font->get_glyph_data_dimensions();
+		const auto& cells = font->get_cells();
 
 		u64 key = reinterpret_cast<u64>(font);
+		const bool cells_changed = std::exchange(font_cell_revisions[key], cells.revision()) != cells.revision();
 		auto found = view_cache.find(key);
 		if (found != view_cache.end())
 		{
@@ -301,6 +303,12 @@ namespace gl
 				font_size.height == this_size.height &&
 				font_size.depth == this_size.depth)
 			{
+				if (cells_changed)
+				{
+					font_cache[key]->copy_from(std::span<const u8>(cells.bitmap()), gl::texture::format::r, gl::texture::type::ubyte, 0,
+						coord3u{{}, size3u{font_size.width, font_size.height, 1}}, {});
+				}
+
 				return found->second.get();
 			}
 		}

@@ -2,9 +2,13 @@
 #include "pbd_function_hook_event.h"
 #include "Emu/PBD/emulator/display/pbd_present_pacing.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/session/pbd_session_policy.h"
 
 namespace pbd::fn_hook::detail
 {
+	namespace random_core = pbd::supported_game::random_core;
+	namespace random_tls = pbd::supported_game::random_tls;
+
 	// A screen slot's node: the serial its weak handle must match, and its state word, which reads gate_state_ready once
 	// the slot is ready.
 	static constexpr u32 gate_node_serial = 0xc, gate_node_state = 0x48, gate_state_ready = 7;
@@ -199,12 +203,10 @@ namespace pbd::fn_hook::detail
 			{
 				skip_guard_history::tls_state tls{};
 				const u32 r13 = static_cast<u32>(ppu.gpr[13]);
-				const bool read = vm::try_access(r13 - 0x7000, tls.data(), 4, false) &&
-				                  vm::try_access(r13 + 0x9094, tls.data() + 4, 1, false) && vm::try_access(r13 + 0x9098, tls.data() + 5, 132, false) &&
+				const bool read = vm::try_access(r13 - random_tls::seed_before_r13, tls.data(), 4, false) &&
+				                  vm::try_access(r13 + random_tls::flag_after_r13, tls.data() + 4, 1, false) && vm::try_access(r13 + random_tls::words_after_r13, tls.data() + 5, 132, false) &&
 				                  (!candidate || (node && vm::check_addr(node, vm::page_readable, 4)));
-				const u32 core = address == 0x3afc3c ? 1u : address == 0xe859c ? 2u :
-				                                        address == 0x66950     ? 4u :
-				                                                                 0u;
+				const u32 core = address == random_core::c_library ? 1u : address == random_core::passed_state ? 2u : address == random_core::twister ? 4u : 0u;
 				c.guard_history.observe(address, lr, node, sp, candidate, core, read, tls, taint_skip_guard());
 			}
 			if (c.skip_guard)
@@ -267,13 +269,13 @@ namespace pbd::fn_hook::detail
 
 	void hook_event::session_exit_gate()
 	{
-		if (address == 0x52288 || address == 0x117c70)
+		if (address == pbd::session_policy::slot_step_start || address == pbd::session_policy::second_slot_step_start)
 		{
 			// Session exit gate: the last readiness test of scene 12 or scene 8. Reaching it means every earlier test
 			// passed, so a ready slot ends the screen this tick.
 			const u32 scene = vm::check_addr(pbd::supported_game::scene_address, vm::page_readable, 4) ? +vm::read32(pbd::supported_game::scene_address) : 0u;
 			const u32 id = static_cast<u32>(ppu.gpr[4]);
-			if (scene == (address == 0x52288 ? 12u : 8u) && id <= 0xc6 && vm::check_addr(0x46e63c, vm::page_readable, 4))
+			if (scene == (address == pbd::session_policy::slot_step_start ? 12u : 8u) && id <= 0xc6 && vm::check_addr(0x46e63c, vm::page_readable, 4))
 			{
 				const u32 entry = +vm::read32(0x46e63c) + 8 * id;
 				const u32 node = vm::check_addr(entry, vm::page_readable, 8) ? +vm::read32(entry) : 0u;
@@ -296,7 +298,7 @@ namespace pbd::fn_hook::detail
 
 	void hook_event::clear_exit_gate()
 	{
-		if ((address == 0x52290 || address == 0x117c78) && c.gate_node)
+		if ((address == pbd::session_policy::slot_step_end || address == pbd::session_policy::second_slot_step_end) && c.gate_node)
 		{
 			vm::write32(c.gate_node + gate_node_state, gate_state_ready);
 			c.gate_node = 0;

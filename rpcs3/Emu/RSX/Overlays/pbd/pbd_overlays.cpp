@@ -23,7 +23,9 @@ namespace rsx
 			static const bool wanted = []
 			{
 				const auto& decision = ::pbd::live_stats::net_process_decision();
-				if (decision.why == ::pbd::live_stats::note::on)
+				if (decision.compact)
+					rsx_log.notice("Showing both input delays during the set");
+				else if (decision.why == ::pbd::live_stats::note::on)
 					rsx_log.notice("PBD_NET_OVERLAY=1: connection line on (host-side only; frame-gate captures force it off)");
 				else if (decision.why != ::pbd::live_stats::note::none)
 					rsx_log.warning("PBD_NET_OVERLAY off (%s%s)", ::pbd::live_stats::describe(decision.why), decision.variable ? decision.variable : "");

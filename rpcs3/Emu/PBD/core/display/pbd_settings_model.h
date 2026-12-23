@@ -22,6 +22,8 @@
 
 #include "Emu/PBD/core/practice/pbd_practice_presentation.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/core/peer/pbd_set_delay.h"
+#include "Emu/PBD/core/match/pbd_set_notices.h"
 
 namespace pbd::settings_menu
 {
@@ -57,21 +59,25 @@ namespace pbd::settings_menu
 	inline constexpr std::uint64_t hold_cancel_ms = 700;
 
 	// The top level's rows: those that stay in the game, then the two that end this run. The recording row shows only where
-	// clips can record on this PC (shown_entries), and says Stop recording while a recording runs (entry_label).
+	// clips can record on this PC (shown_entries), and says Stop recording while a recording runs (entry_label). An online
+	// set shows Input Delay, Return to Game and Controls only.
 	enum class entry : std::uint32_t
 	{
+		delay,
 		resume,
 		settings,
+		controls,
 		record,
 		online_strip,
 		launcher,
 		quit
 	};
-	inline constexpr std::uint32_t entry_count = 6;
-	inline constexpr std::array<std::string_view, entry_count> entry_labels{"Return to Game", "Settings", "Start recording", "Challenge list", "Return to Launcher", "Exit Game"};
+	inline constexpr std::uint32_t entry_count = 8;
+	inline constexpr std::array<std::string_view, entry_count> entry_labels{"Input Delay", "Return to Game", "Settings", "Controls", "Start recording",
+		"Challenge list", "Return to Launcher", "Exit Game"};
 	// The launcher's names for what the leaving rows ask of it (inGameRequests.ts NAVIGATE_TARGETS): "launcher" opens its main
 	// menu, "quit" closes Project Backdash. Empty for the rows that stay in the game.
-	inline constexpr std::array<std::string_view, entry_count> entry_targets{"", "", "", "", "launcher", "quit"};
+	inline constexpr std::array<std::string_view, entry_count> entry_targets{"", "", "", "", "", "", "launcher", "quit"};
 	// The first row that ends this run; it and the rows after it sit apart from those above (entry_top).
 	inline constexpr std::uint32_t first_leaving_entry = static_cast<std::uint32_t>(entry::launcher);
 	inline constexpr std::uint32_t leaving_entries = entry_count - first_leaving_entry;
@@ -180,7 +186,44 @@ namespace pbd::settings_menu
 		// Clips can record on this PC (its hardware video encoder is ready), and a recording runs now (set_clips).
 		bool clips = false;
 		bool recording = false;
+		// This seat's input delay in an online set (set_delay_board): the row shows while the seat can change it or the set
+		// locks it, with the value a change is heading to.
+		struct delay_row
+		{
+			bool shown = false, locked = false;
+			std::uint32_t value = 0, floor = 0, side = 0;
+			bool operator==(const delay_row&) const = default;
+		};
+		delay_row delay;
 	};
+
+	// The game's delay board as the menu shows it. A value the menu just asked for stands until the game has taken it, so the
+	// row never flicks back.
+	inline bool set_delay_board(model& m, const pbd::set_delay::board_view& board, bool asking) noexcept
+	{
+		const auto before = m.delay;
+		m.delay.shown = board.available;
+		m.delay.locked = board.locked;
+		m.delay.floor = board.floor;
+		m.delay.side = board.side;
+		if (!asking)
+			m.delay.value = board.target;
+		return !(before == m.delay);
+	}
+
+	// Left/Right on Input Delay: one frame, between the floor and the largest delay.
+	inline bool step_delay(model& m, bool forward) noexcept
+	{
+		if (!m.delay.shown || m.delay.locked)
+			return false;
+		const std::uint32_t next = forward                       ? std::min(m.delay.value + 1, pbd::set_delay::max_delay) :
+		                           m.delay.value > m.delay.floor ? m.delay.value - 1 :
+		                                                           m.delay.value;
+		if (next == m.delay.value)
+			return false;
+		m.delay.value = next;
+		return true;
+	}
 
 	// Clips' state as the window last read it; true when the top level's rows or the recording row's words change.
 	inline bool set_clips(model& m, bool available, bool recording) noexcept
@@ -193,10 +236,20 @@ namespace pbd::settings_menu
 		return true;
 	}
 
-	// Recording requires clips; the challenge list belongs to Practice.
+	// Recording requires clips; the challenge list belongs to Practice. An online set keeps to its own three rows.
 	inline bool shows(const model& m, entry e) noexcept
 	{
-		return (e != entry::record || m.clips) && (e != entry::online_strip || m.practice);
+		if (e == entry::delay)
+			return m.delay.shown;
+		if (m.online)
+			return e == entry::resume || e == entry::controls;
+		return e != entry::controls && (e != entry::record || m.clips) && (e != entry::online_strip || m.practice);
+	}
+
+	// A locked Input Delay row stays in view, but the focus passes over it.
+	inline bool focusable(const model& m, entry e) noexcept
+	{
+		return shows(m, e) && !(e == entry::delay && m.delay.locked);
 	}
 
 	// The top level's rows as shown, in order.
@@ -405,6 +458,13 @@ namespace pbd::settings_menu
 		return {list_left, entry_top(i, count), list_width, row_height};
 	}
 
+	// An online set's rows where the set panels draw theirs: name plates on this player's side (0 left, 1 right).
+	inline rect online_entry_rect(std::uint32_t i, std::uint32_t side) noexcept
+	{
+		namespace at = pbd::set_notices::layout;
+		return {side ? 1280.f - at::menu_x - at::row_w : at::menu_x, at::between_rows_top + at::row_h * static_cast<float>(i), at::row_w, at::row_h};
+	}
+
 	// The focused Volume row's < and > around its number.
 	inline rect stepper_rect(bool forward) noexcept
 	{
@@ -545,7 +605,8 @@ namespace pbd::settings_menu
 		close,
 		navigate,
 		controls,
-		record
+		record,
+		delay
 	};
 
 	// Navigation as in the Practice menu: Up/Down rows, Left/Right values, Cross opens, Circle or START closes.

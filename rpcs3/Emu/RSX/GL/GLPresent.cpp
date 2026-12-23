@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/System.h"
 #include "GLGSRender.h"
 
 #include "upscalers/bilinear_pass.hpp"
@@ -51,8 +54,8 @@ void GLGSRender::clips_resolve()
 	}
 }
 
-// False when the presented frame could not be read back; the caller counts it as dropped.
-bool GLGSRender::clips_record(gl::texture* image, u32 width, u32 height)
+// False when the presented frame could not be read back; the caller counts it as dropped. `left` is the first column read.
+bool GLGSRender::clips_record(gl::texture* image, u32 width, u32 height, u32 left)
 {
 	if (!image || !width || !height || width > 8192 || height > 8192 || !gl::get_driver_caps().ARB_buffer_storage_supported)
 		return false;
@@ -81,7 +84,7 @@ bool GLGSRender::clips_record(gl::texture* image, u32 width, u32 height)
 		if (!slot.mapped)
 			return false;
 		const gl::buffer::save_binding_state binding(gl::buffer::target::pixel_pack);
-		const coord3u region{{}, {width, height, 1}};
+		const coord3u region{{left, 0, 0}, {width, height, 1}};
 		image->copy_to(slot.pixels, 0, gl::texture::format::rgba, gl::texture::type::ubyte, 0, region, gl::pixel_pack_settings{});
 		glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
 		slot.time_us = get_system_time();
@@ -366,6 +369,12 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 	{
 		aspect_ratio = { 0, 0, width, height };
 	}
+	// PBD: a 4:3 player sees the picture in a 4:3 rectangle; the overlays keep the area a 16:9 picture has.
+	const areai overlay_area = aspect_ratio;
+	if (::pbd::display_shape::requested() == ::pbd::display_shape::shape::standard && Emu.GetTitleID() == ::pbd::supported_game::title_id)
+	{
+		aspect_ratio = static_cast<areai>(avconfig.aspect_convert_region(size2u{buffer_width, buffer_height}, sizeu(width, height), ::pbd::display_shape::standard_aspect));
+	}
 
 	if (!image_to_flip || aspect_ratio.x1 || aspect_ratio.y1)
 	{
@@ -374,6 +383,7 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 		gl::screen.clear(gl::buffers::color);
 	}
 
+	rsx::overlays::fontmgr::next_frame();
 	const auto overlay_manager = RSX(m_ctx)->overlay_manager();
 	if (overlay_manager && overlay_manager->has_dirty())
 	{
@@ -435,14 +445,21 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 			static const gl::pixel_pack_settings pack_settings{};
 
 			gl::texture* tex = image_to_flip;
+			// PBD: a 4:3 player's clip composes the overlays on the 16:9 area around the picture, as the screen shows them;
+			// the display buffer sits at clip_canvas.buffer_left and the clip reads only its columns (pbd_display_shape.h).
+			const auto clip_canvas = asynchronous && Emu.GetTitleID() == ::pbd::supported_game::title_id ?
+			                             ::pbd::display_shape::clip_canvas(::pbd::display_shape::requested(), buffer_width) :
+			                             ::pbd::display_shape::capture_canvas{buffer_width, 0};
+			u32 clip_left = 0;
 
 			if (g_cfg.video.record_with_overlays || asynchronous)
 			{
 				m_sshot_fbo.create();
+				const u32 recording_width = image_to_flip->width() + 2 * clip_canvas.buffer_left;
 
 				if (!m_sshot_tex ||
 					m_sshot_tex->get_target() != image_to_flip->get_target() ||
-					m_sshot_tex->width() != image_to_flip->width() ||
+					m_sshot_tex->width() != recording_width ||
 					m_sshot_tex->height() != image_to_flip->height() ||
 					m_sshot_tex->depth() != image_to_flip->depth() ||
 					m_sshot_tex->levels() != image_to_flip->levels() ||
@@ -452,7 +469,7 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 				{
 					m_sshot_tex = std::make_unique<gl::texture>(
 						GLenum(image_to_flip->get_target()),
-						image_to_flip->width(),
+						recording_width,
 						image_to_flip->height(),
 						image_to_flip->depth(),
 						image_to_flip->levels(),
@@ -464,15 +481,17 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 				tex = m_sshot_tex.get();
 
 				static const position3u offset{};
-				gl::g_hw_blitter->copy_image(cmd, image_to_flip, tex, offset, offset, { tex->width(), tex->height(), 1 });
+				clip_left = clip_canvas.buffer_left;
+				const position3u placed{clip_left, 0, 0};
+				gl::g_hw_blitter->copy_image(cmd, image_to_flip, tex, offset, placed, {image_to_flip->width(), image_to_flip->height(), 1});
 
-				render_overlays(tex, areau(0, 0, image_to_flip->width(), image_to_flip->height()), true);
+				render_overlays(tex, areau(0, 0, clip_left ? clip_canvas.width : image_to_flip->width(), image_to_flip->height()), true);
 				m_sshot_fbo.remove();
 			}
 			
 			if (asynchronous)
 			{
-				if (!clips_record(tex, buffer_width, buffer_height))
+				if (!clips_record(tex, buffer_width, buffer_height, clip_left))
 					g_fxo->get<utils::video_provider>().frame_dropped();
 			}
 			else
@@ -549,7 +568,7 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
-	render_overlays(nullptr, areau(aspect_ratio));
+	render_overlays(nullptr, areau(overlay_area));
 
 	if (g_cfg.video.debug_overlay && res())
 	{

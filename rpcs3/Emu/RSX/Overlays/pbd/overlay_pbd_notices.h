@@ -85,9 +85,8 @@ namespace rsx::overlays::pbd::notices
 			{
 				if (!f)
 					continue;
-				f32 x = 0.f, y = 0.f;
-				f->get_char(U'A', x, y);
-				f->get_char(char32_t{0x2013}, x, y);
+				f->preload(U'A');
+				f->preload(char32_t{0x2013});
 			}
 			return out;
 		}();
@@ -455,31 +454,34 @@ namespace rsx::overlays::pbd::notices
 		}
 	};
 
-	// The game held behind a menu: a light shade, the top and foot darkened, and the menu's side darkened toward it.
+	// The game held behind a menu: a light shade, the top and foot darkened, and the menu's side darkened toward it, across
+	// the game picture.
 	inline void held_frame(layer& out, f32 shade, int menu_side, bool deep = false)
 	{
 		const auto& s = shades::get();
+		const auto& p = at::picture();
 		out.rect(layer::b_under, rgb(0x050203, shade), 0.f, 0.f, 1280.f, 720.f);
-		out.image(layer::b_under, &s.top, white, 0.f, 0.f, 1280.f, 220.f);
-		out.image(layer::b_under, &s.bottom, white, 0.f, 610.f, 1280.f, 720.f);
+		out.image(layer::b_under, &s.top, white, p.left, 0.f, p.right, 220.f);
+		out.image(layer::b_under, &s.bottom, white, p.left, 610.f, p.right, 720.f);
 		const auto& side = deep ? s.left_deep : s.left;
 		if (menu_side == 0)
-			out.image(layer::b_under, &side, white, 0.f, 0.f, 1280.f, 720.f);
+			out.image(layer::b_under, &side, white, p.left, 0.f, p.right, 720.f);
 		else if (menu_side == 1)
-			out.image(layer::b_under, &side, white, 0.f, 0.f, 1280.f, 720.f, 1.f, 0.f, 0.f, 1.f);
+			out.image(layer::b_under, &side, white, p.left, 0.f, p.right, 720.f, 1.f, 0.f, 0.f, 1.f);
 	}
 
 	// A player's name band where the life bar was: the game's dark name row with the name in tracked display caps.
 	inline void name_band(layer& out, u32 side, std::string_view name)
 	{
 		const auto& s = shades::get();
-		const f32 x = side ? at::right_edge - at::band_w : at::margin, y = at::band_top;
-		out.image(layer::b_under, &s.band, white, x, y, x + at::band_w, y + at::band_h, side ? 1.f : 0.f, 0.f, side ? 0.f : 1.f, 1.f);
+		const auto& p = at::picture();
+		const f32 x = side ? p.band_right - p.band_w : p.band_left, y = p.band_top;
+		out.image(layer::b_under, &s.band, white, x, y, x + p.band_w, y + at::band_h, side ? 1.f : 0.f, 0.f, side ? 0.f : 1.f, 1.f);
 		const auto& f = type();
 		const auto text = utf8_to_u32string(::pbd::set_notices::upper(name));
 		const f32 centre = y + at::band_h / 2.f;
-		tracked(&out, f.row, rgb(0x000000, .8f), (side ? x + at::band_w - 16.f : x + 16.f) + 1.f, centre + 1.f, text, 1.f, .2f, side ? align::right : align::left);
-		tracked(&out, f.row, white, side ? x + at::band_w - 16.f : x + 16.f, centre, text, 1.f, .2f, side ? align::right : align::left);
+		tracked(&out, f.row, rgb(0x000000, .8f), (side ? x + p.band_w - 16.f : x + 16.f) + 1.f, centre + 1.f, text, 1.f, .2f, side ? align::right : align::left);
+		tracked(&out, f.row, white, side ? x + p.band_w - 16.f : x + 16.f, centre, text, 1.f, .2f, side ? align::right : align::left);
 	}
 
 	// A menu row as the game's dark name plate; the chosen row is the gold rank plate leaning like the game's, with the player's
@@ -542,15 +544,16 @@ namespace rsx::overlays::pbd::notices
 		if (!face || items.empty())
 			return;
 		const rich_style keys{face, text_1, 16.f};
+		const auto& p = at::picture();
 		if (!right)
 		{
-			prompt_bar(out, atlas, face, at::margin, at::prompt_y, 1280.f - at::margin, items);
+			prompt_bar(out, atlas, face, p.margin_left(), at::prompt_y, p.margin_right(), items);
 			return;
 		}
 		f32 width = 0.f;
 		for (usz i = 0; i < items.size(); ++i)
 			width += (i ? 26.f : 0.f) + rich_text(nullptr, atlas, keys, 0.f, at::prompt_y, items[i].keys) + 7.f + text_width(face, utf8_to_u32string(items[i].label));
-		prompt_bar(out, atlas, face, at::right_edge - width, at::prompt_y, at::right_edge + 1.f, items);
+		prompt_bar(out, atlas, face, p.margin_right() - width, at::prompt_y, p.margin_right() + 1.f, items);
 	}
 
 	// A player's status with that player's dot before it, aligned at x.
@@ -571,7 +574,7 @@ namespace rsx::overlays::pbd::notices
 	// The other player's status at the opposite edge of the foot, with that player's dot.
 	inline void status_dot(layer& out, u32 player, std::string_view words, bool right, f32 centre = at::prompt_y)
 	{
-		status_dot_at(out, player, words, right ? at::right_edge : at::margin, centre, right ? align::right : align::left);
+		status_dot_at(out, player, words, right ? at::picture().margin_right() : at::picture().margin_left(), centre, right ? align::right : align::left);
 	}
 
 	// A connection: 0..4 bars (green, amber or red) and the words beside them; returns its width.

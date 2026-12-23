@@ -54,8 +54,6 @@ namespace pbd::game_address
 	inline constexpr u32 rounds_option = 0x1008ebd4;
 	// Each side's handicap halfword, beside its win count.
 	inline constexpr std::array<u32, 2> handicaps{0x1008ebf6, 0x1008ebfa};
-	// The counter the right player's wins advance after the two streaks.
-	inline constexpr u32 streak_extra = 0x1008ebfc;
 	inline constexpr u32 battle_counter = 0x1008f05c;
 	inline constexpr u32 battle_consumer_counter = 0x1008ebe4;
 	inline constexpr u32 round_timer = 0x1008f054;

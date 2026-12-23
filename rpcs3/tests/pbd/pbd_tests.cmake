@@ -45,7 +45,10 @@ set(PBD_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/input_taps_direction_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/clip_buffer_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/clip_hud_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/display_shape_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/background_speed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/corner_chat_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/overlay_text_pages_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_online_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/catalogue_builder_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_look_test.cpp
@@ -135,6 +138,7 @@ set(PBD_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/practice_restart_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_input_delay_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/throw_break_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/move_capture_test.cpp
 )
 
 # The direct fallback uses Windows APIs; the clip encoder uses Direct3D 11 and Media Foundation.

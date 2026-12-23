@@ -64,7 +64,7 @@ bool pbd_direct_match::state::enter_match(ppu_thread& owner)
 bool pbd_direct_match::function_event(ppu_thread& owner, u32 address) noexcept
 {
 	auto* loader = active.load();
-	if (!loader || !loader->data || owner.id != pbd::supported_game::main_ppu_id || pbd::practice::native::in_native_call())
+	if (!loader || owner.id != pbd::supported_game::main_ppu_id || !loader->owns_game() || pbd::practice::native::in_native_call())
 		return true;
 	auto& s = *loader->data;
 	if (!s.started)
@@ -156,7 +156,8 @@ bool pbd_direct_match::verify_sync(u32 boundary, u32 segment, u32 scene, u32 cou
 		if (const auto found = pbd::replay_difference::find(expected, segment, scene, counter, mask, combat))
 		{
 			const auto where = s.round_at(offset);
-			if (!pbd::replay_difference::plays_on(found, expected, mask, combat, s.exact_hashes))
+			if (!pbd::replay_difference::saved_watch_plays_on(found, expected, mask, combat, s.exact_hashes,
+					s.round_validation_ns.has_value()))
 			{
 				const auto names = pbd::replay_difference::name_of(found);
 				latch_refusal();
@@ -235,12 +236,15 @@ pbd_direct_match::sample_result pbd_direct_match::sample(u32 boundary, u32 scene
 			const bool readable = vm::try_access(pbd::game_address::actor(0) + pbd::game_address::actor_result, &score_words[0], sizeof(score_words[0]), false) &&
 			                      vm::try_access(pbd::game_address::actor(1) + pbd::game_address::actor_result, &score_words[1], sizeof(score_words[1]), false);
 			const std::array<u32, 2> score{static_cast<u32>(score_words[0]) >> 16, static_cast<u32>(score_words[1]) >> 16};
-			if (const auto* refusal = pbd::replay_difference::terminal_refusal(s.final_score, score, readable))
+			const auto result = pbd::replay_difference::final_score_outcome(s.final_score, score, readable, s.exact_hashes);
+			if (result.refusal)
 			{
-				s.event("final_result_refused", refusal, {{"expectedLeft", json::number(s.final_score[0])}, {"expectedRight", json::number(s.final_score[1])}, {"scoreLeft", json::number(score[0])}, {"scoreRight", json::number(score[1])}});
-				s.refuse(refusal);
+				s.event("final_result_refused", result.refusal, {{"expectedLeft", json::number(s.final_score[0])}, {"expectedRight", json::number(s.final_score[1])}, {"scoreLeft", json::number(score[0])}, {"scoreRight", json::number(score[1])}});
+				s.refuse(result.refusal);
 				return sample_result::refused;
 			}
+			if (result.differs)
+				s.event("final_score_differs", "", {{"expectedLeft", json::number(s.final_score[0])}, {"expectedRight", json::number(s.final_score[1])}, {"scoreLeft", json::number(score[0])}, {"scoreRight", json::number(score[1])}});
 			s.event("native_game_ended", "", {{"inputClockDifferences", json::number(s.input_clock_differences)}, {"scoreLeft", json::number(score[0])}, {"scoreRight", json::number(score[1])}});
 			return sample_result::ended;
 		}

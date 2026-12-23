@@ -1,5 +1,6 @@
 #include "pbd_test.h"
 
+#include "Emu/PBD/core/replay/pbd_replay_game_file.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 
 #include <array>
@@ -234,4 +235,21 @@ PBD_TEST(PbdJsonReaderRandomized, Budgets)
 	flat += ']';
 	pbd::test::check(json_parser(flat).parse().error == "json_limit");
 	pbd::test::check(json_parser(flat, pbd::json::max_json_nodes + 1).parse().value);
+}
+
+PBD_TEST(PbdJsonReaderRandomized, AnObjectHoldsABoundedNumberOfFields)
+{
+	const auto object = [](std::size_t fields)
+	{
+		std::string text = "{\"0\":0";
+		for (std::size_t i = 1; i < fields; ++i)
+			text += ",\"" + std::to_string(i) + "\":0";
+		return text + '}';
+	};
+	constexpr auto most = pbd::json::max_object_fields;
+	const auto full = json_parser(object(most)).parse();
+	pbd::test::check(full.value && full.value->fields.size() == most);
+	pbd::test::check(json_parser(object(most + 1)).parse().error == "json_limit");
+	// A replay file's node budget alone would let one object compare a million keys with each other.
+	pbd::test::check(pbd::replay_game_file::parse("{\"games\":" + object(20000) + '}').error == "json_limit");
 }

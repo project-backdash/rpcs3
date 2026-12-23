@@ -108,6 +108,12 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)clip_hud_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)display_shape_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)background_speed_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)clip_frames_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -131,6 +137,10 @@
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)corner_chat_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)overlay_text_pages_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\stblib\stb;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)custom_online_test.cpp"><ExceptionHandling>Sync</ExceptionHandling></ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)catalogue_builder_test.cpp">
@@ -397,6 +407,9 @@
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)throw_break_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)move_capture_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_lesson_test.cpp">

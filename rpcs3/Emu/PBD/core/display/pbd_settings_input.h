@@ -164,8 +164,10 @@ namespace pbd::settings_menu
 		const auto count = static_cast<std::uint32_t>(rows.size());
 		for (std::uint32_t i = 0; i < count; ++i)
 		{
-			if (!entry_rect(i, count).contains(x, y))
+			if (!(m.online ? online_entry_rect(i, m.delay.side) : entry_rect(i, count)).contains(x, y))
 				continue;
+			if (!focusable(m, rows[i]))
+				return effect::none;
 			if (top_focus != static_cast<std::uint32_t>(rows[i]))
 			{
 				top_focus = static_cast<std::uint32_t>(rows[i]);

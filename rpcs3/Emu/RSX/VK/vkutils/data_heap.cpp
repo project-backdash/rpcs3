@@ -100,6 +100,12 @@ namespace vk
 	{
 		// Create new heap. All sizes are aligned up by 64M, upto 1GiB
 		const usz size_limit = (m_flags & heap_pool_fixed_size) ? initial_size : 1024 * 0x100000;
+		if (size > size_limit)
+		{
+			// No heap up to the limit holds the block, so replacing this one cannot help.
+			return false;
+		}
+
 		usz aligned_new_size = utils::align(m_size + size, 64 * 0x100000);
 
 		if (aligned_new_size >= size_limit)

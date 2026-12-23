@@ -377,11 +377,14 @@ namespace pbd::peer_message
 		if (message.confirmed != -1)
 		{
 			const auto tick = static_cast<std::uint32_t>(message.confirmed);
-			// A peer may have reached this segment at a later index while this receiver is still at its barrier.
-			// The announced start is the alignment frontier, bounded by the same session extent as the proof.
-			const bool aligned = window.segment && message.segment.number == window.segment &&
-			                     message.segment.first_index >= window.first && message.segment.first_index < window.end;
-			const auto frontier = aligned ? std::max(window.boundary, message.segment.first_index) : window.boundary;
+			// A peer may have reached this segment at a later index while this receiver is still at its barrier, and may
+			// even have left it again: a loading scene can last one tick. The start it announces for this segment is the
+			// alignment frontier, bounded by the same session extent as the proof.
+			const bool left = message.segment.number == window.segment + 1;
+			const auto start = left ? message.segment.prev_first_index : message.segment.first_index;
+			const bool aligned = window.segment && (left || message.segment.number == window.segment) &&
+			                     start >= window.first && start < window.end;
+			const auto frontier = aligned ? std::max(window.boundary, start) : window.boundary;
 			if (message.confirmed < 0 || tick < window.first || tick >= window.end || !window.pending)
 				return input_check::bad_confirmed;
 			if (std::uint64_t{tick} >= std::uint64_t{frontier} + window.pending)

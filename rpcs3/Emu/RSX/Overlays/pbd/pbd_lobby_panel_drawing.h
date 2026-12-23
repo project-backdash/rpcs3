@@ -7,6 +7,8 @@
 // edge with that player's dot. Set complete shows one headline per state and the placement counter with its lamps and flip.
 
 #include "overlay_pbd_notices.h"
+#include "Emu/PBD/core/display/pbd_live_stats.h"
+#include "Emu/PBD/core/peer/pbd_set_delay.h"
 #include "Emu/PBD/core/session/pbd_session_wait.h"
 
 #include <chrono>
@@ -43,23 +45,24 @@ namespace rsx::overlays::pbd
 		{
 			return right() ? notices::align::right : notices::align::left;
 		}
-		// x from this player's edge, mirrored on the right; `w` is the width of what starts there.
+		// x from this player's edge of the game picture, mirrored on the right; `w` is the width of what starts there.
 		f32 from_edge(f32 x, f32 w = 0.f) const
 		{
-			return right() ? 1280.f - x - w : x;
+			return ::pbd::set_notices::layout::picture().from_side(right(), x, w);
 		}
 		f32 edge(f32 x) const
 		{
-			return right() ? 1280.f - x : x;
+			return from_edge(x);
 		}
 
 		void cover()
 		{
 			const auto* flames = notices::picture(::pbd::notice_art::picture::select_flames);
+			const auto& p = ::pbd::set_notices::layout::picture();
 			if (flames)
-				out.image(layer::b_under, flames, rgb(0x666666), 0.f, 0.f, 1280.f, 720.f);
+				out.image(layer::b_under, flames, rgb(0x666666), p.left, 0.f, p.right, 720.f);
 			else
-				out.rect(layer::b_under, rgb(0x0B0304), 0.f, 0.f, 1280.f, 720.f);
+				out.rect(layer::b_under, rgb(0x0B0304), p.left, 0.f, p.width(), 720.f);
 			// Outside a lobby set (Practice's start) the cover carries its caller's headline and line.
 			if (!set.active)
 			{
@@ -97,7 +100,7 @@ namespace rsx::overlays::pbd
 			for (u32 side = 0; side < 2; ++side)
 			{
 				const auto& player = set.sides[side];
-				notices::card(out, {player.character, player.name, player.shown}, side ? at::right_edge : at::margin,
+				notices::card(out, {player.character, player.name, player.shown}, side ? at::picture().margin_right() : at::picture().margin_left(),
 					side ? notices::align::right : notices::align::left, caption_y, name_y, plate_top);
 			}
 		}
@@ -117,12 +120,12 @@ namespace rsx::overlays::pbd
 					(side == other() && ::pbd::set_notices::opponent_result_shown(panel)))
 					continue;
 				const auto& plate_shown = set.sides[side].shown;
+				const auto& p = at::picture();
 				const f32 w = plate_shown.shown == notices::plate::kind::placing ? at::placing_w : at::rank_w;
-				const f32 x = side ? at::life_plate_right - w : at::life_plate_left;
-				notices::draw_plate(out, plate_shown, x, at::hud_plate_top, w, at::rank_h);
+				const f32 x = side ? p.plate_right - w : p.plate_left;
+				notices::draw_plate(out, plate_shown, x, p.hud_plate_top, w, at::rank_h);
 				if (shown == look::between || shown == look::question)
-					notices::draw_stake(out, ::pbd::set_notices::stake_for(set, side, wins), side ? 1280.f - at::hud_stake_edge : at::hud_stake_edge,
-						at::hud_stake_top, side == 1);
+					notices::draw_stake(out, ::pbd::set_notices::stake_for(set, side, wins), side ? p.stake_right : p.stake_left, p.stake_top, side == 1);
 			}
 			notices::score(out, 640.f, at::hud_score_y, wins[0], wins[1], at::hud_score_em);
 			notices::caption(out, 640.f, at::hud_caption_y, ::pbd::set_notices::score_caption(panel), notices::align::centre);
@@ -197,12 +200,12 @@ namespace rsx::overlays::pbd
 			const notices::plate shown{notices::plate::kind::rank, panel.rank.rank, 0, 0};
 			if (!right())
 			{
-				notices::chrome(&out, at::menu_x, at::rank_line_y, words, at::rank_em, true);
-				notices::draw_plate(out, shown, at::menu_x + text_w + 2.f, at::rank_line_y - rank_plate_h / 2.f, rank_plate_w, rank_plate_h);
+				notices::chrome(&out, edge(at::menu_x), at::rank_line_y, words, at::rank_em, true);
+				notices::draw_plate(out, shown, edge(at::menu_x) + text_w + 2.f, at::rank_line_y - rank_plate_h / 2.f, rank_plate_w, rank_plate_h);
 			}
 			else
 			{
-				const f32 plate_x = 1280.f - at::menu_x + 4.f - rank_plate_w;
+				const f32 plate_x = edge(at::menu_x) + 4.f - rank_plate_w;
 				notices::draw_plate(out, shown, plate_x, at::rank_line_y - rank_plate_h / 2.f, rank_plate_w, rank_plate_h);
 				notices::chrome(&out, plate_x - 4.f, at::rank_line_y, words, at::rank_em, true, notices::align::right);
 			}
@@ -220,7 +223,7 @@ namespace rsx::overlays::pbd
 			const auto align = on_right ? notices::align::right : notices::align::left;
 			const auto x = [on_right](f32 inset, f32 width = 0.f)
 			{
-				return on_right ? 1280.f - inset - width : inset;
+				return at::picture().from_side(on_right, inset, width);
 			};
 			if (result.shown.shown == notices::plate::kind::placing)
 			{
@@ -291,8 +294,17 @@ namespace rsx::overlays::pbd
 				notices::status_dot(out, other(), rival, !right(), centre);
 				centre -= 26.f;
 			}
+			if (::pbd::set_notices::look_of(panel) == ::pbd::set_notices::panel_look::between)
+			{
+				const auto stats = ::pbd::live_stats::load();
+				if (stats.generation && stats.mode == ::pbd::live_stats::mode_session)
+				{
+					notices::line(out, edge(at::menu_x + 4.f), at::prompt_y - 36.f,
+						(::pbd::set_delay::load().locked ? std::string() : "Left / Right   ") + ::pbd::live_stats::delay_text(stats), side_align());
+				}
+			}
 			if (panel.link.present)
-				notices::net_line(&out, panel.link.bars, panel.link.words, right() ? at::margin : at::right_edge, centre,
+				notices::net_line(&out, panel.link.bars, panel.link.words, right() ? at::picture().margin_left() : at::picture().margin_right(), centre,
 					right() ? notices::align::left : notices::align::right);
 		}
 

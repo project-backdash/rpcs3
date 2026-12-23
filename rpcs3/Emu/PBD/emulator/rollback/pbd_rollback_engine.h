@@ -239,8 +239,7 @@ namespace pbd::session_runtime
 		// Black-flash diagnostics: the renderer at a restore and at the window's end.
 		struct render_state
 		{
-			// Black-flash diagnostics: PBD_RESTORE_RENDER_WAIT_MS waits up to N ms for the renderer to consume work
-			// submitted before the restore.
+			// PBD_RESTORE_RENDER_WAIT_MS waits up to N ms for the renderer to consume work submitted before the restore.
 			u32 wait_ms = 0;
 			u64 wait_ns = 0;
 			bool wait_ok = false, waited = false;
@@ -256,8 +255,8 @@ namespace pbd::session_runtime
 	// The battle clock (PBD_BATTLE_CLOCK): guest time from battle progress.
 	struct battle_clock_state
 	{
-		// Battle clock (PBD_BATTLE_CLOCK=1): main-PPU timebase reads return the restored anchor plus one sixtieth of a
-		// second per tick, fixed at tick start; re-executed ticks derive time from their index.
+		// When on (PBD_BATTLE_CLOCK=1), main-PPU timebase reads return the restored anchor plus one sixtieth of a second per
+		// tick, fixed at tick start; re-executed ticks derive time from their index.
 		bool enabled = false;
 		u64 anchor = 0, freq = 0, reads = 0;
 		s64 tick = -1;
@@ -421,13 +420,13 @@ namespace pbd::session_runtime
 	// The launcher-to-game menu channel.
 	struct game_overlay_state
 	{
-		// The launcher-to-game menu channel, mutated only by the owner; the RSX thread gets a published copy. A claimed
-		// controller stays neutral until released.
+		// Changed only by its owner; the RSX thread gets a published copy. A claimed controller stays neutral until
+		// released.
 		bool enabled = false, claim = false, ignore_until_release = false, audio_muted = false;
 		std::filesystem::path dir, command;
 		pbd::game_overlay::snapshot panel{};
-		// The selected= of the newest launcher file, which may differ from the panel's highlight once the player moved it
-		//.
+		// The selected= of the newest launcher file, which may differ from the panel's highlight once the player
+		// moved it.
 		u32 file_selected = 0;
 		session_clock::time_point next_poll{};
 		// Write time of the newest command file that parsed; an unchanged file is not opened again (see poll_command).

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
 
 // The probe part of a game object's name, shared by the namer (PPUThread.cpp) and the translator.
 // Why an object names only its own probes: docs/design/ppu-object-names.md.
@@ -138,6 +139,10 @@ namespace pbd::ppu_object_name
 		// Only this probe reloads its return value after the callback. Other game and firmware objects keep their names.
 		if (hook_lists{observed_sites, skippable}.has_probe_at(pbd::supported_game::gpu_load_probe))
 			mix(0x47505501u);
+		// The display-shape probes reload the register they replace (pbd_display_shape.h).
+		for (const address site : {pbd::display_shape::camera_first_flag, pbd::display_shape::camera_second_flag, pbd::display_shape::hud_x_scale_site})
+			if (hook_lists{observed_sites, skippable}.has_probe_at(site))
+				mix(0x44535201u);
 		for (address site : observed_sites)
 			mix(site);
 		mix(0x534b5000u);

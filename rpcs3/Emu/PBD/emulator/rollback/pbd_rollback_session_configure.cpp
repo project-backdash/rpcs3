@@ -1,6 +1,8 @@
 // configure()'s steps for the checkpoint, probe, replay, Practice and correction switches, and the checks of the
 // start state.
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_move_observer.h"
+#include "Emu/PBD/core/stats/pbd_move_capture.h"
 #include "Emu/PBD/core/session/pbd_diagnostic_harness.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/core/util/pbd_env_parse.h"
@@ -37,6 +39,11 @@ void pbd::rollback_session::configure_watch_channels()
 		else if (!m_match->lobby.friend_plates->ignored.empty())
 			pbd_session_log.warning("Friend player plates: %s read as left out (invalid).", fmt::merge(m_match->lobby.friend_plates->ignored, ", "));
 	}
+	// Only the replay reader records a whole session; a lobby set starts its own recording when its channel is bound.
+	const char* reader_name = m_engine->configuration.find("PBD_MOVE_TRACE_SESSION");
+	const bool watch = pbd::spectator::requested_directory().has_value();
+	if (pbd::move_observer::armed() && pbd::move_capture::records_from_start(reader_name ? reader_name : "", watch, pbd::set_channel::set_screens_requested()))
+		pbd::move_observer::begin_session(reader_name);
 }
 
 void pbd::session_runtime::configure_lobby_channel(rollback_engine& engine, peer_match& match, replay_playback& playback, const practice_state& practice, const std::filesystem::path& root, bool late_bound)
@@ -61,6 +68,8 @@ void pbd::session_runtime::configure_lobby_channel(rollback_engine& engine, peer
 	if (!manifest.value->ignored.empty())
 		pbd_session_log.warning("Lobby manifest: %s read as left out (invalid).", fmt::merge(manifest.value->ignored, ", "));
 	match.lobby.channel = std::make_unique<pbd::set_channel::channel>(root, std::move(*manifest.value), true);
+	if (pbd::move_observer::armed())
+		pbd::move_observer::begin_session(match.lobby.channel->identity().session_id);
 	pbd::character_rule::configure(engine.generation, !match.lobby.channel->identity().allow_jinpachi);
 	match.lobby.set = std::make_unique<pbd::lobby_set::driver>(*match.lobby.channel, [](const std::vector<std::uint8_t>& bytes)
 		{

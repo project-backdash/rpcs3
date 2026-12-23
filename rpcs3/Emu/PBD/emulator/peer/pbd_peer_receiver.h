@@ -42,9 +42,13 @@ namespace pbd::session_runtime
 			pbd::session_wait::recovering().store(false, std::memory_order_release);
 		}
 
+		// At most this many datagrams before run() checks its watches and the other socket again. Anyone can send to the open
+		// port, and traffic that never lets up must not keep a lost opponent from being noticed.
+		static constexpr u32 datagrams_per_pass = 256;
+
 		void receive_available(pbd::socket::handle receiving)
 		{
-			for (; !peer.rx.stop.load(std::memory_order_acquire);)
+			for (u32 count = 0; count < datagrams_per_pass && !peer.rx.stop.load(std::memory_order_acquire); ++count)
 			{
 				rx_packet packet;
 				const auto received = pbd::peer_transport::receive(receiving, packet.bytes);

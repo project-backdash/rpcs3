@@ -36,11 +36,13 @@ namespace pbd::live_stats
 	{
 		std::atomic<std::uint32_t> generation{0}; // session configurations seen; 0 = no session in this process
 		std::atomic<std::uint32_t> mode{mode_idle}, role{0}, session_tag{0};
-		std::atomic<std::uint32_t> boundary{0};       // next_index after the newest completed live row
-		std::atomic<std::uint32_t> input_delay{0};    // D: configured or negotiated input delay (rolling: roll_delay)
-		std::atomic<std::uint32_t> delay_now{0};      // delay of the newest assign row + 1 (0 = no assign row yet)
-		std::atomic<std::uint32_t> max_prediction{0}; // prediction bound (PBD_PEER_MAX_PREDICTION)
-		std::atomic<std::uint32_t> window{0};         // rollback window (peer_delay; rolling: roll_delay)
+		std::atomic<std::uint32_t> boundary{0};                  // next_index after the newest completed live row
+		std::atomic<std::uint32_t> input_delay{0};               // D: configured or negotiated input delay (rolling: roll_delay)
+		std::atomic<std::uint32_t> peer_delay{0}, next_delay{0}; // delay + 1, zero while unknown or unchanged
+		std::atomic<std::uint32_t> peer_rollback{0};             // the other seat's recent deepest rollback + 1, zero while unreported
+		std::atomic<std::uint32_t> delay_now{0};                 // delay of the newest assign row + 1 (0 = no assign row yet)
+		std::atomic<std::uint32_t> max_prediction{0};            // prediction bound (PBD_PEER_MAX_PREDICTION)
+		std::atomic<std::uint32_t> window{0};                    // rollback window (peer_delay; rolling: roll_delay)
 		std::atomic<std::uint32_t> rtt_last_us{0}, rtt_avg_us{0}, rtt_jitter_us{0}, rtt_samples{0};
 		std::atomic<std::int32_t> adv_milli{0}, error_milli{0};
 		std::atomic<std::uint32_t> adv_valid{0};  // bit 0: advantage estimate valid; bit 1: halved-difference error valid

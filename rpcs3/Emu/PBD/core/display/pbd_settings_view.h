@@ -36,6 +36,10 @@ namespace pbd::settings_menu
 		// The top level's rows as shown, in order, and the focused one's position among them.
 		std::vector<std::string> entries;
 		std::uint32_t top_focus = 0;
+		// The first row is Input Delay: its value, and whether the set locks it. An online set's menu opens on this player's
+		// side (0 left, 1 right).
+		bool delay_row = false, delay_locked = false, online = false;
+		std::uint32_t delay_value = 0, side = 0;
 		std::array<view_row, controls_count> rows{};
 		std::uint32_t focus = 0;
 		bool dropdown = false;
@@ -79,6 +83,8 @@ namespace pbd::settings_menu
 		const std::string leave = leave_words(context);
 		switch (e)
 		{
+		case entry::delay: return {};
+		case entry::controls: return std::string(helps[static_cast<std::uint32_t>(row::controls)]);
 		case entry::online_strip: return "Always show the challenge list, fade it after a rest, or hide it, including challenges.";
 		case entry::resume: return "Close the menu and carry on.";
 		case entry::settings: return "Volume, resolution, window, VSync, audio output and display.";
@@ -194,6 +200,11 @@ namespace pbd::settings_menu
 			out.leaving = c.leaving;
 			const entry e = c.focused_entry(m);
 			const auto rows = shown_entries(m);
+			out.delay_row = !rows.empty() && rows.front() == entry::delay;
+			out.delay_locked = m.delay.locked;
+			out.delay_value = m.delay.value;
+			out.side = m.delay.side;
+			out.online = m.online;
 			for (std::uint32_t i = 0; i < rows.size(); ++i)
 			{
 				out.entries.emplace_back(rows[i] == entry::online_strip ? "Challenge list: " + value_text(m, row::online_strip) : std::string(entry_label(rows[i], m.recording)));
@@ -216,6 +227,9 @@ namespace pbd::settings_menu
 				out.prompts = {{"{cross}", "Choose"}, {"{circle}", "Return to Game"}, {"{dpad:ud}", "Move"}};
 			if (e == entry::online_strip && !c.leaving && !c.dropdown)
 				out.prompts.insert(out.prompts.begin(), {"{dpad:lr}", "Change"});
+			// Input Delay changes with Left/Right only; Cross does nothing there.
+			if (e == entry::delay && !c.leaving)
+				out.prompts = {{"{dpad:lr}", "Change"}, {"{circle}", "Return to Game"}, {"{dpad:ud}", "Move"}};
 			if (out.dropdown)
 				out.prompts = {{"{cross}", "Choose"}, {"{circle}", "Back"}, {"{dpad:ud}", "Move"}};
 			return out;

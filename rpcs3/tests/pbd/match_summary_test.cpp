@@ -62,7 +62,29 @@ PBD_TEST(PbdMatchSummary, EndRowHasExactShapeAndUnavailableValuesStayNull)
 		  "\"frames_over_20_25_33_ms\":[0,0,0],\"corrections_depth_1_to_8_plus\":[0,0,0,0,0,0,0,0],"
 		  "\"longest_corrected_frame_ns\":0,\"longest_correction_ns\":0,\"prediction_holds\":{\"count\":0,\"total_ns\":0,\"longest_ns\":0},"
 		  "\"input_delay\":0,\"automatic_zero\":\"not_requested\",\"rtt_samples\":0,\"rtt_median_us\":null,\"rtt_p95_us\":null,"
-		  "\"lead_samples\":0,\"mean_lead_milliticks\":null,\"foreign_first_writes\":0,\"foreign_first_writers\":[]}");
+		  "\"lead_samples\":0,\"mean_lead_milliticks\":null,\"foreign_first_writes\":0,\"foreign_first_writers\":[],"
+		  "\"opponent_input_delay\":null,\"delay_steps\":0,\"delay_min\":0,\"delay_max\":0,\"peer_delay_mismatch\":0,"
+		  "\"peer_lead_short\":0,\"phase_delay_forced\":0,\"phase_delay_predrops\":0}");
+}
+
+// Each game's row names both seats' delays, the changes this seat made in that game and the range they covered; a game
+// without changes covers only the delay it ended at.
+PBD_TEST(PbdMatchSummary, DelayChangesAndTheOpponentsDelayAreRecordedPerGame)
+{
+	counter c;
+	c.start(1, 2, 3, 4);
+	c.delay_step(2, 1);
+	c.delay_step(1, 0);
+	c.delay_step(0, 1);
+	auto text = row(c, facts{.delay = 1, .build = "test", .opponent_delay = 3u, .delay_mismatch = 2, .lead_short = 1, .forced = 4, .predrops = 5}, true);
+	check(text.find("\"opponent_input_delay\":3,\"delay_steps\":3,\"delay_min\":0,\"delay_max\":2,\"peer_delay_mismatch\":2,"
+					"\"peer_lead_short\":1,\"phase_delay_forced\":4,\"phase_delay_predrops\":5}") != text.npos);
+	c.start(2, 2, 3, 4);
+	text = row(c, facts{.delay = 1, .build = "test", .opponent_delay = 3u}, true);
+	check(text.find("\"delay_steps\":0,\"delay_min\":1,\"delay_max\":1") != text.npos);
+	c.active = false;
+	c.delay_step(1, 4);
+	check(!c.delay_steps && c.delay_max == 0, "a step outside a game is not counted");
 }
 
 PBD_TEST(PbdMatchSummary, SessionRttQuantilesZeroDecisionAndLead)

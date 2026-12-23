@@ -1,6 +1,7 @@
 #include "pbd_test.h"
 
 #include "Emu/PBD/core/match/pbd_set_notices.h"
+#include "Emu/PBD/core/peer/pbd_set_delay.h"
 #include "Emu/PBD/core/display/pbd_game_overlay_parser.h"
 #include "Emu/PBD/core/match/pbd_notice_art.h"
 #include "Emu/PBD/core/display/pbd_live_stats.h"
@@ -569,4 +570,160 @@ PBD_TEST(PbdSetNotices, CapableLobbyCardsShowRankedPlatesWithoutStakes)
 	check(shown.sides[1].shown == plate{plate::kind::rank, 0, 0, 0});
 	view.rank_profiles = false;
 	check(notices::compose(view).sides[0].shown == plate{});
+}
+
+PBD_TEST(PbdSetNotices, EachSeatQueuesDelayUntilTheNextRoundCall)
+{
+	pbd::set_delay::choice left, right;
+	std::uint32_t first = 3, second = 1;
+	pbd::test::check(left.shortcut(0x0110, first) == 0x0100);
+	pbd::test::check(left.shortcut(0x0110, first) == 0x0100 && left.pending == 1);
+	pbd::test::check(left.shortcut(0x0010, first) == 0);
+	pbd::test::check(left.shortcut(0, first) == 0);
+	pbd::test::check(!left.round(false, first) && first == 3);
+	right.step(second, -1);
+	pbd::test::check(right.round(true, second) && second == 0 && first == 3);
+	pbd::test::check(left.round(true, first) && first == 0 && !left.pending);
+	left.step(first, 1);
+	pbd::test::check(!left.round(true, first) && first == 0);
+	pbd::test::check(!left.round(false, first) && left.round(true, first) && first == 1);
+	pbd::test::check(left.shortcut(0x0910, first) == 0x0910 && !left.pending);
+}
+
+// A seat's delay never steps below its floor (the throw-break lookahead, or the other PC's replay depth): the panel and the
+// shortcut cycle from the floor, the round call applies no lower value, and the menu clamps at the floor and at five.
+PBD_TEST(PbdSetNotices, AStepNeverGoesBelowTheFloor)
+{
+	pbd::set_delay::choice seat;
+	seat.floor = 2;
+	std::uint32_t delay = 2;
+	seat.step(delay, 1);
+	pbd::test::check(seat.pending == 4, "up from the floor");
+	seat.step(delay, 1);
+	pbd::test::check(seat.pending == 0, "past three the cycle returns to the floor, which is the delay in effect");
+	seat.step(delay, -1);
+	pbd::test::check(seat.pending == 4, "down from the floor wraps to three");
+	seat.pending = 1;
+	pbd::test::check(seat.round(true, delay) && delay == 2, "a queued value below the floor applies as the floor");
+	seat.floor = 4;
+	delay = 4;
+	seat.step(delay, 1);
+	pbd::test::check(seat.pending == 0, "a floor above three leaves nothing to cycle");
+}
+
+PBD_TEST(PbdSetNotices, TheMenuStepClampsAtFloorAndFive)
+{
+	pbd::set_delay::choice seat;
+	seat.floor = 1;
+	seat.set(2, 9);
+	pbd::test::check(seat.pending == pbd::set_delay::max_delay + 1);
+	seat.set(2, 0);
+	pbd::test::check(seat.pending == 2, "the floor");
+	seat.set(2, 2);
+	pbd::test::check(seat.pending == 0, "the delay in effect needs no change");
+}
+
+PBD_TEST(PbdSetNotices, TheShortcutCyclesFromTheFloorToThree)
+{
+	pbd::set_delay::choice seat;
+	seat.floor = 1;
+	std::uint32_t delay = 3;
+	std::vector<std::uint32_t> seen;
+	for (int press = 0; press < 4; ++press)
+	{
+		seat.shortcut(0x0110, delay);
+		seat.shortcut(0, delay);
+		pbd::test::check(seat.round(true, delay));
+		seat.round(false, delay);
+		seen.push_back(delay);
+	}
+	pbd::test::check(seen == std::vector<std::uint32_t>{1, 2, 3, 1});
+}
+
+// Ranked: nothing changes the delay, and Triangle reaches the game with Select held.
+PBD_TEST(PbdSetNotices, ALockedChoiceNeverStepsAndKeepsTriangle)
+{
+	pbd::set_delay::choice seat;
+	seat.locked = true;
+	std::uint32_t delay = 2;
+	pbd::test::check(seat.shortcut(0x0110, delay) == 0x0110 && !seat.pending);
+	seat.step(delay, 1);
+	seat.set(delay, 0);
+	pbd::test::check(!seat.pending);
+	seat.pending = 1;
+	pbd::test::check(!seat.round(true, delay) && delay == 2, "a value queued before the lock is never applied");
+}
+
+// The delay word: the opening byte, then the seat's current delay + 1, then its recent rollback + 1, which the other seat
+// shows on its line.
+PBD_TEST(PbdSetNotices, CurrentReadsOnlyTheDelayBits)
+{
+	const auto word = pbd::set_delay::report(4, 2, 7);
+	pbd::test::check(pbd::set_delay::opening(word) == 4 && pbd::set_delay::current(word) == 3 && pbd::set_delay::rollback(word) == 7);
+	pbd::test::check(pbd::set_delay::rollback(pbd::set_delay::report(4, 2)) == 0 && pbd::set_delay::rollback(pbd::set_delay::report(0, 0, 900)) == 255);
+	pbd::live_stats::snapshot stats;
+	stats.input_delay = 1;
+	stats.peer_delay = 3;
+	stats.peer_rollback = 4;
+	pbd::test::check(pbd::live_stats::delay_text(stats) == "Delay 1f  Opponent 2f  Their rollback 3f");
+	stats.peer_rollback = 0;
+	pbd::test::check(pbd::live_stats::delay_text(stats).find("Their rollback") == std::string::npos);
+}
+
+// A held game plays one set after another. A menu request the last set ended before taking must not change the next set's
+// delay at its first boundary: an in-game change never carries to the next set.
+PBD_TEST(PbdSetNotices, ANewSetDropsAMenuRequestTheLastSetNeverTook)
+{
+	pbd::set_delay::publish({2, 2, 1, true, false, true, 0});
+	pbd::set_delay::request(3);
+	pbd::set_delay::reset();
+	pbd::test::check(!pbd::set_delay::request_waiting() && !pbd::set_delay::take_request(), "the waiting request is gone");
+	const auto board = pbd::set_delay::load();
+	pbd::test::check(!board.available && !board.seat && !board.current, "and the board shows no delay");
+}
+
+PBD_TEST(PbdSetNotices, PeerDelayReportsCannotReplaceTheOpeningAgreement)
+{
+	const auto packet = pbd::set_delay::report(4, 0);
+	pbd::test::check(pbd::set_delay::opening(packet) == 4);
+	pbd::test::check(pbd::set_delay::opening(4) == 4);
+	pbd::test::check(!pbd::set_delay::current(4));
+	pbd::test::check(pbd::set_delay::current(packet) == 1);
+	pbd::live_stats::snapshot stats;
+	stats.input_delay = 2;
+	stats.peer_delay = 1;
+	stats.next_delay = 4;
+	const auto line = pbd::live_stats::net_text(stats);
+	pbd::test::check(line.find("Delay 2f") != std::string::npos && line.find("Opponent 0f") != std::string::npos &&
+					 line.find("Next 3f") != std::string::npos);
+}
+
+PBD_TEST(PbdSetNotices, DelayStaysVisibleWithConnectionDetailsOffExceptDuringCaptures)
+{
+	using namespace pbd::live_stats;
+	pbd::test::check(!decide_for_set({"0"}, false).show());
+	pbd::test::check(decide_for_set({"0"}, true).show() && decide_for_set({"0"}, true).compact);
+	pbd::test::check(decide_for_set({}, true).compact && !decide_for_set({"1"}, true).compact);
+	pbd::test::check(!decide_for_set({"0", true}, true).show());
+}
+
+// The opponent's delay can arrive after the fight starts, and the local delay is known from the start, so the compact
+// line shows it alone through the fight. Over the round call it still waits for a second value, and no line shows over
+// the intros, a knockout or the frames between games.
+PBD_TEST(PbdSetNotices, CompactConnectionShowsTheLocalDelayThroughTheFight)
+{
+	using pbd::set_notices::connection_shown;
+	using pbd::set_notices::screen;
+	pbd::test::check(connection_shown(true, screen::fight, true, false),
+		"the fight hid the local delay until the opponent's delay arrived");
+	pbd::test::check(connection_shown(true, screen::fight, true, true));
+	pbd::test::check(connection_shown(true, screen::fight, false, false));
+	pbd::test::check(!connection_shown(true, screen::round_intro, true, false));
+	pbd::test::check(connection_shown(true, screen::round_intro, true, true) &&
+					 connection_shown(true, screen::round_intro, false, false));
+	for (const auto now : {screen::other, screen::vs, screen::character_intro, screen::knockout, screen::round_result})
+		pbd::test::check(!connection_shown(true, now, true, true) && !connection_shown(true, now, false, true));
+	pbd::test::check(!connection_shown(false, screen::fight, true, false));
+	pbd::test::check(connection_shown(false, screen::fight, true, true));
+	pbd::test::check(connection_shown(false, screen::other, false, false));
 }

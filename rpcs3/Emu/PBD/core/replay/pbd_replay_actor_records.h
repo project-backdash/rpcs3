@@ -78,7 +78,8 @@ namespace pbd::replay_carry
 		std::uint32_t image_end = 0;       // where its COM image ends (image_end below)
 		clip_pair_words clip_pairs{};      // the image's clip pair words as loaded
 		std::uint32_t bone_root_actor = 0; // the held bone-root object's link back to its actor
-		std::uint32_t stock_image_end = 0; // verified fixed side image, which can stay resident behind an alternate active bank
+		std::uint32_t stock_image_end = 0; // fixed side image behind an alternate active bank, or a mirror match's unused right slot
+		bool slot_readable = false;        // whether the side's whole fixed slot can be read
 	};
 	// A loaded COM image ends 8 bytes past the highest A word of its clip pairs: the pairs name 8-byte entries, and the
 	// last of them closes the image.
@@ -112,8 +113,8 @@ namespace pbd::replay_carry
 			self,        // the actor itself: a hit contact's owner
 			contact,     // one of the actor's own two hit contacts
 			side_flag,   // the side's own word of the side-flag table
-			record,      // a word in a loaded image's payload with a whole record before the image's end
-			cursor,      // a halfword in a loaded image's payload or in the executable table
+			record,      // a word in the payload of a loaded image or a readable slot, with a whole record before its end
+			cursor,      // a halfword in the payload of a loaded image or a readable slot, or in the executable table
 			zero         // nothing: a VS game start holds no mode extension
 		};
 		struct pointer_words
@@ -129,7 +130,7 @@ namespace pbd::replay_carry
 		{
 			std::uint32_t side = 0, self = 0, other = 0;
 			image_bounds own, opposing;
-			std::array<image_bounds, 2> stock;
+			std::array<image_bounds, 2> stock, slots;
 		};
 		inline image_bounds stock_bounds(const loaded_side& loaded, std::uint32_t side) noexcept
 		{
@@ -138,6 +139,14 @@ namespace pbd::replay_carry
 				loaded.stock_image_end > base + bank_offset::max_bank_span)
 				return {};
 			return {base, loaded.stock_image_end};
+		}
+		// A fighter keeps the addresses of its last moves when the next game loads a shorter image into the slot, so they can
+		// lie behind that image's end. Every frame's hash covers them, so they are restored exactly. The match does not
+		// depend on what they point to, only on being able to read it.
+		inline image_bounds slot_bounds(const loaded_side& loaded, std::uint32_t side) noexcept
+		{
+			const auto base = bank_offset::stock_slots[side];
+			return loaded.slot_readable ? image_bounds{base, base + bank_offset::max_bank_span} : image_bounds{};
 		}
 		inline bool in_payload(std::uint32_t value, image_bounds image, std::uint32_t alignment, std::uint32_t reach) noexcept
 		{
@@ -155,7 +164,8 @@ namespace pbd::replay_carry
 			const auto in_loaded = [&](std::uint32_t alignment, std::uint32_t reach)
 			{
 				return in_payload(value, at.own, alignment, reach) || in_payload(value, at.opposing, alignment, reach) ||
-				       in_payload(value, at.stock[0], alignment, reach) || in_payload(value, at.stock[1], alignment, reach);
+				       in_payload(value, at.stock[0], alignment, reach) || in_payload(value, at.stock[1], alignment, reach) ||
+				       in_payload(value, at.slots[0], alignment, reach) || in_payload(value, at.slots[1], alignment, reach);
 			};
 			const std::uint32_t first_contact = at.self + mem::actor_hit_contacts;
 			switch (rule)
@@ -244,7 +254,8 @@ namespace pbd::replay_carry
 			const side_bounds at{side, mem::actors + mem::actor_stride * side, mem::actors + mem::actor_stride * (1 - side),
 				{placement_of(held, side).bank, loaded[side].image_end},
 				{placement_of(held, 1 - side).bank, loaded[1 - side].image_end},
-				{stock_bounds(loaded[0], 0), stock_bounds(loaded[1], 1)}};
+				{stock_bounds(loaded[0], 0), stock_bounds(loaded[1], 1)},
+				{slot_bounds(loaded[0], 0), slot_bounds(loaded[1], 1)}};
 			constexpr std::uint32_t banks[] = {mem::actor_bank_54, mem::actor_bank_58, mem::actor_current_bank},
 									others[] = {mem::actor_opponent, mem::actor_interaction, mem::actor_partner},
 									owners[] = {mem::actor_hit_contacts, mem::actor_hit_contacts + mem::hit_contact_bytes},

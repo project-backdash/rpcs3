@@ -547,6 +547,7 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     <ClCompile Include="Emu\RSX\Overlays\overlay_animation.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_edit_text.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_fonts.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\overlay_glyph_cells.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_list_view.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_message.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_message_dialog.cpp" />
@@ -608,6 +609,10 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_dispatch.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_move_observer.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -1223,6 +1228,7 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     <ClInclude Include="Emu\RSX\display.h" />
     <ClInclude Include="Emu\RSX\GSFrameBase.h" />
     <ClInclude Include="Emu\RSX\Overlays\overlay_fonts.h" />
+    <ClInclude Include="Emu\RSX\Overlays\overlay_glyph_cells.h" />
     <ClInclude Include="Emu\RSX\Overlays\overlay_message.h" />
     <ClInclude Include="Emu\RSX\Overlays\overlay_message_dialog.h" />
     <ClInclude Include="Emu\RSX\Overlays\overlay_osk.h" />

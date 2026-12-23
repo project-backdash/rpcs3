@@ -158,7 +158,7 @@ class GLGSRender : public rsx::render_backend, public ::rsx::reports::occlusion_
 	};
 	std::array<std::unique_ptr<clip_readback>, 3> m_clip_readbacks;
 	pbd::clips::frame_copy m_clip_copies;
-	bool clips_record(gl::texture* image, u32 width, u32 height);
+	bool clips_record(gl::texture* image, u32 width, u32 height, u32 left = 0);
 	void clips_resolve();
 	std::unique_ptr<gl::texture> m_sshot_tex;
 	std::unique_ptr<gl::upscaler> m_upscaler;

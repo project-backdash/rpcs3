@@ -6,6 +6,9 @@ Once current-key peer input has been heard, protected input, exit-gate and segme
 the later of wait entry and that key's first contact. Before contact they retain the caller's startup or in-game budget.
 A recovery episode also expires after 90 seconds from its own start. Frozen resends and recovery pulses do not renew
 these deadlines. A new blocked wait gets a new wait-entry time; it does not reset an existing recovery episode.
+A peer that is still heard while its inputs stop is not a lost path, so nothing is repaired. After five seconds of such
+holding the same wait panel appears, and its Leave opens after thirty. Holds count together until the game has played on
+for thirty boundaries with less than a second of waiting, so single inputs do not restart either time.
 Renderer UI may refresh at the completed frame handshake while the recovery panel is shown; it neither satisfies the guest semaphore nor advances a guest update.
 
 ## Status

@@ -86,8 +86,14 @@ namespace rsx::overlays::pbd
 		font* body = nullptr;    // Barlow 400 15
 	};
 
-	// Loads the fixed set of sizes and packs their Latin page now, so the first menu open does not pack glyph atlases
-	// on the present thread.
+	// A letter on each page the overlay fonts pack before the first frame: Latin and Latin-1, Latin Extended-A, -B and
+	// Additional, Greek, Cyrillic, and the punctuation page with the chat ellipsis and the spectator en dash. Chat and names in
+	// these scripts then never pack a page or grow a glyph texture mid-match.
+	inline constexpr std::array<char32_t, 7> preloaded_pages{U'A', char32_t{0x141}, char32_t{0x219}, char32_t{0x3B1}, char32_t{0x416},
+		char32_t{0x1EA0}, char32_t{0x2026}};
+
+	// Loads the fixed set of sizes and packs their pages now, so the first menu open does not pack glyph atlases on the
+	// present thread.
 	inline fonts preload_fonts()
 	{
 		fonts out;
@@ -97,13 +103,8 @@ namespace rsx::overlays::pbd
 		out.caption = fontmgr::get(label_font, caption_pt);
 		out.body = fontmgr::get(body_font, body_pt);
 		for (font* f : {out.title, out.timer, out.label, out.caption, out.body})
-		{
-			f32 x = 0.f, y = 0.f;
-			f->get_char(U'A', x, y);
-			// The chat ellipsis and the spectator en dash live on page 0x20; packing it here keeps the first cut chat
-			// line or spectator band from growing the glyph texture mid-match.
-			f->get_char(char32_t{0x2026}, x, y);
-		}
+			for (const char32_t c : preloaded_pages)
+				f->preload(c);
 		return out;
 	}
 

@@ -115,6 +115,46 @@ namespace pbd::session_wait
 		return out;
 	}
 
+	// How long this game has been held for the other PC's inputs without playing on. One input lets one frame run and the
+	// next hold begin, so holds count together until `frames` boundaries pass with less than `playing` of holding.
+	class input_stall
+	{
+		std::uint32_t m_from = 0; // the boundary the present run of frames began at
+		std::chrono::nanoseconds m_held{}, m_before{};
+
+	public:
+		static constexpr std::uint32_t frames = 30;
+		static constexpr std::chrono::seconds playing{1}, show_after{5};
+		// A frame held shorter than this shows no panel, so a game that is only slow keeps its picture.
+		static constexpr std::chrono::milliseconds show_frame{100};
+		// A Leave held across the frames that single inputs let through.
+		leave_read leave;
+
+		// The time held before the wait at `boundary` begins.
+		std::chrono::nanoseconds enter(std::uint32_t boundary) noexcept
+		{
+			if (boundary - m_from >= frames)
+			{
+				if (m_held - m_before < playing)
+				{
+					m_held = {};
+					leave = {};
+				}
+				m_from = boundary;
+				m_before = m_held;
+			}
+			return m_held;
+		}
+		void add(std::chrono::nanoseconds held) noexcept
+		{
+			m_held += held;
+		}
+		static constexpr bool shows(std::chrono::nanoseconds frame, std::chrono::nanoseconds total) noexcept
+		{
+			return frame >= show_frame && total >= show_after;
+		}
+	};
+
 	// Appends one code point as UTF-8.
 	inline void append_utf8(std::string& out, char32_t c)
 	{

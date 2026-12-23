@@ -6,6 +6,9 @@ Practice added for one game: Tekken 5: Dark Resurrection Online (title ID NPUB30
 PROJECT BACKDASH (PBD, https://backdash.gg). The PBD launcher sets the game up from the files the player supplies and
 starts this emulator.
 
+Get the emulator source by cloning the [Project Backdash RPCS3 repository](https://github.com/project-backdash/rpcs3).
+[BUILDING.md](BUILDING.md) explains how to select the matching version and build it.
+
 ## Player limits
 
 - Rollback runs up to 8 frames past the last remote input received, then waits (a ring of 9 checkpoints).

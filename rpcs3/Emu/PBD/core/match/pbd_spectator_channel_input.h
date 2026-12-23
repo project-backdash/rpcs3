@@ -121,8 +121,13 @@ namespace pbd::spectator
 			if ((mask & (1u << i)) && item.combat[i] != combat[i])
 			{
 				// The coordinates matched above, so the lowest differing region is the difference find would report.
+				// Once a capsule start has proved the paired boundary, a later local digest is not another authorization
+				// check. The first paired boundary, legacy start and exact verification still use their previous policy.
 				const bool exact = m_identity.start_capsule.empty() || m_identity.exact_hashes;
-				if (!pbd::replay_difference::plays_on({pbd::replay_difference::kind::hash, i}, item, mask, combat, exact))
+				const bool first_paired = m_identity.watch_paired && m_game == m_identity.capsule_game &&
+				                          m_consumed == m_identity.watch_first_frame;
+				if ((exact || first_paired) &&
+					!pbd::replay_difference::plays_on({pbd::replay_difference::kind::hash, i}, item, mask, combat, exact))
 					return refuse("peer_sync_hash_mismatch");
 				if (!m_hash_difference_noted)
 				{

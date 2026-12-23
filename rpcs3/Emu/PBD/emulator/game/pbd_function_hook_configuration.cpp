@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/session/pbd_loader_observation.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "pbd_function_hook_state.h"
@@ -8,10 +9,13 @@
 #include "Emu/PBD/emulator/customs/pbd_custom_editor.h"
 #include "Emu/PBD/core/customs/pbd_custom_wire.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
 #include <charconv>
 
 namespace pbd::fn_hook::detail
 {
+	namespace random_core = pbd::supported_game::random_core;
+
 	std::vector<std::string> configuration_errors;
 	std::string env_text(const char* name)
 	{
@@ -156,6 +160,13 @@ namespace pbd::fn_hook::detail
 		// The voice-allocation probes, in every run, keep allocation health observable when the optional claim lock is off.
 		// Like every list here, they reach the translator and the loader only for the supported title.
 		observed_sites.insert(observed_sites.end(), {0x342044u, 0x3420d8u, 0x342104u, 0x3428b8u});
+		// The camera setup's flag loads, in every run, so no stored layout flag reaches the camera; a 4:3 run adds the HUD
+		// scale and the projection copy (pbd_display_shape.h).
+		observed_sites.insert(observed_sites.end(), pbd::display_shape::camera_sites.begin(), pbd::display_shape::camera_sites.end());
+		if (!pbd::display_shape::parse(env_text("PBD_DISPLAY_SHAPE").c_str()))
+			configuration_errors.emplace_back("PBD_DISPLAY_SHAPE: expected 16:9 or 4:3");
+		else if (pbd::display_shape::requested() == pbd::display_shape::shape::standard)
+			observed_sites.insert(observed_sites.end(), pbd::display_shape::standard_sites.begin(), pbd::display_shape::standard_sites.end());
 		observed_sites.push_back(pbd::pick_transition::hook_pc);
 		if (const auto error = pbd::rank_screens::configure(); !error.empty())
 			configuration_errors.push_back(error);
@@ -204,6 +215,8 @@ namespace pbd::fn_hook::detail
 			std::sort(observed_sites.begin(), observed_sites.end());
 			observed_sites.erase(std::unique(observed_sites.begin(), observed_sites.end()), observed_sites.end());
 		}
+		// The tick rows are read at session callbacks, not probe sites, so asking for them changes no compiled code.
+		pbd::move_observer::configure();
 		if (pbd::practice::requested() || pbd::replay_viewer::requested())
 		{
 			observed_sites.insert(observed_sites.end(), {0xf0600u, 0xf26f4u, 0xf2c84u, 0xf0764u, 0xf07a4u, 0x16d9cu});
@@ -258,7 +271,7 @@ namespace pbd::fn_hook::detail
 		{
 			skippable.insert(skippable.end(), universal_skip_entries.begin(), universal_skip_entries.end());
 			// Three generator cores and all observed return sites. Unknown return sites refuse the skip.
-			for (u32 a : {0x3afc3cu, 0xe859cu, 0x66950u, 0x25b5fcu, 0x25b86cu, 0x1f0b54u})
+			for (u32 a : {random_core::c_library, random_core::passed_state, random_core::twister, 0x25b5fcu, 0x25b86cu, 0x1f0b54u})
 				observed_sites.push_back(a);
 			std::sort(skippable.begin(), skippable.end());
 			skippable.erase(std::unique(skippable.begin(), skippable.end()), skippable.end());

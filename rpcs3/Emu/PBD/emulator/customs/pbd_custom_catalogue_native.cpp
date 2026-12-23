@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "pbd_custom_catalogue_native.h"
+#include "pbd_catalogue_profile.h"
 
 #include "Emu/PBD/core/customs/pbd_catalogue_builder.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
@@ -19,7 +20,10 @@ namespace pbd::custom_catalogue
 {
 	namespace
 	{
-		struct declined { const char* reason; };
+		struct declined
+		{
+			const char* reason;
+		};
 
 		[[noreturn]] void invalid(const char* reason)
 		{
@@ -48,7 +52,7 @@ namespace pbd::custom_catalogue
 						invalid("catalogue fighter is out of range");
 					const auto item = read_word<std::uint32_t>(words.data() + entry.fighter * stride);
 					if (item >= 128)
-							invalid("executable aura item is out of range");
+						invalid("executable aura item is out of range");
 					entry.aura_item = static_cast<std::uint8_t>(item);
 				}
 				return;
@@ -175,25 +179,49 @@ namespace pbd::custom_catalogue
 		fn_hook::reject_boot_launch("custom_catalogue_rejected", 80, "a verified custom costume catalogue is required");
 	}
 
-	void load_at_boot(const ppu_exec_object& elf)
+	void load_at_boot(const ppu_exec_object& elf, std::string_view boot)
 	{
-		const auto* value = configuration::current().find_native("PBD_CUSTOM_CATALOGUE");
+		const auto& config = configuration::current();
 		clear();
-		if (!value)
+		if (!config.find_native("PBD_CUSTOM_CATALOGUE"))
 			return;
 		try
 		{
-			const std::filesystem::path path(value);
-			std::error_code ec;
-			if (!path.is_absolute() || !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)) || ec)
-				invalid("catalogue path is not a regular file");
-			if (std::filesystem::file_size(path, ec) != file_size || ec)
-				invalid("catalogue file size differs");
-			std::array<std::uint8_t, file_size> bytes{};
-			std::ifstream file(path, std::ios::binary);
-			if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) || file.peek() != std::char_traits<char>::eof())
-				invalid("catalogue file could not be read");
-			const auto catalogue = verified(elf, bytes);
+			const auto path = config.path("PBD_CUSTOM_CATALOGUE");
+			const auto load = [&]
+			{
+				std::error_code ec;
+				if (!path.is_absolute() || !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)) || ec)
+					invalid("catalogue path is not a regular file");
+				if (std::filesystem::file_size(path, ec) != file_size || ec)
+					invalid("catalogue file size differs");
+				builder::result bytes{};
+				std::ifstream file(path, std::ios::binary);
+				if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) || file.peek() != std::char_traits<char>::eof())
+					invalid("catalogue file could not be read");
+				return verified(elf, bytes);
+			};
+			const auto catalogue = [&]
+			{
+				try
+				{
+					return load();
+				}
+				catch (const declined&)
+				{
+					// Setup owns its temporary output until checkpoint verification. A ready profile
+					// may reuse an older checkpoint indefinitely, so repair it on this same boot.
+					if (config.find_native("PBD_FIRST_RUN_RUN_ID") || config.find_native("PBD_SETUP_CATALOGUE_OUTPUT") ||
+						config.local_path("PBD_CUSTOM_CATALOGUE").empty() ||
+						!repair_profile(path, [&]
+							{
+								return generate(elf, env::from_utf8(boot));
+							}))
+						throw;
+					pbd_catalogue_log.notice("Rebuilt the profile costume catalogue.");
+					return load();
+				}
+			}();
 			static const table owned = catalogue;
 			install(owned);
 		}

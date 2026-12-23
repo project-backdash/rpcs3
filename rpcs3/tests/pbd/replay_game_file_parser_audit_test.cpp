@@ -107,11 +107,27 @@ PBD_TEST(PbdReplayFileParserAudit, RecordedTerminalResultMustMatchBothScores)
 	const auto recorded = replay::parse(replace(three_rounds, "\"left\":1,\"right\":0", "\"left\":3,\"right\":1"));
 	check(recorded.value && recorded.value->final_score == std::array<std::uint32_t, 2>{3, 1});
 	const auto& expected = recorded.value->final_score;
-	using pbd::replay_difference::terminal_refusal;
-	check(!terminal_refusal(expected, {3, 1}, true));
-	check(std::string_view(terminal_refusal(expected, {1, 3}, true)) == "native_replay_final_score_mismatch");
-	check(std::string_view(terminal_refusal(expected, {3, 2}, true)) == "native_replay_final_score_mismatch");
-	check(std::string_view(terminal_refusal(expected, {3, 1}, false)) == "native_replay_final_score_unavailable");
+	using pbd::replay_difference::final_score_outcome;
+	const auto refused = [](const auto& outcome, std::string_view reason)
+	{
+		return outcome.refusal && std::string_view(outcome.refusal) == reason && !outcome.differs;
+	};
+	for (const bool exact : {false, true})
+	{
+		const auto match = final_score_outcome(expected, {3, 1}, true, exact);
+		check(!match.refusal && !match.differs, "the observed score matches the parsed recording");
+		const auto unreadable = final_score_outcome(expected, {3, 1}, false, exact);
+		check(refused(unreadable, "native_replay_final_score_unavailable"), "an unreadable score is not a known difference");
+
+		for (const auto& observed : {std::array<std::uint32_t, 2>{1, 3}, std::array<std::uint32_t, 2>{3, 2}})
+		{
+			const auto outcome = final_score_outcome(expected, observed, true, exact);
+			if (exact)
+				check(refused(outcome, "native_replay_final_score_mismatch"), "exact playback refuses either score change");
+			else
+				check(!outcome.refusal && outcome.differs, "normal playback reports either score change and continues");
+		}
+	}
 }
 
 PBD_TEST(PbdReplayFileParserAudit, ARecordingMayNameItsLauncherVersion)

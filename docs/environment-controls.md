@@ -26,6 +26,7 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_CUSTOM_PICTURES` | Every game | Index of local costume pictures. |
 | `PBD_CUSTOMIZE_REQUEST` | Customize | Customize request file. |
 | `PBD_DIAGNOSTIC_BUILD` | none | Name of the build flag; no route sets it. |
+| `PBD_DISPLAY_SHAPE` | Every game; Setup for a 4:3 player's own checkpoints | `4:3` shows the game in a 4:3 picture with the same game logic as 16:9; unset or `16:9` is the game's own picture. |
 | `PBD_FIRST_RUN_CHECKPOINT_KIND`, `PBD_FIRST_RUN_EXE_SHA256` | Setup, Replay | Checkpoint kind and emulator identity a first run verifies. |
 | `PBD_FIRST_RUN_RUN_ID`, `PBD_FIRST_RUN_VERIFY_PATH` | Setup | First-run identity and verification file. |
 | `PBD_FIXTURE_BATTLE_COUNTER`, `PBD_FIXTURE_INPUT_COUNTER`, `PBD_FIXTURE_PLAYER_SHA256`, `PBD_FIXTURE_SCENES` | Online, Spectate, Replay | Checkpoint state a start verifies. |
@@ -57,11 +58,14 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_PEER_ALLOW_AUTO_ZERO` | Online | 1 lets automatic delay choose 0. |
 | `PBD_PEER_BALANCE`, `PBD_PEER_USE_ARRIVED`, `PBD_PEER_LEARN_ENDPOINT` | Online | Lead balancing, early use of arrived input, endpoint learning; set to 1. |
 | `PBD_PEER_DELAY` | Online | Minimum correction delay. |
+| `PBD_PEER_DELAY_FLOOR` | Online | Lowest delay this seat may change to (0-5); with `PBD_PEER_OPPONENT_DELAY`. |
+| `PBD_PEER_DELAY_LOCKED` | Online | 1 keeps the delay for the whole set (Ranked). |
 | `PBD_PEER_FIGHT_START` | Online | First fight tick for the phase-delay policy. |
 | `PBD_PEER_INPUT_DELAY` | Online | Input delay 0-6, or automatic. |
 | `PBD_PEER_LIVE` | Online | 1 takes live controller input. |
 | `PBD_PEER_MAX_PREDICTION` | Online | Most unconfirmed frames predicted. |
 | `PBD_PEER_NAME` | Online | Name on the peer-wait screen. |
+| `PBD_PEER_OPPONENT_DELAY` | Online | The other seat's opening delay (0-5); each seat then runs its own delay. |
 | `PBD_PEER_ROLE` | Online | Peer side; selects peer mode. |
 | `PBD_PEER_ROUTE` | Online | `relay` shows the Relay tag. |
 | `PBD_PEER_SESSION` | Online | Transport session tag. |

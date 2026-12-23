@@ -209,6 +209,9 @@ namespace pbd::replay_carry
 		out.own = read(side);
 		out.stock[side] = stock_com_image(side, out.own);
 		out.stock[1 - side] = stock_com_image(1 - side, out.opposing);
+		const auto unused = replay_bank_offset::unused_right_slot(out.own, out.opposing);
+		if (unused.base && vm::check_addr(unused.base, vm::page_readable, replay_bank_offset::max_bank_span))
+			out.stock[1] = unused;
 		return out;
 	}
 	bool read_actor_reaction_cursor(ppu_thread& ppu, u64 generation, actor_reaction_cursor& out) noexcept

@@ -29,6 +29,8 @@ namespace pbd::settings_menu
 		// The Controls page's focus.
 		std::uint32_t controls_focus = 0;
 		bool controls_only = false;
+		// The Controls page was opened from an online set's top level, so Back returns there.
+		bool controls_from_top = false;
 		// A Button Layout row waiting for its button: buttons down when it started count only once released, and two
 		// pressed together must both be released.
 		struct capture_state
@@ -58,14 +60,17 @@ namespace pbd::settings_menu
 			return static_cast<entry>(std::min(top_focus, entry_count - 1));
 		}
 		// The top-level row with focus, as shown: a focus left on the recording row after clips stopped being able to record is
-		// on Settings, the row above it.
+		// on Settings, the row above it; one on an Input Delay row that is hidden or locked is on Return to Game.
 		entry focused_entry(const model& m) const noexcept
 		{
 			const entry e = chosen();
+			if (e == entry::delay)
+				return focusable(m, e) ? e : entry::resume;
 			return shows(m, e) ? e : entry::settings;
 		}
 
-		// `top`: open on the top level. It always opens on Return to Game, so a quick second press never leaves the run.
+		// `top`: open on the top level. It opens on Input Delay where this seat can change it, so one Left or Right changes it,
+		// and otherwise on Return to Game, so a quick second press never leaves the run.
 		void show(word held, bool top = false) noexcept
 		{
 			open = true;
@@ -79,6 +84,7 @@ namespace pbd::settings_menu
 			leaving = false;
 			notice.clear();
 			capture = {};
+			controls_from_top = false;
 			if (top)
 				top_focus = 0;
 		}
@@ -291,13 +297,22 @@ namespace pbd::settings_menu
 			const auto at = static_cast<std::uint32_t>(std::find(rows.begin(), rows.end(), focused_entry(m)) - rows.begin());
 			if (act & (up | down))
 			{
-				const std::uint32_t next = (act & down) != 0 ? std::min(at + 1, count - 1) : (at ? at - 1 : 0);
+				std::uint32_t next = (act & down) != 0 ? std::min(at + 1, count - 1) : (at ? at - 1 : 0);
+				if (!focusable(m, rows[next]))
+					next = at;
 				if (static_cast<std::uint32_t>(rows[next]) != top_focus)
 				{
 					top_focus = static_cast<std::uint32_t>(rows[next]);
 					++revision;
 				}
 				return effect::none;
+			}
+			if (rows[at] == entry::delay)
+			{
+				if (!(act & (left | right)) || !step_delay(m, (act & right) != 0))
+					return effect::none;
+				++revision;
+				return effect::delay;
 			}
 			if (rows[at] == entry::online_strip)
 			{
@@ -315,8 +330,18 @@ namespace pbd::settings_menu
 		// a recording, the last two ask the launcher to end this run.
 		effect pick(entry e)
 		{
+			if (e == entry::delay)
+				return effect::none;
 			if (e == entry::resume)
 				return close();
+			if (e == entry::controls)
+			{
+				level = page::controls;
+				controls_focus = 0;
+				controls_from_top = true;
+				++revision;
+				return effect::none;
+			}
 			if (e == entry::record)
 			{
 				hide();
@@ -340,7 +365,7 @@ namespace pbd::settings_menu
 		{
 			if (level == page::controls && !controls_only)
 			{
-				level = page::settings;
+				level = controls_from_top ? page::top : page::settings;
 				++revision;
 				return effect::none;
 			}

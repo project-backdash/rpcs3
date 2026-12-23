@@ -1193,12 +1193,14 @@ namespace rsx
 				return {};
 			}
 
-			if (!m_update)
+			const u64 text_revision = font::text_revision();
+			if (!m_update && m_text_revision == text_revision)
 			{
 				fade_animation.apply(m_cached_resource);
 				return m_cached_resource;
 			}
 
+			m_text_revision = text_revision;
 			m_cached_resource.clear();
 			m_cached_resource.add(m_background.get_compiled());
 

@@ -1,4 +1,5 @@
 #include "Emu/PBD/core/replay/pbd_replay_bank_offset.h"
+#include "Emu/PBD/core/replay/pbd_replay_carry_codec.h"
 #include "Emu/PBD/core/replay/pbd_replay_resource_reference.h"
 #include "Emu/PBD/core/replay/pbd_replay_result_reference.h"
 
@@ -166,6 +167,57 @@ PBD_TEST(ReplayBankOffset, AlternateImageLeavesTheFixedSlotAddressable)
 	loaded.stock[0] = {fixed + 0x10, 10, end};
 	check(!resolve(expected, loaded, cursor_alignment));
 	check(!valid({base_kind::stock_left, pbd::replay_memory::com_payload_offset - 2, 10}, cursor_alignment));
+}
+
+PBD_TEST(ReplayBankOffset, AMirrorMatchKeepsAddressesFromThePairingBefore)
+{
+	namespace carry = pbd::replay_carry;
+	constexpr auto left = stock_slots[0], right = stock_slots[1];
+	constexpr bank shared{left, 12, left + 0x5200};
+	constexpr auto cursor = right + 0x1c46, result = right + 0x2b18;
+	banks live{shared, shared, {shared}};
+	check(!identify(cursor, live, cursor_alignment), "Nothing describes the unused slot yet");
+	live.stock[1] = unused_right_slot(live.own, live.opposing);
+	const auto kept = identify(cursor, live, cursor_alignment);
+	check(same(kept, {base_kind::stock_right, cursor - right, 12}), "The address kept from the pairing before was refused");
+	check(same(identify(left + 0x1c46, live, cursor_alignment), {base_kind::opposing, 0x1c46, 12}),
+		"An address in the shared image changed its form");
+
+	carry::game_values saved;
+	saved.reaction_cursor.emplace();
+	saved.reaction_result.emplace();
+	saved.reaction_cursor->ports[1] = {3, 0, kept->byte_offset, kept->bank_style, kept->base};
+	const auto member = identify(result, live, result_alignment);
+	check(same(member, {base_kind::stock_right, result - right, 12}), "The result kept from the pairing before was refused");
+	saved.reaction_result->ports[0] = {4, member->byte_offset, member->bank_style, member->base};
+	const auto read = carry::decode_game_values(carry::encode_game_values(saved));
+	check(read.value && read.value->reaction_cursor && read.value->reaction_result, "The recorded start did not read back");
+
+	// A freshly started game holds the same shared image and an empty right slot.
+	banks fresh{shared, shared, {shared, unused_right_slot(shared, shared)}};
+	const auto& port = read.value->reaction_cursor->ports[1];
+	check(resolve({port.base, port.byte_offset, port.bank_style}, fresh, cursor_alignment) == cursor,
+		"Playback restored another cursor");
+	check(pbd::replay_result::resolve_bank_offset(read.value->reaction_result->ports[0], fresh) == result,
+		"Playback restored another result");
+	fresh.stock[1].style = 13;
+	check(!resolve({port.base, port.byte_offset, port.bank_style}, fresh, cursor_alignment), "Another style's start resolved");
+}
+
+PBD_TEST(ReplayBankOffset, AMirrorMatchStillRefusesAnAddressOutsideTheUnusedSlot)
+{
+	constexpr auto left = stock_slots[0], right = stock_slots[1];
+	constexpr bank shared{left, 12, left + 0x5200};
+	const banks live{shared, shared, {shared, unused_right_slot(shared, shared)}};
+	check(identify(right + pbd::replay_memory::com_payload_offset, live, cursor_alignment).has_value(),
+		"The unused slot was not described");
+	for (const std::uint32_t address : {0x76bd9af8u, left + 0x5200, right + 0x20, right + max_bank_span, right + 0x1c47})
+		check(!identify(address, live, cursor_alignment), "An address outside both slots was accepted");
+
+	constexpr bank other{right, 9, right + 0x6100}, alternate{0x36204240, 12, 0x36204240 + 0x4100};
+	check(!unused_right_slot(shared, other).base && !unused_right_slot(other, shared).base, "A filled right slot counted as unused");
+	check(!unused_right_slot(shared, {left, 9, left + 0x5200}).base, "Two styles counted as a mirror match");
+	check(!unused_right_slot(shared, alternate).base && !unused_right_slot({}, {}).base, "Another bank counted as a mirror match");
 }
 
 PBD_TEST(ReplayBankOffset, BaseNamesRoundTrip)

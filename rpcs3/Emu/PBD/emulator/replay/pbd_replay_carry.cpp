@@ -119,18 +119,22 @@ namespace pbd::replay_carry
 
 namespace pbd::replay_carry
 {
+	bool write_vs_match_history(const vs_match_history& saved) noexcept
+	{
+		be_t<u32> completed = saved.completed_games;
+		std::array<be_t<u16>, 2> wins{saved.wins[0], saved.wins[1]};
+		be_t<u16> drawn = saved.drawn_games();
+		return vm::try_access(mem::completed_games, &completed, sizeof(completed), true) &&
+		       vm::try_access(mem::left_wins, &wins[0], sizeof(wins[0]), true) &&
+		       vm::try_access(mem::right_wins, &wins[1], sizeof(wins[1]), true) &&
+		       vm::try_access(mem::drawn_games, &drawn, sizeof(drawn), true);
+	}
 	bool apply_vs_match_history(ppu_thread& ppu, u64 generation, const vs_match_history& saved) noexcept
 	{
 		try
 		{
-			if (!owner_ready(ppu, generation) || !vs_history_context(ppu, generation))
-				return false;
-			be_t<u32> completed = saved.completed_games;
-			std::array<be_t<u16>, 2> wins{saved.wins[0], saved.wins[1]};
 			vs_match_history observed;
-			return vm::try_access(mem::completed_games, &completed, sizeof(completed), true) &&
-			       vm::try_access(mem::left_wins, &wins[0], sizeof(wins[0]), true) &&
-			       vm::try_access(mem::right_wins, &wins[1], sizeof(wins[1]), true) &&
+			return owner_ready(ppu, generation) && vs_history_context(ppu, generation) && write_vs_match_history(saved) &&
 			       read_vs_match_history(ppu, generation, observed) &&
 			       observed.completed_games == saved.completed_games && observed.wins == saved.wins;
 		}
@@ -287,6 +291,8 @@ namespace pbd::replay_carry
 		}
 		catch (...)
 		{
+			// The projection is the camera's framing only: a replay that cannot recover it plays on with the game's own.
+			pbd_carry_log.warning("Match start camera projection not recovered; the replay keeps the game's own camera");
 			return true;
 		}
 	}
@@ -444,7 +450,11 @@ namespace pbd::replay_carry
 			std::array<loaded_side, 2> loaded{read_loaded_side(held, 0), read_loaded_side(held, 1)};
 			const auto stock = read_bank_bases(0).stock;
 			for (u32 side = 0; side < 2; ++side)
+			{
 				loaded[side].stock_image_end = stock[side].image_end;
+				loaded[side].slot_readable = vm::check_addr(
+					replay_bank_offset::stock_slots[side], vm::page_readable, replay_bank_offset::max_bank_span);
+			}
 			auto write = plan_actor_records(saved, held, loaded);
 			if (write.refusal != records_refusal::none)
 			{

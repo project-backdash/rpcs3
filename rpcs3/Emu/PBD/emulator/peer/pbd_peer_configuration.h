@@ -16,6 +16,8 @@ namespace pbd::session_runtime
 
 		void run()
 		{
+			// Nothing of a previous set's delay stays in the menu or the status line, in this run or a held game's next.
+			pbd::set_delay::reset();
 			if (configure_standby())
 				return;
 
@@ -28,8 +30,11 @@ namespace pbd::session_runtime
 				configure_identity();
 				configure_route();
 				configure_delay();
+				configure_delay_rules();
 				configure_input_policy();
 				configure_throw_break();
+				refresh_delay_floor(match.peer, engine.throw_break);
+				publish_delay_board(match);
 				configure_socket();
 				open_transport_records();
 				engine.correction.active = true;
@@ -46,8 +51,18 @@ namespace pbd::session_runtime
 			const auto tech = bound ? pbd::throw_break::setting::off : pbd::throw_break::read_setting(diagnostic_text(engine.configuration, "PBD_THROW_BREAK_TECH_ROLLS"));
 			require(tech != pbd::throw_break::setting::invalid, "throw_break_switch_invalid");
 			engine.throw_break.configure_peer(value, tech, match.peer.phase_delay && match.peer.use_arrived,
-				match.peer.delay_auto ? std::nullopt : std::optional<u32>{match.peer.input_delay},
+				match.peer.delay_auto || match.peer.seat_delay ? std::nullopt : std::optional<u32>{match.peer.input_delay},
 				bound ? std::optional<bool>{bound->throw_break.value_or(false)} : std::nullopt);
+			// Both seats' delays are known here from the handshake, so both PCs set the same pair before any match starts,
+			// whichever seat opens through the announcement.
+			if (match.peer.seat_delay)
+				engine.throw_break.apply_delays(match.peer.role, own_delay(), match.peer.opponent_delay);
+		}
+
+		// This seat's agreed delay: a fixed delay below 4 opens at 4 and takes this value at the opening apply.
+		u32 own_delay() const noexcept
+		{
+			return match.peer.delay_forced >= 0 ? static_cast<u32>(match.peer.delay_forced) : match.peer.input_delay;
 		}
 
 		bool configure_standby()
@@ -215,6 +230,48 @@ namespace pbd::session_runtime
 				match.peer.allow_auto_zero = true;
 		}
 
+		// Per-seat delay and the lock. A held game takes them from its bind only: its boot environment was made for another set,
+		// and a value from it could lock or unlock this one.
+		void configure_delay_rules()
+		{
+			std::optional<u32> opponent;
+			u32 floor = 0;
+			bool locked = false;
+			if (bound)
+			{
+				if (bound->delay_rules)
+				{
+					locked = bound->delay_rules->locked;
+					opponent = bound->delay_rules->opponent;
+					floor = bound->delay_rules->floor;
+				}
+			}
+			else
+			{
+				const auto* lock = engine.configuration.find_native("PBD_PEER_DELAY_LOCKED");
+				require(!lock || !*lock || switch_is(lock, "0") || switch_is(lock, "1"), "peer_delay_locked_invalid");
+				locked = switch_is(lock, "1");
+				if (const auto* value = engine.configuration.find_native("PBD_PEER_OPPONENT_DELAY"); value && *value)
+				{
+					u32 parsed = 0;
+					require(pbd::env::parse_u32_decimal(value, parsed) && parsed <= pbd::set_delay::max_delay, "peer_opponent_delay_invalid");
+					opponent = parsed;
+				}
+				if (const auto* value = engine.configuration.find_native("PBD_PEER_DELAY_FLOOR"); value && *value)
+					require(opponent && pbd::env::parse_u32_decimal(value, floor) && floor <= pbd::set_delay::max_delay, "peer_delay_floor_invalid");
+			}
+			match.peer.delay_locked = match.peer.delay_choice.locked = locked;
+			if (!opponent)
+				return;
+			// Each seat needs a number of its own, at or above its floor; a delay the game decides stays shared, and a locked
+			// set keeps one shared delay.
+			const bool automatic = match.peer.delay_auto && match.peer.delay_forced < 0;
+			require(!locked && !automatic && floor <= own_delay(), "peer_seat_delay_invalid");
+			match.peer.seat_delay = true;
+			match.peer.opponent_delay = *opponent;
+			match.peer.delay_floor = floor;
+		}
+
 		void configure_input_policy()
 		{
 			if (switch_is(engine.configuration.find_native("PBD_PEER_BALANCE"), "1"))
@@ -253,11 +310,7 @@ namespace pbd::session_runtime
 			}
 		}
 
-#ifdef _WIN32
-#include "Emu/PBD/platform/windows/pbd_peer_socket_setup.inc"
-#else
-#include "Emu/PBD/platform/linux/pbd_peer_socket_setup.inc"
-#endif
+#include "Emu/PBD/platform/pbd_peer_socket_setup.inc"
 
 	void open_transport_records()
 	{

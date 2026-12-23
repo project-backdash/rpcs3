@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
 #include "Emu/PBD/emulator/match/pbd_spectator_standby.h"
@@ -285,6 +286,7 @@ void pbd::rollback_session::finalize() noexcept
 		pbd::held_presentation::output().end();
 	finish_lobby_leave();
 	finish_hud();
+	pbd::move_observer::finish();
 	if (pbd::fn_hook::requested())
 		pbd::fn_hook::write_report(m_engine ? m_engine->checkpoint.capture_directory : std::filesystem::path());
 	write_audio_health();

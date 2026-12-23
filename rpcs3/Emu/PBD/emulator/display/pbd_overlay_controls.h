@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Emu/PBD/core/match/pbd_set_notices.h"
 #include <type_traits>
 
 namespace pbd::session_runtime
@@ -237,7 +238,21 @@ namespace pbd::session_runtime
 			}
 			const u16 pressed = static_cast<u16>((pad & ~engine.game_overlay.pad_prev) |
 												 (pbd::game_overlay::take_back(engine.game_overlay.panel.generation) ? 0x0020 : 0));
-			if (pressed & 0x1000)
+			if (match.lobby.set && match.peer.live.enabled && match.peer.phase_delay && (pressed & 0xa000) &&
+				engine.game_overlay.panel.kind == pbd::game_overlay::panel_kind::menu &&
+				pbd::set_notices::look_of(engine.game_overlay.panel) == pbd::set_notices::panel_look::between)
+			{
+				// A locked set (Ranked) keeps its delay: Left/Right do nothing here.
+				if (!match.peer.delay_locked)
+				{
+					match.peer.delay_choice.step(match.peer.input_delay, (pressed & 0x2000) ? 1 : -1);
+					if (engine.live_stats && !match.peer.seat_delay)
+						engine.live_pub.next_delay(match.peer.delay_choice.pending);
+					pbd::session_runtime::publish_delay_board(match);
+					publish_game_overlay();
+				}
+			}
+			else if (pressed & 0x1000)
 				move(-1);
 			else if (pressed & 0x4000)
 				move(1);

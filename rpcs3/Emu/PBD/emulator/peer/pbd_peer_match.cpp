@@ -218,7 +218,14 @@ void pbd::session_runtime::boundary::peer_send(u32 boundary)
 	const u64 now_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(session_clock::now().time_since_epoch()).count());
 	const u32 echo_held_us = match.peer.link.last_recv_send_us ? static_cast<u32>(std::min<u64>(now_us - match.peer.link.last_recv_at_us, 0xffffffffu)) : 0u;
 	// This peer's boundary, the announced input delay and its smoothed advantage for time sync.
-	m.sync = {match.peer.session, now_us, match.peer.link.last_recv_send_us, echo_held_us, boundary, match.peer.role == 0 ? match.peer.delay_announce : 0u,
+	// Lobby sets and per-seat delay (friend rooms too) report this seat's current delay; per-seat delay also reports the
+	// deepest rollback this PC saw lately, which the other seat's delay decides.
+	const u32 opening = match.peer.role == 0 ? match.peer.delay_announce : 0u;
+	const u32 rollback = match.peer.seat_delay ? std::max(match.peer.depth_current, match.peer.depth_previous) + 1 : 0u;
+	const u32 delay = (match.lobby.set || match.peer.seat_delay) && (!match.peer.delay_auto || match.peer.delay_applied) ?
+	                      pbd::set_delay::report(opening, match.peer.input_delay, rollback) :
+	                      opening;
+	m.sync = {match.peer.session, now_us, match.peer.link.last_recv_send_us, echo_held_us, boundary, delay,
 		static_cast<s32>(std::clamp(match.peer.sync.adv_ewma, -1000.0, 1000.0) * 1000.0), match.peer.sync.adv_valid ? 1u : 0u};
 	// The session segment this peer has entered and the one before it, so a one-boundary segment is not missed.
 	m.segment = {engine.session.segments.number, engine.session.segments.index, engine.session.segments.scene, engine.session.segments.prev_index,
@@ -435,8 +442,8 @@ void pbd::session_runtime::boundary::append_outgoing_inputs(pbd::peer_message::i
 	u32 last = std::min<u32>(boundary + match.peer.input_delay, engine.input_sequence.empty() ? 0 : static_cast<u32>(engine.extent()) - 1);
 	// Scripted inputs have no future scene classification yet. Accept at the current boundary, then resend the frozen result.
 	if (!match.peer.live.enabled && (engine.session.mask_start ||
-									   (match.lobby.selection && match.lobby.selection->active()) ||
-									   (match.lobby.select_timer && match.lobby.select_timer->selecting())))
+										(match.lobby.selection && match.lobby.selection->active()) ||
+										(match.lobby.select_timer && match.lobby.select_timer->selecting())))
 		last = std::min(last, boundary);
 	// Under the phase delay the window ends at the newest tick the push model has fixed (never below the boundary).
 	const bool pushed = match.peer.live.enabled && (match.peer.phase_delay || pbd::fight_tape_enabled()) && match.peer.live.assigned_any;

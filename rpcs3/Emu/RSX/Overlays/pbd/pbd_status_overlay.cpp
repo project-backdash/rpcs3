@@ -4,6 +4,7 @@
 #include "overlay_pbd_notices.h"
 #include "pbd_score_strip_drawing.h"
 #include "Emu/PBD/core/replay/pbd_replay_viewer_menu.h"
+#include "Emu/PBD/core/peer/pbd_set_delay.h"
 #include "Emu/System.h"
 
 #include <algorithm>
@@ -107,7 +108,12 @@ namespace rsx
 				                                                                                                   ::pbd::set_notices::set_mode::lobby;
 				const auto panel = ::pbd::game_overlay::load();
 				const bool set_complete = panel.visible && panel.kind == ::pbd::game_overlay::panel_kind::post_set;
-				return ::pbd::set_notices::leave_words(mode, set_complete, snap.leave_hold_ms >= ::pbd::live_stats::leave_hold_total_ms);
+				const auto words = ::pbd::set_notices::leave_words(mode, set_complete, snap.leave_hold_ms >= ::pbd::live_stats::leave_hold_total_ms);
+				// The delay shortcut is named where it works: not in a locked set (Ranked), and in friend rooms with per-seat delay.
+				const auto delay = ::pbd::set_delay::load();
+				if (!delay.available || delay.locked || panel.visible || snap.leave_hold_ms)
+					return words;
+				return words + "   Select + Triangle  Delay";
 			}
 
 			void progress(layer& out, f32 left, f32 width, f32 centre) const
@@ -127,13 +133,16 @@ namespace rsx
 			{
 				namespace at = ::pbd::set_notices::layout;
 				const u32 bars = ::pbd::live_stats::net_bars(snap);
-				if (!pbd_net_overlay_wanted() || ::pbd::game_overlay::load().visible)
+				if (::pbd::game_overlay::load().visible)
 					return;
 				const auto set = ::pbd::set_notices::load();
-				if (set.active && set.generation == static_cast<u64>(Emu.GetEmulationIdentifier()) &&
-					set.now != ::pbd::set_notices::screen::round_intro && set.now != ::pbd::set_notices::screen::fight)
+				const bool current_set = set.active && set.generation == static_cast<u64>(Emu.GetEmulationIdentifier());
+				const bool compact = ::pbd::live_stats::net_process_decision().compact;
+				const bool second_value = snap.peer_delay || snap.next_delay;
+				if (!::pbd::set_notices::connection_shown(current_set, set.now, compact, second_value))
 					return;
-				notices::net_line(&out, bars, ::pbd::live_stats::net_text(snap), 640.f, at::net_y, notices::align::centre, type.body);
+				const auto words = compact ? ::pbd::live_stats::delay_text(snap) : ::pbd::live_stats::net_text(snap);
+				notices::net_line(&out, bars, words, 640.f, at::net_y, notices::align::centre, type.body);
 			}
 
 			// The leave chord's line in a lobby set: bottom centre, no box, the crimson line filling under it over the hold.

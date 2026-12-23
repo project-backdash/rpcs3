@@ -44,7 +44,8 @@ void pbd::session_runtime::tick_dispatch::sync_timing(session_clock::time_point 
 bool pbd::session_runtime::tick_dispatch::auto_input_delay()
 {
 	// Automatic input delay (see peer_state::delay_auto). Role 0 decides from the round trips of the
-	// opening lockstep phase; both peers apply the announced value at the same boundary, still in lockstep.
+	// opening lockstep phase; both peers apply the announced value at the same boundary, still in lockstep. With per-seat
+	// delay each role decides its own configured delay and applies it at that boundary.
 	if (match.peer.delay_auto && !match.peer.delay_applied)
 	{
 		// Decide early in character select, before fast picks reach the loading barriers.
@@ -52,7 +53,7 @@ bool pbd::session_runtime::tick_dispatch::auto_input_delay()
 		                                                                                                        0;
 		const u32 apply_at = engine.session.enabled ? engine.start_index + 40 : match.peer.window_begin > 4 ? match.peer.window_begin - 4 :
 		                                                                                                      0;
-		if (match.peer.role == 0 && !match.peer.delay_announce && index >= decide_at)
+		if ((match.peer.role == 0 || match.peer.seat_delay) && !match.peer.delay_announce && index >= decide_at)
 		{
 			const u32 n = std::min<u32>(match.peer.rtt.ring_count, static_cast<u32>(match.peer.rtt.ring.size()));
 			u32 decided = std::min<u32>(1, match.peer.delay_auto_max), median = 0, smallest = 0;
@@ -82,9 +83,22 @@ bool pbd::session_runtime::tick_dispatch::auto_input_delay()
 			if (engine.live_stats)
 				engine.live_pub.input_delay(match.peer.input_delay);
 			match.peer.delay_applied = true;
-			const auto text = fmt::format("{\"type\":\"input_delay_applied\",\"boundary\":%u,\"input_delay\":%u}\n", index, match.peer.input_delay);
+			// Per seat the line also names the other seat's opening delay, for the set's connection report.
+			const auto text = match.peer.seat_delay ?
+			                      fmt::format("{\"type\":\"input_delay_applied\",\"boundary\":%u,\"input_delay\":%u,\"opponent_delay\":%u}\n", index,
+									  match.peer.input_delay, match.peer.opponent_delay) :
+			                      fmt::format("{\"type\":\"input_delay_applied\",\"boundary\":%u,\"input_delay\":%u}\n", index, match.peer.input_delay);
 			match.peer.file.write(text.data(), text.size());
-			engine.throw_break.apply_delay(match.peer.input_delay);
+			if (match.peer.seat_delay)
+			{
+				engine.throw_break.apply_delays(match.peer.role, match.peer.input_delay, match.peer.opponent_delay);
+				if (engine.live_stats)
+					engine.live_pub.peer_delay(match.peer.opponent_delay + 1);
+			}
+			else
+				engine.throw_break.apply_delay(match.peer.input_delay);
+			refresh_delay_floor(match.peer, engine.throw_break);
+			publish_delay_board(match);
 			if (match.lobby.set)
 				match.lobby.set->throw_break(engine.throw_break.recorded());
 			if (engine.throw_break.on)

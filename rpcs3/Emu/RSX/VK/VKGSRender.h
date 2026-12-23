@@ -306,7 +306,7 @@ private:
 	};
 	std::vector<std::unique_ptr<clip_readback>> m_clip_readbacks;
 	pbd::clips::frame_copy m_clip_copies;
-	bool clips_record(vk::image* image, u32 width, u32 height);
+	bool clips_record(vk::image* image, u32 width, u32 height, u32 left = 0);
 	void clips_resolve(vk::frame_context_t* ctx);
 
 	void begin_render_pass();

@@ -90,8 +90,8 @@ std::array<bool, 4> pbd::session_runtime::practice_control_steps::requested_prac
 	// Return to Game in that menu's top level. Left waiting while the pause Esc asked for has not opened its menu yet,
 	// so a quick Esc then Return to Game still resumes; acted on below only for a pause menu Esc opened.
 	const bool settings_resume = (!practice.pause.requested || practice.menu.open) && pbd::settings_menu::take_practice_resume();
-	// A game pause that nothing in Practice opened, shows or is leaving is answered below as a START press would be
-	//: the game's pause menu is never left to the player.
+	// A game pause that nothing in Practice opened, shows or is leaving is answered below as a START press would
+	// be: the game's pause menu is never left to the player.
 	const bool takeover = practice.pause.takeover.update(!practice.restart.reset_request &&
 														 pbd::practice::controls::pause_unowned(practice.pause_scene(engine.session.in_match)));
 	if (takeover)

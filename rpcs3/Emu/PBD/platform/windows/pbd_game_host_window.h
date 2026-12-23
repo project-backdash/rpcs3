@@ -100,7 +100,7 @@ namespace pbd::game_host
 					run_control(stop);
 				});
 			if (!hosted)
-				PostMessageW(parent, host_message, token, (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | 5);
+				PostMessageW(parent, host_message, token, game_notice(notice_standalone));
 		}
 		~state()
 		{
@@ -343,7 +343,7 @@ namespace pbd::game_host
 				hand_back_pending = true;
 				try_hand_back(child);
 			}
-			PostMessageW(parent, host_message, token, (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | 9);
+			PostMessageW(parent, host_message, token, game_notice(notice_own_window));
 			game_host_log.warning("The game draws in its own window over the launcher from now on: %s.", reason);
 			return true;
 		}
@@ -357,7 +357,7 @@ namespace pbd::game_host
 				screen_check_start(nullptr);
 				return;
 			}
-			PostMessageW(parent, host_message, token, (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | 10);
+			PostMessageW(parent, host_message, token, game_notice(notice_player_escape));
 		}
 		// The composed desktop at the check's points of the game's client area, as the player sees it. A point counts only
 		// where the window under it is the game's or the launcher's: another program's window there proves nothing. Each
@@ -602,7 +602,7 @@ namespace pbd::game_host
 			if (grant)
 				AllowSetForegroundWindow(launcher_pid);
 			PostMessageW(
-				parent, host_message, token, (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | (grant ? 3 : 6));
+				parent, host_message, token, game_notice(grant ? notice_returned_with_focus : notice_returned));
 		}
 		void pointer(HWND child, UINT message, WPARAM key, LPARAM value)
 		{
@@ -661,7 +661,7 @@ namespace pbd::game_host
 					if (external_overlay)
 						command(child, 7);
 					else
-						PostMessageW(parent, host_message, token, 2);
+						PostMessageW(parent, host_message, token, notice_toggle);
 				return;
 			}
 			if (key == VK_F4 && (value & (1 << 29)))
@@ -879,7 +879,7 @@ namespace pbd::game_host
 				{
 					game_host_log.notice("Hosted first frame shown; keyboard focus %s", has_focus.load() ? "game" : "background");
 				}
-				PostMessageW(parent, host_message, token, (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | 4);
+				PostMessageW(parent, host_message, token, game_notice(notice_frame_shown));
 			}
 			if (value == 1)
 			{
@@ -1024,8 +1024,8 @@ namespace pbd::game_host
 				// A parked game must not claim the launcher's input or replace a visible Practice window.
 				if (!announced && pbd::held_presentation::output().can_show())
 				{
-					PostMessageW(parent, host_message, token, (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | 7);
-					PostMessageW(parent, host_message, token, (static_cast<LPARAM>(GetCurrentProcessId()) << 8) | 1);
+					PostMessageW(parent, host_message, token, game_notice(notice_frame_notices));
+					PostMessageW(parent, host_message, token, game_notice(notice_hosted));
 					announced = true;
 				}
 				if (MsgWaitForMultipleObjects(1, &stop_event.value, FALSE, 50, QS_ALLINPUT) == WAIT_OBJECT_0)

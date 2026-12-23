@@ -196,7 +196,7 @@ void navigation_request_checks(model& m, controller& c, auto& v)
 	}
 	check(navigate_json(entry::resume).empty() && navigate_json(entry::settings).empty() && navigate_json(entry::record).empty(),
 		"the in-game rows write no request");
-	const std::array<std::string_view, entry_count> targets{"", "", "", "", "launcher", "quit"};
+	const std::array<std::string_view, entry_count> targets{"", "", "", "", "", "", "launcher", "quit"};
 	check(entry_targets == targets, "each row's launcher target");
 }
 
@@ -486,10 +486,12 @@ PBD_TEST(PbdSettingsMenu, RecordingChecks)
 	controller c;
 	check(set_clips(m, true, false) && !set_clips(m, true, false), "a change of the clips state is reported once");
 	const auto rows = shown_entries(m);
-	check(rows.size() == entry_count && rows[2] == entry::record, "with clips every row shows, recording third");
+	// Offline every row shows but the online set's own two, Input Delay and Controls.
+	const auto offline_rows = entry_count - 2;
+	check(rows.size() == offline_rows && rows[2] == entry::record, "with clips every row shows, recording third");
 	c.show(0, true);
 	auto v = make_view(m, c, "Practice");
-	check(v.entries.size() == entry_count, "the row says Start recording");
+	check(v.entries.size() == offline_rows, "the row says Start recording");
 	c.poll(m, down, 10);
 	c.poll(m, 0, 20);
 	c.poll(m, down, 30);
@@ -503,7 +505,7 @@ PBD_TEST(PbdSettingsMenu, RecordingChecks)
 	v = make_view(m, c, "Replay");
 	check(entry_help(entry::record, "Replay", true) != entry_help(entry::record, "Replay"),
 		"while it runs the row says Stop recording");
-	const rect r = entry_rect(2, entry_count);
+	const rect r = entry_rect(2, offline_rows);
 	check(c.pointer(m, r.x + r.w / 2.f, r.y + r.h / 2.f, true) == effect::record && !c.open, "a click on the row acts as Cross");
 
 	// Clips that can no longer record take the row away; a focus left on it is on Settings, the row above.
@@ -511,7 +513,7 @@ PBD_TEST(PbdSettingsMenu, RecordingChecks)
 	c.top_focus = at_entry(entry::record);
 	check(set_clips(m, false, true) && !m.clips && !m.recording, "no clips, no recording");
 	v = make_view(m, c, "Practice");
-	check(v.entries.size() == entry_count - 1 && v.top_focus == 1 && c.focused_entry(m) == entry::settings, "the focus falls back to Settings");
+	check(v.entries.size() == offline_rows - 1 && v.top_focus == 1 && c.focused_entry(m) == entry::settings, "the focus falls back to Settings");
 	check(c.poll(m, cross, 60) == effect::none && c.level == page::settings, "Cross then opens Settings");
 }
 
@@ -1096,4 +1098,102 @@ PBD_TEST(PbdSettingsMenu, TheHudViewIsSavedOnceChangedEvenBackAtItsStart)
 	}
 	check(hud::current(s) == hud::view::full && hud::changed(s));
 	check(changes_json(fresh).find("\"game\":{\"watchView\":\"full\"}") != std::string::npos);
+}
+
+namespace
+{
+	// An online set's model as the window keeps it: no Settings page, and this seat's delay from the game's board.
+	model online_model(const pbd::set_delay::board_view& board)
+	{
+		model m;
+		m.online = true;
+		set_delay_board(m, board, false);
+		return m;
+	}
+} // namespace
+
+// The Input Delay row shows only where the game publishes a delay this seat can change or a locked one: an online set opens on
+// its own three rows, and nothing else shows it.
+PBD_TEST(PbdSettingsMenu, TheDelayRowShowsOnlyInPeerSessions)
+{
+	auto m = sample_model();
+	check(!set_delay_board(m, {}, false) && !shows(m, entry::delay), "no board, no row");
+	check(shown_entries(m).front() == entry::resume);
+	auto online = online_model({2, 2, 0, true, false, true});
+	check(shown_entries(online) == std::vector<entry>{entry::delay, entry::resume, entry::controls}, "an online set's rows");
+	controller c;
+	c.show(0, true);
+	check(c.focused_entry(online) == entry::delay, "the menu opens on Input Delay");
+	const auto v = make_view(online, c, "Online set");
+	check(v.delay_row && v.entries.front() == "Input Delay" && v.delay_value == 2 && !v.delay_locked && v.top_focus == 0);
+	check(v.help.empty() && v.prompts.front().label == "Change", "the row has no sentence, only its controls");
+	auto hidden = online_model({});
+	check(shown_entries(hidden) == std::vector<entry>{entry::resume, entry::controls} && c.focused_entry(hidden) == entry::resume);
+}
+
+// Ranked: the row stays in view with its value, dimmed, and the focus passes over it.
+PBD_TEST(PbdSettingsMenu, RankedShowsTheDelayLocked)
+{
+	auto m = online_model({1, 1, 0, true, true, false});
+	controller c;
+	c.show(0, true);
+	check(c.focused_entry(m) == entry::resume, "the menu opens on Return to Game");
+	c.top_focus = at_entry(c.focused_entry(m));
+	check(c.press(m, up) == effect::none && c.focused_entry(m) == entry::resume, "Up never reaches the locked row");
+	check(c.press(m, left) == effect::none && c.press(m, right) == effect::none && m.delay.value == 1);
+	check(!step_delay(m, true) && m.delay.value == 1);
+	const auto v = make_view(m, c, "Online set");
+	check(v.delay_row && v.delay_locked && v.delay_value == 1 && v.top_focus == 1);
+	check(c.pointer(m, online_entry_rect(0, 0).x + 4.f, online_entry_rect(0, 0).y + 4.f, true) == effect::none && c.focused_entry(m) == entry::resume,
+		"a click on the locked row does nothing");
+}
+
+// Left and Right change the value one frame at a time, between the floor and five, and hand it to the game.
+PBD_TEST(PbdSettingsMenu, TheDelayRowHandsItsRequestToTheGame)
+{
+	auto m = online_model({1, 1, 1, true, false, true});
+	controller c;
+	c.show(0, true);
+	c.release_required = false;
+	check(c.press(m, left) == effect::none && m.delay.value == 1, "the floor");
+	for (std::uint32_t expected = 2; expected <= 5; ++expected)
+		check(c.press(m, right) == effect::delay && m.delay.value == expected);
+	check(c.press(m, right) == effect::none && m.delay.value == 5, "five at most");
+	check(c.press(m, cross) == effect::none && c.open, "Cross on the row does nothing");
+	check(c.press(m, down) == effect::none && c.focused_entry(m) == entry::resume);
+	check(c.press(m, down) == effect::none && c.focused_entry(m) == entry::controls);
+	check(c.press(m, cross) == effect::none && c.level == page::controls, "Controls opens its page");
+	check(c.press(m, circle) == effect::none && c.level == page::top, "and Back returns to the online rows");
+}
+
+// The board is the game's own record, written with the connection details off; a value the menu asked for stands until the
+// game takes it.
+PBD_TEST(PbdSettingsMenu, TheDelayRowReadsWithoutLiveStats)
+{
+	pbd::set_delay::publish({3, 4, 0, true, false, true});
+	model m;
+	m.online = true;
+	check(set_delay_board(m, pbd::set_delay::load(), false) && m.delay.shown && m.delay.value == 4, "the value a change is heading to");
+	m.delay.value = 5;
+	check(!set_delay_board(m, pbd::set_delay::load(), true) && m.delay.value == 5, "an asked value is not replaced");
+	pbd::set_delay::request(5);
+	check(pbd::set_delay::request_waiting() && pbd::set_delay::take_request() == 6 && !pbd::set_delay::request_waiting());
+	pbd::set_delay::publish({});
+}
+
+// An online set's menu opens on the player's own side, where the set panels put theirs, and the pointer finds its rows there.
+PBD_TEST(PbdSettingsMenu, TheOnlineRowsSitOnThePlayersOwnSide)
+{
+	auto m = online_model({1, 1, 0, true, false, true, 1});
+	controller c;
+	c.show(0, true);
+	check(make_view(m, c, "Online set").side == 1 && make_view(m, c, "Replay").online,
+		"a held game bound to a set draws the online rows whatever its boot context says");
+	const auto plate = online_entry_rect(2, 1);
+	check(plate.x > 640.f && online_entry_rect(2, 0).x < 640.f, "right and left plates mirror");
+	check(c.pointer(m, plate.x + 4.f, plate.y + 4.f, false) == effect::none && c.focused_entry(m) == entry::controls,
+		"hovering the right-hand Controls plate focuses it");
+	check(c.pointer(m, online_entry_rect(2, 0).x + 4.f, online_entry_rect(2, 0).y + 4.f, false) == effect::none &&
+			  c.focused_entry(m) == entry::controls,
+		"the other side's plate is empty");
 }

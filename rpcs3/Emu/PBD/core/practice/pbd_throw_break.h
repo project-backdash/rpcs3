@@ -90,6 +90,13 @@ namespace pbd::throw_break
 			peer_lookahead = {ahead, ahead};
 			applied = true;
 		}
+		// Each seat at its own delay: both PCs know both from the handshake, so both set the same pair.
+		void apply_delays(u32 role, u32 own, u32 opponent) noexcept
+		{
+			peer_lookahead[role & 1] = lookahead(on, ahead_known, own);
+			peer_lookahead[(role & 1) ^ 1] = lookahead(on, ahead_known, opponent);
+			applied = true;
+		}
 		// L per port at the executing tick. Practice delays only the player's port, by what the tick's word waited.
 		std::array<u32, 2> lookahead_of(const std::array<port_record, 2>& row) const noexcept
 		{

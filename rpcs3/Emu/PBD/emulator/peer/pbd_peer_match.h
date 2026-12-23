@@ -8,12 +8,14 @@
 #include "Emu/PBD/core/peer/pbd_peer_key_pipe.h"
 #include "Emu/PBD/core/peer/pbd_peer_input_trace.h"
 #include "Emu/PBD/core/peer/pbd_peer_log.h"
+#include "Emu/PBD/core/peer/pbd_set_delay.h"
 #include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 #include "Emu/PBD/platform/pbd_peer_local_route.h"
 #include "Emu/PBD/core/peer/pbd_prediction_limit.h"
 #include "Emu/PBD/core/match/pbd_set_publication.h"
 #include "Emu/PBD/emulator/customs/pbd_costume_select.h"
 #include "Emu/PBD/core/match/pbd_player_plates.h"
+#include "Emu/PBD/core/session/pbd_session_wait.h"
 
 namespace pbd::session_runtime
 {
@@ -34,7 +36,8 @@ namespace pbd::session_runtime
 		u32 window_begin = 0;
 		bool use_arrived = false; // PBD_PEER_USE_ARRIVED=1: an arrived remote value is usable at once
 		u64 wait_ns = 0;          // PBD_PEER_WAIT_MS: wait this long for the current tick's remote input before predicting
-		u32 input_delay = 0;      // PBD_PEER_INPUT_DELAY: owned input of tick t = device read of tick t-1-D, published D ahead
+		pbd::set_delay::choice delay_choice;
+		u32 input_delay = 0; // PBD_PEER_INPUT_DELAY: owned input of tick t = device read of tick t-1-D, published D ahead
 		// Pacing.
 		s32 remote_newest = -1; // newest remote tick received so far
 		u32 wait_skipped = 0;
@@ -61,18 +64,39 @@ namespace pbd::session_runtime
 		// Automatic delay uses the smallest opening round trip plus a jitter allowance, announced by role 0.
 		// Sessions decide/apply at start + 30/+40; other runs at window_begin - 20/-4, before prediction begins.
 		bool delay_auto = false, delay_applied = false;
-		bool allow_auto_zero = false; // PBD_PEER_ALLOW_AUTO_ZERO: the launcher measured sufficient rollback capacity on both PCs
+		bool allow_auto_zero = false;            // PBD_PEER_ALLOW_AUTO_ZERO: the launcher measured sufficient rollback capacity on both PCs
 		static constexpr u32 delay_auto_max = 3; // the largest delay the negotiation may choose
 		// Fixed delays below 4 use opening delay 4, then switch through the same announcement as automatic delay.
 		// The larger opening delay keeps lockstep from slowing to one tick per (one-way time / D).
 		s32 delay_forced = -1;
 		u32 delay_announce = 0; // decided delay + 1; 0 = not decided / not received
-		u32 session = 0;        // PBD_PEER_SESSION: transport messages carry it; another session's packets fail the run.
+		// Per-seat delay (PBD_PEER_OPPONENT_DELAY, or the bind's delayRules): each PC opens at its own delay and the other's
+		// is known to both from the handshake, so nothing is adopted. opponent_delay is the other seat's opening delay.
+		bool seat_delay = false;
+		u32 opponent_delay = 0;
+		// The lowest delay this seat may change to (PBD_PEER_DELAY_FLOOR), and a set whose delay never changes (Ranked,
+		// PBD_PEER_DELAY_LOCKED=1).
+		u32 delay_floor = 0;
+		bool delay_locked = false;
+		// The other seat's newest reported delay + 1 and recent rollback + 1 (0 until one arrives), and the send time that
+		// ordered them.
+		u32 remote_reported = 0, remote_rollback = 0;
+		u64 remote_reported_us = 0;
+		// A locked set's checks of the other seat once its delay applies: reports of another delay than the agreed one, and
+		// rollback boundaries whose observed lead was short of it twice in a row. Counted only.
+		u32 delay_mismatch = 0, lead_short = 0, lead_short_run = 0;
+		u32 lead_checked = ~u32{0};
+		// Changes this seat made after the opening.
+		u32 delay_steps = 0;
+		// This PC's deepest correction over the current and the previous 120 boundaries, reported to the other seat.
+		u32 depth_current = 0, depth_previous = 0, depth_window = 0;
+		u32 session = 0; // PBD_PEER_SESSION: transport messages carry it; another session's packets fail the run.
 		u32 role = 0, delay = 0, scan_from = 0, holds = 0, corrections = 0;
 		u32 max_prediction = 0; // Hold once index - first_unusable reaches this (PBD_PEER_MAX_PREDICTION; default ring - 1).
 		// The limit in force: max_prediction, or nearer while this peer leads a slower one.
 		// Stepped once per boundary (limit_at); limit_waited says whether the last boundary waited at it.
 		pbd::prediction_limit::state limit{};
+		pbd::session_wait::input_stall stall;
 		u32 limit_now = 0, limit_at = ~u32{0};
 		bool limit_waited = false;
 		u64 hold_ns = 0;
@@ -109,7 +133,7 @@ namespace pbd::session_runtime
 			u16 relay_local_port = 0;
 			u64 socket_handle = ~u64{0}, sent = 0, received = 0, duplicates = 0;
 #if defined(_WIN32) || defined(__linux__)
-			bool wsa_started = false;
+			bool socket_started = false;
 			pbd::peer_local_route::socket relay_socket;
 			std::mutex socket_mutex;
 			// Call only after the receiver and accepted owner callbacks have drained. End notices share this lock with close.
@@ -123,10 +147,10 @@ namespace pbd::session_runtime
 					pbd::socket::close(static_cast<pbd::socket::handle>(socket_handle));
 					socket_handle = ~u64{0};
 				}
-				if (wsa_started)
+				if (socket_started)
 				{
 					pbd::socket::cleanup();
-					wsa_started = false;
+					socket_started = false;
 				}
 			}
 #endif
@@ -184,6 +208,7 @@ namespace pbd::session_runtime
 			u32 last_catchup = 0, last_align = 0, align_holds = 0;
 			s64 requested_us = 0;
 			u32 last_stall = 0;
+			u32 inputs_end = 0;         // every input of the other peer below this tick has arrived
 			u32 remote_boundary = 0;    // the other peer's boundary in its newest message (newest tick - its input delay)
 			u64 remote_boundary_us = 0; // when that message arrived
 		} sync;
@@ -270,7 +295,30 @@ namespace pbd::session_runtime
 	{
 		peer_state peer;
 		lobby_state lobby;
+
+		// A player may change their own delay in a lobby set (at the next round call) or with per-seat delay (at once, in
+		// friend rooms too), with the live controller, once the opening delay is in effect, unless the set is locked.
+		bool delay_changes() const noexcept
+		{
+			return (lobby.set || peer.seat_delay) && peer.live.enabled && peer.phase_delay && (!peer.delay_auto || peer.delay_applied);
+		}
 	};
+
+	// The lowest delay a change may reach: the launcher's floor, raised to this seat's throw-break lookahead while that rule is
+	// on, since a throw escape reads this seat's word that many ticks ahead.
+	inline void refresh_delay_floor(peer_state& peer, const pbd::throw_break::session_state& rule) noexcept
+	{
+		peer.delay_choice.floor = std::max(peer.delay_floor, rule.on ? rule.peer_lookahead[peer.role & 1] : 0u);
+	}
+
+	// What the in-game menu and the status line show of this seat's delay.
+	inline void publish_delay_board(const peer_match& match) noexcept
+	{
+		const auto& choice = match.peer.delay_choice;
+		pbd::set_delay::publish({match.peer.input_delay, choice.pending ? std::max(choice.pending - 1, choice.floor) : match.peer.input_delay,
+			choice.floor, match.delay_changes() || (match.peer.delay_locked && match.peer.live.enabled), match.peer.delay_locked,
+			match.peer.seat_delay, match.peer.role & 1});
+	}
 
 	// The rows the record writer and the history may drop: a peer holds published rows until their hashes are checked;
 	// without a peer, as for a watcher, they are final once published.

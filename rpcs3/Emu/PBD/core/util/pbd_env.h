@@ -11,8 +11,8 @@
 #include <string>
 #include <string_view>
 
-// The emulator's switches: environment variables named PBD_*. Code reads them through pbd::configuration::current()
-//; the lookups here fill that snapshot, and the setters refresh it.
+// The emulator's switches: environment variables named PBD_*. Code reads them through
+// pbd::configuration::current(); the lookups here fill that snapshot, and the setters refresh it.
 namespace pbd::env
 {
 	namespace detail

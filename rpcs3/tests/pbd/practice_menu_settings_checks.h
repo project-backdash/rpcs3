@@ -14,15 +14,15 @@ void movement_and_reaction_options()
 	for (std::uint32_t option = 0; option < pbd::practice::movement::wavedash_speed_count; ++option)
 		check(wavedash_speed_option(*wavedash_speed_from_option(option)) == option, "every Wavedash Speed option reads back as itself");
 	{
-		// Action After a Hit or Block: None (the default), the seven plain inputs, Select from Move List, then Recording.
+		// New reactions follow Fuzzy Duck so saved input numbers keep their meaning.
 		using pbd::practice::movement::reaction_input;
 		check(static_cast<std::uint32_t>(after_contact::none) == 0 && static_cast<std::uint32_t>(after_contact::movement) == 1 &&
 				  static_cast<std::uint32_t>(after_contact::action) == 2 && static_cast<std::uint32_t>(after_contact::moves) == 3 &&
 				  after_contact_kinds == 4 && reaction_slots == dummy_rows::slot_count && reaction_first_input == 1 &&
-				  reaction_moves_option == 8 && reaction_recording_option == 9 && after_contact_options == 10 && after_contact_options <= max_options,
-			"Action After a Hit or Block lists None, seven inputs, Select from Move List and Recording");
-		constexpr std::size_t input_count = 7;
-		check(pbd::practice::movement::reaction_input_count == input_count, "seven plain inputs");
+				  reaction_moves_option == 10 && reaction_recording_option == 11 && after_contact_options == 12 && after_contact_options <= max_options,
+			"Action After a Hit or Block lists None, nine inputs, Select from Move List and Recording");
+		constexpr std::size_t input_count = 9;
+		check(pbd::practice::movement::reaction_input_count == input_count, "nine reactions");
 		for (std::uint32_t i = 0; i < input_count; ++i)
 		{
 			const auto reaction = reaction_from_option(reaction_first_input + i);

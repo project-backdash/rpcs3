@@ -152,6 +152,9 @@ namespace pbd::live_stats
 			b.session_tag.store(c.session_tag, r);
 			b.boundary.store(0, r);
 			b.input_delay.store(c.input_delay, r);
+			b.peer_delay.store(0, r);
+			b.next_delay.store(0, r);
+			b.peer_rollback.store(0, r);
 			b.delay_now.store(0, r);
 			b.max_prediction.store(c.max_prediction, r);
 			b.window.store(c.window, r);
@@ -226,6 +229,18 @@ namespace pbd::live_stats
 		}
 
 		// The negotiated (or forced) input delay applied at roll_begin - 4 (session: start + 40).
+		void peer_delay(std::uint32_t encoded) noexcept
+		{
+			m_block->peer_delay.store(encoded, r);
+		}
+		void peer_rollback(std::uint32_t encoded) noexcept
+		{
+			m_block->peer_rollback.store(encoded, r);
+		}
+		void next_delay(std::uint32_t encoded) noexcept
+		{
+			m_block->next_delay.store(encoded, r);
+		}
 		void input_delay(std::uint32_t delay) noexcept
 		{
 			m_block->input_delay.store(delay, r);

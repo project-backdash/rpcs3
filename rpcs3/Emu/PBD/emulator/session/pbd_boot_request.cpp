@@ -1,11 +1,14 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/session/pbd_boot_request_state.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/session/pbd_session_policy.h"
 
 LOG_CHANNEL(pbd_boot_log, "PBD boot");
 
 namespace pbd::boot_request
 {
+	namespace random_core = pbd::supported_game::random_core;
+
 	using namespace detail;
 	namespace
 	{
@@ -64,9 +67,9 @@ namespace pbd::boot_request
 			const bool can_teardown = media_retire && !teardown_requested && media_generation && !media_allocations.empty();
 			request = !target.empty() && !attempted && stable >= 20 && !ppu.state.load() && (retired || can_teardown);
 		}
-		if (address == 0x56f20 || address == 0x1e9e8 || address == 0x159f0 || address == 0x15a9c || address == 0x15ac4 ||
-			address == 0xafc64 || address == 0xcb96c || address == 0x52298 || address == 0x5a554 ||
-			address == 0x53ec4 || address == 0x53f70 || address == 0x146d4 || address == 0x15a88)
+		if (address == 0x56f20 || address == 0x1e9e8 || address == pbd::replay_memory::match_initialize || address == 0x15a9c || address == 0x15ac4 ||
+			address == 0xafc64 || address == pbd::session_policy::stage_check_end || address == pbd::session_policy::stage_check_start || address == 0x5a554 ||
+			address == 0x53ec4 || address == 0x53f70 || address == 0x146d4 || address == pbd::session_policy::reseed_hook)
 		{
 			write(fmt::format("{\"type\":\"native_entry\",\"ms\":%u,\"address\":%u,\"r3\":%u,\"r4\":%u,\"lr\":%u,\"frame\":%u}\n",
 				elapsed(), address, static_cast<u32>(ppu.gpr[3]), static_cast<u32>(ppu.gpr[4]), static_cast<u32>(ppu.lr), word(pbd::supported_game::frame_counter)));
@@ -86,20 +89,20 @@ namespace pbd::boot_request
 			return;
 		u32 core = 0;
 		bool entry = false;
-		if (address == 0x3afc3c || address == 0x3afd48)
+		if (address == random_core::c_library || address == random_core::c_library_exit)
 		{
 			core = 1;
-			entry = address == 0x3afc3c;
+			entry = address == random_core::c_library;
 		}
-		if (address == 0xe859c || address == 0xe85c4)
+		if (address == random_core::passed_state || address == random_core::passed_state_exit)
 		{
 			core = 2;
-			entry = address == 0xe859c;
+			entry = address == random_core::passed_state;
 		}
-		if (address == 0x66950 || address == 0x66af8)
+		if (address == random_core::twister || address == random_core::twister_exit)
 		{
 			core = 3;
-			entry = address == 0x66950;
+			entry = address == random_core::twister;
 		}
 		if (core)
 		{

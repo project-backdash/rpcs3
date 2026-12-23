@@ -11,6 +11,9 @@
 #include "Emu/RSX/Overlays/overlay_debug_overlay.h"
 #include "Emu/Cell/Modules/cellVideoOut.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/System.h"
 #include "Emu/PBD/emulator/customs/pbd_custom_photo.h"
 
 #include "upscalers/bilinear_pass.hpp"
@@ -112,8 +115,8 @@ namespace
 	}
 }
 
-// False when the presented frame could not be read back; the caller counts it as dropped.
-bool VKGSRender::clips_record(vk::image* image, u32 width, u32 height)
+// False when the presented frame could not be read back; the caller counts it as dropped. `left` is the first column read.
+bool VKGSRender::clips_record(vk::image* image, u32 width, u32 height, u32 left)
 {
 	if (!m_current_frame || !image || !width || !height || width > 8192 || height > 8192)
 		return false;
@@ -162,6 +165,7 @@ bool VKGSRender::clips_record(vk::image* image, u32 width, u32 height)
 	VkBufferImageCopy region{};
 	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.imageSubresource.layerCount = 1;
+	region.imageOffset = {static_cast<s32>(left), 0, 0};
 	region.imageExtent = {width, height, 1};
 	image->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 	vk::copy_image_to_buffer(*m_current_command_buffer, image, slot.pixels.get(), region);
@@ -1255,6 +1259,12 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	{
 		aspect_ratio = { 0, 0, s32(m_swapchain_dims.width), s32(m_swapchain_dims.height) };
 	}
+	// PBD: a 4:3 player sees the picture in a 4:3 rectangle; the overlays keep the area a 16:9 picture has.
+	const areai overlay_area = aspect_ratio;
+	if (::pbd::display_shape::requested() == ::pbd::display_shape::shape::standard && Emu.GetTitleID() == ::pbd::supported_game::title_id)
+	{
+		aspect_ratio = static_cast<areai>(avconfig.aspect_convert_region({buffer_width, buffer_height}, m_swapchain_dims, ::pbd::display_shape::standard_aspect));
+	}
 
 	// Blit contents to screen..
 	VkImage target_image = m_swapchain->get_image(m_current_frame->present_image);
@@ -1267,6 +1277,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	vk::framebuffer_holder* direct_fbo = nullptr;
 	rsx::simple_array<vk::viewable_image*> calibration_src;
 
+	rsx::overlays::fontmgr::next_frame();
 	const auto overlay_manager = RSX(m_ctx)->overlay_manager();
 	const bool has_overlay = (overlay_manager && overlay_manager->has_visible());
 	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
@@ -1325,8 +1336,15 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		vk::image* image_to_copy = image_to_flip;
 
 		const bool asynchronous = user_is_recording && m_frame->asynchronous_capture() && !user_asked_for_screenshot && !pbd_capture && !pbd_identity_capture && !pbd_target_capture;
+		// PBD: a 4:3 player's clip composes the overlays on the 16:9 area around the picture, as the screen shows them; the
+		// display buffer sits at clip_canvas.buffer_left and the clip reads only its columns (pbd_display_shape.h).
+		const auto clip_canvas = asynchronous && Emu.GetTitleID() == ::pbd::supported_game::title_id ?
+		                             ::pbd::display_shape::clip_canvas(::pbd::display_shape::requested(), buffer_width) :
+		                             ::pbd::display_shape::capture_canvas{buffer_width, 0};
+		u32 clip_left = 0;
 		if (!pbd_capture && !pbd_identity_capture && !pbd_target_capture && (g_cfg.video.record_with_overlays || asynchronous) && has_overlay)
 		{
+			const u32 recording_width = image_to_flip->width() + 2 * clip_canvas.buffer_left;
 			const auto key = vk::get_renderpass_key(m_swapchain->get_surface_format());
 			single_target_pass = vk::get_renderpass(*m_device, key);
 			ensure(single_target_pass != VK_NULL_HANDLE);
@@ -1335,7 +1353,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			{
 				// Validate
 				if (m_overlay_recording_img->format() != image_to_flip->format() ||
-					m_overlay_recording_img->width() != image_to_flip->width() ||
+					m_overlay_recording_img->width() != recording_width ||
 					m_overlay_recording_img->height() != image_to_flip->height())
 				{
 					// Dispose correctly
@@ -1347,7 +1365,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			if (!m_overlay_recording_img)
 			{
 				m_overlay_recording_img = std::make_unique<vk::image>(*m_device, m_device->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-					VK_IMAGE_TYPE_2D, image_to_flip->format(), image_to_flip->width(), image_to_flip->height(), 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+					VK_IMAGE_TYPE_2D, image_to_flip->format(), recording_width, image_to_flip->height(), 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
 					VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
 					0, VMM_ALLOCATION_POOL_SYSTEM);
 			}
@@ -1356,14 +1374,16 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			image_to_flip->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
 			const areai rect = areai(0, 0, buffer_width, buffer_height);
-			vk::copy_image(*m_current_command_buffer, image_to_flip, m_overlay_recording_img.get(), rect, rect);
+			clip_left = clip_canvas.buffer_left;
+			const areai placed = areai(static_cast<s32>(clip_left), 0, static_cast<s32>(clip_left + buffer_width), buffer_height);
+			vk::copy_image(*m_current_command_buffer, image_to_flip, m_overlay_recording_img.get(), rect, placed);
 
 			image_to_flip->pop_layout(*m_current_command_buffer);
 			m_overlay_recording_img->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-			vk::framebuffer_holder* sshot_fbo = vk::get_framebuffer(*m_device, buffer_width, buffer_height, VK_FALSE, single_target_pass, { m_overlay_recording_img.get() });
+			vk::framebuffer_holder* sshot_fbo = vk::get_framebuffer(*m_device, clip_canvas.width, buffer_height, VK_FALSE, single_target_pass, {m_overlay_recording_img.get()});
 			sshot_fbo->add_ref();
-			render_overlays(sshot_fbo, areau(rect), true);
+			render_overlays(sshot_fbo, areau(0, 0, clip_canvas.width, buffer_height), true);
 			sshot_fbo->release();
 
 			image_to_copy = m_overlay_recording_img.get();
@@ -1371,7 +1391,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 		if (asynchronous)
 		{
-			if (!clips_record(image_to_copy, buffer_width, buffer_height))
+			if (!clips_record(image_to_copy, buffer_width, buffer_height, clip_left))
 				g_fxo->get<utils::video_provider>().frame_dropped();
 		}
 		else
@@ -1573,7 +1593,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 		direct_fbo->add_ref();
 
-		render_overlays(direct_fbo, areau(aspect_ratio), false);
+		render_overlays(direct_fbo, areau(overlay_area), false);
 
 		if (g_cfg.video.debug_overlay && res())
 		{

@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "reserve_bytes": 10737418240,
+  "reserve_bytes": 1073741824,
   "job_estimates_bytes": {
-    "build": 12884901888,
+    "build": 4294967296,
     "dependencies": 8589934592
   }
 }

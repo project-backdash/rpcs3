@@ -193,12 +193,15 @@ namespace pbd::session_runtime
 					"After the counted hit or block the dummy sidewalks to its own left for a second.",
 					"After the counted hit or block the dummy sidewalks to its own right for a second.",
 					"After the counted hit or block the dummy holds down for one second.",
-					"After the counted hit or block the dummy taps down for 8 frames and stands straight back up, a quick duck as a player does it."};
+					"After the counted hit or block the dummy taps down for 8 frames and stands straight back up, a quick duck as a player does it.",
+					"After the counted hit or block the dummy stands and guards highs and mids for one second.",
+					"After the counted hit or block the dummy crouches and guards lows for one second."};
 				for (u32 i = 0; i < pbd::practice::movement::reaction_input_count; ++i)
 				{
 					const auto input = static_cast<reaction_input>(i);
 					add(pbd::practice::movement::reaction_input_name(input), input_help[i], false,
-						input == reaction_input::crouch ? "1 second" : input == reaction_input::fuzzy_duck ? "8 frames" :
+						input == reaction_input::crouch || pbd::practice::movement::reaction_guard_action(input) ? "1 second" :
+						input == reaction_input::fuzzy_duck ? "8 frames" :
 																											 "");
 				}
 				const auto& moves = practice.move_bank.get().link.reactions.after_hit.kind == pbd::practice::dummy_move::source::moves ?

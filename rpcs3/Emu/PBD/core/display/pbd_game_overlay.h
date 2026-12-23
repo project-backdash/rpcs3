@@ -155,11 +155,7 @@ namespace pbd::game_overlay
 
 	inline bool requested() noexcept
 	{
-#ifdef _WIN32
-		const wchar_t* value = pbd::configuration::current().find_wide("PBD_MENU_CHANNEL");
+		const auto* value = pbd::configuration::current().find_native("PBD_MENU_CHANNEL");
 		return value && *value;
-#else
-		return false;
-#endif
 	}
 } // namespace pbd::game_overlay

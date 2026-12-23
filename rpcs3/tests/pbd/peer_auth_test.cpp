@@ -67,6 +67,51 @@ PBD_TEST(PbdPeerAuth, BoundedSocketEvidenceDoesNotAdmitRejectedTraffic)
 	check(link.get().socket.datagrams == 0 && link.get().socket.first_datagram_us == 0);
 }
 
+PBD_TEST(PbdPeerRecovery, DiagnosticsDateOnlyUnambiguousRoundTripsOnTheActiveAuthenticatedPath)
+{
+	using namespace pbd::peer_recovery;
+	const endpoint direct{pbd::peer_endpoint::family::v4, {10, 0, 0, 2}, 0x1234};
+	const endpoint relay{pbd::peer_endpoint::family::v4, {127, 0, 0, 1}, 0x2345};
+	const context id{"session", "set", 42, 7};
+	state link;
+	link.configure(id, direct, 1000);
+	auto sample = [&](const endpoint& source, std::uint64_t epoch, std::uint64_t echo, std::uint64_t arrival, std::uint64_t unix_ms)
+	{
+		link.sample_rtt(source, epoch, echo, arrival, unix_ms, 129000);
+	};
+	sample(direct, 7, 2000, 131000, 90000);
+	check(!link.get().sample_unix_ms);
+	link.sent(7, 2000);
+	link.received(7, 131000, 2000);
+	sample(relay, 7, 2000, 131000, 90000);
+	sample(direct, 6, 2000, 131000, 90000);
+	sample(direct, 7, 1999, 131000, 90000);
+	check(!link.get().sample_unix_ms);
+	const auto initial = link.get().sequence;
+	sample(direct, 7, 2000, 131000, 90000);
+	sample(direct, 7, 2000, 130999, 90200);
+	const auto doc = pbd::json::detail::json_parser(status_json(link.get(), 989000)).parse();
+	check(doc.value && doc.value->find("observedRtt") && doc.value->find("observedRtt")->find("at")->text == "90000" &&
+		  doc.value->find("observedRtt")->find("us")->text == "129000" && doc.value->find("setId")->text == "set");
+	check(link.get().sequence == initial, "measurement must not change network timing or request a health update");
+	check(link.apply({id, 1, operation::stage, 1}, relay, {}, 140000));
+	sample(direct, 7, 141000, 280000, 90100);
+	check(!link.get().sample_unix_ms);
+	check(link.prove(relay, 7, 280000));
+	check(link.apply({id, 2, operation::commit, 1}, {}, {}, 280010));
+	sample(relay, 7, 290000, 429000, 90300);
+	check(!link.get().sample_unix_ms, "an echo sent on two paths is not a single-path measurement");
+	const auto after_grace = link.get().previous_until_us + 1;
+	sample(relay, 7, after_grace, after_grace + 129000, 152000);
+	check(link.get().sample_unix_ms == 152000);
+	link.learned(direct, after_grace + 139000);
+	sample(direct, 7, after_grace, after_grace + 149000, 153000);
+	check(!link.get().sample_unix_ms);
+	link.configure({"session", "next-set", 43, 8}, direct, after_grace + 150000);
+	sample(direct, 7, after_grace + 151000, after_grace + 281000, 154000);
+	check(!link.get().sample_unix_ms, "no carryover across keys");
+}
+
 // Before current-key contact, loading silence stays under the start wait's 180 s budget without requesting recovery.
 PBD_TEST(PbdPeerRecovery, AnOpponentNotYetHeardUnderTheKeyIsStillLoadingNotALostPath)
 {

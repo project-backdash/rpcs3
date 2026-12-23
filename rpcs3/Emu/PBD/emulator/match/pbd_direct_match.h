@@ -108,6 +108,9 @@ public:
 	// The stock match initializer has entered the recorded game (direct_match_requested, where the launcher shows the
 	// game). Read on the owner thread, which sets it in function_event.
 	bool begun() const noexcept;
+	// Whether the recording still decides what the game loads: always in a saved replay, which is one game. A spectator's
+	// set goes on as its players' games do once the first game has begun. Read on the owner thread, as begun() is.
+	bool owns_game() const noexcept;
 	// Owner-thread host state kept alongside an in-memory guest checkpoint; never serialized to a replay file.
 	pbd_replay_cursor capture_cursor() const noexcept;
 	bool can_restore_cursor(const pbd_replay_cursor& cursor) const noexcept;

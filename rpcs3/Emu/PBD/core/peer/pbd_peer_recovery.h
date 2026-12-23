@@ -104,6 +104,8 @@ namespace pbd::peer_recovery
 		std::optional<pbd::session_health::progress> progress;
 		endpoint active{}, candidate{}, previous{};
 		std::uint64_t previous_until_us = 0;
+		// Diagnostic only. A round trip crossing a route change cannot describe either path.
+		std::uint64_t sample_since_us = 0, sample_arrival_us = 0, sample_unix_ms = 0, sample_rtt_us = 0;
 		std::uint64_t sequence = 0, request_id = 0, command_serial = 0, proposal = 0, verified_proposal = 0, active_proposal = 0;
 		std::uint64_t started_us = 0, last_valid_us = 0, recovery_started_us = 0, paused_us = 0;
 		std::uint64_t candidate_started_us = 0, candidate_proof_us = 0;
@@ -189,10 +191,27 @@ namespace pbd::peer_recovery
 			std::lock_guard lock(mutex);
 			return value.identity.session_id == session && value.identity.set_id == set && value.identity.peer_session == peer && value.identity.epoch == epoch;
 		}
-		void learned(const endpoint& target)
+		void learned(const endpoint& target, std::uint64_t now)
 		{
 			std::lock_guard lock(mutex);
 			value.active = target;
+			value.sample_since_us = now;
+			value.sample_arrival_us = value.sample_unix_ms = 0;
+		}
+		// The regular health writer already publishes this status. Losing a telemetry sample to contention is fine.
+		void sample_rtt(const endpoint& source, std::uint64_t epoch, std::uint64_t echo, std::uint64_t arrival,
+			std::uint64_t unix_ms, std::uint64_t rtt)
+		{
+			std::unique_lock lock(mutex, std::try_to_lock);
+			if (!lock || !value.enabled || value.identity.epoch != epoch || !value.sent || !value.heard ||
+				value.active != source || value.recovering || value.proposal || !echo || !unix_ms ||
+				echo < std::max(value.first_sent_us, value.sample_since_us) ||
+				(value.previous_until_us && echo <= value.previous_until_us) || echo > arrival || rtt >= 2'000'000 ||
+				arrival <= value.sample_arrival_us || unix_ms <= value.sample_unix_ms)
+				return;
+			value.sample_arrival_us = arrival;
+			value.sample_unix_ms = unix_ms;
+			value.sample_rtt_us = rtt;
 		}
 		void configure(context identity, endpoint active, std::uint64_t now, std::uint16_t local_port = 0, std::uint16_t relay_local_port = 0)
 		{
@@ -201,6 +220,11 @@ namespace pbd::peer_recovery
 			std::lock_guard lock(mutex);
 			if (identity == value.identity)
 			{
+				if (value.active != active)
+				{
+					value.sample_since_us = now;
+					value.sample_arrival_us = value.sample_unix_ms = 0;
+				}
 				value.active = active;
 				value.local_port = local_port;
 				return;
@@ -211,7 +235,7 @@ namespace pbd::peer_recovery
 			value.active = active;
 			value.command_serial = serial;
 			value.sequence = sequence;
-			value.started_us = now;
+			value.started_us = value.sample_since_us = now;
 			value.local_port = local_port;
 			value.relay_local_port = relay_local_port;
 			value.enabled = value.identity.epoch && value.identity.peer_session && !value.identity.session_id.empty() && !value.identity.set_id.empty();
@@ -429,6 +453,7 @@ namespace pbd::peer_recovery
 				value.proposal = request.serial;
 				value.verified_proposal = 0;
 				value.candidate_started_us = now;
+				value.sample_arrival_us = value.sample_unix_ms = 0;
 			}
 			else
 			{
@@ -447,6 +472,8 @@ namespace pbd::peer_recovery
 					value.active = value.candidate;
 					value.active_proposal = value.proposal;
 				}
+				value.sample_since_us = now;
+				value.sample_arrival_us = value.sample_unix_ms = 0;
 				value.proposal = value.verified_proposal = 0;
 				value.candidate = {};
 			}
@@ -460,6 +487,10 @@ namespace pbd::peer_recovery
 	inline std::string status_json(const status& value, std::uint64_t now)
 	{
 		const auto last = value.last_valid_us ? value.last_valid_us : value.started_us;
+		// The optional observation inherits this record's session, set, authenticated epoch, peer and active route.
+		const auto sample = value.sample_unix_ms && !value.recovering && !value.proposal ?
+		                        ",\"observedRtt\":{\"us\":" + std::to_string(value.sample_rtt_us) + ",\"at\":" + std::to_string(value.sample_unix_ms) + "}" :
+		                        std::string{};
 		const auto sent_ago = value.sent && now >= value.first_sent_us ? (now - value.first_sent_us) / 1000 : 0;
 		return "{\"keyEpoch\":" + std::to_string(value.identity.epoch) + ",\"peerSession\":" + std::to_string(value.identity.peer_session) +
 		       ",\"localPort\":" + std::to_string(value.local_port) +
@@ -472,6 +503,6 @@ namespace pbd::peer_recovery
 		       ",\"commandSerial\":" + std::to_string(value.command_serial) + ",\"commandResult\":" + pbd::json::quoted(value.command_result) +
 		       ",\"proposalSerial\":" + std::to_string(value.proposal) + ",\"verifiedProposalSerial\":" + std::to_string(value.verified_proposal) +
 		       ",\"activeProposalSerial\":" + std::to_string(value.active_proposal) + ",\"reason\":" + pbd::json::quoted(value.reason) +
-		       ",\"socket\":" + pbd::peer_diagnostics::json(value.socket) + "}";
+		       sample + ",\"socket\":" + pbd::peer_diagnostics::json(value.socket) + "}";
 	}
 } // namespace pbd::peer_recovery

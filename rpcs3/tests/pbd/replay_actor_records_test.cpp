@@ -467,6 +467,82 @@ PBD_TEST(ReplayActorRecords, RestoresTheRecordedBankOfTheVerifiedFixedAlternateI
 		"A bank word accepted an address in the payload");
 }
 
+PBD_TEST(ReplayActorRecords, RestoresAMirrorMatchThatKeepsAddressesFromThePairingBefore)
+{
+	// Both fighters use the left slot's image; the words the last pairing left still name the right slot.
+	auto boot = fresh(left_first, left_first);
+	for (std::uint32_t side = 0; side < 2; ++side)
+	{
+		for (const auto field : {mem::actor_com_bank, mem::actor_bank_54, mem::actor_bank_58, mem::actor_current_bank})
+			put(boot.held, side, field, fixed_left);
+		boot.loaded[side].image_end = fixed_left + 0x9a00;
+		boot.loaded[side].stock_image_end = side ? 0 : fixed_left + 0x9a00;
+	}
+	auto saved = boot.held;
+	const word_case kept[] = {{0, 0xbc, fixed_right}, {0, 0xc4, fixed_right + 0x3e14}, {0, 0x2bc, fixed_right + 0x1c46},
+		{0, 0x324, fixed_right + 0x2b18}, {1, 0x54, fixed_right}, {1, 0x58, fixed_right}, {1, 0xbc, fixed_right},
+		{1, 0xc0, fixed_right + 0x4038}, {1, 0xc4, fixed_right + 0x4038}, {1, 0x7e4, fixed_right + 0x4038},
+		{1, 0x818, fixed_right + 0x5a70}, {1, 0x81c, fixed_right + 0x8c1c}, {1, 0x2bc, fixed_left + 0x1c46}};
+	for (const auto& word : kept)
+		put(saved, word.side, word.offset, word.value);
+	check(refused(carry::plan_actor_records(saved, boot.held, boot.loaded), records_refusal::bank_word, kept[0]),
+		"An undescribed right slot supplied a bank");
+
+	const banks::bank shared{fixed_left, static_cast<std::uint16_t>(left_first.style), fixed_left + 0x9a00};
+	boot.loaded[1].stock_image_end = banks::unused_right_slot(shared, shared).image_end;
+	const auto plan = carry::plan_actor_records(saved, boot.held, boot.loaded);
+	check(plan.refusal == records_refusal::none && plan.image == saved, "The addresses from the last pairing did not round trip");
+
+	const std::pair<word_case, records_refusal> broken[] = {{{1, 0xbc, fixed_right + 0x3e14}, records_refusal::bank_word},
+		{{1, 0xc4, alien}, records_refusal::history}, {{1, 0xc4, fixed_right + 0x4039}, records_refusal::history},
+		{{1, 0xc4, fixed_right + 0x40}, records_refusal::history}, {{0, 0x2bc, fixed_right + banks::max_bank_span}, records_refusal::history},
+		{{0, 0x324, fixed_left + 0x9a00}, records_refusal::history}};
+	for (const auto& [word, refusal] : broken)
+	{
+		auto bad = saved;
+		put(bad, word.side, word.offset, word.value);
+		check(refused(carry::plan_actor_records(bad, boot.held, boot.loaded), refusal, word), "A broken pointer was accepted");
+	}
+}
+
+PBD_TEST(ReplayActorRecords, RestoresAddressesIntoTheLongerImageOfTheFighterBefore)
+{
+	// The left slot now holds a shorter image than the one before, and both fighters kept moves of the longer one.
+	auto boot = fresh(left_first, right_first);
+	for (std::uint32_t side = 0; side < 2; ++side)
+	{
+		const auto slot = banks::stock_slots[side];
+		for (const auto field : {mem::actor_com_bank, mem::actor_bank_54, mem::actor_bank_58, mem::actor_current_bank})
+			put(boot.held, side, field, slot);
+		boot.loaded[side].image_end = boot.loaded[side].stock_image_end = slot + 0x9a00;
+	}
+	auto saved = boot.held;
+	const word_case kept[] = {{0, 0xc0, fixed_left + 0x2e130}, {0, 0xc4, fixed_left + 0x2e130}, {0, 0x7e4, fixed_left + 0x2e130},
+		{0, 0x818, fixed_left + 0xa198}, {0, 0x81c, fixed_left + 0xa378}, {1, 0xc0, fixed_left + 0x14bf4},
+		{1, 0x818, fixed_right + banks::max_bank_span - mem::com_record_span}};
+	for (const auto& word : kept)
+		put(saved, word.side, word.offset, word.value);
+	check(refused(carry::plan_actor_records(saved, boot.held, boot.loaded), records_refusal::history, kept[0]),
+		"An unreadable slot supplied a record");
+
+	for (auto& side : boot.loaded)
+		side.slot_readable = true;
+	const auto plan = carry::plan_actor_records(saved, boot.held, boot.loaded);
+	check(plan.refusal == records_refusal::none && plan.image == saved, "The moves of the longer image did not round trip");
+
+	const std::pair<word_case, records_refusal> broken[] = {{{0, 0xc0, alien}, records_refusal::history},
+		{{0, 0xc0, archive}, records_refusal::history}, {{0, 0xc0, fixed_left + 0x2e132}, records_refusal::history},
+		{{0, 0xc0, fixed_left + 0x40}, records_refusal::history}, {{0, 0xc0, fixed_right + 0x40}, records_refusal::history},
+		{{1, 0xc0, fixed_right + banks::max_bank_span - mem::com_record_span + 4}, records_refusal::history},
+		{{1, 0xbc, fixed_left + 0x14bf4}, records_refusal::bank_word}};
+	for (const auto& [word, refusal] : broken)
+	{
+		auto bad = saved;
+		put(bad, word.side, word.offset, word.value);
+		check(refused(carry::plan_actor_records(bad, boot.held, boot.loaded), refusal, word), "A broken pointer was accepted");
+	}
+}
+
 PBD_TEST(ReplayActorRecords, EachRefusalHasItsOwnReason)
 {
 	using enum records_refusal;

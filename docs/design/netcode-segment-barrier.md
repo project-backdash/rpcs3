@@ -49,6 +49,7 @@ inputs for indices past its announced exit count as neutral. Segment scenes must
 Source: `rpcs3/Emu/PBD/emulator/peer/pbd_peer_match.h`.
 
 Menu sync: at every barrier both peers set the game-flow frame counter to the larger
-of the two announced values (monotone on both peers: the game compares it with cached frame numbers), and at a barrier INTO a menu
+of the two announced values (monotone on both peers: the game compares it with cached frame numbers). A counter further ahead than
+the segment start could be ends the session with session_segment_counter_invalid. At a barrier INTO a menu
 scene both reseed the shared generator (S = seed(session, segment), flag 0 = srand) so random select and the stage roulette draw
 the same values on both. The match-start reseed itself belongs to the function probes (PBD_MATCH_SEED).

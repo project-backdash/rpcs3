@@ -96,6 +96,23 @@ namespace pbd::session_runtime
 				if (source >= engine.session.leave_next_source)
 				{
 					engine.session.leave_next_source = source + 1;
+					if ((match.lobby.set || match.peer.seat_delay) && match.peer.phase_delay && match.peer.live.enabled)
+					{
+						// The in-game menu's request arrives here even while the menu holds the controller; the shortcut only
+						// while the game has it.
+						auto& choice = match.peer.delay_choice;
+						const u32 previous = choice.pending;
+						if (const u32 asked = pbd::set_delay::take_request())
+							choice.set(match.peer.input_delay, asked - 1);
+						if (!selector_runs && !engine.game_overlay.claim && !pbd::settings_menu::claimed())
+							raw = choice.shortcut(raw, match.peer.input_delay);
+						if (previous != choice.pending)
+						{
+							if (engine.live_stats && !match.peer.seat_delay)
+								engine.live_pub.next_delay(choice.pending);
+							pbd::session_runtime::publish_delay_board(match);
+						}
+					}
 					engine.session.leave_start_held = start && (combo || engine.session.leave_start_held);
 					engine.session.leave_hold = combo ? engine.session.leave_hold + 1 : 0;
 					if (select)

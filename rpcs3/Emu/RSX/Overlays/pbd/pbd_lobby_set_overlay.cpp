@@ -139,8 +139,7 @@ namespace rsx
 			pbd::preload_fonts();
 			pbd::assets::get();
 			pbd::costume::art::get();
-			f32 glyph_x = 0.f, glyph_y = 0.f;
-			fontmgr::get("Barlow-700.ttf", 10)->get_char(U'A', glyph_x, glyph_y);
+			fontmgr::get("Barlow-700.ttf", 10)->preload(U'A');
 			m_compiled.clear();
 			m_revision = ~u64{0};
 			visible = false;
@@ -164,10 +163,12 @@ namespace rsx
 			// The session publishes a new band only when a drawn value changed, so the draw list is rebuilt at most once a boundary.
 			const u64 revision = ::pbd::select_band::revision();
 			const u64 costume_revision = ::pbd::costume_panel::revision();
-			if (revision == m_revision && costume_revision == m_costume_revision && m_compiled_scale == m_output_scale)
+			const u64 text_revision = font::text_revision();
+			if (revision == m_revision && costume_revision == m_costume_revision && text_revision == m_text_revision && m_compiled_scale == m_output_scale)
 				return;
 			m_revision = revision;
 			m_costume_revision = costume_revision;
+			m_text_revision = text_revision;
 			refresh(::pbd::select_band::load());
 		}
 
@@ -209,7 +210,7 @@ namespace rsx
 			if (Emu.IsStopped())
 				return {};
 			// A changed band is rebuilt before it is composed, so a band hidden after the last update never shows another frame.
-			if (::pbd::select_band::revision() != m_revision || ::pbd::costume_panel::revision() != m_costume_revision)
+			if (::pbd::select_band::revision() != m_revision || ::pbd::costume_panel::revision() != m_costume_revision || font::text_revision() != m_text_revision)
 				update(0);
 			if (!visible)
 				return {};
@@ -235,10 +236,11 @@ namespace rsx
 				return;
 			}
 			// The session publishes new cards only when a drawn value changed, so the draw list is rebuilt at most once a boundary.
-			const u64 revision = ::pbd::vs_cards::revision();
-			if (revision == m_revision)
+			const u64 revision = ::pbd::vs_cards::revision(), text_revision = font::text_revision();
+			if (revision == m_revision && text_revision == m_text_revision)
 				return;
 			m_revision = revision;
+			m_text_revision = text_revision;
 			refresh(::pbd::vs_cards::load());
 		}
 
@@ -257,15 +259,16 @@ namespace rsx
 			// the stock VS screen its portraits already carry the names and plates, so nothing covers them: the score sits in
 			// the gap between the game's two W/L bars, the length under them and each stake word just above the game's name bar.
 			layer out;
+			const auto& p = at::picture();
 			if (cards.over_cover)
-				out.image(layer::b_under, &notices::shades::get().bottom, rgb(0xFFFFFF, .75f), 0.f, 570.f, virtual_width, virtual_height);
+				out.image(layer::b_under, &notices::shades::get().bottom, rgb(0xFFFFFF, .75f), p.left, 570.f, p.right, virtual_height);
 			if (cards.games)
 				notices::score(out, 640.f, at::vs_score_y, (*cards.games)[0], (*cards.games)[1], at::vs_score_em);
 			notices::caption(out, 640.f, at::vs_caption_y, ::pbd::set_notices::first_to_caption(cards.first_to), notices::align::centre);
 			for (u32 side = 0; side < 2; side++)
 			{
 				const auto& card = cards.cards[side];
-				const f32 edge = side ? at::right_edge : at::margin;
+				const f32 edge = side ? p.margin_right() : p.margin_left();
 				if (cards.over_cover)
 					notices::card(out, {card.character, card.name, card.shown}, edge, side ? notices::align::right : notices::align::left, at::card_caption_y,
 						at::card_name_y, at::card_plate_top);
@@ -279,7 +282,7 @@ namespace rsx
 			if (Emu.IsStopped())
 				return {};
 			// Changed cards are rebuilt before they are composed, so cards hidden after the last update never show another frame.
-			if (::pbd::vs_cards::revision() != m_revision)
+			if (::pbd::vs_cards::revision() != m_revision || font::text_revision() != m_text_revision)
 				update(0);
 			// A watcher's in-game menu (Esc) dims the screen and puts its help line and control bar along the bottom, over the
 			// cards' text; the cards give way to it as the watcher's own screen does. A lobby set has no such menu.
@@ -315,10 +318,11 @@ namespace rsx
 				return;
 			}
 			// The session publishes a new snapshot only when a drawn value changed, so the draw list is rebuilt at most once a boundary.
-			const u64 revision = ::pbd::set_notices::revision();
-			if (revision == m_revision)
+			const u64 revision = ::pbd::set_notices::revision(), text_revision = font::text_revision();
+			if (revision == m_revision && text_revision == m_text_revision)
 				return;
 			m_revision = revision;
+			m_text_revision = text_revision;
 			refresh(::pbd::set_notices::load());
 		}
 
@@ -348,12 +352,14 @@ namespace rsx
 				pill.flush(m_pill);
 			}
 			layer out;
-			// The placement plate over the game's rank 0 plate while the game draws it; without the stone the game's plate stays.
+			// The placement plate over the game's rank 0 plate while the game draws it, where this player's picture shape puts
+			// that plate; without the stone the game's plate stays.
+			const auto& p = at::picture();
 			if (notices::picture(::pbd::notice_art::picture::placement_stone))
 				for (u32 side = 0; side < 2; ++side)
 					if (::pbd::set_notices::life_plate(set, side))
-						notices::draw_plate(out, set.sides[side].shown, side ? at::life_plate_right - at::placing_w : at::life_plate_left, at::life_plate_top,
-							at::placing_w, at::placing_h);
+						notices::draw_plate(out, set.sides[side].shown, side ? p.plate_right - at::placing_w : p.plate_left, p.plate_top, at::placing_w,
+							at::placing_h);
 			out.flush(m_compiled);
 			visible = !m_compiled.draw_commands.empty() || !m_pill.draw_commands.empty();
 		}
@@ -363,7 +369,7 @@ namespace rsx
 			if (Emu.IsStopped())
 				return {};
 			// A changed snapshot is rebuilt before it is composed, so a notice the fight has left never shows another frame.
-			if (::pbd::set_notices::revision() != m_revision)
+			if (::pbd::set_notices::revision() != m_revision || font::text_revision() != m_text_revision)
 				update(0);
 			// The in-game menu (Esc) dims the screen over the fight; the notices give way to it.
 			if (!visible || ::pbd::settings_menu::shown())

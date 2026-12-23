@@ -101,9 +101,20 @@ namespace pbd::practice::movement
 		sidewalk_left,
 		sidewalk_right,
 		crouch,
-		fuzzy_duck
+		fuzzy_duck,
+		standing_block,
+		low_block
 	};
-	inline constexpr std::uint32_t reaction_input_count = 7;
+	inline constexpr std::uint32_t reaction_input_count = 9;
+	// The game's guard actions do not require a directional input.
+	inline constexpr std::optional<std::uint32_t> reaction_guard_action(reaction_input input) noexcept
+	{
+		if (input == reaction_input::standing_block)
+			return 1;
+		if (input == reaction_input::low_block)
+			return 3;
+		return std::nullopt;
+	}
 	inline constexpr std::uint32_t fuzzy_duck_frames = 8;
 	inline constexpr const char* reaction_input_name(reaction_input input) noexcept
 	{
@@ -116,6 +127,8 @@ namespace pbd::practice::movement
 		case reaction_input::sidewalk_right: return "Sidewalk Right";
 		case reaction_input::crouch: return "Crouch";
 		case reaction_input::fuzzy_duck: return "Fuzzy Duck";
+		case reaction_input::standing_block: return "Standing Block";
+		case reaction_input::low_block: return "Low Block";
 		}
 		return "Backdash";
 	}
@@ -129,6 +142,15 @@ namespace pbd::practice::movement
 		case reaction_input::sidewalk_left: return generate(preset::sidewalk_left);
 		case reaction_input::sidewalk_right: return generate(preset::sidewalk_right);
 		case reaction_input::crouch: return generate(preset::crouch);
+		case reaction_input::standing_block:
+		case reaction_input::low_block:
+		{
+			// Use Crouch's held interval. The native route supplies the guard for its duration.
+			input_sequence hold;
+			hold.held = true;
+			hold.frames.push_back(0);
+			return hold;
+		}
 		case reaction_input::fuzzy_duck: break;
 		}
 		input_sequence out;

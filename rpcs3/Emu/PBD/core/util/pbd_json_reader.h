@@ -24,6 +24,8 @@ namespace pbd::json
 	inline constexpr std::size_t max_file_bytes = 262144;
 	inline constexpr std::size_t max_json_nodes = 8192;
 	inline constexpr std::size_t max_json_depth = 16;
+	// Each key is compared with the ones before it, so an object of any size would let a small file hold the reader for hours.
+	inline constexpr std::size_t max_object_fields = 1024;
 	inline constexpr std::uint64_t max_safe_integer = 9007199254740991ull;
 
 	template <typename T>
@@ -337,6 +339,8 @@ namespace pbd::json
 						json_value value;
 						if (!string(key, 4096) || !take(':'))
 							return bad("invalid_object");
+						if (out.fields.size() >= max_object_fields)
+							return bad("json_limit");
 						if (out.find(key))
 							return bad("duplicate_key");
 						if (!node(value, depth + 1))

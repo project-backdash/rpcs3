@@ -218,6 +218,9 @@ namespace pbd::game_window
 		// A recording that ends at its 60-minute limit, or an encoder that stops, changes the recording row while the menu is open.
 		if (m_frame.m_clips && menu::set_clips(s.model, m_frame.m_clips->available(), m_frame.m_clips->recording()))
 			++s.menu.revision;
+		// The delay a change is heading to, and whether the set still allows one, follow the game while the menu is open.
+		if (menu::set_delay_board(s.model, pbd::set_delay::load(), pbd::set_delay::request_waiting()))
+			++s.menu.revision;
 	}
 
 	void settings_menu::list_outputs()
@@ -350,7 +353,8 @@ namespace pbd::game_window
 		if (input.available)
 			now.input = input.current;
 		m.controllers = input.devices;
-		m.online = menu::context() == "Online set";
+		// A held game bound to a set boots without the set's switches; the game's delay board says it plays one.
+		m.online = menu::context() == "Online set" || pbd::set_delay::load().available;
 		m.practice = menu::context() == "Practice";
 		m.borderless = g_cfg.video.vk.exclusive_fullscreen_mode.get() == vk_exclusive_fs_mode::disable;
 		if (!s.started)
@@ -418,9 +422,13 @@ namespace pbd::game_window
 			m.audio_outputs = {{std::string(menu::default_audio_output), "Windows default"}};
 		// The press that opened the menu (Cross on Practice's row) waits for its release; a busy pad lock counts as held. Esc opens
 		// on the top level where the launcher can be asked to end this run; Practice's Settings row opens the settings page.
-		s.menu.show(pbd_menu_pad_word_try().value_or(0xffff), from_escape && s.navigate_file.has_value());
-		s.menu.controls_only = m.online;
-		if (m.online)
+		// An online set where this seat's delay can change, or is locked, opens on its own top level: Input Delay, Return to
+		// Game and Controls. Without one it opens on Controls alone.
+		menu::set_delay_board(m, pbd::set_delay::load(), pbd::set_delay::request_waiting());
+		const bool online_top = m.online && m.delay.shown;
+		s.menu.show(pbd_menu_pad_word_try().value_or(0xffff), online_top || (from_escape && s.navigate_file.has_value()));
+		s.menu.controls_only = m.online && !online_top;
+		if (s.menu.controls_only)
 		{
 			s.menu.has_top = false;
 			s.menu.level = menu::page::controls;
@@ -493,6 +501,9 @@ namespace pbd::game_window
 			break;
 		case pbd::settings_menu::effect::navigate:
 			navigate();
+			break;
+		case pbd::settings_menu::effect::delay:
+			pbd::set_delay::request(s.model.delay.value);
 			break;
 		case pbd::settings_menu::effect::record:
 			// The menu closes first, so a new recording starts on the game rather than on the menu.

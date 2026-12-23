@@ -321,10 +321,22 @@ namespace vk
 	void ui_overlay_renderer::upload_simple_texture(vk::image* tex, vk::command_buffer& cmd,
 		vk::data_heap& upload_heap, u32 w, u32 h, u32 layers, bool font, const void* pixel_src)
 	{
-		const u32 pitch = (font) ? w : w * 4;
-		const u32 data_size = pitch * h * layers;
-		const auto offset = upload_heap.alloc<512>(data_size);
-		const auto addr = upload_heap.map(offset, data_size);
+		const u64 pitch = (font) ? w : w * u64{4};
+		const u64 data_size = pitch * h * layers;
+		const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+		const auto offset = upload_heap.try_alloc<512>(data_size);
+		if (!offset)
+		{
+			// Bigger than the upload heap can ever hold: the texture stays clear rather than the copy running past the heap.
+			rsx_log.error("An overlay texture of %d bytes does not fit the upload heap", data_size);
+			const VkClearColorValue clear{};
+			change_image_layout(cmd, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, range);
+			vkCmdClearColorImage(cmd, tex->value, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
+			change_image_layout(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, range);
+			return;
+		}
+
+		const auto addr = upload_heap.map(*offset, data_size);
 
 		if (pixel_src && data_size)
 			std::memcpy(addr, pixel_src, data_size);
@@ -333,10 +345,9 @@ namespace vk
 
 		upload_heap.unmap();
 
-		const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers };
 		VkBufferImageCopy region
 		{
-			.bufferOffset = offset,
+			.bufferOffset = *offset,
 			.bufferRowLength = w,
 			.bufferImageHeight = h,
 			.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers },
@@ -435,8 +446,10 @@ namespace vk
 	vk::image_view* ui_overlay_renderer::find_font(const rsx::overlays::font* font, vk::command_buffer& cmd, vk::data_heap& upload_heap)
 	{
 		const auto image_size = font->get_glyph_data_dimensions();
+		const auto& cells = font->get_cells();
 
 		u64 key = reinterpret_cast<u64>(font);
+		const bool cells_changed = std::exchange(font_cell_revisions[key], cells.revision()) != cells.revision();
 		auto found = view_cache.find(key);
 		if (found != view_cache.end())
 		{
@@ -445,6 +458,11 @@ namespace vk
 				image_size.height == raw->height() &&
 				image_size.depth == raw->layers())
 			{
+				if (cells_changed)
+				{
+					upload_simple_texture(font_cache[key].get(), cmd, upload_heap, image_size.width, image_size.height, 1, true, cells.bitmap().data());
+				}
+
 				return found->second.get();
 			}
 

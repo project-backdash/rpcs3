@@ -497,8 +497,7 @@ namespace pbd::session_runtime
 		struct native_state
 		{
 			bool paused = true, pause_valid = false;
-			// The game's pause flag and its menu word as read at this boundary, and whether the frame before it ran
-			//.
+			// The game's pause flag and its menu word as read at this boundary, and whether the frame before it ran.
 			bool flag = true, menu_word = false, ran = false;
 			u32 screen = 0;
 			pbd::practice::stage::load_watch load;

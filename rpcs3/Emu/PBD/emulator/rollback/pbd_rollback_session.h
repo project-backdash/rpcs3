@@ -24,6 +24,7 @@ namespace pbd::session_runtime
 	struct spectator_state;
 	struct setup_inputs;
 	struct diagnostic_hooks;
+	struct record_writer;
 }
 
 namespace pbd::practice
@@ -186,6 +187,8 @@ namespace pbd
 		bool write_status(const char* state, const char* reason) noexcept;
 		std::string pad_identity() const;
 		std::string initial_state_record() const;
+		// The writer thread's view of this session and its end hooks; write_records() runs it.
+		session_runtime::record_writer make_record_writer();
 		void write_records() noexcept;
 
 		// configure()'s steps. Each throws session_error on a bad switch, which configure() turns into a setup failure. Most

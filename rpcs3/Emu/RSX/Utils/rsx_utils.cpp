@@ -190,6 +190,11 @@ namespace rsx
 
 	areau avconf::aspect_convert_region(const size2u& image_dimensions, const size2u& output_dimensions) const
 	{
+		return aspect_convert_region(image_dimensions, output_dimensions, get_aspect_ratio());
+	}
+
+	areau avconf::aspect_convert_region(const size2u& image_dimensions, const size2u& output_dimensions, double display_aspect) const
+	{
 		if (const auto test = image_dimensions * output_dimensions;
 			test.width == 0 || test.height == 0)
 		{
@@ -203,7 +208,7 @@ namespace rsx
 		const auto area1 = convert_aspect_ratio_impl(virtual_output, source_aspect);
 
 		// Fit the virtual display into the physical display
-		const auto area2 = convert_aspect_ratio_impl(output_dimensions, get_aspect_ratio());
+		const auto area2 = convert_aspect_ratio_impl(output_dimensions, display_aspect);
 
 		// Merge the two regions. Since aspect ratio was conserved between both transforms, a simple scale can be used
 		const double stretch_x = 1. * area2.width() / virtual_output.width;

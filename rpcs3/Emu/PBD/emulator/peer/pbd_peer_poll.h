@@ -50,9 +50,9 @@ namespace pbd::session_runtime
 			{
 				pbd::peer_endpoint::endpoint from{};
 				int got = 0;
-				u64 arrival_us = 0;
+				u64 arrival_us = 0, auth_epoch = 0;
 				{
-					got = take(from, arrival_us);
+					got = take(from, arrival_us, auth_epoch);
 					if (got == -2)
 						continue;
 					if (got <= 0)
@@ -82,10 +82,11 @@ namespace pbd::session_runtime
 					break;
 				// A valid message from the (possibly just learned) target pins it; later sources are dropped above.
 				data.peer.link.target_confirmed.store(true, std::memory_order_relaxed);
-				observe_round_trip(m, arrival_us);
+				observe_round_trip(m, arrival_us, auth_epoch, from);
 				if (!observe_peer_progress(m))
 					break;
 				store_inputs(m);
+				observe_peer_boundary(m);
 				confirm_state(m);
 				if (data.peer.fault)
 					break;
@@ -264,7 +265,7 @@ namespace pbd::session_runtime
 					return false;
 				}
 				data.peer.link.target.store(from);
-				data.peer.link.recovery.learned(from);
+				data.peer.link.recovery.learned(from, arrival_us);
 				data.peer.link.endpoint_changes++;
 				// The address field holds the endpoint's private label, never the address; scope still says whether the new path is
 				// on this PC, a private network or the internet.
@@ -276,7 +277,7 @@ namespace pbd::session_runtime
 			return true;
 		}
 
-		void observe_round_trip(const pbd::peer_message::input_message& m, u64 arrival_us)
+		void observe_round_trip(const pbd::peer_message::input_message& m, u64 arrival_us, u64 auth_epoch, const pbd::peer_endpoint::endpoint& from)
 		{
 			// Round trip through the actual path. The peer echoes this peer's newest timestamp and how long it held it.
 			{
@@ -303,6 +304,12 @@ namespace pbd::session_runtime
 					if (boundary >= data.peer.rtt.logged + 60)
 					{
 						data.peer.rtt.logged = boundary;
+						// Date the packet at arrival, not at this poll; the receive queue can be delayed.
+						const auto poll_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(session_clock::now().time_since_epoch()).count());
+						const auto wall_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+						if (auth_epoch && wall_us > 0 && poll_us >= arrival_us && poll_us - arrival_us < static_cast<u64>(wall_us))
+							data.peer.link.recovery.sample_rtt(from, auth_epoch, echo_us, arrival_us,
+								(static_cast<u64>(wall_us) - (poll_us - arrival_us)) / 1000, rtt);
 						const auto text = fmt::format("{\"type\":\"rtt\",\"boundary\":%u,\"rtt_us\":%u}\n", boundary, rtt);
 						data.peer.file.write(text.data(), text.size());
 					}
@@ -312,22 +319,26 @@ namespace pbd::session_runtime
 
 		bool observe_peer_progress(const pbd::peer_message::input_message& m)
 		{
-			// The sender's boundary (frame-advantage estimate) and the announced input delay (role 1 adopts it).
+			// The announced input delay (role 1 adopts it) and the sender's advantage.
 			{
-				const u32 remote_boundary = m.sync.boundary;
-				if (data.live_stats)
-					data.live_pub.remote_boundary(remote_boundary); // datagram loss for the net overlay
-				// The FIRST datagram of a boundary is sent at its start; later ones (hold resends, the pass after a
-				// correction) carry the same boundary at a later time and must not move the stamp.
-				if (remote_boundary > data.peer.sync.remote_boundary || !data.peer.sync.remote_boundary_us)
+				const u32 announce = pbd::set_delay::opening(m.sync.delay_announce);
+				const u32 reported = pbd::set_delay::current(m.sync.delay_announce);
+				if (reported && m.sync.send_us > data.peer.remote_reported_us)
 				{
-					data.peer.sync.remote_boundary = remote_boundary;
-					data.peer.sync.remote_boundary_us = data.peer.link.last_recv_at_us;
+					data.peer.remote_reported_us = m.sync.send_us;
+					data.peer.remote_reported = reported;
+					data.peer.remote_rollback = pbd::set_delay::rollback(m.sync.delay_announce);
+					if (data.live_stats)
+					{
+						data.live_pub.peer_delay(reported);
+						data.live_pub.peer_rollback(data.peer.remote_rollback);
+					}
+					check_reported_delay(reported);
 				}
-				const u32 announce = m.sync.delay_announce;
-				if (data.peer.role == 1 && data.peer.delay_auto && announce && !data.peer.delay_announce)
+				// With per-seat delay each seat opens at its own delay; role 0's opening byte is not an announcement for role 1.
+				if (data.peer.role == 1 && !data.peer.seat_delay && data.peer.delay_auto && announce && !data.peer.delay_announce)
 				{
-					// Role 1 plays the whole set at the delay role 0 announces (delay + 1), so it takes none above what it would
+					// Role 1 starts at the delay role 0 announces (delay + 1), so it takes none above what it would
 					// choose itself: its cap for an automatic delay, or its configured delay if higher.
 					const u32 own_cap = std::max<u32>(data.peer.delay_auto_max,
 						data.peer.delay_forced >= 0 ? static_cast<u32>(data.peer.delay_forced) : 0u);
@@ -346,6 +357,20 @@ namespace pbd::session_runtime
 			}
 
 			return true;
+		}
+
+		// A locked set: once this seat's delay is in effect, the other seat must report the same agreed delay. Counted only; a
+		// first mismatch is logged.
+		void check_reported_delay(u32 reported)
+		{
+			if (!data.peer.delay_locked || (data.peer.delay_auto && !data.peer.delay_applied) || reported == data.peer.input_delay + 1)
+				return;
+			if (!data.peer.delay_mismatch++)
+			{
+				const auto text = fmt::format("{\"type\":\"peer_delay_mismatch\",\"boundary\":%u,\"agreed\":%u,\"reported\":%u}\n", boundary,
+					data.peer.input_delay, reported - 1);
+				data.peer.file.write(text.data(), text.size());
+			}
 		}
 
 		void store_inputs(const pbd::peer_message::input_message& m)
@@ -386,6 +411,30 @@ namespace pbd::session_runtime
 			}
 		}
 
+		// The sender's boundary, for the frame-advantage estimate. A PC sends a boundary's input before it runs it, so one past
+		// the inputs that have arrived is no measure of its game.
+		void observe_peer_boundary(const pbd::peer_message::input_message& m)
+		{
+			auto& sync = data.peer.sync;
+			// Read through a const view: the first tick that has not arrived must not take the slot of an older row.
+			const auto& arrival = data.history.peer_remote_arrival;
+			sync.inputs_end = std::max(sync.inputs_end, data.peer.scan_from);
+			while (arrival[sync.inputs_end] >= 0)
+				sync.inputs_end++;
+			const u32 remote_boundary = m.sync.boundary;
+			if (remote_boundary > sync.inputs_end)
+				return;
+			if (data.live_stats)
+				data.live_pub.remote_boundary(remote_boundary); // datagram loss for the net overlay
+			// The FIRST datagram of a boundary is sent at its start; later ones (hold resends, the pass after a
+			// correction) carry the same boundary at a later time and must not move the stamp.
+			if (remote_boundary > sync.remote_boundary || !sync.remote_boundary_us)
+			{
+				sync.remote_boundary = remote_boundary;
+				sync.remote_boundary_us = data.peer.link.last_recv_at_us;
+			}
+		}
+
 		void confirm_state(const pbd::peer_message::input_message& m)
 		{
 			const s32 confirmed = m.confirmed;
@@ -412,7 +461,7 @@ namespace pbd::session_runtime
 		}
 
 		// One datagram with its arrival time, from the receive thread's queue.
-		int take(pbd::peer_endpoint::endpoint& source, u64& arrival_us)
+		int take(pbd::peer_endpoint::endpoint& source, u64& arrival_us, u64& auth_epoch)
 		{
 			std::lock_guard lock(data.peer.rx.mutex);
 			if (data.peer.rx.queue.empty())
@@ -428,6 +477,7 @@ namespace pbd::session_runtime
 			std::memcpy(buffer.data(), packet.bytes.data(), packet.size);
 			source = packet.source;
 			arrival_us = packet.arrival_us;
+			auth_epoch = packet.auth_epoch;
 			data.peer.rx.queue.pop_front();
 			return n;
 		}

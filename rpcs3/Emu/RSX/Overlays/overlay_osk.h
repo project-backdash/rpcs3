@@ -95,6 +95,7 @@ namespace rsx
 
 			bool m_update = true;
 			compiled_resource m_cached_resource;
+			u64 m_text_revision = 0; // font::text_revision() it was compiled at
 
 			u32 flags = 0;
 			u32 char_limit = umax;

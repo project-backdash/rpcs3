@@ -7,12 +7,18 @@
 #include "lobby_set_driver_model.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_boundary_steps.h"
+#include "Emu/PBD/core/peer/pbd_peer_diagnostics.h"
+#include "Emu/PBD/core/peer/pbd_confirmed_hash.h"
+#include "Emu/PBD/core/session/pbd_setup_digest.h"
+#include "Emu/PBD/emulator/peer/pbd_peer_poll.h"
+#include "Emu/PBD/emulator/peer/pbd_peer_receiver.h"
 #include "Emu/PBD/emulator/match/pbd_spectator_boundary_steps.h"
 #include "Emu/PBD/core/display/pbd_settings_runtime.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/PBD/core/practice/pbd_practice_display_model.h"
 #include "Emu/PBD/core/session/pbd_stop_request.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
+#include "Emu/PBD/emulator/session/pbd_session_record_writer.h"
 #include <fstream>
 #include <functional>
 #include <optional>
@@ -208,6 +214,8 @@ namespace pbd::test
 			u32 delay = 0, round_trip_us = 43000, role = 0;
 			bool call_seen = true; // the game's round call is readable
 			u32 call_early = 0;    // the round call's count ends this many boundaries before the fight
+			bool rule = false;     // the throw-break rule is on, so the seat's lookahead is its floor
+			bool locked = false;   // a Ranked set: its delay never changes
 		};
 
 		static constexpr u32 break_first = 16, break_knockout = 40, break_lockstep = 43, break_fight = 280, break_end = 330;
@@ -239,7 +247,7 @@ namespace pbd::test
 			return word;
 		}
 
-		void play_round_break(const round_break& set)
+		void play_round_break(const round_break& set, u32 next_delay = ~u32{0})
 		{
 			auto& engine = *runtime.m_engine;
 			auto& match = *runtime.m_match;
@@ -256,7 +264,12 @@ namespace pbd::test
 			engine.round_lifecycle = true;
 			match.peer.rtt.ring_count = 8;
 			std::fill_n(match.peer.rtt.ring.begin(), 8, set.round_trip_us);
-			engine.throw_break.configure_peer(throw_break::setting::off, throw_break::setting::off, true, set.delay);
+			engine.throw_break.configure_peer(set.rule ? throw_break::setting::on : throw_break::setting::off, throw_break::setting::off, true, set.delay);
+			session_runtime::refresh_delay_floor(match.peer, engine.throw_break);
+			match.peer.delay_locked = match.peer.delay_choice.locked = set.locked;
+			// The delay the round call applies: never below the floor, and none in a locked set.
+			const u32 next = next_delay > 3 ? next_delay : set.locked ? set.delay :
+			                                                            std::max(next_delay, match.peer.delay_choice.floor);
 			const u32 transit = std::clamp<u32>(static_cast<u32>(std::ceil((set.round_trip_us / 2.0 + 8000.0) / frame_period_us)), 1, 6);
 			const u32 lead = std::max(set.delay, engine.throw_break.peer_lookahead[set.role] + transit);
 			const u32 called = break_fight - set.call_early; // the tick the round call counts to
@@ -268,6 +281,8 @@ namespace pbd::test
 			{
 				// What the game holds when this boundary is entered: the round call counts one per update and the update that
 				// reads 169 is the first of the fight.
+				if (next_delay <= 3 && index == break_knockout)
+					match.peer.delay_choice.pending = next_delay + 1;
 				const bool fighting = index <= break_knockout || index >= break_fight;
 				const bool counting = set.call_seen && index + 169 >= called && index < break_fight;
 				vm::write32(round_call_memory::scene, 17);
@@ -287,6 +302,8 @@ namespace pbd::test
 					engine.last_fight_index = index;
 				session_runtime::tick_dispatch tick{call, index, row};
 				tick.assign_phase_delay(index < match.peer.window_begin || call.phase_lockstep(index));
+				if (next_delay <= 3)
+					check(match.peer.input_delay == (index + 169 < called ? set.delay : next), "the delay changes only at the round call, to an allowed value");
 				peer_message::input_message packet;
 				call.append_outgoing_inputs(packet, index);
 				for (u32 k = 0; k < packet.count; ++k)
@@ -305,6 +322,12 @@ namespace pbd::test
 			}
 			check(match.peer.live.entry_merged == 0 && match.peer.live.forced == 0);
 
+			if (next_delay <= 3)
+			{
+				check(set.locked == (match.peer.delay_choice.pending != 0), "a locked set leaves the queued change unapplied");
+				check(match.peer.live.assigned_through == break_end - 1 + next);
+				return;
+			}
 			if (set.delay)
 			{
 				// A fight delay of one or more keeps its schedule: every lockstep sample has its own tick, none is dropped
@@ -541,6 +564,20 @@ namespace pbd::test
 			match.peer.wait_ns = 0;
 			check(!steps.wait_for_fresh_input());
 			match.peer.wait_ns = 1'000'000'000;
+			// Per seat, the other seat's word is late only when its own delay is above zero: its latest report, or its opening
+			// delay until one arrives.
+			steps.lockstep = false;
+			match.peer.seat_delay = true;
+			match.peer.input_delay = 0;
+			match.peer.opponent_delay = 2;
+			check(steps.wait_for_fresh_input(), "this seat at zero still waits for an opponent above zero");
+			match.peer.remote_reported = 1;
+			check(!steps.wait_for_fresh_input(), "an opponent reporting zero is predicted");
+			match.peer.input_delay = 3;
+			check(!steps.wait_for_fresh_input(), "this seat's own delay does not decide it");
+			match.peer.remote_reported = 2;
+			check(steps.wait_for_fresh_input());
+			match.peer.seat_delay = false;
 			engine.history.peer_remote_arrival[index] = index;
 			check(!steps.wait_for_fresh_input());
 		}
@@ -647,6 +684,44 @@ namespace pbd::test
 			launcher.join();
 			check(ended && engine.reason.load() == session_runtime::user_stopped && !runtime.m_engine->active.load(), "the wait ends as the player's stop");
 			check(seen - written < std::chrono::milliseconds(500), "the stop is taken long before the launcher ends the process");
+		}
+
+		// The other PC is still heard but has let through only single inputs for most of a minute. The hold in the fight shows
+		// the wait and its Leave, as the start's hold does.
+		void stalled_fight_offers_leave(const std::filesystem::path& directory)
+		{
+			auto timeout = deadline();
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			engine.input_sequence.resize(64);
+			engine.history.extend(engine.extent(), playback.match_replay.requested);
+			const u32 index = match.peer.window_begin + 6;
+			check(!match.peer.link.recovery.traffic().recovering);
+			match.peer.stall.add(std::chrono::seconds(40));
+			const auto stop = directory / "session.stop";
+			const auto stop_utf8 = stop.u8string();
+			engine.stop_file.assign(stop_utf8.begin(), stop_utf8.end());
+			std::atomic<bool> offered{false};
+			std::jthread player([&](std::stop_token ended)
+				{
+					while (!ended.stop_requested() && !session_wait::showing().load())
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					offered.store(session_wait::leave().load() == session_wait::leave_kind::set &&
+								  session_wait::leave_open(session_wait::seconds().load(), session_wait::leave().load()));
+					std::ofstream(stop, std::ios::binary) << "stop";
+				});
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			session_runtime::tick_dispatch tick{call, index, engine.sample_at(index)};
+			bool correction = false;
+			check(tick.peer_boundary(correction));
+			player.request_stop();
+			player.join();
+			check(offered.load(), "a fight held by a PC that is still heard offers no way out");
+			check(engine.reason.load() == session_runtime::user_stopped && !session_wait::showing().load());
+			check(match.peer.stall.enter(index) > std::chrono::seconds(40), "the hold counts towards the next one");
 		}
 
 		// This PC is ready at the gate of segment 1 and the other one reports progress far ahead, which skips the bounded wait.
@@ -1324,6 +1399,30 @@ namespace pbd::test
 				"a live watch kept a replay's local controls");
 		}
 
+		// The record writer starts with the session, before the replay game's first boundary binds it to a live set.
+		// A replay keeps its last row, but a watch's rows go on past it; a writer that refuses them ends the watch with
+		// output_failed at update 101,024, about 28 minutes in.
+		void live_watch_in_the_replay_game_writes_past_the_replays_last_row()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			engine.input_sequence.resize(pbd::replay_standby::history_extent);
+			engine.history.extend(engine.extent(), playback.match_replay.requested, true);
+			match.peer.enabled = false;
+			const auto writer = runtime.make_record_writer();
+			constexpr u32 past = pbd::replay_standby::history_extent;
+			check(!writer.data.history_contains(past), "a replay's records reach past its last row");
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			call.watch_live_set();
+			engine.sample_at(past).completed = true;
+			engine.published.store(past + 1);
+			check(writer.data.history_contains(past) && writer.data.sample_at(past).completed,
+				"the record writer refused a live watch's row past the replay's last row");
+		}
+
 		// The other PC stalls and then takes a catch-up frame while this PC runs on. The ticks it has not sent yet keep
 		// the prediction from its last word however far this PC runs past them, and the word it then sends is the one run.
 		void unsent_words_stay_predicted(u16 before, u16 after)
@@ -1362,6 +1461,377 @@ namespace pbd::test
 			check(call.peer_first_unconfirmed(now) == confirmable, "the words that arrived were not confirmed");
 			for (u32 t = sent_through + 1; t < now; ++t)
 				check(call.peer_remote_for(t, now) == after, "this PC ran a different word from the one the other PC sent");
+		}
+
+		// Per-seat delay through a fight with no set channel, as in a friend room: each boundary's pad passes the production
+		// filter (the shortcut and the in-game menu's request land there), the input choice and the assignment run as play runs
+		// them, and every word sent is checked against what the tick then runs. `asks` are the menu's requests by boundary.
+		struct seat_steps
+		{
+			std::vector<u16> ran;
+			std::vector<u32> delay_at;
+			u32 first = 16, end = 0, fills_before = 0, fills = 0, redundant = 0;
+		};
+		seat_steps play_seat_steps(u32 role, u32 delay, const std::function<u16(u32)>& pad, const std::vector<std::pair<u32, u32>>& asks, u32 end = 240,
+			const std::function<void(u32, session_runtime::peer_state&)>& before = {})
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			engine.input_sequence.resize(1024);
+			engine.history.extend(engine.extent(), playback.match_replay.requested);
+			match.lobby.set.reset();
+			match.peer.role = role;
+			match.peer.live.enabled = match.peer.phase_delay = true;
+			match.peer.input_delay = delay;
+			match.peer.delay = 2;
+			match.peer.predict_fight_start = false;
+			match.peer.seat_delay = true;
+			match.peer.opponent_delay = 3;
+			engine.throw_break.configure_peer(throw_break::setting::off, throw_break::setting::off, true, std::nullopt);
+			engine.throw_break.apply_delays(role, delay, 3);
+			session_runtime::refresh_delay_floor(match.peer, engine.throw_break);
+			seat_steps out;
+			out.end = end;
+			out.ran.resize(end);
+			out.delay_at.resize(end);
+			std::vector<u16> sent_word(1024);
+			std::vector<u32> sent_at(1024, ~u32{0});
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			for (u32 index = out.first; index < end; ++index)
+			{
+				for (const auto& [at, value] : asks)
+					if (at == index)
+						pbd::set_delay::request(value);
+				if (index == out.first + 8)
+					out.fills_before = match.peer.live.fills;
+				engine.match_at(index) = 1;
+				engine.next_index = index;
+				engine.history.entry_sampled[index] = 1;
+				engine.history.entry_sample[index] = call.filter_local_sample(pad(index), index);
+				if (before)
+					before(index, match.peer);
+				auto& row = engine.sample_at(index);
+				row.entry_seen = true;
+				call.choose_peer_input(index, row);
+				out.ran[index] = row.raw[role];
+				session_runtime::tick_dispatch tick{call, index, row};
+				tick.assign_phase_delay(false);
+				out.delay_at[index] = match.peer.input_delay;
+				peer_message::input_message packet;
+				call.append_outgoing_inputs(packet, index);
+				for (u32 k = 0; k < packet.count; ++k)
+				{
+					const u32 t = packet.inputs[k].tick;
+					check(sent_at[t] == ~u32{0} || sent_word[t] == packet.inputs[k].value, "a word that was sent never changes");
+					if (sent_at[t] == ~u32{0})
+					{
+						sent_at[t] = index;
+						sent_word[t] = packet.inputs[k].value;
+					}
+				}
+				check(sent_at[index] != ~u32{0} && sent_word[index] == out.ran[index], "the tick runs the word the other PC was sent for it");
+			}
+			check(match.peer.live.forced == 0 && match.peer.live.predrops == 0 && match.peer.live.entry_merged == 0,
+				"no sample was dropped for want of a tick, and none merged");
+			out.fills = match.peer.live.fills;
+			out.redundant = match.peer.live.redundant;
+			pbd::set_delay::take_request();
+			return out;
+		}
+
+		// The run of distinct words, in order: a change of the pad is never lost or reordered when it runs.
+		static std::vector<u16> changes(const std::vector<u16>& words, u32 from, u32 to)
+		{
+			std::vector<u16> out;
+			for (u32 t = from; t < to; ++t)
+				if (out.empty() || out.back() != words[t])
+					out.push_back(words[t]);
+			return out;
+		}
+
+		static void check_no_change_lost(const seat_steps& run, const std::function<u16(u32)>& pad, u32 opening_delay)
+		{
+			std::vector<u16> pads(run.end);
+			for (u32 b = run.first; b < run.end; ++b)
+				pads[b] = pad(b);
+			const auto played = changes(run.ran, run.first + opening_delay, run.end), pressed = changes(pads, run.first, run.end);
+			check(played.size() <= pressed.size() && played.size() + 1 >= pressed.size() &&
+					  std::equal(played.begin(), played.end(), pressed.begin()),
+				"every change of the pad runs, in order");
+		}
+
+		// The opening of a per-seat set: each role decides and applies its own delay at the same boundary, and both set the same
+		// throw-break pair; role 1 never adopts role 0's opening byte.
+		void seat_delays_open_at_their_own()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			engine.input_sequence.resize(128);
+			engine.history.extend(engine.extent(), playback.match_replay.requested);
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			std::array<std::array<u32, 2>, 2> pairs{};
+			for (const u32 role : {0u, 1u})
+			{
+				const u32 own = role ? 3 : 1, other = role ? 1 : 3;
+				match.peer.role = role;
+				match.peer.seat_delay = true;
+				match.peer.opponent_delay = other;
+				match.peer.delay_auto = true;
+				match.peer.delay_forced = static_cast<s32>(own);
+				match.peer.delay_announce = 0;
+				match.peer.delay_applied = false;
+				match.peer.input_delay = 4;
+				engine.throw_break.configure_peer(throw_break::setting::on, throw_break::setting::off, true, std::nullopt);
+				const u32 apply = engine.start_index + 40;
+				session_runtime::tick_dispatch tick{call, apply, engine.sample_at(apply)};
+				check(!tick.auto_input_delay() && match.peer.delay_applied && match.peer.input_delay == own, "each seat applies its own delay");
+				pairs[role] = engine.throw_break.peer_lookahead;
+				check(match.peer.delay_choice.floor == own, "the rule's lookahead is the seat's floor");
+				if (role == 1)
+				{
+					// Role 0's opening byte arrives after this seat decided: nothing changes, and it is not a bad announcement.
+					match.peer.delay_announce = 0;
+					check(observe_delay_word(pbd::set_delay::report(2, 1), 10, apply) && !match.peer.fault && match.peer.delay_announce == 0,
+						"role 1 adopted role 0's opening");
+				}
+			}
+			check(pairs[0] == std::array<u32, 2>{1, 3} && pairs[1] == std::array<u32, 2>{1, 3}, "both PCs set the same throw-break pair");
+		}
+
+		// One datagram's delay word through the receive path.
+		bool observe_delay_word(u32 word, u64 send_us, u32 at)
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			peer_message::input_message m;
+			m.sync.delay_announce = word;
+			m.sync.send_us = send_us;
+			m.sync.boundary = at;
+			session_runtime::peer_poll_steps poll{{match.peer, engine.session, engine.history, engine.start_index, engine.next_index, engine.live_stats,
+													  engine.live_pub, engine.written_through, !!engine.trace, engine.extent()},
+				nullptr,
+				[](void*, u32, s32, const std::array<u64, 3>&, bool)
+				{
+					return true;
+				},
+				at};
+			return poll.observe_peer_progress(m);
+		}
+
+		// A datagram from the other PC as the receive thread queues it.
+		void queue_message(peer_message::input_message m, u32 at)
+		{
+			auto& peer = runtime.m_match->peer;
+			m.role = 1 - peer.role;
+			m.sync.session = peer.session;
+			std::array<u8, peer_message::max_input_bytes> bytes;
+			session_runtime::rx_packet packet;
+			packet.arrival_us = 1'000 + at;
+			packet.size = static_cast<u16>(peer_message::encode_input(m, bytes));
+			std::memcpy(packet.bytes.data(), bytes.data(), packet.size);
+			packet.source = peer.link.target.load();
+			packet.auth_epoch = peer.link.auth.epoch();
+			peer.rx.queue.push_back(packet);
+		}
+
+		// One datagram from the other PC through the whole poll: its inputs for ticks first..last and its boundary.
+		void poll_inputs(u32 first, u32 last, u32 remote_boundary, u32 at)
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			peer_message::input_message m;
+			m.sync.boundary = remote_boundary;
+			for (u32 tick = first; tick <= last; ++tick)
+				m.inputs[m.count++] = {tick, 0x0010};
+			queue_message(m, at);
+			session_runtime::peer_poll_steps poll{{match.peer, engine.session, engine.history, engine.start_index, engine.next_index, engine.live_stats,
+													  engine.live_pub, engine.written_through, !!engine.trace, engine.extent()},
+				nullptr,
+				[](void*, u32, s32, const std::array<u64, 3>&, bool)
+				{
+					return true;
+				},
+				at};
+			poll.run();
+			check(match.peer.rx.queue.empty() && !match.peer.fault);
+		}
+
+		// The other PC's boundary moves this PC's pace, so it counts only as far as its inputs have come.
+		void a_boundary_counts_with_its_inputs()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& sync = match.peer.sync;
+			engine.input_sequence.resize(128);
+			engine.history.extend(engine.extent(), runtime.m_playback->match_replay.requested);
+			poll_inputs(0, 3, 2, 1);
+			check(sync.remote_boundary == 2 && sync.remote_boundary_us == 1'001);
+			check(!engine.history.peer_remote_arrival.contains(4), "looking for the next input took an older row's slot");
+			// A resend carries an older window than its boundary's; the ticks before it came earlier.
+			poll_inputs(0, 1, 4, 2);
+			check(sync.remote_boundary == 4 && sync.remote_boundary_us == 1'002);
+			poll_inputs(4, 6, ~u32{0}, 3);
+			check(sync.remote_boundary == 4, "a boundary without its inputs set the pace");
+			// Tick 7 is lost: the ticks after it do not vouch for the boundary until it arrives.
+			poll_inputs(8, 9, 9, 4);
+			check(sync.remote_boundary == 4 && sync.remote_boundary_us == 1'002);
+			poll_inputs(7, 9, 9, 5);
+			check(sync.remote_boundary == 9 && sync.remote_boundary_us == 1'005);
+		}
+
+		// Both games take the larger frame counter at a scene change, so the other PC's must be one this game could have reached.
+		void segment_counter_stays_in_reach()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& segments = engine.session.segments;
+			constexpr u32 scene = 9, counter = 0x80000100;
+			session_runtime::boundary call{engine, match, *runtime.m_playback, *runtime.m_practice, *runtime.m_spectator, *owner, pc};
+			segments.scene = scene;
+			segments.counter = counter;
+			u32 target = 1;
+			segments.peer_number[1] = segments.peer_index[1] = 1;
+			segments.peer_scene[1] = scene;
+			segments.peer_counter[1] = counter + 2;
+			call.peer_segment_ready(1, 1, target);
+			check(!match.peer.fault);
+			segments.peer_counter[1] = ~u32{0};
+			check(call.peer_segment_ready(1, 1, target) && std::string_view(match.peer.fault) == "session_segment_counter_invalid");
+		}
+
+		// The other PC reached this barrier 50 ticks later, ran the scene's one tick and stands at the next barrier. This PC
+		// reads both of its messages in one poll, or only the later one.
+		void a_barrier_follows_a_pc_that_left_it(bool first_lost)
+		{
+			auto timeout = deadline();
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& segments = engine.session.segments;
+			constexpr u32 segment = 26, here = 16998, there = 17048;
+			engine.input_sequence.resize(there + 64);
+			engine.history.extend(engine.extent(), runtime.m_playback->match_replay.requested);
+			engine.next_index = match.peer.scan_from = here;
+			match.peer.confirmed = match.peer.hash_checked = here - 1;
+			segments.number = segment;
+			segments.index = here;
+			segments.scene = 2;
+			const auto announce = [&](const peer_message::segment_fields& entered, u32 confirmed)
+			{
+				peer_message::input_message m;
+				m.confirmed = static_cast<s32>(confirmed);
+				m.sync.boundary = entered.first_index - 1;
+				m.segment = entered;
+				for (u32 tick = entered.first_index - 13; tick < entered.first_index + 3; ++tick)
+					m.inputs[m.count++] = {tick, 0};
+				queue_message(m, here);
+			};
+			if (!first_lost)
+				announce({.number = segment, .first_index = there, .scene = 2, .prev_first_index = 16960, .prev_scene = 1}, here - 2);
+			announce({.number = segment + 1, .first_index = there + 1, .scene = 3, .prev_first_index = there, .prev_scene = 2}, there - 1);
+			session_runtime::boundary call{engine, match, *runtime.m_playback, *runtime.m_practice, *runtime.m_spectator, *owner, pc};
+			u32 target = here;
+			bool held = false;
+			u64 waited = 0;
+			const bool ended = call.wait_peer_segment(segment, here, target, held, waited);
+			check(!match.peer.fault, match.peer.fault ? match.peer.fault : "");
+			check(!ended && target == there, "the segment starts where the other PC began it");
+			check(segments.peer_newest == segment + 1 && segments.peer_index[(segment + 1) % 8] == there + 1, "its next start is known");
+			check(engine.history.peer_remote_arrival[there + 1] >= 0, "its inputs are kept");
+		}
+
+		// A watcher follows the holes the players' own alignment leaves and refuses a longer one.
+		void watch_refuses_a_long_hole(const std::filesystem::path& directory)
+		{
+			auto& engine = *runtime.m_engine;
+			auto& watch = watcher(directory);
+			engine.roll_watch_history(false);
+			engine.next_index = 100;
+			session_runtime::boundary call{engine, *runtime.m_match, *runtime.m_playback, *runtime.m_practice, *runtime.m_spectator, *owner, pc};
+			session_runtime::spectator_boundary_steps steps{call, watch};
+			constexpr u32 longest = session_runtime::max_updates / 2;
+			check(steps.follows(100) && steps.follows(101) && steps.follows(100 + longest));
+			check(!steps.follows(99) && !steps.follows(101 + longest) && !steps.follows(0x7ffeffff) && !steps.follows(~u32{0}));
+		}
+
+#ifdef _WIN32
+		// Datagrams that never stop arriving leave the receiver's own watches their turn.
+		void a_flooded_port_returns_to_the_watches(const std::filesystem::path& directory)
+		{
+			auto& match = *runtime.m_match;
+			WSADATA wsa{};
+			check(::WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+			struct loopback
+			{
+				SOCKET sender = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), receiver = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+				~loopback()
+				{
+					::closesocket(sender);
+					::closesocket(receiver);
+					::WSACleanup();
+				}
+			} sockets;
+			sockaddr_in bound{};
+			bound.sin_family = AF_INET;
+			bound.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			int bound_len = static_cast<int>(sizeof(bound));
+			const int room = 1 << 20;
+			check(::setsockopt(sockets.receiver, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&room), sizeof(room)) == 0);
+			check(::bind(sockets.receiver, reinterpret_cast<const sockaddr*>(&bound), bound_len) == 0 && pbd::socket::nonblocking(sockets.receiver));
+			check(::getsockname(sockets.receiver, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+			constexpr u32 pass = session_runtime::peer_receiver::datagrams_per_pass;
+			for (u32 count = 0; count < 2 * pass; ++count)
+				check(::sendto(sockets.sender, "x", 1, 0, reinterpret_cast<const sockaddr*>(&bound), bound_len) == 1);
+			session_runtime::peer_receiver receiver{match.peer, directory, sockets.receiver, true};
+			receiver.receive_available(sockets.receiver);
+			check(match.peer.link.recovery.get().socket.datagrams == pass, "one pass read every datagram there was");
+			receiver.receive_available(sockets.receiver);
+			receiver.receive_available(sockets.receiver);
+			check(match.peer.link.recovery.get().socket.datagrams == 2 * pass);
+		}
+#endif
+
+		// A locked set (Ranked): the other seat's reports and its lead are checked once this seat's delay applies, and only
+		// counted.
+		void locked_set_counts_the_other_seat()
+		{
+			auto& engine = *runtime.m_engine;
+			auto& match = *runtime.m_match;
+			auto& playback = *runtime.m_playback;
+			auto& practice = *runtime.m_practice;
+			auto& spectator = *runtime.m_spectator;
+			engine.input_sequence.resize(128);
+			engine.history.extend(engine.extent(), playback.match_replay.requested);
+			match.peer.delay_locked = true;
+			match.peer.input_delay = 2;
+			check(observe_delay_word(pbd::set_delay::report(0, 2), 10, 20) && match.peer.delay_mismatch == 0 && match.peer.remote_reported == 3);
+			check(observe_delay_word(pbd::set_delay::report(0, 0), 20, 21) && match.peer.delay_mismatch == 1 && !match.peer.fault,
+				"another delay is counted and the set goes on");
+			check(observe_delay_word(pbd::set_delay::report(0, 1), 15, 22) && match.peer.delay_mismatch == 1, "an older report is not read");
+			match.peer.delay_locked = false;
+			check(observe_delay_word(pbd::set_delay::report(0, 0), 30, 23) && match.peer.delay_mismatch == 1, "an unlocked set checks nothing");
+			match.peer.delay_locked = true;
+			session_runtime::boundary call{engine, match, playback, practice, spectator, *owner, pc};
+			bool correction = false;
+			const auto lead_at = [&](u32 index, s32 newest)
+			{
+				session_runtime::tick_dispatch tick{call, index, engine.sample_at(index)};
+				session_runtime::peer_boundary_steps steps{tick, correction};
+				steps.lockstep = false;
+				match.peer.sync.remote_boundary = index;
+				match.peer.sync.remote_boundary_us = 1;
+				match.peer.remote_newest = newest;
+				steps.check_locked_lead();
+				return match.peer.lead_short;
+			};
+			check(lead_at(40, 42) == 0 && lead_at(41, 42) == 0, "one short boundary is not counted");
+			check(lead_at(42, 43) == 1 && lead_at(43, 44) == 2, "two or more in a row are");
+			check(lead_at(44, 46) == 2 && lead_at(45, 46) == 2, "a full lead starts the run again");
 		}
 	};
 } // namespace pbd::test
@@ -1411,6 +1881,17 @@ PBD_TEST(PbdPeerWait, ZeroDelayLeadReturnsAfterARoundCallThatEndsEarly)
 	}
 }
 
+PBD_TEST(PbdPeerWait, ChangingDelayAcrossRoundsNeverRewritesSentInput)
+{
+	for (const u32 role : {0u, 1u})
+		for (const u32 delay : {0u, 1u, 2u, 3u})
+		{
+			lobby_test_state::sample_document test(458);
+			pbd::test::round_call_memory memory;
+			pbd::test::peer_wait_fixture(test.directory).play_round_break({delay, role ? 150000u : 100000u, role}, 3 - delay);
+		}
+}
+
 PBD_TEST(PbdPeerWait, ADelayedSetKeepsItsScheduleThroughTheRoundCall)
 {
 	for (const u32 delay : {1u, 2u, 3u, 5u})
@@ -1420,6 +1901,169 @@ PBD_TEST(PbdPeerWait, ADelayedSetKeepsItsScheduleThroughTheRoundCall)
 			pbd::test::round_call_memory memory;
 			pbd::test::peer_wait_fixture(test.directory).play_round_break({delay, rtt, 0});
 		}
+}
+
+// With the throw-break rule on, a seat's escapes read its word L ticks ahead, so a change at the round call never goes below
+// the opening lookahead: below it the word would not be fixed when an escape is read.
+PBD_TEST(PbdPeerWait, ALoweredRoundDelayKeepsTheThrowBreakLookahead)
+{
+	for (const u32 role : {0u, 1u})
+		for (const u32 lowered : {0u, 1u})
+		{
+			lobby_test_state::sample_document test(458);
+			pbd::test::round_call_memory memory;
+			pbd::test::peer_wait_fixture(test.directory).play_round_break({2, role ? 150000u : 100000u, role, true, 0, true}, lowered);
+		}
+}
+
+// A Ranked set keeps its delay: a change queued for the round call is never applied.
+PBD_TEST(PbdPeerWait, ALockedSetNeverAppliesAStep)
+{
+	for (const u32 role : {0u, 1u})
+	{
+		lobby_test_state::sample_document test(458);
+		pbd::test::round_call_memory memory;
+		pbd::test::peer_wait_fixture(test.directory).play_round_break({2, 100000u, role, true, 0, false, true}, 0);
+	}
+}
+
+namespace
+{
+	// Pads for the per-seat runs: a new word every fourth boundary, held for the last eight boundaries.
+	u16 every_fourth(u32 b)
+	{
+		constexpr std::array<u16, 5> words{0x0010, 0x0020, 0x0040, 0x0080, 0x1000};
+		return words[(std::min(b, 232u) / 4) % 5];
+	}
+	// A new word every boundary until 60, then held until 120, then changing again; held at the end.
+	u16 busy_then_held(u32 b)
+	{
+		if (b < 60)
+			return b % 2 ? 0x0010 : 0x0020;
+		if (b < 120 || b >= 232)
+			return 0x0080;
+		return b % 3 ? 0x0080 : 0x0040;
+	}
+} // namespace
+
+// A raise during a fight waits for a steady pad, then repeats the held word for one tick: no press grows, no word that was
+// sent moves, and every change of the pad still runs in order.
+PBD_TEST(PbdPeerWait, AMidFightRaiseRepeatsOneSteadyFrame)
+{
+	for (const u32 role : {0u, 1u})
+		for (const u32 delay : {1u, 2u})
+		{
+			lobby_test_state::sample_document test(459);
+			pbd::test::round_call_memory memory;
+			pbd::test::peer_wait_fixture fixture(test.directory);
+			const auto run = fixture.play_seat_steps(role, delay, busy_then_held, {{30, delay + 1}});
+			u32 landed = 0;
+			for (u32 b = run.first; b < run.end && !landed; ++b)
+				if (run.delay_at[b] != delay)
+					landed = b;
+			pbd::test::check(landed == 61 && run.delay_at[landed] == delay + 1, "the raise waits for a steady pad");
+			pbd::test::check(run.fills == run.fills_before + 1, "exactly one tick is filled");
+			const u32 filled = landed + delay;
+			pbd::test::check(run.ran[filled - 1] == 0x0080 && run.ran[filled] == 0x0080 && run.ran[filled + 1] == 0x0080,
+				"the filled tick repeats a held frame");
+			for (u32 b = landed; b < run.end; ++b)
+				pbd::test::check(run.delay_at[b] == delay + 1);
+			pbd::test::peer_wait_fixture::check_no_change_lost(run, busy_then_held, delay);
+		}
+}
+
+// A lower during a fight lands where the queue is settled; a changed sample keeps the old lead and a repeated one is dropped,
+// one frame at a time, and nothing is filled or lost.
+PBD_TEST(PbdPeerWait, AMidFightLowerDropsOnlyARepeatedSample)
+{
+	for (const u32 role : {0u, 1u})
+	{
+		lobby_test_state::sample_document test(460);
+		pbd::test::round_call_memory memory;
+		pbd::test::peer_wait_fixture fixture(test.directory);
+		const auto run = fixture.play_seat_steps(role, 3, every_fourth, {{40, 1}});
+		pbd::test::check(run.delay_at[39] == 3 && run.delay_at[run.end - 1] == 1, "the delay steps down to the request");
+		for (u32 b = 41; b < run.end; ++b)
+			pbd::test::check(run.delay_at[b] <= run.delay_at[b - 1] && run.delay_at[b] + 1 >= run.delay_at[b - 1], "one frame per boundary");
+		pbd::test::check(run.fills == run.fills_before, "a lower fills nothing");
+		pbd::test::check(run.redundant >= 2, "repeated samples are what a lower drops");
+		pbd::test::peer_wait_fixture::check_no_change_lost(run, every_fourth, 3);
+	}
+}
+
+// A press carried from a dropped sample joins the next assigned one, so a raise waits until none is pending: the filled frame
+// then copies a frame that ran, and the carried press is not doubled.
+PBD_TEST(PbdPeerWait, ARaiseWaitsWhileAnEdgeIsCarried)
+{
+	lobby_test_state::sample_document test(465);
+	pbd::test::round_call_memory memory;
+	pbd::test::peer_wait_fixture fixture(test.directory);
+	const auto run = fixture.play_seat_steps(0, 1, [](u32) -> u16
+		{
+			return 0x0080;
+		},
+		{{40, 2}}, 120, [](u32 index, pbd::session_runtime::peer_state& peer)
+		{
+			if (index == 40)
+				peer.live.edge_carry = 0x0010;
+		});
+	pbd::test::check(run.delay_at[40] == 1 && run.delay_at[41] == 1, "no raise while the press is carried, nor on the frame it ran in");
+	pbd::test::check(run.delay_at[42] == 2 && run.fills == run.fills_before + 1, "then one steady frame is repeated");
+	pbd::test::check(run.ran[41] == 0x0090 && run.ran[42] == 0x0080 && run.ran[43] == 0x0080 && run.ran[44] == 0x0080,
+		"the carried press runs once");
+}
+
+// Crossing delay 0 moves the assignment between the boundary and the input choice, in both directions, without fixing a
+// tick twice.
+PBD_TEST(PbdPeerWait, ZeroAndOneSwapMidFightWithoutAssigningATickTwice)
+{
+	for (const u32 role : {0u, 1u})
+	{
+		lobby_test_state::sample_document test(461);
+		pbd::test::round_call_memory memory;
+		pbd::test::peer_wait_fixture fixture(test.directory);
+		const auto run = fixture.play_seat_steps(role, 1, every_fourth, {{40, 0}, {120, 1}});
+		u32 zero_at = 0, one_at = 0;
+		for (u32 b = run.first; b < run.end; ++b)
+		{
+			if (!zero_at && run.delay_at[b] == 0)
+				zero_at = b;
+			if (zero_at && !one_at && run.delay_at[b] == 1)
+				one_at = b;
+		}
+		pbd::test::check(zero_at == 40 && one_at == 121, "both changes land: the raise on the first steady pad");
+		pbd::test::peer_wait_fixture::check_no_change_lost(run, every_fourth, 1);
+	}
+}
+
+// A friend room has no set channel; with per-seat delay Select + Triangle and the in-game menu still change the delay, and
+// neither reaches the game.
+PBD_TEST(PbdPeerWait, FriendRoomSeatModeStepsWithoutASetChannel)
+{
+	lobby_test_state::sample_document test(462);
+	pbd::test::round_call_memory memory;
+	pbd::test::peer_wait_fixture fixture(test.directory);
+	const auto run = fixture.play_seat_steps(0, 1, [](u32 b) -> u16
+		{
+			return b >= 50 && b <= 52 ? 0x0110 : 0;
+		},
+		{{100, 3}});
+	pbd::test::check(run.delay_at[49] == 1 && run.delay_at[60] == 2, "Select + Triangle steps the delay");
+	pbd::test::check(run.delay_at[99] == 2 && run.delay_at[run.end - 1] == 3, "the menu's request lands");
+	for (u32 t = run.first; t < run.end; ++t)
+		pbd::test::check(run.ran[t] == 0, "neither Select nor the shortcut's Triangle reaches the game");
+}
+
+PBD_TEST(PbdPeerWait, SeatDelaysApplyEachOwnDelayAtTheOpening)
+{
+	lobby_test_state::sample_document test(463);
+	pbd::test::peer_wait_fixture(test.directory).seat_delays_open_at_their_own();
+}
+
+PBD_TEST(PbdPeerWait, ALockedSetCountsTheOtherSeatsDelayAndLead)
+{
+	lobby_test_state::sample_document test(464);
+	pbd::test::peer_wait_fixture(test.directory).locked_set_counts_the_other_seat();
 }
 #endif
 
@@ -1438,6 +2082,12 @@ PBD_TEST(PbdPeerWait, ProtectedWaitsHonorTheLobbyEnding)
 		(wait.*enter)();
 		pbd::test::check(pbd::set_channel::detail::is(test.read(1).find("type"), "command_applied"));
 	}
+}
+
+PBD_TEST(PbdPeerWait, AFightHeldByAPcThatIsStillHeardOffersLeave)
+{
+	lobby_test_state::sample_document test(471);
+	pbd::test::peer_wait_fixture(test.directory).stalled_fight_offers_leave(test.directory);
 }
 
 PBD_TEST(PbdPeerWait, AnExitGateHeldForTheOtherPcEndsAfterItsLease)
@@ -1611,6 +2261,41 @@ PBD_TEST(PbdWatchEnd, AWindowClosedDuringTheInputWaitStopsTheWatchUnlessTheSessi
 	}
 }
 
+PBD_TEST(PbdPeerTiming, ABoundaryCountsOnlyWithItsInputs)
+{
+	lobby_test_state::sample_document test(474);
+	pbd::test::peer_wait_fixture(test.directory).a_boundary_counts_with_its_inputs();
+}
+
+PBD_TEST(PbdPeerWait, ASegmentRefusesAFrameCounterOutOfReach)
+{
+	lobby_test_state::sample_document test(475);
+	pbd::test::peer_wait_fixture(test.directory).segment_counter_stays_in_reach();
+}
+
+PBD_TEST(PbdPeerWait, ABarrierFollowsAPcThatHasLeftItAgain)
+{
+	for (const bool first_lost : {false, true})
+	{
+		lobby_test_state::sample_document test(478);
+		pbd::test::peer_wait_fixture(test.directory).a_barrier_follows_a_pc_that_left_it(first_lost);
+	}
+}
+
+#ifdef _WIN32
+PBD_TEST(PbdPeerWait, AFloodedPortStillReturnsToTheWatches)
+{
+	lobby_test_state::sample_document test(476);
+	pbd::test::peer_wait_fixture(test.directory).a_flooded_port_returns_to_the_watches(test.directory);
+}
+#endif
+
+PBD_TEST(PbdSessionHistory, AWatchRefusesAHoleNoPlayersGameCouldMake)
+{
+	lobby_test_state::sample_document test(477);
+	pbd::test::peer_wait_fixture(test.directory).watch_refuses_a_long_hole(test.directory);
+}
+
 PBD_TEST(PbdPeerInput, AWordTheOtherPcHasNotSentIsPredictedUntilItArrives)
 {
 	// A press held across the other PC's stall, and a press that begins while it is behind.
@@ -1631,6 +2316,12 @@ PBD_TEST(PbdSessionHistory, ALiveWatchInTheSharedReplayGameRollsItsHistory)
 {
 	lobby_test_state::sample_document test(465);
 	pbd::test::peer_wait_fixture(test.directory).live_watch_in_the_replay_game_rolls_its_history();
+}
+
+PBD_TEST(PbdSessionHistory, ALiveWatchInTheSharedReplayGameIsRecordedPastTheReplaysLastRow)
+{
+	lobby_test_state::sample_document test(465);
+	pbd::test::peer_wait_fixture(test.directory).live_watch_in_the_replay_game_writes_past_the_replays_last_row();
 }
 
 PBD_TEST(PbdBootStop, ASessionWithoutAPeerEndsOnTheLaunchersStop)

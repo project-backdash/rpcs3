@@ -1,6 +1,11 @@
 #include "pbd_test.h"
 #include "Emu/PBD/core/customs/pbd_catalogue_builder.h"
 
+#include "Emu/PBD/emulator/customs/pbd_catalogue_profile.h"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace
@@ -76,7 +81,7 @@ namespace
 		}
 		return packed;
 	}
-}
+} // namespace
 
 PBD_TEST(CatalogueBuilder, AllPositionsAndEveryListComeFromTheInput)
 {
@@ -163,4 +168,66 @@ PBD_TEST(CatalogueBuilder, TheMemberHasToFitInTheOpenedArchive)
 	check(!builder::member(descriptor, 3 * 2048 + 127));
 	descriptor.pop_back();
 	check(!builder::member(descriptor, 1ull << 42));
+}
+
+PBD_TEST(CatalogueBuilder, ARegularBootRepairsOnlyItsProfileFile)
+{
+	namespace fs = std::filesystem;
+	struct scratch
+	{
+		fs::path root = fs::canonical(fs::temp_directory_path()) /
+		                ("pbd-catalogue-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+
+		~scratch()
+		{
+			std::error_code ec;
+			fs::remove_all(root, ec);
+		}
+	} profile;
+	const auto candidate = profile.root;
+	if (!fs::create_directory(candidate))
+	{
+		profile.root.clear();
+		check(false);
+	}
+	const auto folder = profile.root / "custom-catalogue";
+	const auto path = folder / "catalogue.bin";
+	builder::result sample{};
+	sample.back() = 42;
+	unsigned calls = 0;
+	const auto generate = [&]
+	{
+		++calls;
+		return sample;
+	};
+	check(!repair_profile(profile.root / "catalogue.bin", generate));
+	check(!repair_profile(folder / "other.bin", generate));
+	check(!repair_profile("custom-catalogue/catalogue.bin", generate));
+	check(calls == 0);
+	check(repair_profile(path, generate));
+	check(calls == 1 && fs::file_size(path) == sample.size());
+	{
+		std::ifstream input(path, std::ios::binary);
+		builder::result data{};
+		check(input.read(reinterpret_cast<char*>(data.data()), data.size()) && data == sample);
+	}
+	std::ofstream(path, std::ios::binary | std::ios::trunc) << "short";
+	check(repair_profile(path, generate));
+	check(calls == 2 && fs::file_size(path) == sample.size());
+	check(fs::remove(path));
+	check(fs::create_directory(path));
+	check(!repair_profile(path, generate));
+	check(calls == 2);
+#ifndef _WIN32
+	check(fs::remove(path));
+	const auto outside = profile.root / "other";
+	check(fs::create_directory(outside));
+	fs::create_symlink(outside / "file", path);
+	check(!repair_profile(path, generate));
+	check(!fs::exists(outside / "file") && fs::remove(path));
+	check(fs::remove(folder));
+	fs::create_directory_symlink(outside, folder);
+	check(!repair_profile(path, generate));
+	check(calls == 2 && fs::is_empty(outside));
+#endif
 }

@@ -48,6 +48,8 @@ namespace pbd::replay_carry
 	bool apply_descriptor_derived_flag(ppu_thread& owner, u64 generation, u8 saved) noexcept;
 	bool refresh_descriptor_flag(ppu_thread& owner, u64 generation, descriptor_flag& out) noexcept;
 	bool read_vs_match_history(ppu_thread& owner, u64 generation, vs_match_history& out) noexcept;
+	// The set's history into the game's memory, without apply_vs_match_history's checks of the running game.
+	bool write_vs_match_history(const vs_match_history& saved) noexcept;
 	bool apply_vs_match_history(ppu_thread& owner, u64 generation, const vs_match_history& saved) noexcept;
 	bool read_previous_game_flow(ppu_thread& owner, u64 generation, previous_game_flow& out) noexcept;
 	// The VS flow object's saved words, each only when the file has it: the match history and the previous game's flow.

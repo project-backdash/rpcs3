@@ -119,6 +119,12 @@ void pbd::session_runtime::boundary::complete_live_row(u32 index, update_sample&
 	if (practice.rewind && row.completed)
 		practice.completed_input(index, engine.session.in_match, row.raw);
 	engine.next_index = index + 1;
+	// The rollback depth this PC reports to the other seat covers the current and the previous 120 boundaries.
+	if (match.peer.seat_delay && ++match.peer.depth_window >= 120)
+	{
+		match.peer.depth_previous = std::exchange(match.peer.depth_current, 0u);
+		match.peer.depth_window = 0;
+	}
 	if (engine.host_timing.enabled && row.completed)
 		write_host_timing(engine, match, false);
 	if (engine.live_stats)
@@ -170,14 +176,16 @@ void pbd::session_runtime::boundary::write_peer_end(u32 index, const update_samp
 		const auto text = fmt::format(
 			"{\"type\":\"peer_end\",\"sent\":%u,\"received\":%u,\"duplicates\":%u,\"holds\":%u,\"hold_ns\":%u,\"corrections\":%u,\"confirmed\":%d,\"hash_checked\":%d,\"published\":%u,"
 			"\"rtt_us\":{\"last\":%u,\"min\":%u,\"max\":%u,\"mean\":%u,\"count\":%u},\"endpoint_changes\":%u,\"dropped_foreign\":%u,\"input_delay\":%u,\"hash_deferred\":%u,"
-			"\"wait_skipped\":%u,\"sync_stalls\":%u,\"sync_catchups\":%u,\"sync_slews\":%u,\"sync_requested_us\":%d,\"slewed_us\":%d,\"rx_overflow\":%u,\"wait_shallow_boundaries\":%u,\"samples_merged\":%u}\n",
+			"\"wait_skipped\":%u,\"sync_stalls\":%u,\"sync_catchups\":%u,\"sync_slews\":%u,\"sync_requested_us\":%d,\"slewed_us\":%d,\"rx_overflow\":%u,\"wait_shallow_boundaries\":%u,\"samples_merged\":%u,"
+			"\"seat_delay\":%s,\"opponent_input_delay\":%u,\"delay_steps\":%u,\"peer_delay_mismatch\":%u,\"peer_lead_short\":%u}\n",
 			match.peer.link.sent, match.peer.link.received, match.peer.link.duplicates, match.peer.holds, match.peer.hold_ns, match.peer.corrections,
 			match.peer.confirmed, match.peer.hash_checked, engine.published.load(),
 			match.peer.rtt.last_us, match.peer.rtt.count ? match.peer.rtt.min_us : 0, match.peer.rtt.max_us, match.peer.rtt.count ? match.peer.rtt.sum_us / match.peer.rtt.count : 0, match.peer.rtt.count,
 			match.peer.link.endpoint_changes, match.peer.link.dropped_foreign, match.peer.input_delay, match.peer.hash_deferred,
 			match.peer.wait_skipped, 0u, match.peer.sync.catchups,
 			match.peer.sync.slews, static_cast<s32>(match.peer.sync.requested_us), static_cast<s32>(engine.pacing.slewed_us.load()), match.peer.rx.overflow.load(),
-			match.peer.sync.wait_shallow_boundaries, match.peer.live.entry_merged);
+			match.peer.sync.wait_shallow_boundaries, match.peer.live.entry_merged, match.peer.seat_delay ? "true" : "false", match.peer.opponent_delay,
+			match.peer.delay_steps, match.peer.delay_mismatch, match.peer.lead_short);
 		match.peer.file.write(text.data(), text.size());
 		// The push model's totals (phase delay and fight-start prediction).
 		const auto pushed_end = fmt::format("{\"type\":\"phase_delay_end\",\"fight_start\":%u,\"fight_mode\":%u,\"fills\":%u,\"redundant\":%u,\"deferred\":%u,\"forced\":%u,\"bootstrap_withheld\":%u,\"bootstrap_admitted\":%u,\"predrops\":%u,\"predrops_changed\":%u,\"suppressed_values\":%u,\"edges_deferred\":%u,\"beyond_tape\":%u,\"align_holds\":%u}\n",

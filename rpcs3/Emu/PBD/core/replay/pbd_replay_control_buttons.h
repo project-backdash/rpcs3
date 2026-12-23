@@ -40,9 +40,11 @@ namespace pbd::replay_controls
 	// Foreground keys share the controllers' canonical word. Esc belongs to Settings; Triangle uses the player's keyboard map.
 	// Both arrows move through menu rows. Up alone cycles the HUD during playback.
 	inline constexpr std::uint16_t hud_button = 0x1000;
+	// The Down arrow is D-pad Down, so it moves down through replay menus.
+	inline constexpr std::uint16_t dpad_down = 0x4000;
 	inline constexpr std::array<std::pair<int, std::uint16_t>, 10> playback_keyboard{{{0x0d, playback_buttons.start}, {0x20, playback_buttons.start}, {0x27, playback_buttons.step_forward},
 		{0x25, playback_buttons.step_back}, {0xdd, playback_buttons.faster}, {0xdb, playback_buttons.slower},
-		{0xbe, playback_buttons.jump_forward}, {0xbc, playback_buttons.jump_back}, {0x26, hud_button}, {0x28, 0x4000}}};
+		{0xbe, playback_buttons.jump_forward}, {0xbc, playback_buttons.jump_back}, {0x26, hud_button}, {0x28, dpad_down}}};
 	enum class playback_command
 	{
 		none, leave, pause, step, slower, faster, skip_scene, take, retry, return_to_replay

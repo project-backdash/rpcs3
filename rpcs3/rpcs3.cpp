@@ -33,6 +33,7 @@
 #include "Crypto/decrypt_binaries.h"
 #ifdef _WIN32
 #include "Utilities/pbd_owned_process.h"
+#include "Emu/PBD/platform/windows/pbd_background_speed.h"
 #include "module_verifier.hpp"
 #include "util/dyn_lib.hpp"
 #include <shellapi.h>
@@ -1174,6 +1175,16 @@ int run_rpcs3(int argc, char** argv)
 #endif
 
 #ifdef _WIN32
+	// PBD: full speed, and the timer resolution set below, while the window is in the background (pbd_background_speed.h).
+	for (usz i = 0; const u32 error : pbd::background_speed::keep_full_speed())
+	{
+		const char* name = pbd::background_speed::requests[i++].name;
+		if (error)
+			sys_log.notice("Background %s throttling: request refused (error %u)", name, error);
+		else
+			sys_log.notice("Background %s throttling: off", name);
+	}
+
 	// Create dummy permanent low resolution timer to workaround messing with system timer resolution
 	QTimer* dummy_timer = new QTimer(app.data());
 	dummy_timer->start(13);

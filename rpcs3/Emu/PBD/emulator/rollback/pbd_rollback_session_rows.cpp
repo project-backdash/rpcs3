@@ -1,6 +1,7 @@
 // The rows the session writes: the match replay's events and segments, the publication of confirmed rows, the mismatch
 // evidence, and the trace header and the writer thread.
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
 #include "Emu/PBD/emulator/game/pbd_memory_dump_native.h"
@@ -21,7 +22,9 @@ void pbd::session_runtime::finish_match_summary(rollback_engine& engine, const p
 	const auto build = rpcs3::get_verbose_version();
 	const auto text = pbd::match_summary::row(engine.match_summary,
 		{match.peer.input_delay, match.peer.delay_auto && match.peer.delay_forced < 0, match.peer.allow_auto_zero,
-			match.peer.rtt.ring, match.peer.rtt.ring_count, build, foreign},
+			match.peer.rtt.ring, match.peer.rtt.ring_count, build, foreign,
+			match.peer.seat_delay ? std::optional<u32>{match.peer.opponent_delay} : std::nullopt, match.peer.delay_mismatch,
+			match.peer.lead_short, match.peer.live.forced, match.peer.live.predrops},
 		completed);
 	engine.match_summary.active = false;
 	if (engine.session.enabled && !engine.status_directory.empty() && !engine.match_summary_file.append(engine.status_directory / "match-summaries.jsonl", text))
@@ -241,6 +244,8 @@ void pbd::session_runtime::boundary::publish_through(u32 through)
 			for (u32 index = engine.published.load(std::memory_order_relaxed); index < through; ++index)
 				engine.trace->push({index, engine.sample_at(index), engine.tick_at(index), engine.match_at(index) != 0});
 		engine.published.store(through, std::memory_order_release);
+		if (pbd::move_observer::armed())
+			pbd::move_observer::confirm(through);
 	}
 }
 
@@ -446,76 +451,77 @@ bool pbd::rollback_session::write_header() noexcept
 
 #include "Emu/PBD/emulator/session/pbd_session_record_writer.h"
 
+pbd::session_runtime::record_writer pbd::rollback_session::make_record_writer()
+{
+	return record_writer{{.start_index = m_engine->start_index,
+							 .session_enabled = m_engine->session.enabled,
+							 .quiet = m_practice->rewind_quiet || m_spectator->quiet,
+							 .tick = m_engine->checkpoint.tick,
+							 .menu_hash_mask = m_engine->session.menu_hash_mask,
+							 .directory = m_engine->checkpoint.capture_directory,
+							 .origin = m_engine->origin,
+							 .history = m_engine->history,
+							 .inputs = m_engine->input_sequence,
+							 .published = m_engine->published,
+							 .written_through = m_engine->written_through,
+							 .trace = m_engine->trace.get(),
+							 .reason = m_engine->reason,
+							 .in_callback = m_engine->in_callback,
+							 .last_callback_ns = m_engine->last_callback_ns,
+							 .overlay_poll_ns = m_engine->overlay_poll_ns,
+							 .foreign_writes = m_engine->foreign_writes,
+							 .peer_heard_us = m_match->peer.link.watched_valid_us,
+							 .network = m_match->peer.link.recovery,
+							 .diagnostic = m_engine->boundary_slot,
+							 .pacing = m_engine->pacing,
+							 .update_active = m_engine->update_active,
+							 .end_index = m_playback->replay.end_index,
+							 .taken = m_playback->replay.taken,
+							 .file = m_engine->file,
+							 .tick_file = m_engine->checkpoint.tick_file,
+							 .input_trace = m_match->peer.input_trace.get(),
+							 .input_trace_file = m_match->peer.input_trace_file,
+							 .rewind_request = m_playback->takeover.rewind_request,
+							 .rewind_ack = m_playback->takeover.rewind_ack,
+							 .rewind_to = m_playback->takeover.rewind_to,
+							 .rewind_from = m_playback->takeover.rewind_from,
+							 .rewind_pass = m_playback->takeover.rewind_pass,
+							 .rewind_ns = m_playback->takeover.rewind_ns,
+							 .rewind_pages = m_playback->takeover.rewind_pages,
+							 .rewind_action = m_playback->takeover.rewind_action},
+		[this]
+		{
+			finish(output_failed);
+		},
+		[this](u32 reason)
+		{
+			m_playback->match_replay.live.drain();
+			// The host may end the process once it learns of the end, so the journal's summary row goes to disk first.
+			m_engine->correction.file.finish();
+			if (m_match->lobby.channel && !m_match->lobby.channel->flush())
+			{
+				reason = output_failed;
+				m_engine->reason.store(reason);
+			}
+			write_status("ended", end_code(reason, m_engine->setup_failure, m_engine->guard_failure.load()));
+		},
+		[this](u64 quiet_ms)
+		{
+			if (write_peer_stop(m_match->peer, m_engine->checkpoint.capture_directory, "game_stall_timeout", ~0u, ~0u,
+					m_match->peer.link.last_valid_us.load(std::memory_order_acquire)))
+				pbd_session_log.error("Game stall: no tick boundary for %u ms outside the boundary call while the "
+									  "other PC is still heard; host fail-stop requested. %s",
+					quiet_ms,
+					pbd::shader_build::describe(pbd::shader_build::renderer().read(), pbd::shader_build::steady_ns()));
+			return m_match->peer.link.stop_recorded.load(std::memory_order_acquire);
+		}};
+}
+
 void pbd::rollback_session::write_records() noexcept
 {
 	try
 	{
-		record_writer{{.start_index = m_engine->start_index,
-						  .extent = m_engine->extent(),
-						  .session_enabled = m_engine->session.enabled,
-						  .quiet = m_practice->rewind_quiet || m_spectator->quiet,
-						  .tick = m_engine->checkpoint.tick,
-						  .practice_continuous = m_engine->history.practice_continuous,
-						  .history_rolling = m_engine->history.session_history_rolling,
-						  .menu_hash_mask = m_engine->session.menu_hash_mask,
-						  .directory = m_engine->checkpoint.capture_directory,
-						  .origin = m_engine->origin,
-						  .samples = m_engine->history.samples,
-						  .ticks = m_engine->history.ticks,
-						  .matches = m_engine->history.match_ticks,
-						  .window = m_engine->history.practice_window,
-						  .rewind_prefix = m_engine->history.practice_rewind_prefix,
-						  .published = m_engine->published,
-						  .written_through = m_engine->written_through,
-						  .trace = m_engine->trace.get(),
-						  .reason = m_engine->reason,
-						  .in_callback = m_engine->in_callback,
-						  .last_callback_ns = m_engine->last_callback_ns,
-						  .overlay_poll_ns = m_engine->overlay_poll_ns,
-						  .foreign_writes = m_engine->foreign_writes,
-						  .peer_heard_us = m_match->peer.link.watched_valid_us,
-						  .network = m_match->peer.link.recovery,
-						  .diagnostic = m_engine->boundary_slot,
-						  .pacing = m_engine->pacing,
-						  .update_active = m_engine->update_active,
-						  .end_index = m_playback->replay.end_index,
-						  .taken = m_playback->replay.taken,
-						  .file = m_engine->file,
-						  .tick_file = m_engine->checkpoint.tick_file,
-						  .input_trace = m_match->peer.input_trace.get(),
-						  .input_trace_file = m_match->peer.input_trace_file,
-						  .rewind_request = m_playback->takeover.rewind_request,
-						  .rewind_ack = m_playback->takeover.rewind_ack,
-						  .rewind_to = m_playback->takeover.rewind_to,
-						  .rewind_from = m_playback->takeover.rewind_from,
-						  .rewind_pass = m_playback->takeover.rewind_pass,
-						  .rewind_ns = m_playback->takeover.rewind_ns,
-						  .rewind_pages = m_playback->takeover.rewind_pages,
-						  .rewind_action = m_playback->takeover.rewind_action},
-			[this]
-			{
-				finish(output_failed);
-			},
-			[this](u32 reason)
-			{
-				m_playback->match_replay.live.drain();
-				// The host may end the process once it learns of the end, so the journal's summary row goes to disk first.
-				m_engine->correction.file.finish();
-				if (m_match->lobby.channel && !m_match->lobby.channel->flush())
-				{
-					reason = output_failed;
-					m_engine->reason.store(reason);
-				}
-				write_status("ended", end_code(reason, m_engine->setup_failure, m_engine->guard_failure.load()));
-			},
-			[this](u64 quiet_ms)
-			{
-				if (write_peer_stop(m_match->peer, m_engine->checkpoint.capture_directory, "game_stall_timeout", ~0u, ~0u, m_match->peer.link.last_valid_us.load(std::memory_order_acquire)))
-					pbd_session_log.error("Game stall: no tick boundary for %u ms outside the boundary call while the other PC is still heard; host fail-stop requested. %s",
-						quiet_ms, pbd::shader_build::describe(pbd::shader_build::renderer().read(), pbd::shader_build::steady_ns()));
-				return m_match->peer.link.stop_recorded.load(std::memory_order_acquire);
-			}}
-			.run();
+		make_record_writer().run();
 	}
 	catch (...)
 	{

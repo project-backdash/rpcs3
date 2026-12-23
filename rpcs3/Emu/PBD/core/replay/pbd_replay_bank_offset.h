@@ -50,6 +50,17 @@ namespace pbd::replay_bank_offset
 	inline constexpr std::uint32_t cursor_alignment = 2;
 	inline constexpr std::uint32_t result_alignment = 4;
 
+	// A mirror match loads one image, into the left slot, and both fighters use it. The right slot is unused: it keeps the
+	// image of the pairing before, or nothing in a freshly started game. The fighters can still hold addresses into it from
+	// that pairing. Every frame's hash covers those addresses, so playback has to restore them exactly, but the match does
+	// not depend on what they point to. The whole slot therefore counts, under the style both fighters use.
+	constexpr bank unused_right_slot(bank left, bank right) noexcept
+	{
+		if (left.base != stock_slots[0] || right.base != stock_slots[0] || left.style != right.style)
+			return {};
+		return {stock_slots[1], left.style, stock_slots[1] + max_bank_span};
+	}
+
 	constexpr std::string_view name(base_kind base) noexcept
 	{
 		switch (base)

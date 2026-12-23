@@ -207,13 +207,19 @@ namespace pbd::session_runtime
 			return false;
 		}
 
+		// Whether this game can go on to `next`. A hole is where the players' games aligned, so it is no longer than the jump
+		// one of them accepts (peer_segment_ready); a longer one is refused here, never walked frame by frame.
+		bool follows(u32 next) const
+		{
+			return next >= engine.next_index && next - engine.next_index <= max_updates / 2 && next < engine.extent();
+		}
+
 		bool apply_frame()
 		{
 			const auto& frame = *spectator.frame;
 			const u32 native_boundary = channel.watch_native_boundary(frame.boundary);
 			u32 scene = 0;
-			if (native_boundary < engine.next_index || native_boundary >= engine.extent() ||
-				!read_word(pbd::supported_game::scene_address, scene) || frame.scene != scene)
+			if (!follows(native_boundary) || !read_word(pbd::supported_game::scene_address, scene) || frame.scene != scene)
 			{
 				// Where this game stood when it parted from the players' games; read only at the refusal.
 				u32 phase = ~0u, current = ~0u, counter = ~0u;

@@ -198,6 +198,8 @@ namespace rsx
 
 								const u32 high_addr = m_cache_addr + highest_clear;
 
+								bool control_command = false;
+
 								while (fifo_code_path < high_addr)
 								{
 									const auto cmd = read_from_ptr_unsafe<be_t<u32>>(+m_cache[0], fifo_code_path - m_cache_addr);
@@ -205,7 +207,7 @@ namespace rsx
 									if (cmd & RSX_METHOD_NON_METHOD_CMD_MASK) [[unlikely]]
 									{
 										// FIFO control commands (including invalid)
-										fifo_code_path += 4;
+										control_command = true;
 										break;
 									}
 
@@ -213,10 +215,11 @@ namespace rsx
 									fifo_code_path += count * 4 + 4;
 								}
 
-
-								if (fifo_code_path < high_addr)
+								if (control_command)
 								{
-									// Cache trimmed due to FIFO control command
+									// Cache trimmed due to FIFO control command. It ends before the command, wherever that sits in its line:
+									// GET is published as the end of the cache, and libgcm waits without a limit while GET is past the
+									// command buffer, whose last word can be a JUMP. The command itself is fetched on its own (see above).
 									m_cache_size = std::max<u32>(fifo_code_path, addr + 4) - m_cache_addr;
 									break;
 								}

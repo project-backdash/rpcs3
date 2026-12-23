@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 
 namespace
@@ -52,6 +53,9 @@ void pbd::session_runtime::tick_dispatch::start_corrected_execution(const ring_e
 		}
 	}
 	engine.reexecution.active = true;
+	// The window start runs again from its restored state before any session callback names its tick.
+	if (pbd::move_observer::armed())
+		pbd::move_observer::restored(entry.index);
 	diagnostic_hooks::replay_timing(engine, true);
 	g_pbd_replay_frame.store(!match.peer.enabled || (engine.correction.withhold_exact && engine.correction.replay_skip_draws), std::memory_order_relaxed);
 	engine.pacing.skip_draws.store(engine.correction.replay_skip_draws && !engine.correction.withhold_exact ? 1u : 0u, std::memory_order_relaxed);

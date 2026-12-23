@@ -8,7 +8,7 @@ namespace pbd::live_stats
 	struct snapshot
 	{
 		std::uint32_t generation = 0, mode = mode_idle, role = 0, session_tag = 0, boundary = 0;
-		std::uint32_t input_delay = 0, delay_now = 0, max_prediction = 0, window = 0;
+		std::uint32_t input_delay = 0, peer_delay = 0, next_delay = 0, peer_rollback = 0, delay_now = 0, max_prediction = 0, window = 0;
 		std::uint32_t rtt_last_us = 0, rtt_avg_us = 0, rtt_jitter_us = 0, rtt_samples = 0;
 		std::int32_t adv_milli = 0, error_milli = 0;
 		std::uint32_t adv_valid = 0, predicting = 0;
@@ -42,6 +42,9 @@ namespace pbd::live_stats
 		s.session_tag = b.session_tag.load(r);
 		s.boundary = b.boundary.load(r);
 		s.input_delay = b.input_delay.load(r);
+		s.peer_delay = b.peer_delay.load(r);
+		s.next_delay = b.next_delay.load(r);
+		s.peer_rollback = b.peer_rollback.load(r);
 		s.delay_now = b.delay_now.load(r);
 		s.max_prediction = b.max_prediction.load(r);
 		s.window = b.window.load(r);
@@ -116,6 +119,7 @@ namespace pbd::live_stats
 	{
 		note why = note::none;
 		const char* variable = nullptr; // the variable a refusal names
+		bool compact = false;
 		constexpr bool show() const noexcept
 		{
 			return why == note::on;
@@ -125,8 +129,8 @@ namespace pbd::live_stats
 	// What the decision reads from the process environment.
 	struct environment
 	{
-		std::string_view overlay;      // the switch ("" = unset or empty; a value that is not short printable ASCII reads "?")
-		bool queue_tag = false;        // PBD_PRESENT_IDENTITY_QUEUE_TAG == "1" (pbd::frame_presentation::queue_tags_enabled())
+		std::string_view overlay; // the switch ("" = unset or empty; a value that is not short printable ASCII reads "?")
+		bool queue_tag = false;   // PBD_PRESENT_IDENTITY_QUEUE_TAG == "1" (pbd::frame_presentation::queue_tags_enabled())
 #ifdef PBD_DIAGNOSTIC_BUILD
 		bool identity_counter = false; // PBD_PRESENT_IDENTITY_COUNTER non-empty: counter-selected identity capture
 		bool identity_segment = false; // PBD_PRESENT_IDENTITY_SEGMENT non-empty
@@ -161,6 +165,18 @@ namespace pbd::live_stats
 			return {note::on};
 		}
 		return {note::bad_value};
+	}
+
+	constexpr decision decide_for_set(environment e, bool set) noexcept
+	{
+		if (!set || (!e.overlay.empty() && e.overlay != "0"))
+			return decide(e);
+		// A player can hide detailed statistics while still seeing both delays.
+		// Reuse the frame-capture exclusions even when the detailed overlay is off.
+		e.overlay = "1";
+		auto result = decide(e);
+		result.compact = result.show();
+		return result;
 	}
 
 	// The reason in the caller's "PBD_NET_OVERLAY off (...)" line (none for note::none; the caller logs its own line for
@@ -244,7 +260,8 @@ namespace pbd::live_stats
 			std::array<char, 8> buffer{};
 			environment e = read_environment();
 			e.overlay = detail::short_ascii(detail::env("PBD_NET_OVERLAY"), buffer);
-			return decide(e);
+			return decide_for_set(e, detail::non_empty(detail::env("PBD_SET_CHANNEL")) ||
+										 detail::non_empty(detail::env("PBD_MATCH_STANDBY_CHANNEL")));
 		}();
 		return value;
 	}
@@ -280,10 +297,23 @@ namespace pbd::live_stats
 	// lasts leave_hold_total_ms.
 	inline constexpr std::uint32_t leave_hold_total_ms = 2000;
 
+	inline std::string delay_text(const snapshot& s)
+	{
+		std::string value = "Delay " + std::to_string(s.input_delay) + "f";
+		if (s.next_delay)
+			value += "  Next " + std::to_string(s.next_delay - 1) + "f";
+		if (s.peer_delay)
+			value += "  Opponent " + std::to_string(s.peer_delay - 1) + "f";
+		// With per-seat delay the other seat reports the rollback it sees, which this seat's own delay decides.
+		if (s.peer_rollback)
+			value += "  Their rollback " + std::to_string(s.peer_rollback - 1) + "f";
+		return value;
+	}
+
 	inline std::string net_text(const snapshot& s)
 	{
 		const auto rtt = s.rtt_samples ? std::to_string((s.rtt_avg_us + 500) / 1000) + " ms" : std::string("-- ms");
-		return rtt + "  \xC2\xB7  Delay " + std::to_string(s.input_delay) + "f  \xC2\xB7  Rollback " + std::to_string(s.depth_recent) + "f" +
+		return rtt + "  \xC2\xB7  " + delay_text(s) + "  \xC2\xB7  Rollback " + std::to_string(s.depth_recent) + "f" +
 		       (s.game_slow ? "  \xC2\xB7  Game slow" : "");
 	}
 

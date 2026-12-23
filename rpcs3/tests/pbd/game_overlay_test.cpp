@@ -53,6 +53,19 @@ namespace
 	};
 } // namespace
 
+PBD_TEST(PbdGameOverlay, TheMenuFollowsItsChannel)
+{
+	const saved_switches restore{"PBD_MENU_CHANNEL"};
+	put("PBD_MENU_CHANNEL", nullptr);
+	check(!pbd::game_overlay::requested());
+	put("PBD_MENU_CHANNEL", "");
+	check(!pbd::game_overlay::requested());
+	put("PBD_MENU_CHANNEL", "menu");
+	check(pbd::game_overlay::requested());
+	put("PBD_MENU_CHANNEL", nullptr);
+	check(!pbd::game_overlay::requested());
+}
+
 // The renderer makes the wait notices for a two-PC session configured at launch and for a game held ready for a match, whose
 // role arrives with the match bind after the overlays exist.
 PBD_TEST(PbdGameOverlay, SessionWaitRequestedInWarmGame)
@@ -95,6 +108,35 @@ PBD_TEST(PbdGameOverlay, RecoveryWaitDoesNotTreatFightButtonsAsLeave)
 			check(!read.chosen && !read.released && read.held_ms == 0);
 		}
 	}
+}
+
+PBD_TEST(PbdGameOverlay, SingleInputsDoNotRestartTheWaitForTheOtherPc)
+{
+	namespace modal = pbd::session_wait;
+	using namespace std::chrono_literals;
+	modal::input_stall stall;
+	std::uint32_t boundary = 0;
+	// Pacing at the prediction limit, frame after frame, never adds up to a stall.
+	for (; boundary < 600; ++boundary)
+	{
+		check(!stall.shows(16ms, stall.enter(boundary)));
+		stall.add(16ms);
+	}
+	// One long hold counts until the game has played on.
+	stall.enter(boundary++);
+	stall.add(10s);
+	check(stall.enter(boundary) >= 10s && stall.shows(100ms, 10s) && !stall.shows(99ms, 10s));
+	stall.leave.offered = true;
+	for (const auto end = boundary + 2 * modal::input_stall::frames; boundary < end; ++boundary)
+		stall.enter(boundary);
+	check(stall.enter(boundary) == 0s && !stall.leave.offered, "the game played on");
+	// One input for each 400 ms: no hold is long, yet Leave opens after its 30 seconds.
+	for (std::uint32_t frame = 0; frame < 75; ++frame)
+	{
+		stall.enter(boundary++);
+		stall.add(400ms);
+	}
+	check(stall.enter(boundary) == modal::leave_after);
 }
 
 PBD_TEST(PbdGameOverlay, WaitLeaveRequiresAnUninterruptedTwoSecondHoldAndResetsItsFill)
