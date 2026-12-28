@@ -36,22 +36,27 @@ namespace pbd::replay_pacing
 		// A new vblank rate to use from the next vblank on (0 = none pending). The vblank thread otherwise takes
 		// video.vblank_rate only once per emulated second, so a replay's speed change sets both.
 		std::atomic<u32> vblank_request{0};
+		// The player's own vblank rate while the game runs at another one (0 = it runs at the player's); see pbd_host_pace.h.
+		std::atomic<u32> player_vblank{0};
 		// A faster replay must also exceed a display-rate frame cap. Zero keeps the player's configured limiter.
 		std::atomic<u32> player_rate{0};
 
 		// Exact withhold: the session publishes the FIFO PUT position at the restore and the depth, and the RSX thread
 		// withholds that many frames from there.
 		std::atomic<u32> exact{0};
-		std::atomic<u64> frames_ended{0};          // frame ends the RSX thread has counted
-		std::array<std::atomic<u64>, 8> markers{}; // (depth << 32) | put position
-		std::atomic<u32> marker_write{0};          // markers published so far (the RSX thread keeps its own read count)
-		std::atomic<u32> markers_missed{0};        // dropped because the RSX thread never stood at the position
-		// At a marker hit the RSX thread publishes, per slot (slot % 8): the pre-restore frames it ended after the restore,
+		std::atomic<u64> frames_ended{0}; // frame ends the RSX thread has counted
+
+		// A marker keeps one slot, its number % marker_slots, in every array below.
+		static constexpr u32 marker_slots = 8;
+		std::array<std::atomic<u64>, marker_slots> markers{}; // (depth << 32) | put position
+		std::atomic<u32> marker_write{0};                     // markers published so far (the RSX thread keeps its own read count)
+		std::atomic<u32> markers_missed{0};                   // dropped because the RSX thread never stood at the position
+		// At a marker hit the RSX thread publishes, per slot: the pre-restore frames it ended after the restore,
 		// the re-executed ticks the session had completed by then, the hit time and slot + 1 of the marker last hit.
-		std::array<std::atomic<u32>, 8> marker_hit_lag{};
-		std::array<std::atomic<u32>, 8> marker_hit_replayed{};
-		std::array<std::atomic<u64>, 8> marker_hit_ns{}; // steady_clock nanoseconds since epoch
-		std::array<std::atomic<u32>, 8> marker_hit_slot{};
+		std::array<std::atomic<u32>, marker_slots> marker_hit_lag{};
+		std::array<std::atomic<u32>, marker_slots> marker_hit_replayed{};
+		std::array<std::atomic<u64>, marker_slots> marker_hit_ns{}; // steady_clock nanoseconds since epoch
+		std::array<std::atomic<u32>, marker_slots> marker_hit_slot{};
 		std::atomic<u32> replay_completed{0}; // re-executed ticks completed in the current window
 		// 1 while the RSX thread waits in the frame-handshake acquire for a value the guest has not written yet: it has
 		// consumed everything up to the end of the last present.

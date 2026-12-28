@@ -415,7 +415,7 @@ private:
 		void discard_access_unit();
 
 	protected:
-		// The PES payload may end before its containing pack's padding bytes.
+		// PBD: everything from `chunk` to the end of its pack. The data of a PES packet may end before the pack does.
 		std::span<const u8> pack_window(std::span<const u8> chunk) const;
 
 		const u8 channel : 4;

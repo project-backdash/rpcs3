@@ -4,6 +4,7 @@
 #include "Emu/Io/PadHandler.h"
 #include "Emu/Io/pad_config.h"
 #include "Emu/System.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 
 #include <algorithm>
 
@@ -28,7 +29,7 @@ namespace pbd::pads
 		// Start the first-poll grace period after rebinding; device enumeration can outlast the entire period.
 		if (m_watch.applying && m_watch.hold.active())
 		{
-			m_watch.hold.start(pbd::controller_takeover::steady_ms());
+			m_watch.hold.start(pbd::steady_ms());
 		}
 
 		m_watch.applying = false;
@@ -50,7 +51,7 @@ namespace pbd::pads
 			}
 		}
 
-		if (m_watch.hold.observe(pbd::controller_takeover::steady_ms(), pressed) && pad)
+		if (m_watch.hold.observe(pbd::steady_ms(), pressed) && pad)
 		{
 			for (ButtonExternal& button : pad->m_buttons_external)
 			{
@@ -90,7 +91,8 @@ namespace pbd::pads
 	{
 		bool pressed = false;
 		handler.get_next_button_press(name,
-			[&pressed](std::map<std::string, u16>&& buttons, std::array<std::pair<std::string, u16>, 2>&&, std::string, u32, pad_preview_values&&, pad_capabilities&&)
+			[&pressed](
+				std::map<std::string, u16>&& buttons, std::array<std::pair<std::string, u16>, 2>&&, std::string, u32, pad_preview_values&&, pad_capabilities&&)
 			{
 				pressed = !buttons.empty();
 			},
@@ -125,19 +127,7 @@ namespace pbd::pads
 		{
 			watch.handlers_ready = true;
 
-			// Exclude the multimedia joystick handler: it duplicates XInput pads and reports off-centre resting axes.
-			static constexpr std::array watched{
-#ifdef _WIN32
-				pad_handler::xinput,
-#endif
-				pad_handler::ds4,
-				pad_handler::dualsense,
-#ifdef HAVE_SDL3
-				pad_handler::sdl,
-#endif
-			};
-
-			for (const pad_handler type : watched)
+			for (const pad_handler type : player_handlers)
 			{
 				std::shared_ptr<PadHandlerBase> handler = pad_thread::GetHandler(type);
 
@@ -174,7 +164,8 @@ namespace pbd::pads
 		}
 	}
 
-	std::optional<pbd::controller_takeover::device_id> takeover_watch::find_controller(const port_pads& pads, const pbd::controller_takeover::device_id& player1, u64 now)
+	std::optional<pbd::controller_takeover::device_id> takeover_watch::find_controller(
+		const port_pads& pads, const pbd::controller_takeover::device_id& player1, u64 now)
 	{
 		namespace takeover = pbd::controller_takeover;
 		auto& watch = m_watch;
@@ -249,7 +240,7 @@ namespace pbd::pads
 	{
 		namespace takeover = pbd::controller_takeover;
 		auto& watch = m_watch;
-		const u64 now = takeover::steady_ms();
+		const u64 now = pbd::steady_ms();
 
 		if (now < watch.next_poll_ms)
 		{

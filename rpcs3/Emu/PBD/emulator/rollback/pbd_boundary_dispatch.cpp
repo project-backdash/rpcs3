@@ -1,5 +1,16 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/rollback/pbd_confirmed_rows.h"
+#include "Emu/PBD/emulator/rollback/pbd_rollback_tick_dispatch.h"
+#include "Emu/PBD/emulator/match/pbd_lobby_session.h"
+#include "Emu/PBD/emulator/peer/pbd_peer_session.h"
+#include "Emu/PBD/emulator/session/pbd_memory_wait.h"
+#include "Emu/PBD/emulator/session/pbd_segment_agreement.h"
+#include "Emu/PBD/emulator/session/pbd_setup_checks.h"
+#include "Emu/PBD/emulator/session/pbd_emulation_stop.h"
+#include "Emu/PBD/emulator/match/pbd_spectator_session.h"
+#include "Emu/PBD/emulator/replay/pbd_replay_session.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_steps.h"
 #include "Emu/PBD/core/rollback/pbd_checkpoint_compatibility.h"
 #include "Emu/PBD/emulator/match/pbd_character_rule_native.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_carry.h"
@@ -8,6 +19,29 @@
 #include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
+#include "Emu/PBD/core/util/pbd_base64.h"
+#include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+
+namespace
+{
+	// The loader captured this identity before opening the actual savestate reader. Its accessor rejects an old boot generation.
+	// Bind to that file, so an environment flag cannot bless a continuing match or a different checkpoint with a similar name.
+	bool replay_clean_checkpoint(const std::filesystem::path& declared, std::string_view expected_hash)
+	{
+		std::error_code error;
+		if (!declared.is_absolute() || !pbd::json::is_sha256(expected_hash))
+			return false;
+		const auto identity = Emu.PBDGetCheckpointBootIdentity();
+		if (!identity || identity->bytes < 8 || identity->bytes > 2ull * 1024 * 1024 * 1024 || identity->sha256 != expected_hash)
+			return false;
+		const auto actual = std::filesystem::weakly_canonical(pbd::env::from_utf8(identity->path), error);
+		if (error)
+			return false;
+		const auto wanted = std::filesystem::weakly_canonical(declared, error);
+		return !error && std::filesystem::equivalent(actual, wanted, error) && !error;
+	}
+} // namespace
 
 bool pbd::session_runtime::boundary::check_checkpoint_compatibility()
 {
@@ -26,7 +60,6 @@ bool pbd::session_runtime::boundary::check_checkpoint_compatibility()
 	{
 		pbd_session_log.error("Checkpoint compatibility changed; run setup again.");
 		finish(guard_failed);
-		engine.end_callback();
 		return true;
 	}
 
@@ -37,15 +70,15 @@ bool pbd::session_runtime::boundary::prepare_live_boundary()
 {
 	if (diagnostic_hooks::saved_fighter_probe(*this))
 		return true;
-	if (engine.session.enabled && pc == pcs[0] && !engine.update_active && !engine.reexecution.active && !engine.direct_match.owns_game() &&
+	if (engine.session.enabled && fresh_boundary() && !engine.direct_match.owns_game() &&
 		!pbd::character_rule::normalize(ppu, engine.generation))
 	{
 		match.peer.fault = "character_rule_unverified";
 		finish(guard_failed);
-		engine.in_callback.store(false);
+		engine.release_callback();
 		return true;
 	}
-	if (engine.session.enabled && pc == pcs[0] && !engine.update_active && !engine.reexecution.active && !engine.session.start_synced &&
+	if (engine.session.enabled && fresh_boundary() && !engine.session.start_synced &&
 		engine.direct_match.enabled())
 	{
 		// The file supplies the match context. Keep menu alignment and its seed sync out of direct entry.
@@ -58,74 +91,69 @@ bool pbd::session_runtime::boundary::prepare_live_boundary()
 
 bool pbd::session_runtime::boundary::open_boundary_presentation()
 {
-	if (pc == pcs[0] && !engine.update_active && !engine.reexecution.active &&
+	if (fresh_boundary() &&
 		(!engine.direct_match.enabled() || engine.direct_match.begun()))
 	{
 		pbd::held_presentation::output().play(engine.next_index);
 		pbd::output_gain::output().open(pbd::output_gain::fade_in_ms);
 		if (!pbd::replay_standby::playback_publish_presentation())
-		{
-			finish(guard_failed);
-			engine.end_callback();
-			return true;
-		}
+			pbd_session_log.warning("Replay: the picture report could not be written; playback goes on.");
 	}
 	return false;
 }
 
 void pbd::session_runtime::boundary::start_match_recording()
 {
-	if (playback.match_replay.requested && pc == pcs[0] && !engine.update_active && !engine.reexecution.active && !playback.match_replay.attempted)
+	if (playback.match_replay.requested && fresh_boundary() && !playback.match_replay.attempted)
 	{
 		playback.match_replay.attempted = true;
+		// A set begins at boundary 0 in character select, with nothing of Practice or a replay in it.
+		const bool fresh_set = match.peer.file && !engine.next_index && !engine.session.matches && !practice.enabled && !playback.replay.taken;
 		std::array<be_t<u32>, 2> scene{};
-		be_t<u8> rounds{};
-		u32 counter = 0;
-		const bool clean_scene = vm::try_access(pbd::supported_game::scene_address, scene.data(), sizeof(scene), false) &&
-		                         scene[0] == 3u && scene[1] == 44u;
+		const bool character_select = vm::try_access(pbd::supported_game::scene_address, scene.data(), sizeof(scene), false) &&
+		                              scene[0] == pbd::supported_game::scene::character_select && scene[1] == pbd::supported_game::scene::nothing_pending;
 		static constexpr pbd::code_digest::site<6> phase_words{{0x413a4, 0x413a8, 0x413e4, 0x443c4, 0x44790, 0x448d8},
 			pbd::code_digest::parse("8c9e9b43bf41ee8ae5815f25f8a6d99402f504a00fefb70a4a818938dba21519")};
-		const bool phase_code = pbd::guest_code::matches(phase_words);
+		const bool supported_code = pbd::supported_title::running() && pbd::guest_code::matches(phase_words);
+		// The game still stands at the seed that the session start wrote, and its generators were set with it.
+		u32 counter = 0;
+		const bool seeded = read_word(pbd::supported_game::frame_counter, counter) && counter == (0x80000000u | (engine.session.seed & 0x00ffffffu)) &&
+		                    engine.session.generator_syncs && engine.session.random_panel_syncs;
+		be_t<u8> rounds{};
+		const bool rounds_known = vm::try_access(game_address::rounds_option, &rounds, sizeof(rounds), false) && u8{rounds} >= 1 && u8{rounds} <= 5;
 		if (playback.match_replay.setup_error)
-			replay_refuse(engine.next_index, playback.match_replay.setup_error);
-		else if (!match.peer.file || engine.next_index != engine.start_index || engine.session.matches || practice.rewind || playback.replay.taken ||
-				 !clean_scene || Emu.GetTitleID() != pbd::supported_game::title_id || !phase_code)
-			replay_refuse(engine.next_index, "fresh_character_select_required");
+			confirmed().replay_refuse(engine.next_index, playback.match_replay.setup_error);
+		else if (!fresh_set || !character_select || !supported_code)
+			confirmed().replay_refuse(engine.next_index, "fresh_character_select_required");
 		else if (!replay_clean_checkpoint(playback.match_replay.clean_state, playback.match_replay.state_sha256))
-			replay_refuse(engine.next_index, "checkpoint_identity_mismatch");
-		else if (!read_word(pbd::supported_game::frame_counter, counter) || counter != (0x80000000u | (engine.session.seed & 0x00ffffffu)) ||
-				 !engine.session.generator_syncs || !engine.session.random_panel_syncs ||
-				 !vm::try_access(game_address::rounds_option, &rounds, sizeof(rounds), false) || u8{rounds} < 1 || u8{rounds} > 5)
-			replay_refuse(engine.next_index, "clean_seed_or_rules_unverified");
+			confirmed().replay_refuse(engine.next_index, "checkpoint_identity_mismatch");
+		else if (!seeded || !rounds_known)
+			confirmed().replay_refuse(engine.next_index, "clean_seed_or_rules_unverified");
 		else
 		{
 			playback.match_replay.next = engine.next_index;
-			replay_events(playback.match_replay.lifecycle.begin(1, engine.next_index, counter, u8{rounds}, true));
+			confirmed().replay_events(playback.match_replay.lifecycle.begin(1, engine.next_index, counter, u8{rounds}, true));
 		}
 	}
 }
 
 bool pbd::session_runtime::boundary::reclaim_session_history(u32 index)
 {
-	if (engine.history.session_history_rolling && pc == pcs[0] && !engine.update_active && !engine.reexecution.active)
+	if (engine.rows.session_history_rolling && fresh_boundary())
 	{
 		const auto deadline = session_clock::now() + std::chrono::milliseconds(500);
-		bool unlocked = false;
-		while (!pbd::session_history::buffer<u8, max_updates>::reclaimable(index + 64, history_retired(engine, match.peer)))
+		while (!pbd::session_history::buffer<u8, max_updates>::reclaimable(
+			index + 64, history_retired(engine.rows, engine.written_through, !!engine.trace, match.peer)))
 		{
-			if (!unlocked)
-			{
-				vm::temporary_unlock(ppu);
-				unlocked = true;
-			}
 			if (pbd_emulation_stopping(ppu) || session_clock::now() >= deadline)
 			{
-				pbd_session_log.error("Session history could not retire boundary %u before reuse.", index);
+				pbd_session_log.error("Session history could not retire boundary %u before reuse: rows are written through %u and settled through %u.", index,
+					engine.written_through.load(), history_retired(engine.rows, engine.written_through, true, match.peer));
 				finish(output_failed);
-				engine.in_callback.store(false);
+				engine.release_callback();
 				return true;
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			sleep_unlocked(ppu, std::chrono::milliseconds(1));
 		}
 	}
 	return false;
@@ -133,48 +161,42 @@ bool pbd::session_runtime::boundary::reclaim_session_history(u32 index)
 
 bool pbd::session_runtime::boundary::claim_practice_history(u32 index)
 {
-	if (engine.history.practice_continuous)
+	if (engine.rows.practice_continuous)
 	{
 		const auto refuse_history = [&](const char* reason)
 		{
 			pbd_session_log.error("Practice history refused at boundary %u: %s", index, reason);
 			finish(guard_failed);
-			engine.in_callback.store(false);
+			engine.release_callback();
 		};
-		if (index >= 0x7fff0000u - std::min(initial_state().input_counter, 0x7fff0000u))
+		if (index >= 0x7fff0000u - std::min(engine.start.input_counter, 0x7fff0000u))
 		{
 			refuse_history("counter_safety_ceiling");
 			return true;
 		}
-		if (!engine.history_contains(index))
+		if (!engine.rows.contains(index))
 		{
-			if (pc != pcs[0] || engine.update_active || engine.reexecution.active)
+			if (!fresh_boundary())
 			{
 				refuse_history("stale_or_unclaimed_boundary");
 				return true;
 			}
 			const auto deadline = session_clock::now() + std::chrono::milliseconds(500);
-			bool unlocked = false;
-			while (!engine.history.practice_window.reclaimable(index, engine.written_through.load(std::memory_order_acquire)))
+			while (!engine.rows.practice_window.reclaimable(index, engine.written_through.load(std::memory_order_acquire)))
 			{
-				if (!unlocked)
-				{
-					vm::temporary_unlock(ppu);
-					unlocked = true;
-				}
 				if (pbd_emulation_stopping(ppu) || session_clock::now() >= deadline)
 				{
 					refuse_history("writer_retirement_timeout");
 					return true;
 				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				sleep_unlocked(ppu, std::chrono::milliseconds(1));
 			}
-			engine.sample_at(index) = {};
-			engine.tick_at(index) = {};
-			engine.match_at(index) = 0;
-			engine.neutral_at(index) = 0;
-			engine.start_executed_at(index) = 0;
-			if (!engine.history.practice_window.claim(index, engine.written_through.load(std::memory_order_acquire)))
+			engine.rows.claim_sample(index) = {};
+			engine.rows.claim_tick(index) = {};
+			engine.rows.claim_match(index) = 0;
+			engine.rows.claim_neutral(index) = 0;
+			engine.rows.claim_start_executed(index) = 0;
+			if (!engine.rows.practice_window.claim(index, engine.written_through.load(std::memory_order_acquire)))
 			{
 				refuse_history("writer_retirement_changed");
 				return true;
@@ -184,75 +206,57 @@ bool pbd::session_runtime::boundary::claim_practice_history(u32 index)
 	return false;
 }
 
-bool pbd::session_runtime::boundary::restore_direct_round(u32 index)
+pbd::session_runtime::lobby_session pbd::session_runtime::boundary::lobby() noexcept
 {
-	if (pc == pcs[0] && !engine.update_active && !engine.reexecution.active && engine.direct_match.enabled())
-	{
-		bool reconstructed = false;
-		if (!engine.direct_match.round_boundary(ppu, index, &reconstructed))
-		{
-			finish(guard_failed);
-			engine.in_callback.store(false);
-			return true;
-		}
-		if (reconstructed)
-		{
-			// The round's first tick takes nothing from the rows before: the recording keeps a round start only where the throw
-			// break rule tracked no press (pbd_live_replay).
-			engine.throw_break.restart = index;
-			playback.replay.round_reconstructed = true;
-			engine.last_fight_index = ~0u;
-			playback.replay.was_fighting = false;
-			// The stock initializer owns guest held state. Re-anchor only the host check of the next rising edge.
-			std::array<u32, 2> native_held{};
-			if (!read_word(game_address::held_masks, native_held[0]) || !read_word(game_address::held_masks + 4, native_held[1]))
-			{
-				pbd_session_log.error("Round reconstruction refused: native_round_held_readback at boundary %u", index);
-				finish(guard_failed);
-				engine.in_callback.store(false);
-				return true;
-			}
-			engine.previous_held = native_held;
-		}
-	}
-	return false;
+	return {engine, match, spectator.channel, ppu};
 }
 
-void pbd::session_runtime::boundary::finish_fast_playback(u32 index)
+pbd::session_runtime::spectator_session pbd::session_runtime::boundary::watcher() noexcept
 {
-	// Watching from a moment: the fast forward ends at that frame of that match.
-	if (playback.replay.fast.active && playback.replay.fast.to_match && !engine.update_active && !engine.reexecution.active && pc == pcs[0] &&
-		pbd::replay_viewer::seek_finished(playback.replay.fast.to_match, playback.replay.fast.to_frame, engine.session.matches, engine.session.in_match, pbd::session_runtime::match_frame(engine, index)))
-		end_replay_fast(engine, playback, index);
-	if (playback.replay.fast.active && !engine.update_active && !engine.reexecution.active && pc == pcs[0] &&
-		pbd::replay_viewer::round_forward_finished(playback.takeover.next_match, playback.takeover.next_round,
-			engine.session.matches, engine.session.in_match, playback.replay.round, playback.replay.was_fighting))
-		end_replay_fast(engine, playback, index);
+	return {engine, match, playback, practice, spectator, ppu};
+}
+
+pbd::session_runtime::peer_session pbd::session_runtime::boundary::peer() noexcept
+{
+	return {engine, match, lobby()};
+}
+
+pbd::session_runtime::segment_agreement pbd::session_runtime::boundary::segments() noexcept
+{
+	return {engine, match, playback.replay.sync, playback.match_replay, spectator.channel, ppu};
+}
+
+pbd::session_runtime::confirmed_rows pbd::session_runtime::boundary::confirmed() noexcept
+{
+	return {engine, match, playback.match_replay};
+}
+
+pbd::session_runtime::replay_session pbd::session_runtime::boundary::replays() noexcept
+{
+	return {engine, playback, practice, ppu};
 }
 
 bool pbd::session_runtime::boundary::run_practice_controls(u32 index)
 {
-	if (practice.rewind && !engine.update_active && !engine.reexecution.active && pc == pcs[0])
+	if (practice.enabled && fresh_boundary())
 	{
 		const auto result = practice_controls_at(index);
 		if (result == replay_control_result::restored)
 		{
 			playback.takeover.redispatch = false;
-			engine.end_callback();
 			return true;
 		}
 		if (result == replay_control_result::stopped)
 		{
 			finish(emulation_stopped);
-			engine.end_callback();
 			return true;
 		}
 		// After the controls, so a restart or placement made at this boundary is what the sample sees.
-		practice_steps{*this}.practice_read_sides();
-		practice_steps{*this}.practice_sides_follow(index);
-		practice_steps{*this}.practice_read_moves(index);
-		practice_steps{*this}.practice_watch_contact(index);
-		practice_steps{*this}.practice_offense_begin(index);
+		practice.sides.read(ppu);
+		practice_steps{*this}.side_log().follow(index);
+		practice_steps{*this}.move_reader().read_moves(index);
+		practice_steps{*this}.contacts().watch_contact(index);
+		practice_steps{*this}.offense_begin(index);
 	}
 	return false;
 }
@@ -263,37 +267,30 @@ void pbd::session_runtime::boundary::dispatch_tick(u32 index, update_sample& row
 	row.stage = engine.stage;
 	row.last_pc = pc;
 	tick_dispatch dispatch{*this, index, row};
-	// This exit is outside handle(), so it stamps and clears in_callback itself; otherwise the writer's end rows never
-	// write and the stop blocks in the join. The stamp comes first for the freeze probe.
-	if (pc == pcs[0] && !pbd::fn_hook::voice_boundary_ok())
+	if (pc == boundary_pc && !pbd::fn_hook::voice_boundary_ok())
 	{
 		dispatch.fail("voice_lease_imbalance");
-		engine.end_callback();
 		return;
 	}
 
 	// Round-transition mode (ordinary runs only): one-round contract guards are recorded and injection continues, so
 	// round ends and starts are observed. Corrections and peers keep them fatal.
-	const bool soft_mode = engine.round_transitions && !engine.correction.active && !match.peer.enabled;
+	const bool soft_mode = engine.round_transitions && !engine.correction.enabled && !match.peer.enabled;
 	dispatch.handle(soft_mode);
 	dispatch.commit_spectator();
 	const auto end = session_clock::now();
 	row.host_end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - engine.origin).count();
 	row.hook_duration_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
 	measure_dispatch.finish();
-	if (row.completed && match.peer.enabled && !engine.session.region_ring.empty())
-	{
-		auto& slot = engine.session.region_ring[index % 128];
-		if (slot.tag == index + 1 && row.host_end_ns >= row.host_start_ns)
-			slot.witness.update_ns = row.host_end_ns - row.host_start_ns;
-	}
+	if (row.completed && row.host_end_ns >= row.host_start_ns)
+		if (auto* const kept = engine.session.combat_history.find(index))
+			kept->transition.update_ns = row.host_end_ns - row.host_start_ns;
 	complete_row(index, row);
-	engine.end_callback();
 }
 
 void pbd::session_runtime::tick_dispatch::commit_spectator()
 {
-	if (spectator.channel && row.completed && !engine.reexecution.active && (!engine.direct_match.live_inputs() || spectator.frame))
+	if (spectator.channel && row.completed && !engine.reexecution.active() && (!engine.direct_match.live_inputs() || spectator.frame))
 	{
 		const u32 played = spectator.channel->consumed();
 		const bool committed = spectator.channel->commit(ppu.id, pc, index, row, spectator.expected);
@@ -301,14 +298,26 @@ void pbd::session_runtime::tick_dispatch::commit_spectator()
 			fail("spectator_completed_row_unverified");
 		if (committed && spectator.execution_file)
 		{
-			const auto& tick = engine.tick_at(index);
-			const u32 source_index = spectator.channel->recorded_boundary(index);
-			const auto encoded = pbd::lobby_set::sync_record({source_index, tick.session_segment, tick.frame_counter, tick.scene[0], hash_mask(index), tick.gate_hold,
-				tick.combat, tick.read && tick.combat_read && tick.generator_read});
-			const std::vector<u8> facts(encoded.begin(), encoded.end());
-			const auto text = fmt::format("{\"type\":\"spectator_frame\",\"gameNumber\":%u,\"frame\":%u,\"boundary\":%u,\"leftPadWord\":%u,\"rightPadWord\":%u,\"leftInjectedWord\":%u,\"rightInjectedWord\":%u,\"syncFacts\":{\"encoding\":\"pbd-sync-facts-v1\",\"definition\":\"pbd-peer-sync-v3\",\"data\":\"%s\",\"digest\":\"%s\"}}\n",
-				spectator.channel->game(), played, source_index, row.raw[0], row.raw[1], row.ports[0].injected_r3, row.ports[1].injected_r3,
-				pbd::lobby_set::base64url(facts), hash_hex(facts.data(), facts.size()));
+			auto facts = sync_facts_at(engine.rows, engine.session.menu_hash_mask, index);
+			facts.boundary = spectator.channel->recorded_boundary(index);
+			const auto encoded = pbd::lobby_set::sync_record(facts);
+			const auto sync_facts = pbd::json::object_writer{}
+			                            .string("encoding", pbd::lobby_set::sync_encoding)
+			                            .string("definition", pbd::lobby_set::sync_definition)
+			                            .string("data", pbd::base64::encode(encoded, pbd::base64::alphabet::url))
+			                            .string("digest", hash_hex(encoded.data(), encoded.size()))
+			                            .text();
+			const auto text = pbd::json::object_writer{}
+			                      .string("type", "spectator_frame")
+			                      .integer("gameNumber", spectator.channel->game())
+			                      .integer("frame", played)
+			                      .integer("boundary", facts.boundary)
+			                      .integer("leftPadWord", row.raw[0])
+			                      .integer("rightPadWord", row.raw[1])
+			                      .integer("leftInjectedWord", row.ports[0].injected_r3)
+			                      .integer("rightInjectedWord", row.ports[1].injected_r3)
+			                      .value("syncFacts", sync_facts)
+			                      .line();
 			if (spectator.execution_file.write_checked(text.data(), text.size()) != text.size())
 				fail("spectator_execution_trace_failed");
 		}

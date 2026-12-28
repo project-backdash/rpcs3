@@ -8,8 +8,8 @@
 
 namespace
 {
-	using ::pbd::test::check;
-	using namespace ::pbd::replay_difference;
+	using pbd::test::check;
+	using namespace pbd::replay_difference;
 
 	pbd::lobby_set::sync_facts recorded()
 	{
@@ -32,10 +32,9 @@ namespace
 	{
 		return name.event == event && name.refusal == refusal;
 	}
-
 } // namespace
 
-PBD_TEST(PbdReplayDifference, DifferenceChecks)
+PBD_TEST(PbdReplayDifference, AFrameWithOtherCoordinatesDiffers)
 {
 	const auto expected = recorded();
 	check(!between(expected, expected) && between(expected, expected).what == kind::none, "a matching frame");
@@ -51,9 +50,15 @@ PBD_TEST(PbdReplayDifference, DifferenceChecks)
 	check(between(expected, played).what == kind::coordinate, "another frame counter");
 	played = expected;
 	played.mask = 3;
-	check(between(expected, played).what == kind::coordinate, "another hash mask");
+	check(!between(expected, played), "another hash mask with the same fight");
+	check(find(expected, played.segment, played.scene, played.counter, played.mask, played.combat, true).what == kind::coordinate,
+		"another hash mask in an exact comparison");
+}
 
-	played = expected;
+PBD_TEST(PbdReplayDifference, OnlyTheHashesUnderTheMaskAreCompared)
+{
+	const auto expected = recorded();
+	auto played = expected;
 	played.combat[1] = 0x99;
 	const auto hash = between(expected, played);
 	check(hash && hash.what == kind::hash && hash.region == 1, "a combat hash the mask covers");
@@ -63,8 +68,12 @@ PBD_TEST(PbdReplayDifference, DifferenceChecks)
 	played = unmasked;
 	played.combat[1] = 0x99;
 	check(!between(unmasked, played), "a combat hash outside the mask is not compared");
+}
 
-	played = expected;
+PBD_TEST(PbdReplayDifference, TheCoordinatesAndThenTheLowestRegionAreReported)
+{
+	const auto expected = recorded();
+	auto played = expected;
 	played.counter++;
 	played.combat[0] = 0x99;
 	check(between(expected, played).what == kind::coordinate, "the coordinates are compared before the hashes");
@@ -75,7 +84,7 @@ PBD_TEST(PbdReplayDifference, DifferenceChecks)
 	check(between(expected, played).region == 1, "the lowest differing region is the one reported");
 }
 
-PBD_TEST(PbdReplayDifference, NameChecks)
+PBD_TEST(PbdReplayDifference, AnExactReplaysDifferenceIsNamedAsItsRefusal)
 {
 	// A file that must match exactly: a difference is a fault, named as the replay watch reports it and refused.
 	const difference coordinate{kind::coordinate}, hash{kind::hash, 2};
@@ -85,78 +94,56 @@ PBD_TEST(PbdReplayDifference, NameChecks)
 		"an exact file's hash difference");
 }
 
-PBD_TEST(PbdReplayDifference, SavedWatcherHashChecks)
+PBD_TEST(PbdReplayDifference, ASavedReplayPlaysOnThroughHashDifferencesUnlessItIsExact)
 {
 	const auto expected = recorded();
-	const auto plays = [&](const pbd::lobby_set::sync_facts& played, bool exact, bool restoring)
+	const auto plays = [&](const pbd::lobby_set::sync_facts& played, bool exact)
 	{
-		return saved_watch_plays_on(between(expected, played), expected, played.mask, played.combat, exact, restoring);
+		return saved_watch_plays_on(between(expected, played), exact);
 	};
 
 	for (auto region : {0u, 1u, 2u})
 	{
 		auto played = expected;
 		played.combat[region] ^= 1;
-		check(plays(played, false, false), "normal saved playback continues on hash-only differences");
-		check(!plays(played, true, false), "exact playback still rejects any selected hash mismatch");
-		check(plays(played, false, true) == (region == background_region), "round restore keeps previous checks");
+		check(plays(played, false), "normal saved playback continues on hash-only differences");
+		check(!plays(played, true), "exact playback still rejects any selected hash mismatch");
 	}
 
 	auto played = expected;
 	played.combat[0] ^= 1;
 	played.combat[1] ^= 1;
 	played.combat[2] ^= 1;
-	check(plays(played, false, false), "normal saved playback continues on combined hash differences");
-	check(!plays(played, false, true), "round restore still rejects a combined mismatch");
+	check(plays(played, false), "normal saved playback continues on combined hash differences");
 	played.scene++;
-	check(!plays(played, false, false), "a scene mismatch is not a hash-only difference");
+	check(!plays(played, false), "a scene mismatch is not a hash-only difference");
 }
 
-PBD_TEST(PbdReplayDifference, PlaysOnChecks)
+PBD_TEST(PbdReplayDifference, ARegionThatWasNotReadIsNotCompared)
 {
-	// A replay is its game's start and both players' inputs at the same frames. A difference only the background hash
-	// sees (a random draw, what the stage's animals do) plays on. The fighters, the input history, the frame's
-	// coordinates and the final score still end playback, and exact mode holds every hash to the recording.
 	const auto expected = recorded();
-	const auto plays = [&](const pbd::lobby_set::sync_facts& played, bool exact)
+	constexpr auto unread = pbd::confirmed_hash::unread_region;
+	for (const std::uint32_t region : {0u, 1u, 2u})
 	{
-		return plays_on(between(expected, played), expected, played.mask, played.combat, exact);
-	};
-
+		auto played = expected;
+		played.combat[region] = unread;
+		check(!between(expected, played), "a region this PC could not read");
+		check(!between(played, expected), "a region the recording PC could not read");
+		const auto own = find(expected, played.segment, played.scene, played.counter, played.mask, played.combat, true);
+		check(own.what == kind::hash && own.region == region, "exact playback holds every hash to the recording");
+		auto neither = expected;
+		neither.combat[region] = unread;
+		const auto none = find(neither, played.segment, played.scene, played.counter, played.mask, played.combat, true);
+		check(none.what == kind::hash && none.region == region, "exact playback cannot vouch for a region neither side read");
+	}
 	auto played = expected;
 	played.combat[background_region] = 0x99;
-	check(plays(played, false), "a background-only difference");
-	check(!plays(played, true), "a background-only difference in exact mode");
+	played.combat[2] = unread;
+	check(saved_watch_plays_on(between(expected, played), false), "an unread region beside a background difference");
+}
 
-	played = expected;
-	played.combat[0] = 0x99;
-	check(!plays(played, false), "a fighter difference");
-	played.combat[background_region] = 0x99;
-	check(!plays(played, false), "a fighter difference with a background difference");
-
-	played = expected;
-	played.combat[2] = 0x99;
-	check(!plays(played, false), "an input-history difference");
-	played.combat[background_region] = 0x99;
-	check(!plays(played, false), "a background difference with an input-history difference");
-
-	played = expected;
-	played.counter++;
-	check(!plays(played, false), "a frame counter difference");
-	played.combat[background_region] = 0x99;
-	check(!plays(played, false), "a coordinate difference with a background difference");
-	played = expected;
-	played.scene = 17;
-	check(!plays(played, false), "a scene difference");
-
-	auto unmasked = expected;
-	unmasked.mask = 5;
-	played = unmasked;
-	played.combat[background_region] = 0x99;
-	played.combat[2] = 0x99;
-	check(!plays_on(between(unmasked, played), unmasked, played.mask, played.combat, false),
-		"an input-history difference the mask covers, with an uncompared background hash");
-
+PBD_TEST(PbdReplayDifference, OnlyAnExactReplayRefusesAnotherFinalScore)
+{
 	const std::array<std::uint32_t, 2> score{3, 1};
 	const auto mismatch = [&](const std::array<std::uint32_t, 2>& observed)
 	{
@@ -168,15 +155,19 @@ PBD_TEST(PbdReplayDifference, PlaysOnChecks)
 		const auto result = final_score_outcome(score, score, true, exact);
 		check(!result.refusal && !result.differs, "the recorded final score");
 		const auto unreadable = final_score_outcome(score, {}, false, exact);
-		check(unreadable.refusal && std::string_view(unreadable.refusal) == "native_replay_final_score_unavailable" &&
-				  !unreadable.differs,
-			"an unreadable score must not claim that the score differed");
+		check(unreadable.unread && !unreadable.differs, "an unreadable score must not claim that the score differed");
+		check(exact ? unreadable.refusal && std::string_view(unreadable.refusal) == "native_replay_final_score_unavailable" :
+					  !unreadable.refusal,
+			"only an exact replay refuses a score it cannot read");
 	}
 	check(mismatch({2, 3}), "exact playback must refuse a changed winner");
 	check(mismatch({3, 2}), "exact playback must refuse a different loser's score");
 	const auto watch = final_score_outcome(score, {2, 3}, true, false);
 	check(!watch.refusal && watch.differs, "normal saved playback reports a different result without refusing");
+}
 
+PBD_TEST(PbdReplayDifference, OnlyTheSwitchSetToOneAsksForAnExactReplay)
+{
 	check(exact_requested("1"), "PBD_REPLAY_EXACT=1");
 	for (const char* value : {static_cast<const char*>(nullptr), "", "0", "2", "11", "1 ", "true"})
 		check(!exact_requested(value), "any other PBD_REPLAY_EXACT");

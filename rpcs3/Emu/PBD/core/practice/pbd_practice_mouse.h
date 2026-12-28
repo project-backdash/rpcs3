@@ -2,7 +2,6 @@
 
 #include <array>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -85,137 +84,14 @@ namespace pbd::practice::mouse
 		// should enter a mouse-bound attack or gyro after the emulation boundary has already resumed the game.
 		std::atomic<bool> captured_buttons{false};
 	};
-	inline shared_state& state()
-	{
-		static shared_state value;
-		return value;
-	}
-	inline std::atomic<bool>& captured_buttons() noexcept
-	{
-		return state().captured_buttons;
-	}
-
-	inline void publish(const layout& next)
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		if (!next.active || !(next.owner == shared.current.owner))
-		{
-			shared.pending.clear();
-			shared.hovered_page = -1;
-			shared.hovered_prompt = -1;
-		}
-		shared.current = next;
-	}
-	inline void enqueue(shared_state& shared, const command& next)
-	{
-		const bool hover = next.kind == action::hover_row || next.kind == action::hover_option;
-		if (hover && !shared.pending.empty() && shared.pending.back().kind == next.kind && shared.pending.back().owner == next.owner)
-			shared.pending.back() = next;
-		else if (shared.pending.size() < 32)
-			shared.pending.push_back(next);
-	}
-	inline bool pointer(float x, float y, float width, float height, bool click, float left = 0, float top = 0)
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		shared.hovered_page = -1;
-		shared.hovered_prompt = -1;
-		if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) || !std::isfinite(height) ||
-			!std::isfinite(left) || !std::isfinite(top) ||
-			width <= 0 || height <= 0 || x < left || y < top || x >= left + width || y >= top + height)
-			return false;
-		const auto& view = shared.current;
-		if (!view.active || !view.owner.generation || !std::isfinite(view.width) || !std::isfinite(view.height) ||
-			view.width <= 0 || view.height <= 0)
-			return false;
-		const float px = (x - left) * view.width / width, py = (y - top) * view.height / height;
-		// The control bar sits below every panel and dropdown, so it is checked first and answers in every state.
-		for (std::uint32_t i = 0; i < view.prompt_count && i < view.prompts.size(); ++i)
-		{
-			if (!view.prompts[i].area.contains(px, py))
-				continue;
-			shared.hovered_prompt = static_cast<int>(view.prompts[i].group);
-			if (click)
-				enqueue(shared, {view.owner, action::prompt, view.prompts[i].area.value});
-			return true;
-		}
-		if (view.modal)
-		{
-			for (std::uint32_t i = 0; i < view.option_count && i < view.options.size(); ++i)
-			{
-				if (!view.options[i].contains(px, py))
-					continue;
-				enqueue(shared, {view.owner, click ? action::choose_option : action::hover_option, view.options[i].value});
-				return true;
-			}
-			if (click)
-				enqueue(shared, {view.owner, action::dismiss, 0});
-			return click;
-		}
-		for (std::uint32_t i = 0; i < view.stepper_count && i < view.steppers.size(); ++i)
-		{
-			if (!view.steppers[i].contains(px, py))
-				continue;
-			if (click)
-				enqueue(shared, {view.owner, action::frequency, view.steppers[i].value});
-			return true;
-		}
-		for (std::uint32_t i = 0; i < view.page_count && i < view.pages.size(); ++i)
-		{
-			if (!view.pages[i].contains(px, py))
-				continue;
-			shared.hovered_page = static_cast<int>(view.pages[i].value);
-			if (click)
-				enqueue(shared, {view.owner, action::choose_page, view.pages[i].value});
-			return true;
-		}
-		for (std::uint32_t i = 0; i < view.row_count && i < view.rows.size(); ++i)
-		{
-			if (!view.rows[i].contains(px, py))
-				continue;
-			enqueue(shared, {view.owner, click ? action::choose_row : action::hover_row, view.rows[i].value});
-			return true;
-		}
-		return false;
-	}
-	inline void wheel(bool previous)
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		if (shared.current.active && shared.current.owner.generation)
-			enqueue(shared, {shared.current.owner, action::scroll, previous ? 0u : 1u});
-	}
-	inline void back()
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		if (shared.current.active && shared.current.owner.generation)
-			enqueue(shared, {shared.current.owner, action::back, 0});
-	}
-	inline int hovered_page(scope owner)
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		return shared.current.owner == owner && shared.current.active ? shared.hovered_page : -1;
-	}
-	inline int hovered_prompt(scope owner)
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		return shared.current.owner == owner && shared.current.active ? shared.hovered_prompt : -1;
-	}
-	inline std::optional<command> take(scope owner)
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		while (!shared.pending.empty())
-		{
-			const auto next = shared.pending.front();
-			shared.pending.pop_front();
-			if (next.owner == owner && owner.generation)
-				return next;
-		}
-		return {};
-	}
+	shared_state& state();
+	std::atomic<bool>& captured_buttons() noexcept;
+	void publish(const layout& next);
+	// The pointer moved or clicked at x, y of a window that shows the menu in the given area. Returns whether the menu took it.
+	bool pointer(float x, float y, float width, float height, bool click, float left = 0, float top = 0);
+	void wheel(bool previous);
+	void back();
+	int hovered_page(scope owner);
+	int hovered_prompt(scope owner);
+	std::optional<command> take(scope owner);
 } // namespace pbd::practice::mouse

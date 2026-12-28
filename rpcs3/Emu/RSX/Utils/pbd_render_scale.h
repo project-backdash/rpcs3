@@ -7,7 +7,7 @@
 #include <string>
 #include <string_view>
 
-namespace rsx::pbd
+namespace pbd
 {
 	struct render_scale_ratio
 	{
@@ -27,12 +27,13 @@ namespace rsx::pbd
 
 	inline render_scale_ratio render_ratio(std::uint16_t percentage)
 	{
-		// One process owns one presentation preference. Other applications keep their ordinary percentage scaling.
-		static const std::string resolution = []
-		{
-			const char* requested = ::pbd::configuration::current().find("PBD_RENDER_RESOLUTION");
-			return requested ? std::string(requested) : std::string{};
-		}();
+		// Other applications name no size and keep their ordinary percentage scaling.
+		static pbd::configuration::decoded_switch<std::string> decoded;
+		const auto& resolution = decoded.get([](const auto& switches)
+			{
+				const char* requested = switches.find("PBD_RENDER_RESOLUTION");
+				return std::string(requested ? requested : "");
+			});
 		// The in-game Settings menu switches between the launcher's sizes while the game runs, so a PBD process (one that asked
 		// for a size at all) keeps every launcher size exact, not only the one it started with.
 		if (!resolution.empty() && percentage == 67)
@@ -41,4 +42,4 @@ namespace rsx::pbd
 			return render_ratio(percentage, "2560x1440");
 		return render_ratio(percentage, resolution);
 	}
-} // namespace rsx::pbd
+} // namespace pbd

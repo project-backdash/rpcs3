@@ -372,6 +372,7 @@ namespace rsx
 
 		codepage* font::codepage_for(char32_t c)
 		{
+			std::lock_guard lock(m_pages_mutex);
 			const auto codepage_id = get_page_id(c);
 			if (codepage_cache.codepage_id == codepage_id && codepage_cache.page) [[likely]]
 			{
@@ -591,6 +592,7 @@ namespace rsx
 
 		const std::vector<u8>& font::get_glyph_data() const
 		{
+			std::lock_guard lock(m_pages_mutex);
 			constexpr u32 page_size = codepage::bitmap_width * codepage::bitmap_height;
 			const auto size = page_size * (m_glyph_map.size() + 1);
 

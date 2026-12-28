@@ -13,6 +13,7 @@
 #include "util/video_provider.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/PBD/core/display/pbd_shader_precompile_close.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/system_progress.hpp"
@@ -160,7 +161,25 @@ gs_frame::gs_frame(QScreen* screen, const QRect& geometry, const QIcon& appIcon,
 
 	m_progress_indicator = std::make_unique<progress_indicator>(0, 100);
 
-	pbd::game_window::hooks::create_controls(*this);
+	if (pbd::supported_title::running())
+	{
+		pbd::game_window::hooks::create_controls(*this);
+	}
+}
+
+static void save_active_screen(const QScreen* current_screen, gui_settings& settings);
+
+gs_frame::~gs_frame()
+{
+	pbd::game_window::hooks::shutdown(*this);
+	g_user_asked_for_screenshot = false;
+	g_user_asked_for_recording = false;
+	g_user_asked_for_frame_capture = false;
+	g_user_asked_for_fullscreen = false;
+	pad::g_home_menu_requested = false;
+
+	// Save active screen to gui settings
+	save_active_screen(screen(), *m_gui_settings);
 }
 
 static void save_active_screen(const QScreen* current_screen, gui_settings& settings)
@@ -178,17 +197,6 @@ static void save_active_screen(const QScreen* current_screen, gui_settings& sett
 	}
 
 	settings.SetValue(gui::gs_screen, screen_index);
-}
-
-gs_frame::~gs_frame()
-{
-	pbd::game_window::hooks::shutdown(*this);
-	g_user_asked_for_screenshot = false;
-	g_user_asked_for_recording = false;
-	g_user_asked_for_frame_capture = false;
-	g_user_asked_for_fullscreen = false;
-	pad::g_home_menu_requested = false;
-	save_active_screen(screen(), *m_gui_settings);
 }
 
 void gs_frame::load_gui_settings()
@@ -431,12 +439,18 @@ void gs_frame::handle_shortcut(gui::shortcuts::shortcut shortcut_key, const QKey
 	}
 	case gui::shortcuts::shortcut::gw_volume_up:
 	{
-		pbd::game_window::settings_menu::volume_key(m_settings.get(), 5);
+		if (pbd::supported_title::running())
+			pbd::game_window::settings_menu::volume_key(m_settings.get(), 5);
+		else
+			audio::change_volume(5);
 		break;
 	}
 	case gui::shortcuts::shortcut::gw_volume_down:
 	{
-		pbd::game_window::settings_menu::volume_key(m_settings.get(), -5);
+		if (pbd::supported_title::running())
+			pbd::game_window::settings_menu::volume_key(m_settings.get(), -5);
+		else
+			audio::change_volume(-5);
 		break;
 	}
 	case gui::shortcuts::shortcut::gw_toggle_mouse_gyro:
@@ -740,24 +754,25 @@ void gs_frame::hide()
 void gs_frame::show()
 {
 	Emu.CallFromMainThread([this]()
-		{
-			if (pbd::game_window::hooks::show(*this))
-				return;
-			QWindow::show();
+	{
+		if (pbd::game_window::hooks::show(*this))
+			return;
 
-			if (g_cfg.misc.start_fullscreen || m_start_games_fullscreen)
+		QWindow::show();
+
+		if (g_cfg.misc.start_fullscreen || m_start_games_fullscreen)
+		{
+			setVisibility(FullScreen);
+		}
+		else if (const QVariant var = m_gui_settings->GetValue(gui::gs_visibility); var.canConvert<QString>() && !m_gui_settings->GetValue(gui::gs_resize).toBool())
+		{
+			// Restore saved visibility from last time. Make sure not to hide the window, or the user can't access it anymore.
+			if (const Visibility visibility = gui::string_to_visibility(var.value<QString>()); visibility != Visibility::Hidden)
 			{
-				setVisibility(FullScreen);
+				setVisibility(visibility);
 			}
-			else if (const QVariant var = m_gui_settings->GetValue(gui::gs_visibility); var.canConvert<QString>() && !m_gui_settings->GetValue(gui::gs_resize).toBool())
-			{
-				// Restore saved visibility from last time. Make sure not to hide the window, or the user can't access it anymore.
-				if (const Visibility visibility = gui::string_to_visibility(var.value<QString>()); visibility != Visibility::Hidden)
-				{
-					setVisibility(visibility);
-				}
-			}
-		});
+		}
+	});
 }
 
 display_handle_t gs_frame::handle() const
@@ -767,13 +782,13 @@ display_handle_t gs_frame::handle() const
 		return reinterpret_cast<HWND>(m_game_host->native_handle());
 	return reinterpret_cast<HWND>(this->winId());
 #elif defined(__APPLE__)
-	return reinterpret_cast<void*>(this->winId()); // NSView
+	return reinterpret_cast<void*>(this->winId()); //NSView
 #else
 #ifdef HAVE_WAYLAND
-	QPlatformNativeInterface* native = QGuiApplication::platformNativeInterface();
-	struct wl_display* wl_dpy = static_cast<struct wl_display*>(
+	QPlatformNativeInterface *native = QGuiApplication::platformNativeInterface();
+	struct wl_display *wl_dpy = static_cast<struct wl_display *>(
 		native->nativeResourceForWindow("display", NULL));
-	struct wl_surface* wl_surf = static_cast<struct wl_surface*>(
+	struct wl_surface *wl_surf = static_cast<struct wl_surface *>(
 		native->nativeResourceForWindow("surface", const_cast<QWindow*>(static_cast<const QWindow*>(this))));
 	if (wl_dpy != nullptr && wl_surf != nullptr)
 	{
@@ -786,7 +801,7 @@ display_handle_t gs_frame::handle() const
 		return std::make_pair(XOpenDisplay(0), static_cast<ulong>(this->winId()));
 	}
 #else
-	fmt::throw_exception("Vulkan X11 support disabled at compile-time.");
+		fmt::throw_exception("Vulkan X11 support disabled at compile-time.");
 #endif
 #endif
 }
@@ -841,16 +856,16 @@ pbd::display_rate::sample gs_frame::client_display_rate()
 	pbd::display_rate::sample rate{20., "Qt screen query (minimum 20 Hz)"};
 
 	Emu.BlockingCallFromMainThread([&rate]()
-		{
-			const QList<QScreen*> screens = QGuiApplication::screens();
+	{
+		const QList<QScreen*> screens = QGuiApplication::screens();
 
-			for (int i = 0; i < screens.count(); i++)
-			{
-				const auto screen = ::at32(screens, i);
-				if (const auto hz = screen->refreshRate(); hz > rate.hz)
-					rate = {hz, "Qt QScreen::refreshRate, fastest screen " + screen->name().toStdString()};
-			}
-		});
+		for (int i = 0; i < screens.count(); i++)
+		{
+			const auto screen = ::at32(screens, i);
+			if (const auto hz = screen->refreshRate(); hz > rate.hz)
+				rate = {hz, "Qt QScreen::refreshRate, fastest screen " + screen->name().toStdString()};
+		}
+	});
 
 	return rate;
 }
@@ -858,6 +873,7 @@ pbd::display_rate::sample gs_frame::client_display_rate()
 void gs_frame::flip(draw_context_t /*context*/, bool skip_frame)
 {
 	static Timer fps_t;
+
 	pbd::game_window::hooks::before_flip(*this, skip_frame);
 	if (!m_flip_showed_frame)
 	{
@@ -1273,7 +1289,7 @@ bool gs_frame::event(QEvent* ev)
 
 		m_game_host->shutdown();
 
-		if (pbd::game_window::can_destroy(Emu.GetStatus(false)))
+		if (pbd::supported_title::running() ? pbd::game_window::can_destroy(Emu.GetStatus(false)) : Emu.IsStopped())
 		{
 			// This should be unreachable, but never say never. Properly close the window anyway.
 			close();

@@ -34,7 +34,7 @@ namespace
 	struct blocked_attack
 	{
 		calculator frames;
-		punish::watch watch;
+		punish::watch watch{};
 
 		explicit blocked_attack(u32 dummy_free = 40, ready_state dummy_state = ready_state::stand)
 		{
@@ -68,7 +68,7 @@ namespace
 	};
 } // namespace
 
-PBD_TEST(PbdPracticePunish, ContactFrameIsKept)
+PBD_TEST(PbdPracticePunish, AContactKeepsTheFrameItWasAppliedOn)
 {
 	blocked_attack sample;
 	check(sample.frames.latest[1].impact == 114 && sample.frames.latest[1].contacted, "the contact keeps the frame it was applied on");
@@ -79,7 +79,7 @@ PBD_TEST(PbdPracticePunish, ContactFrameIsKept)
 	check(!sample.frames.latest[1].impact && !sample.frames.latest[1].contacted, "a new attack has no contact yet");
 }
 
-PBD_TEST(PbdPracticePunish, InTimeIsPunished)
+PBD_TEST(PbdPracticePunish, AnAttackInTimePunishes)
 {
 	blocked_attack sample;
 	check(!sample.at(114) && !sample.watch.waiting(), "the gap waits for the block reaction's numbers");
@@ -167,7 +167,7 @@ PBD_TEST(PbdPracticePunish, OneFrameLateIsLate)
 	}
 }
 
-PBD_TEST(PbdPracticePunish, LateAndSlowAttacks)
+PBD_TEST(PbdPracticePunish, ALateOrTooSlowAttackDoesNotPunish)
 {
 	{
 		blocked_attack sample;
@@ -218,7 +218,8 @@ PBD_TEST(PbdPracticePunish, ACrouchingDummyGuardsEveryLevelFromTheSameFrame)
 		sample.at(115);
 		sample.attack(126, 13, contact::block, mid);
 		const auto judged = sample.at(139);
-		check(judged && judged->outcome == punish::verdict::late && judged->blocked && judged->frames == 1, "an i13 mid lands once the dummy stands and guards");
+		check(
+			judged && judged->outcome == punish::verdict::late && judged->blocked && judged->frames == 1, "an i13 mid lands once the dummy stands and guards");
 		check(punish::text(*judged) == "TOO SLOW\ti13 can't punish -12 FC: use i12 or faster");
 	}
 	{

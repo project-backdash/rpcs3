@@ -1,9 +1,11 @@
 #include "pbd_test.h"
 
 #include "Emu/PBD/core/input/pbd_input_taps.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Input/pbd_controller_backend.h"
 #include "Input/pbd_controller_ports.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <initializer_list>
@@ -16,7 +18,8 @@ namespace
 
 	using pbd::test::check;
 
-	constexpr std::uint16_t square = 0x0080, cross = 0x0040, forward = 0x2000;
+	using pbd::pad_bits::cross, pbd::pad_bits::square;
+	constexpr std::uint16_t forward = pbd::pad_bits::right;
 	constexpr std::uint64_t frame_us = 16'667;
 
 	struct slot_word
@@ -156,7 +159,7 @@ PBD_TEST(PbdInputTaps, OldTapsExpire)
 	check(tap_state.read(reader::continuation, 2'000'000) == 0, "A reader that stopped reading does not get a tap when it reads again");
 }
 
-PBD_TEST(PbdInputTaps, RingSlotsOvertaken)
+PBD_TEST(PbdInputTaps, ATapInAnOvertakenSlotReadsOnce)
 {
 	ring_reader ring;
 	auto slots = ring_with({{9, 0}});
@@ -177,7 +180,7 @@ PBD_TEST(PbdInputTaps, RingSlotsOvertaken)
 	check(ring.read(slots, 18, slots[17 & 15]) == forward, "No new slot: the newest word as it is");
 }
 
-PBD_TEST(PbdInputTaps, RingHistoryLimits)
+PBD_TEST(PbdInputTaps, OnlyReadableSlotsAddToARead)
 {
 	ring_reader ring;
 	auto slots = ring_with({{99, 0}});

@@ -1,0 +1,104 @@
+name: PBD memory checks
+
+# Builds core and its tests with GCC's checkers. The address and undefined behaviour checkers fail the job when a test
+# reaches outside a buffer, even when its result is right. The thread checker reports memory that two threads use without
+# an order between them. Once a week a fuzzer also makes up packets, replays, spectator files and texts for the readers
+# of what another PC wrote.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pbd-memory-checks-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core under the ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: memory checkers
+            checkers: address,undefined
+          - name: thread checker
+            checkers: thread
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: zstd header
+        run: git submodule update --init 3rdparty/zstd/zstd
+
+      - name: Install GCC, Ninja, GoogleTest and zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ ninja-build libgtest-dev libzstd-dev
+
+      # GCC reads the checkers' own calls as possible overruns, so these three warnings stay warnings here. They are errors in
+      # the ordinary build of core.
+      - name: Build
+        run: |
+          cmake -S core -B build/checked -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=${{ matrix.checkers }} -fno-sanitize-recover=all -fno-omit-frame-pointer \
+              -Wno-error=array-bounds -Wno-error=format-truncation -Wno-error=maybe-uninitialized"
+          cmake --build build/checked
+
+      # The thread checker keeps its own memory at fixed addresses, which a program loaded at random ones may already occupy.
+      - name: Test
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: setarch "$(uname -m)" -R ctest --test-dir build/checked --output-on-failure --no-tests=error
+
+  fuzz:
+    name: Fuzz the ${{ matrix.target }} reader
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [peer, replay, spectator, text]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: zstd header
+        run: git submodule update --init 3rdparty/zstd/zstd
+
+      - name: Install Clang 18, Ninja, GoogleTest and zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libclang-rt-18-dev ninja-build libgtest-dev libzstd-dev
+
+      # The inputs that earlier weeks kept are where this week starts.
+      - name: Inputs of earlier runs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/found
+          key: pbd-fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: pbd-fuzz-${{ matrix.target }}-
+
+      # Clang would take the headers of the newest GCC on this system, and Clang 18 cannot compile core with those of GCC 14.
+      - name: Build
+        run: |
+          cmake -S core -B build/fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++-18 -DPBD_CORE_FUZZER=ON \
+            -DCMAKE_CXX_FLAGS="--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all"
+          cmake --build build/fuzz --target pbd_fuzz_seeds pbd_fuzz_${{ matrix.target }}
+
+      - name: Fuzz
+        run: |
+          mkdir -p build/found
+          build/fuzz/pbd_fuzz_seeds build/seeds
+          build/fuzz/pbd_fuzz_${{ matrix.target }} -max_total_time=600 -fork=4 build/found build/seeds/${{ matrix.target }}

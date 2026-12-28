@@ -38,12 +38,12 @@ PBD_TEST(PbdWatchView, SavedNamesRoundTripAndAnythingElseIsFull)
 		check(parse(name(v)) == v);
 	check(name(view::full) == "full" && name(view::overlay) == "overlay" && name(view::controls) == "controls" && name(view::clean) == "clean");
 	for (const std::string_view other : {"", "x", "FULL", "Clean", " clean", "clean ", "null"})
-		check(parse(other) == view::full);
+		check(parse(other) == view::full, other);
 	check(saved(R"({"game":{"watchView":"clean"},"video":{"vsync":true}})") == view::clean);
 	check(saved(R"({"game":{"practiceOnlineStrip":"fade-5","watchView":"overlay"}})") == view::overlay);
 	for (const std::string_view settings : {R"({"game":{"watchView":null}})", R"({"game":{"watchView":"x"}})", R"({"game":{"watchView":""}})",
 			 R"({"game":{"watchView":3}})", R"({"game":{}})", R"({"game":"clean"})", R"({})", "", "not json", R"({"watchView":"clean"})"})
-		check(saved(settings) == view::full);
+		check(saved(settings) == view::full, settings);
 }
 
 PBD_TEST(PbdWatchView, ABroadcastNeverAppliesTheView)
@@ -99,7 +99,7 @@ PBD_TEST(PbdWatchView, AHeldGameTakesTheHandedViewOnlyFromAnExactFile)
 			 R"({"schema":"pbd-watch-view-1","view":"Clean"})", R"({"schema":"pbd-watch-view-1","view":"x"})", R"({"schema":"pbd-watch-view-1","view":""})",
 			 R"({"schema":"pbd-watch-view-1","view":null})", R"({"schema":"pbd-watch-view-1","view":2})",
 			 R"({"schema":"pbd-watch-view-1","view":"clean","extra":1})", R"(["pbd-watch-view-1","clean"])", "not json"})
-		check(!handed(wrong));
+		check(!handed(wrong), wrong);
 	// The handed view is the launcher's saved value: it is not a change of this run, and it replaces the start-up value.
 	state s;
 	start(view::overlay, s);
@@ -156,14 +156,13 @@ PBD_TEST(PbdWatchView, TheClickThatFocusesTheWindowIsNotAClickOnThePicture)
 
 PBD_TEST(PbdWatchView, ScoreStripCoversBothGameLabels)
 {
-	namespace hud = rsx::overlays::pbd;
+	namespace hud = rsx::overlays::pbd_ui;
 	namespace tabs = hud::score_strip;
 	pbd::replay_viewer::snapshot replay;
 	replay.enabled = 1;
 	replay.strip = {"Koi", "Rook", 3, 1, 2};
 	pbd::spectator_ui::view watch;
 	watch.present = watch.shown = watch.strip = true;
-	const auto& band = tabs::art::get().band;
 	for (const auto v : {view::full, view::overlay, view::controls, view::clean})
 	{
 		hud::layer layer;
@@ -172,7 +171,7 @@ PBD_TEST(PbdWatchView, ScoreStripCoversBothGameLabels)
 		// Isolate the backing from the text, which needs the running game's font manager.
 		if (visible)
 			for (const bool right : {false, true})
-				tabs::fill(layer, hud::layer::b_under, band, tabs::look::band, right);
+				tabs::draw_band(layer, right);
 		rsx::overlays::compiled_resource out;
 		layer.flush(out);
 		if (v == view::controls || v == view::clean)
@@ -182,7 +181,7 @@ PBD_TEST(PbdWatchView, ScoreStripCoversBothGameLabels)
 		}
 		check(out.draw_commands.size() == 1);
 		const auto& command = out.draw_commands.front();
-		check(command.config.external_data_ref == &band && command.config.color.a == 1.f);
+		check(command.config.external_data_ref && command.config.color.a == 1.f);
 		const auto& vertices = command.verts;
 		check(vertices.size() == 16);
 		// Both titles, including their outlines, fit these bounds on the 1280 x 720 canvas.
@@ -203,6 +202,8 @@ PBD_TEST(PbdWatchView, ScoreStripCoversBothGameLabels)
 				}
 				check(covered, "Game label not covered");
 			}
+		const auto* image = static_cast<const rsx::overlays::image_info_base*>(command.config.external_data_ref);
+		const auto& band = static_cast<const hud::raw_rgba&>(*image);
 		for (usz i = 3; i < band.pixels.size(); i += 4)
 			check(band.pixels[i] == 255, "Translucent backing");
 	}

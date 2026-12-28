@@ -13,10 +13,9 @@ namespace
 	{
 		return {1, 100, 10, 17, 44, id, 1000, {78, 77}, false, true};
 	}
-
 } // namespace
 
-PBD_TEST(PbdPracticeStage, CheckCatalog)
+PBD_TEST(PbdPracticeStage, EachRowIsAStageTheGameLoads)
 {
 	// The main-row stages first, then the Original-row stages, then Random.
 	constexpr std::array<std::uint32_t, 34> expected{17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
@@ -35,6 +34,10 @@ PBD_TEST(PbdPracticeStage, CheckCatalog)
 	check(!stage::resolve(35, 0) && !stage::resolve(0xffffffff, 0), "invalid rows have no load target");
 	check(!stage::valid(14) && !stage::valid(16) && !stage::valid(35) && !stage::valid(36),
 		"unlisted native stage IDs are refused");
+}
+
+PBD_TEST(PbdPracticeStage, TheRandomRowGivesOneOfTheStages)
+{
 	for (std::uint32_t at = 0; at < 65536; ++at)
 	{
 		const auto id = stage::resolve(34, at * 65537u);
@@ -43,7 +46,7 @@ PBD_TEST(PbdPracticeStage, CheckCatalog)
 	check(stage::resolve(34, 0) == 17u && stage::resolve(34, 0xffffffff) == 15u, "random boundary words");
 }
 
-PBD_TEST(PbdPracticeStage, CheckLoadWatch)
+PBD_TEST(PbdPracticeStage, ALoadIsCompleteWhenTheNewArenaFights)
 {
 	for (const auto& named : pbd::stage_names::names)
 	{
@@ -69,6 +72,10 @@ PBD_TEST(PbdPracticeStage, CheckLoadWatch)
 		}
 		check(watch.step(now) == stage::progress::none, "completion is consumed once");
 	}
+}
+
+PBD_TEST(PbdPracticeStage, AnotherStageFighterModeOrTheDeadlineEndsALoad)
+{
 	for (unsigned failure = 0; failure < 5; ++failure)
 	{
 		stage::load_watch watch;
@@ -90,6 +97,10 @@ PBD_TEST(PbdPracticeStage, CheckLoadWatch)
 		check(watch.step(now) == (failure == 4 ? stage::progress::timed_out : stage::progress::invalid),
 			"wrong stage, fighters, mode or deadline cannot complete a load");
 	}
+}
+
+PBD_TEST(PbdPracticeStage, ALoadSurvivesTheCountersRolloverButNotANewEmulation)
+{
 	stage::load_watch watch;
 	auto now = arena(31);
 	watch.begin(1, 0xfffffffbu, 31, now.rows);

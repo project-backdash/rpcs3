@@ -67,7 +67,6 @@ PBD_TEST(PbdPracticeInputDelay, BothTrainingModesListInputDelayFramesAboveRestor
 		"each mode's own row is Input Delay Frames");
 	check(!input_delay_row(training_mode::defense, practice_rows::input_delay) &&
 			  !input_delay_row(training_mode::offense, practice_rows::first + dummy_rows::input_delay) &&
-			  !input_delay_row(training_mode::cpu, practice_rows::input_delay) &&
 			  !input_delay_row(training_mode::offense, practice_rows::restore),
 		"no other row is");
 	check(!game_option_row(training_mode::offense, practice_rows::input_delay) &&

@@ -6,9 +6,8 @@
 #include <util/types.hpp>
 
 #include "Emu/PBD/core/session/pbd_stage_sync.h"
+#include "Emu/PBD/emulator/game/pbd_function_hook_game.h"
 
-#include <atomic>
-#include <map>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -37,17 +36,12 @@ namespace pbd::fn_hook
 	// --pbd-ppu-codegen identity reads them; it is asked with no title loaded.
 	const std::vector<u32>& configured_observers() noexcept;
 	const std::vector<u32>& configured_skippable() noexcept;
-	// The immutable setting used by the runtime probe, not a second environment declaration.
-	bool keyed_draws_enabled() noexcept;
 
 	// Called by the main ELF loader for the supported title only, before guest execution or compilation. Invalid
 	// configuration stops the launch.
 	bool validate_configuration(const std::vector<std::pair<u32, u32>>& code_ranges);
 	[[noreturn]] void reject_configuration_launch() noexcept;
 	[[noreturn]] void reject_boot_launch(std::string_view reason, int code, const char* description) noexcept;
-	// A checkpoint holds raw HLE slot addresses, so it loads only on a build with the same slot table: given the digest of
-	// every slot key it was made with (PBD_HLE_ORDER_EXPECT), any other build refuses the boot (exit 79).
-	void check_hle_slot_digest(u64 digest);
 
 	// Run-time side.
 	// The generated code calls this at every probe point.
@@ -86,34 +80,6 @@ namespace pbd::fn_hook
 	}
 #endif
 
-	// The session publishes the boundary it is in and whether this is a re-execution, so events can be attributed.
-	inline std::atomic<u32> current_tick{0};
-	inline std::atomic<u32> current_pass{0}; // 0 = live, 1 = re-executed
-	// Session exit gate (session storage::session_exit_gate): the first tick + 1 at which the gated screen's last readiness test found its slot
-	// ready (0 = not yet; the session resets it at the screen's first frame), and whether the session holds that test failing in this tick.
-	inline std::atomic<u32> gate_ready_tick{0};
-	inline std::atomic<u32> gate_hold{0};
-	// Watcher resource readiness: 0 = ordinary guest, 1 = retain scene 1, 2 = finish native loading for scene 2.
-	inline std::atomic<u32> spectator_vs_init_gate{0};
-	// Rematch's final scene-1 resource predicate shares the peers' existing loading exit gate.
-	inline std::atomic<bool> rematch_vs_init_gate{false};
-	// Stage sync: the mob controllers initialised outside the battle since the last match start (each controller's
-	// address, in creation order). Owner PPU thread only (the probes and the session both run on it); the session digests and clears it at match start.
-	inline std::vector<u32> stage_controllers;
-	// Draw diagnostics for diagnostic builds: between a menu barrier and the match-start reseed, counts each generator
-	// draw per caller with a digest of its starting state.
-	inline std::atomic<u32> draw_statistics_active{1};
-	// Keyed draws (PBD_SESSION_KEYED_DRAWS=1): in the same window every owner rand() returns a value keyed by seed,
-	// segment, caller and that caller's count.
-	inline std::atomic<u32> keyed_segment{0};
-	inline std::map<u32, u32> keyed_counts;
-	// Keyed-draw check: libc rand() calls of the owner thread inside the keyed window during a RE-EXECUTED frame.
-	// Lockstep menus should keep this at 0; anything else is reported loudly (the keyed state would not be reproduced by the live pass).
-	inline std::atomic<u64> keyed_in_replay{0};
-	// Guest sys_ppu_thread_detach attempts, including failed calls; cleared on resident game reset. Caller and target identify the thread
-	// lifetime being changed; this count alone does not establish a voice fault or a session termination.
-	inline std::atomic<u32> thread_detaches{0};
-	inline std::map<std::pair<u32, u32>, std::pair<u32, u64>> draw_statistics;
 	void note_boundary(u32 tick, bool replay) noexcept;
 
 	// Written after all emulation threads have joined, next to the session's other records.

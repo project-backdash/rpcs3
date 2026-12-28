@@ -1,12 +1,11 @@
 #pragma once
 
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
+
 #include <algorithm>
 #include <atomic>
-#include <bit>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -32,11 +31,6 @@ namespace pbd::shader_build
 		std::uint32_t prebuild_queued = 0, prebuild_built = 0;
 	};
 
-	inline std::uint64_t steady_ns() noexcept
-	{
-		return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-	}
-
 	// Single writer (the RSX thread) for the build fields; any thread may read. The end stamp is stored before the start
 	// is cleared, so a reader that sees no build in progress also sees the end of the one that just finished.
 	class live
@@ -47,28 +41,8 @@ namespace pbd::shader_build
 		std::atomic<bool> m_fight{false};
 
 	public:
-		void begin(kind what, std::uint64_t options, std::uint64_t state_hash, std::uint32_t vertex_id, std::uint32_t fragment_id, std::uint64_t now) noexcept
-		{
-			m_kind.store(static_cast<std::uint32_t>(what), std::memory_order_relaxed);
-			m_options.store(options, std::memory_order_relaxed);
-			m_state.store(state_hash, std::memory_order_relaxed);
-			m_vertex.store(vertex_id, std::memory_order_relaxed);
-			m_fragment.store(fragment_id, std::memory_order_relaxed);
-			m_started.store(std::max<std::uint64_t>(now, 1), std::memory_order_release);
-		}
-
-		void end(std::uint64_t now) noexcept
-		{
-			const std::uint64_t started = m_started.load(std::memory_order_relaxed);
-			if (!started)
-				return;
-			const std::uint64_t took = now > started ? now - started : 0;
-			if (took > m_longest.load(std::memory_order_relaxed))
-				m_longest.store(took, std::memory_order_relaxed);
-			m_builds.fetch_add(1, std::memory_order_relaxed);
-			m_ended.store(std::max<std::uint64_t>(now, 1), std::memory_order_release);
-			m_started.store(0, std::memory_order_release);
-		}
+		void begin(kind what, std::uint64_t options, std::uint64_t state_hash, std::uint32_t vertex_id, std::uint32_t fragment_id, std::uint64_t now) noexcept;
+		void end(std::uint64_t now) noexcept;
 
 		void prebuild_queued(std::uint32_t count) noexcept
 		{
@@ -91,29 +65,10 @@ namespace pbd::shader_build
 			return m_fight.load(std::memory_order_relaxed);
 		}
 
-		facts read() const noexcept
-		{
-			facts result;
-			result.started_ns = m_started.load(std::memory_order_acquire);
-			result.ended_ns = m_ended.load(std::memory_order_acquire);
-			result.current = result.started_ns ? static_cast<kind>(m_kind.load(std::memory_order_relaxed)) : kind::none;
-			result.options = m_options.load(std::memory_order_relaxed);
-			result.state_hash = m_state.load(std::memory_order_relaxed);
-			result.vertex_id = m_vertex.load(std::memory_order_relaxed);
-			result.fragment_id = m_fragment.load(std::memory_order_relaxed);
-			result.builds = m_builds.load(std::memory_order_relaxed);
-			result.longest_ns = m_longest.load(std::memory_order_relaxed);
-			result.prebuild_queued = m_prebuild_queued.load(std::memory_order_relaxed);
-			result.prebuild_built = m_prebuild_built.load(std::memory_order_relaxed);
-			return result;
-		}
+		facts read() const noexcept;
 	};
 
-	inline live& renderer() noexcept
-	{
-		static live state;
-		return state;
-	}
+	live& renderer() noexcept;
 
 	// Marks the RSX thread inside a build or wait for its lifetime.
 	class scope
@@ -134,47 +89,10 @@ namespace pbd::shader_build
 		scope& operator=(const scope&) = delete;
 	};
 
-	inline const char* kind_text(kind what) noexcept
-	{
-		switch (what)
-		{
-		case kind::variant: return "interpreter variant build";
-		case kind::wait: return "wait for a program building elsewhere";
-		default: return "none";
-		}
-	}
-
-	inline std::string prebuild_text(const facts& value)
-	{
-		return "interpreter variants prebuilt " + std::to_string(value.prebuild_built) + " of " + std::to_string(value.prebuild_queued);
-	}
+	std::string prebuild_text(const facts& value);
 
 	// One line for the freeze probe and the stall stop.
-	inline std::string describe(const facts& value, std::uint64_t now_ns)
-	{
-		const auto ms = [](std::uint64_t ns)
-		{
-			return std::to_string(ns / 1'000'000);
-		};
-		std::string text = "RSX shader build: ";
-		if (value.current != kind::none)
-		{
-			char ids[96];
-			std::snprintf(ids, sizeof(ids), "options 0x%04llx, state %016llx", static_cast<unsigned long long>(value.options), static_cast<unsigned long long>(value.state_hash));
-			text += "inside " + std::string(kind_text(value.current)) + " for " + ms(now_ns > value.started_ns ? now_ns - value.started_ns : 0) + " ms (" + ids;
-			if (value.current == kind::wait)
-				text += ", vp " + std::to_string(value.vertex_id) + " fp " + std::to_string(value.fragment_id);
-			text += ")";
-		}
-		else
-		{
-			text += "none";
-			if (value.ended_ns)
-				text += " (last ended " + ms(now_ns > value.ended_ns ? now_ns - value.ended_ns : 0) + " ms ago)";
-		}
-		text += ", builds " + std::to_string(value.builds) + ", longest " + ms(value.longest_ns) + " ms, " + prebuild_text(value);
-		return text;
-	}
+	std::string describe(const facts& value, std::uint64_t now_ns);
 
 	// A record names one interpreter variant a draw needed: compiler options and pipeline state. The renderer writes the
 	// state bytes after this header; the name repeats the options and the state hash so a damaged file is skipped.
@@ -196,41 +114,10 @@ namespace pbd::shader_build
 	// drivers seen), spread over boot, standby and the VS load; prebuilding stops when the fight begins.
 	inline constexpr std::size_t prebuild_limit = 64;
 
-	inline std::uint64_t fnv1a64(const void* data, std::size_t size) noexcept
-	{
-		std::uint64_t hash = 0xcbf29ce484222325ull;
-		const auto* bytes = static_cast<const unsigned char*>(data);
-		for (std::size_t i = 0; i < size; ++i)
-			hash = (hash ^ bytes[i]) * 0x100000001b3ull;
-		return hash;
-	}
-
-	// 16 option bits, of which at most one alpha test comparison.
-	inline bool options_valid(std::uint64_t options) noexcept
-	{
-		return options <= 0xffff && std::popcount(options & 0xfc00) <= 1;
-	}
-
-	inline std::string record_name(std::uint64_t options, std::uint64_t state_hash)
-	{
-		char name[48];
-		std::snprintf(name, sizeof(name), "%04llx-%016llx.bin", static_cast<unsigned long long>(options), static_cast<unsigned long long>(state_hash));
-		return name;
-	}
-
-	// The checks that need no renderer: size, magic, version, the same GPU, options, and a name matching the contents.
-	inline bool header_valid(const record_header& header, std::uint64_t file_bytes, std::uint32_t vendor_id, std::uint32_t device_id,
-		std::uint32_t state_bytes) noexcept
-	{
-		return file_bytes == sizeof(record_header) + state_bytes && header.magic == record_magic && header.version == record_version &&
-		       header.vendor_id == vendor_id && header.device_id == device_id && header.state_bytes == state_bytes && options_valid(header.options);
-	}
-
-	inline bool record_valid(const std::string& name, const record_header& header, std::uint64_t file_bytes, std::uint32_t vendor_id,
-		std::uint32_t device_id, const void* state, std::uint32_t state_bytes) noexcept
-	{
-		return header_valid(header, file_bytes, vendor_id, device_id, state_bytes) && name == record_name(header.options, fnv1a64(state, state_bytes));
-	}
+	std::uint64_t hash_state(const void* state, std::size_t size) noexcept;
+	std::string record_name(std::uint64_t options, std::uint64_t state_hash);
+	bool record_valid(const std::string& name, const record_header& header, std::uint64_t file_bytes, std::uint32_t vendor_id,
+		std::uint32_t device_id, const void* state, std::uint32_t state_bytes) noexcept;
 
 	struct record_file
 	{

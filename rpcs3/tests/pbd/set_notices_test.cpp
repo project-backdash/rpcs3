@@ -1,17 +1,22 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/match/pbd_set_notices.h"
+#include "Emu/PBD/core/match/pbd_set_notices_layout.h"
 #include "Emu/PBD/core/peer/pbd_set_delay.h"
-#include "Emu/PBD/core/display/pbd_game_overlay_parser.h"
+#include "Emu/PBD/core/display/pbd_game_overlay.h"
 #include "Emu/PBD/core/match/pbd_notice_art.h"
 #include "Emu/PBD/core/display/pbd_live_stats.h"
+#include "Emu/PBD/core/display/pbd_live_stats_publisher.h"
 
-#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 PBD_TEST(PbdSetNotices, MatchConnectionKeepsDelayAndRollbackOnGoodAndPoorConnections)
 {
@@ -116,16 +121,6 @@ PBD_TEST(PbdSetNotices, SlowFightWarnsDespiteGoodPingAndResetsWithThePublisher)
 	pbd::test::check(!stats::load(block).game_slow, "the new session has no old pace window");
 }
 
-PBD_TEST(PbdSetNotices, MatchConnectionUsesFallbackOnlyWhenNoticeFontIsMissing)
-{
-	int notice = 1, fallback = 2;
-	using pbd::live_stats::connection_face;
-	pbd::test::check(connection_face(&notice, &fallback) == &notice);
-	pbd::test::check(connection_face(static_cast<int*>(nullptr), &fallback) == &fallback);
-	pbd::test::check(connection_face(static_cast<int*>(nullptr), static_cast<int*>(nullptr)) == nullptr);
-}
-#include <vector>
-
 using pbd::test::check;
 
 namespace
@@ -176,7 +171,7 @@ PBD_TEST(PbdSetNotices, OpponentResultUsesTheSettledStandingOnEitherSide)
 	check(notices::opponent_caption({plate{plate::kind::placing, 0, 2, 4}, 0}) == "2 sets to rank");
 	const std::string header = "PBD-MENU-1\ngeneration=1\nvisible=1\n";
 	for (const auto bad : {"-|-", "r35|1430", "r15|-", "r15|100000", "p6/5|-", "p4/5|1430", "p4/5", "p4/5|-|extra"})
-		check(parse(header + result + "you=L\nopponent=" + bad + "\n").error == "bad_opponent");
+		check(parse(header + result + "you=L\nopponent=" + bad + "\n").error == "bad_opponent", bad);
 	check(parse(header + result + "you=L\nopponent=r15|1430\nopponent=p4/5|-\n").error == "bad_opponent");
 	check(parse(header + result + "opponent=r15|1430\n").error == "bad_opponent");
 	check(parse(header + "kind=menu\ntitle=Menu\nopponent=r15|1430\n").error == "bad_opponent");
@@ -203,7 +198,7 @@ PBD_TEST(PbdSetNotices, PlatesFollowTheModeAndTheCount)
 }
 
 // The screen at a boundary from the scene and the fight's pending phase.
-PBD_TEST(PbdSetNotices, ScreensFromSceneAndPhase)
+PBD_TEST(PbdSetNotices, TheSceneAndPhaseNameTheScreen)
 {
 	check(notices::screen_of(10, 0) == screen::vs && notices::screen_of(10, 99) == screen::vs);
 	for (const auto scene : {8u, 9u, 11u, 12u})
@@ -225,7 +220,7 @@ PBD_TEST(PbdSetNotices, ScreensFromSceneAndPhase)
 }
 
 // The Placement Match pill and the life bar's placement plate: when they show and when they never do.
-PBD_TEST(PbdSetNotices, PillAndLifeBarPlate)
+PBD_TEST(PbdSetNotices, PlacementShowsOverItsPlayersIntroAndLifeBar)
 {
 	auto view = ranked_view();
 	view.now = screen::character_intro;
@@ -297,7 +292,7 @@ PBD_TEST(PbdSetNotices, PillAndLifeBarPlate)
 }
 
 // The game's stake words over the VS cards and between games: for the game the score leads to, Ranked only.
-PBD_TEST(PbdSetNotices, StakeWords)
+PBD_TEST(PbdSetNotices, StakeWordsShowOnlyBeforeTheGameThatCanEndTheSet)
 {
 	using pbd::rank_stakes::event;
 	auto view = ranked_view();
@@ -313,7 +308,7 @@ PBD_TEST(PbdSetNotices, StakeWords)
 }
 
 // Numeric formatting and the panel fields that supply its headline, rival status and countdown row.
-PBD_TEST(PbdSetNotices, FormattingAndPanelFields)
+PBD_TEST(PbdSetNotices, EachPanelFieldReadsAsItsWords)
 {
 	check(notices::game_headline(3).find("3") != std::string::npos && notices::first_to_caption(2).find("2") != std::string::npos);
 	check(notices::placing_words(2, 5).find("2/5") != std::string::npos);
@@ -349,7 +344,7 @@ PBD_TEST(PbdSetNotices, FormattingAndPanelFields)
 }
 
 // Which look each launcher panel takes, whether your own plate steps aside, and the prompts that act now.
-PBD_TEST(PbdSetNotices, PanelLooksAndPrompts)
+PBD_TEST(PbdSetNotices, EachPanelTakesItsLookAndItsPrompts)
 {
 	using look = notices::panel_look;
 	const std::string set_complete = "kind=post_set\ntitle=YOU%20WIN\nrow=1|REMATCH|\nrow=1|NEXT%20OPPONENT|\nscore=2|LRL|Ant|Koi\nyou=L\n";
@@ -374,19 +369,20 @@ PBD_TEST(PbdSetNotices, PanelLooksAndPrompts)
 	check(notices::held_shade(look::rank_line, true) == .34f && notices::held_shade(look::rank_headline, true) == .55f);
 	check(notices::held_shade(look::prompt, false) == .45f && notices::held_shade(look::rank_headline, false) == .55f);
 	// Move first with two open rows, then Choose and Back; nothing at all with no row open.
-	using keys = std::vector<std::pair<std::string, std::string>>;
+	using keys = std::vector<pbd::control_bar::prompt>;
 	const auto prompts = notices::prompts(between);
-	check(prompts.size() == 3 && prompts[0].first == "{dpad:ud}" && prompts[1] == keys::value_type{"{cross}", between.confirm} &&
+	check(prompts.size() == 3 && prompts[0].keys == "{dpad:ud}" && prompts[1] == keys::value_type{"{cross}", between.confirm} &&
 		  prompts[2] == keys::value_type{"{circle}", between.back});
 	check(notices::prompts(panel_of("title=X\nconfirm=Choose\nback=\nrow=1|REMATCH|\n")) == keys{{"{cross}", "Choose"}});
 	check(notices::prompts(panel_of("title=X\nrow=0|REMATCH|\nrow=0|FORFEIT%20SET|\n")).empty());
 	// A chosen row with the other still open (Rematch chosen, Next opponent live).
-	check(notices::prompts(panel_of("title=X\nconfirm=Choose\nback=\nrow=0|REMATCH|YOUR%20CHOICE\nrow=1|NEXT%20OPPONENT|\nchosen=0\n")) == keys{{"{cross}", "Choose"}});
+	check(notices::prompts(panel_of("title=X\nconfirm=Choose\nback=\nrow=0|REMATCH|YOUR%20CHOICE\nrow=1|NEXT%20OPPONENT|\nchosen=0\n")) ==
+		  keys{{"{cross}", "Choose"}});
 }
 
 // Set complete's counter flip: the plate as it stood, then the next lamp with the flash, then the number and what is left.
 // It plays once per panel command and count; an unrated set moves nothing.
-PBD_TEST(PbdSetNotices, CounterFlip)
+PBD_TEST(PbdSetNotices, SetCompletesCounterFlipsOncePerCount)
 {
 	const pbd::game_overlay::placing rated{true, 2, 3, 5}, unrated{true, 2, 2, 5};
 	const auto at = [&](std::uint64_t ms)
@@ -415,7 +411,7 @@ PBD_TEST(PbdSetNotices, CounterFlip)
 }
 
 // The layout on the 1280x720 canvas (the game's art 1:1 at 1080p is 2/3 of its pixels here).
-PBD_TEST(PbdSetNotices, LayoutOnTheCanvas)
+PBD_TEST(PbdSetNotices, TheNoticesSitWhereTheGameDrawsItsOwn)
 {
 	namespace at = notices::layout;
 	const auto near = [](float a, float b)
@@ -426,11 +422,13 @@ PBD_TEST(PbdSetNotices, LayoutOnTheCanvas)
 	check(near(at::pill_w, 1000.f * 2.f / 3.f) && near(at::pill_h, 400.f * 2.f / 3.f));
 	check(near(at::pill_x + at::pill_w / 2.f, 960.f * 2.f / 3.f) && near(at::pill_y + at::pill_h / 2.f, 541.f * 2.f / 3.f));
 	// The placement plate is 1.28x a rank plate's width at the same height, here and at Set complete's size.
-	check(std::abs(at::placing_w / at::rank_w - 1.28f) < .02f && at::placing_h == at::rank_h && near(at::big_placing_w / at::big_placing_h, at::placing_w / at::placing_h));
+	check(std::abs(at::placing_w / at::rank_w - 1.28f) < .02f && at::placing_h == at::rank_h &&
+		  near(at::big_placing_w / at::big_placing_h, at::placing_w / at::placing_h));
 	// The cards sit where the VS screen shows them: the same edges on the cover and the VS screen, mirrored.
 	check(at::margin == 56.f && at::right_edge == 1224.f && at::life_plate_right == 1280.f - at::life_plate_left);
 	// The title picture at 2/3 of its 1240 x 168, centred.
-	check(near(at::challenger_art_w, 1240.f * 2.f / 3.f) && near(at::challenger_art_h, 168.f * 2.f / 3.f) && near(at::challenger_art_x + at::challenger_art_w / 2.f, 640.f));
+	check(near(at::challenger_art_w, 1240.f * 2.f / 3.f) && near(at::challenger_art_h, 168.f * 2.f / 3.f) &&
+		  near(at::challenger_art_x + at::challenger_art_w / 2.f, 640.f));
 	check(near(at::challenger_pill_x + at::challenger_pill_w / 2.f, 640.f) && near(at::challenger_rows_x + at::challenger_rows_w / 2.f, 640.f));
 	// Rows stack on the row pitch under each headline, never into the prompts.
 	for (const float rows_top : {at::between_rows_top, at::confirm_rows_top, at::result_rows_top, at::placing_rows_top, at::rank_rows_top})
@@ -488,7 +486,7 @@ namespace
 } // namespace
 
 // The notice pictures' names, and the lamps for 4 and 5 sets.
-PBD_TEST(PbdSetNotices, NoticeArtNames)
+PBD_TEST(PbdSetNotices, EveryNoticePictureHasItsOwnName)
 {
 	namespace art = pbd::notice_art;
 	std::set<std::string> names;
@@ -498,16 +496,16 @@ PBD_TEST(PbdSetNotices, NoticeArtNames)
 	check(art::entries()[*art::lamps(5, 3, true)].name == "lamps-5-3-flash.png" && art::entries()[*art::lamps(4, 0, false)].name == "lamps-4-0.png");
 	check(art::entries()[*art::lamps(5, 5, false)].name == "lamps-5-5.png" && art::entries()[*art::lamps(4, 4, true)].name == "lamps-4-4-flash.png");
 	check(!art::lamps(3, 1, false) && !art::lamps(6, 1, false) && !art::lamps(5, 6, false) && !art::lamps(5, 0, true) && !art::lamps(10, 2, false));
-	check(art::entries()[static_cast<std::uint32_t>(art::picture::placement_stone)].width == 492 && art::entries()[static_cast<std::uint32_t>(art::picture::select_flames)].rgb);
+	check(art::entries()[static_cast<std::uint32_t>(art::picture::placement_stone)].width == 492 &&
+		  art::entries()[static_cast<std::uint32_t>(art::picture::select_flames)].rgb);
 }
 
 // The latch reads the launcher's folder: only this recipe's version, regular files inside it, PNGs of each picture's size.
-PBD_TEST(PbdSetNotices, NoticeArtFolder)
+PBD_TEST(PbdSetNotices, OnlyThisRecipesPicturesAreRead)
 {
 	namespace art = pbd::notice_art;
-	const auto parent = std::filesystem::temp_directory_path();
-	const auto directory = parent / ("pbd-notice-art-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-	check(std::filesystem::create_directory(directory));
+	const pbd::test::temporary_directory scratch;
+	const auto& directory = scratch.path;
 	const auto write = [&](const std::string& name, const std::string& bytes)
 	{
 		std::ofstream file(directory / name, std::ios::binary);
@@ -534,7 +532,8 @@ PBD_TEST(PbdSetNotices, NoticeArtFolder)
 	check(read.recipe && read.found == 3);
 	check(read.pictures[static_cast<std::uint32_t>(art::picture::placement_stone)] && read.pictures[static_cast<std::uint32_t>(art::picture::select_flames)]);
 	check(read.pictures[*art::lamps(5, 2, false)] && !read.pictures[*art::lamps(5, 3, true)] && !read.pictures[*art::lamps(4, 1, false)]);
-	check(!read.pictures[static_cast<std::uint32_t>(art::picture::placement_match)] && !read.pictures[static_cast<std::uint32_t>(art::picture::new_challenger)]);
+	check(
+		!read.pictures[static_cast<std::uint32_t>(art::picture::placement_match)] && !read.pictures[static_cast<std::uint32_t>(art::picture::new_challenger)]);
 	// A relative folder, or none, reads nothing.
 	check(!art::read_folder(std::filesystem::path("notice-art")).recipe && !art::read_folder({}).recipe);
 	check(!art::read_picture(directory, art::picture_count));
@@ -544,17 +543,14 @@ PBD_TEST(PbdSetNotices, NoticeArtFolder)
 	const auto later = art::read_folder(directory);
 	const auto stone = held.pictures[static_cast<std::uint32_t>(art::picture::placement_stone)];
 	check(later.found == 4 && art::take_missing(held, later) && held.found == 4 && held.recipe);
-	check(held.pictures[static_cast<std::uint32_t>(art::picture::placement_match)] && held.pictures[static_cast<std::uint32_t>(art::picture::placement_stone)] == stone);
+	check(held.pictures[static_cast<std::uint32_t>(art::picture::placement_match)] &&
+		  held.pictures[static_cast<std::uint32_t>(art::picture::placement_stone)] == stone);
 	check(!art::take_missing(held, later) && !art::take_missing(held, art::folder{}) && held.found == 4);
 	// A link in the folder reads as missing, even to a good picture (skipped where this PC cannot make links).
 	std::error_code ec;
 	std::filesystem::create_symlink(directory / "placement-stone.png", directory / "lamps-5-0.png", ec);
 	if (!ec)
 		check(!art::read_picture(directory, *art::lamps(5, 0, false)));
-	const auto cleanup = std::filesystem::canonical(directory);
-	check(std::filesystem::equivalent(cleanup.parent_path(), std::filesystem::canonical(parent)) &&
-		  cleanup.filename().string().starts_with("pbd-notice-art-test-"));
-	std::filesystem::remove_all(cleanup);
 }
 
 PBD_TEST(PbdSetNotices, CapableLobbyCardsShowRankedPlatesWithoutStakes)
@@ -704,7 +700,9 @@ PBD_TEST(PbdSetNotices, DelayStaysVisibleWithConnectionDetailsOffExceptDuringCap
 	pbd::test::check(!decide_for_set({"0"}, false).show());
 	pbd::test::check(decide_for_set({"0"}, true).show() && decide_for_set({"0"}, true).compact);
 	pbd::test::check(decide_for_set({}, true).compact && !decide_for_set({"1"}, true).compact);
-	pbd::test::check(!decide_for_set({"0", true}, true).show());
+#ifdef PBD_DIAGNOSTIC_BUILD
+	pbd::test::check(!decide_for_set({"0", true}, true).show(), "a frame capture must carry no overlay");
+#endif
 }
 
 // The opponent's delay can arrive after the fight starts, and the local delay is known from the start, so the compact

@@ -1,22 +1,26 @@
 #pragma once
 
+#include "Emu/PBD/core/practice/pbd_move_data.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
 
-// What the throw break rule reads from the game: the probe addresses, the fighter fields, and the walk over a move's
-// cancels that finds its escape windows. The rule itself is in pbd_throw_break_rule.h.
+// What the throw break rule reads from the game: the probe addresses, the input words, the fighter as the rule sees it,
+// and the walk over a move's cancels that finds its escape windows. The rule itself is in pbd_throw_break_rule.h.
 namespace pbd::throw_break
 {
 	using u8 = std::uint8_t;
 	using u16 = std::uint16_t;
 	using u32 = std::uint32_t;
 
-	// The four points where the rule runs: the word load, the latch entry, and the cancel scan's entry and exit.
+	// The four points where the rule runs: the word load, where the input step takes the port's word; the latch entry, where
+	// it has worked out what is held and pressed; and the entry and exit of the scan over the move's cancels.
 	inline constexpr u32 scan_entry = 0x19708;
 	inline constexpr u32 scan_exit = 0x19718;
 	inline constexpr u32 latch_entry = 0xecc94;
@@ -43,11 +47,10 @@ namespace pbd::throw_break
 	inline constexpr u32 game_mode = pbd::supported_game::game_mode_address;
 	inline constexpr u32 practice_mode = pbd::supported_game::practice_mode;
 
-	// The four buttons in the word, in the order the command fields number them (1, 2, 4 and 8), and the directions (up,
-	// right, down and left from the top bit down).
-	inline constexpr std::array<u16, 4> button_bits{0x0080, 0x0010, 0x0040, 0x0020};
-	inline constexpr u16 escape_buttons = 0x00f0;
-	inline constexpr u16 direction_bits = 0xf000;
+	// The four buttons in the word, in the order the command fields number them (1, 2, 4 and 8), and the directions.
+	inline constexpr std::array<u16, 4> button_bits{pad_bits::square, pad_bits::triangle, pad_bits::cross, pad_bits::circle};
+	inline constexpr u16 escape_buttons = pad_bits::face;
+	inline constexpr u16 direction_bits = pad_bits::directions;
 
 	constexpr u16 word_buttons(u8 nibble) noexcept
 	{
@@ -60,29 +63,12 @@ namespace pbd::throw_break
 
 	// Start and Select are no fighter's input; masks applied after a word is frozen touch only them (session start, replay
 	// controls), so live play, replays and watchers read the same buttons and directions ahead.
-	inline constexpr u16 system_buttons = 0x0900;
+	inline constexpr u16 system_buttons = pad_bits::select | pad_bits::start;
 
 	constexpr bool keeps_fight_buttons(u16 mask) noexcept
 	{
 		return (mask & ~system_buttons) == 0;
 	}
-
-	// The actor fields the rule reads, with the widths the game reads them.
-	namespace actor
-	{
-		inline constexpr u32 port = 0x3c;               // u16
-		inline constexpr u32 moveset = 0x50;            // u32, the fighter's own moveset
-		inline constexpr u32 frame = 0x96;              // u16, the current move's frame
-		inline constexpr u32 move_moveset = 0xbc;       // u32, the moveset the current move comes from (set by a grab)
-		inline constexpr u32 move = 0xc4;               // u32, the current move record
-		inline constexpr u32 controller = 0x1c0;        // u8, 0 for a human; side 1 keeps 1 in the bytes after it
-		inline constexpr u32 facing = 0x1c4;            // u8, which way the step turns the stick
-		inline constexpr u32 move_class = 0x15a;        // u16, the class word the current move was queued with
-		inline constexpr u32 life = 0x6ac;              // u32, 16.16; the step zeroes held and pressed while it is 0
-		inline constexpr u32 direction_held = 0x6bc;    // u16, 1 << the held direction's numpad digit
-		inline constexpr u32 direction_changed = 0x6be; // u16, 1 << the digit it changed to, or 1 or 0x20
-		inline constexpr u32 previous_held = 0x6c4;     // u32
-	} // namespace actor
 
 	// The fighter whose actor starts at `address`, or nothing for any other address.
 	constexpr std::optional<u32> side_of(u32 address) noexcept
@@ -95,8 +81,10 @@ namespace pbd::throw_break
 
 	// The step's direction table: the numpad digits 1..9 of the held directions, per facing.
 	inline constexpr std::array<std::array<u16, 9>, 2> numpad_table{{
-		{0xc000, 0x4000, 0x6000, 0x8000, 0x0000, 0x2000, 0x9000, 0x1000, 0x3000},
-		{0x6000, 0x4000, 0xc000, 0x2000, 0x0000, 0x8000, 0x3000, 0x1000, 0x9000},
+		{pad_bits::down | pad_bits::left, pad_bits::down, pad_bits::down | pad_bits::right, pad_bits::left, 0, pad_bits::right,
+			pad_bits::up | pad_bits::left, pad_bits::up, pad_bits::up | pad_bits::right},
+		{pad_bits::down | pad_bits::right, pad_bits::down, pad_bits::down | pad_bits::left, pad_bits::right, 0, pad_bits::left,
+			pad_bits::up | pad_bits::right, pad_bits::up, pad_bits::up | pad_bits::left},
 	}};
 
 	constexpr u32 numpad(u16 directions, u8 facing) noexcept
@@ -109,51 +97,25 @@ namespace pbd::throw_break
 	}
 
 	// The direction fields the step builds from held and pressed masks: direction_held high, direction_changed low.
-	constexpr u32 direction_fields(u16 held, u16 pressed, u32 previous, u16 old_held, u8 facing) noexcept
-	{
-		const u16 held_way = held & direction_bits, before = static_cast<u16>(previous) & direction_bits;
-		const u16 changed_way = (pressed & direction_bits) ? static_cast<u16>((held | pressed) & direction_bits) : held_way == before ? u16{0} :
-		                                                                                                                                held_way;
-		const u32 digit = numpad(held_way, facing);
-		u32 changed = numpad(changed_way, facing);
-		if (changed == 5)
-			changed = (old_held & 0x20) || digit != 5 ? 0 : 5;
-		u32 held_field = 1u << digit, changed_field = 1u << changed;
-		const u32 extra = (held & 0x4 ? 0x2000u : 0u) | (held & 0x8 ? 0x4000u : 0u) | (pressed & 0x4 ? 0x800u : 0u) | (pressed & 0x8 ? 0x1000u : 0u);
-		held_field |= extra;
-		changed_field |= extra;
-		return held_field << 16 | (changed_field & 0xffff);
-	}
+	u32 direction_fields(u16 held, u16 pressed, u32 previous, u16 old_held, u8 facing) noexcept;
 
-	// Move data as a loaded bank holds it: relocated, every reference an absolute guest address.
+	// Codes and bounds in move data that only the throw break rule needs, beside those of pbd_move_data.h.
 	namespace moves
 	{
-		inline constexpr u32 sequence_table = 0x1f0; // moveset header: the input sequences, 8 bytes each
-		inline constexpr u32 group_table = 0x1b8;    // moveset header: the group cancel table
-		inline constexpr u32 cancels = 0x14;         // move record: its first cancel
-		inline constexpr u32 cancel_stride = 0x18;
-		inline constexpr u32 cancel_buttons = 0x02; // u16; the direction half is the cancel's first halfword
-		inline constexpr u32 cancel_requirements = 0x04;
-		inline constexpr u32 cancel_group = 0x08;                     // u16: a group jump's group index
-		inline constexpr u32 cancel_extra = 0x0c;                     // u32: the address of the cancel's extra word
-		inline constexpr u32 cancel_first = 0x10, cancel_last = 0x12; // u16 frames, tested inclusively
-		inline constexpr u32 cancel_start = 0x14;                     // u16: the frame from which the target commits
-		inline constexpr u32 cancel_option = 0x16;                    // u16
-		// Direction codes that steer the cancel scan; from first_sequence on they name an input sequence matched
-		// against the command history.
-		inline constexpr u16 cancel_end = 0x8000, group_jump = 0x8005, group_return = 0x8006, first_sequence = 0x8007;
+		using move_data::cancel_end, move_data::group_jump, move_data::group_return, move_data::requirement_end;
+		// A cancel's input sequence is matched against the command history.
+		using move_data::first_sequence;
 		inline constexpr u16 sequence_gap = 0x4000;
-		// Option 0x02 skips a cancel; 0x01 matches it without reading input. The loader sets 0x01 on every cancel
-		// without a command, including the break cancels, whose requirement reads the latch instead.
-		inline constexpr u16 option_skipped = 0x02, option_unread = 0x01;
+		// The loader sets option_unread on every cancel without a command, including the break cancels, whose requirement
+		// reads the latch instead.
+		using move_data::option_skipped, move_data::option_unread;
 		// An extra word of class 0 with extra_landing marks a landing option: a tech roll, or an action from the ground.
 		// They keep the input delay.
 		inline constexpr u32 extra_class = 0x3c00, extra_landing = 0x10;
 		// Throw pair classes: a grab commits the holder's extra_pair move and the partner's extra_held reaction
 		// together; only move_class describes the running move.
 		inline constexpr u32 extra_pair = 0x1800, extra_held = 0x1c00;
-		inline constexpr u32 requirement_stride = 4; // u16 id, u16 parameter
-		inline constexpr u16 requirement_end = 327;
+		inline constexpr u32 requirement_stride = moveset_field::requirement_bytes;
 		inline constexpr u16 break_one = 106, break_two = 107, break_both = 108;
 		// Bounds far above any shipped move's lists: a longer walk reads something that is not a move.
 		inline constexpr u32 max_cancels = 1024, max_requirements = 64, max_sequence = 64;
@@ -209,7 +171,7 @@ namespace pbd::throw_break
 	constexpr move_span span_of_move(const Byte& byte, u32 move, u32 moveset)
 	{
 		move_span span;
-		u32 cancel = read32(byte, move + moves::cancels);
+		u32 cancel = read32(byte, move + move_field::cancels);
 		std::optional<u32> jump;
 		for (u32 count = 0; count <= moves::max_cancels; ++count)
 		{
@@ -224,18 +186,18 @@ namespace pbd::throw_break
 				if (jump)
 					return {};
 				jump = cancel;
-				cancel = read32(byte, moveset + moves::group_table) + moves::cancel_stride * read16(byte, cancel + moves::cancel_group);
+				cancel = read32(byte, moveset + moveset_field::group_cancels) + cancel_field::bytes * read16(byte, cancel + cancel_field::target);
 				continue;
 			}
 			if (head == moves::group_return)
 			{
 				if (!jump)
 					return {};
-				cancel = *jump + moves::cancel_stride;
+				cancel = *jump + cancel_field::bytes;
 				jump.reset();
 				continue;
 			}
-			u32 requirement = read32(byte, cancel + moves::cancel_requirements);
+			u32 requirement = read32(byte, cancel + cancel_field::requirements);
 			bool breaks = false;
 			for (u32 at = 0; read16(byte, requirement) != moves::requirement_end; ++at, requirement += moves::requirement_stride)
 			{
@@ -243,26 +205,26 @@ namespace pbd::throw_break
 					return {};
 				breaks = breaks || moves::is_break(read16(byte, requirement));
 			}
-			const u16 option = read16(byte, cancel + moves::cancel_option), code = read16(byte, cancel + moves::cancel_buttons);
-			const u32 extra = read32(byte, cancel + moves::cancel_extra);
+			const u16 option = read16(byte, cancel + cancel_field::option), code = read16(byte, cancel + cancel_field::buttons);
+			const u32 extra = read32(byte, cancel + cancel_field::extra);
 			const u32 kind = extra ? read32(byte, extra) : 0;
 			if (!(option & moves::option_skipped) && (kind & moves::extra_class) == moves::extra_pair)
 			{
-				const u16 start = read16(byte, cancel + moves::cancel_start);
-				span.follow_up = std::max({span.follow_up, read16(byte, cancel + moves::cancel_last), static_cast<u16>(start ? start - 1 : 0)});
+				const u16 start = read16(byte, cancel + cancel_field::start);
+				span.follow_up = std::max({span.follow_up, read16(byte, cancel + cancel_field::last), static_cast<u16>(start ? start - 1 : 0)});
 			}
 			const bool command = head != 0 || code != 0;
 			if (!(option & moves::option_skipped) && (breaks || (command && !(option & moves::option_unread))))
 			{
 				escape_window window;
-				window.first = read16(byte, cancel + moves::cancel_first);
-				window.last = read16(byte, cancel + moves::cancel_last);
+				window.first = read16(byte, cancel + cancel_field::first);
+				window.last = read16(byte, cancel + cancel_field::last);
 				window.breaks = breaks;
 				if (breaks)
 					window.buttons = 0x3;
 				else if (head >= moves::first_sequence)
 				{
-					const u32 sequence = read32(byte, moveset + moves::sequence_table) + 8 * u32{static_cast<u16>(head - moves::first_sequence)};
+					const u32 sequence = read32(byte, moveset + moveset_field::sequences) + 8 * u32{static_cast<u16>(head - moves::first_sequence)};
 					const u32 frames = read16(byte, sequence), presses = read16(byte, sequence + 2), list = read32(byte, sequence + 4);
 					if (presses > moves::max_sequence)
 						return {};
@@ -300,7 +262,7 @@ namespace pbd::throw_break
 				else
 					span.windows[span.count++] = window;
 			}
-			cancel += moves::cancel_stride;
+			cancel += cancel_field::bytes;
 		}
 		return {};
 	}
@@ -348,14 +310,14 @@ namespace pbd::throw_break
 	constexpr actor_view read_actor(const Byte& byte, u32 address)
 	{
 		actor_view view;
-		view.human = byte(address + actor::controller) == 0;
-		view.port = read16(byte, address + actor::port);
-		view.frame = read16(byte, address + actor::frame);
-		view.move = read32(byte, address + actor::move);
-		view.moveset = read32(byte, address + actor::moveset);
-		view.move_moveset = read32(byte, address + actor::move_moveset);
-		view.gate_open = read32(byte, address + actor::life) != 0;
-		view.facing = byte(address + actor::facing);
+		view.human = byte(address + actor_field::controller) == 0;
+		view.port = read16(byte, address + actor_field::port);
+		view.frame = read16(byte, address + actor_field::frame);
+		view.move = read32(byte, address + actor_field::move);
+		view.moveset = read32(byte, address + actor_field::moveset);
+		view.move_moveset = read32(byte, address + actor_field::move_moveset);
+		view.gate_open = read32(byte, address + actor_field::life) != 0;
+		view.facing = byte(address + actor_field::input_facing);
 		return view;
 	}
 
@@ -370,8 +332,8 @@ namespace pbd::throw_break
 		return fighter.port <= 1 ? std::optional<actor_view>{fighter} : std::nullopt;
 	}
 
-	// What the rule moves at one step: the buttons in K, those a non-sequence window reads, whether the hold can go on,
-	// and whether directions are read.
+	// What the rule moves at one step: the buttons an open window reads, those a window other than a sequence's reads,
+	// whether the hold can go on, and whether directions are read.
 	struct escape_view
 	{
 		u16 buttons = 0, timed = 0;
@@ -383,35 +345,9 @@ namespace pbd::throw_break
 		}
 	};
 
-	// K at the fighter's frame: every input window but landing options in the opponent's moveset, only break windows in
-	// its own, and all four buttons while the hold can go on.
-	constexpr escape_view escapes_at(const actor_view& fighter, const move_span& span, bool tech_rolls, bool continues, u32 ahead) noexcept
-	{
-		escape_view view;
-		if (!fighter.human || !span.readable)
-			return view;
-		const bool held = fighter.move_moveset != fighter.moveset;
-		u32 landing = 0x10000;
-		for (u32 at = 0; at < span.count; ++at)
-		{
-			const escape_window& window = span.windows[at];
-			if (window.landing && !tech_rolls)
-				landing = std::min<u32>(landing, window.first);
-			if (fighter.frame < window.first || fighter.frame > window.last || (!held && !window.breaks) || (window.landing && !tech_rolls))
-				continue;
-			const u16 buttons = word_buttons(window.buttons);
-			view.buttons = static_cast<u16>(view.buttons | buttons);
-			if (!window.sequence)
-				view.timed = static_cast<u16>(view.timed | buttons);
-			view.directions = view.directions || (window.directions && fighter.facing <= 1);
-		}
-		if (held && continues && fighter.frame + ahead < landing)
-		{
-			view.buttons = static_cast<u16>(view.buttons | escape_buttons);
-			view.continuing = true;
-		}
-		return view;
-	}
+	// The windows open at the fighter's frame: every input window but landing options in the opponent's moveset, only break
+	// windows in its own, and all four buttons while the hold can go on.
+	escape_view escapes_at(const actor_view& fighter, const move_span& span, bool tech_rolls, bool continues, u32 ahead) noexcept;
 
 	// Whether the hold at `address` can go on: the fighter runs the reaction the opponent's current move gave it, and
 	// that move can still start another pair at its frame.
@@ -420,11 +356,11 @@ namespace pbd::throw_break
 	{
 		const std::optional<u32> side = side_of(address);
 		if (!side || fighter.move_moveset == fighter.moveset ||
-			(read16(byte, address + actor::move_class) & moves::extra_class) != moves::extra_held)
+			(read16(byte, address + actor_field::move_class) & moves::extra_class) != moves::extra_held)
 			return false;
 		const u32 other = pbd::replay_memory::actors + (1 - *side) * pbd::replay_memory::actor_stride;
 		const actor_view holder = read_actor(byte, other);
-		if (holder.move_moveset != fighter.move_moveset || (read16(byte, other + actor::move_class) & moves::extra_class) != moves::extra_pair)
+		if (holder.move_moveset != fighter.move_moveset || (read16(byte, other + actor_field::move_class) & moves::extra_class) != moves::extra_pair)
 			return false;
 		const move_span span = span_of(holder.move, holder.move_moveset);
 		return span.readable && span.follow_up && holder.frame <= span.follow_up;

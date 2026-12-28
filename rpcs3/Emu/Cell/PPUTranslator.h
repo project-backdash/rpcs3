@@ -86,6 +86,17 @@ class PPUTranslator final : public cpu_translator
 	bool SkippableAt(u32 at);
 	bool HookAt(u32 at);
 
+	// PBD: the code put in front of the instruction at m_addr, each only where its table or probe list names the address.
+	// The call of the rollback session at its four places in the game's frame (pbd::rollback_session::pcs).
+	void EmitSessionCall();
+	// With PBD_JIT_COPY16=1: a fast path for two 16-byte copy loops (pbd::ppu_object_name::copy16_loops), which otherwise cost
+	// a tail call and a state check for every byte, because each branch target is a compiled function of its own. When the
+	// count is 16 at the loop head, the body is translated 16 times in a row, the count is set to 0 and the code goes on
+	// after the loop. The loads, the stores and the final registers are the same. Any other count runs the loop as usual.
+	void EmitCopyLoop();
+	// The call of a function probe or skip of this run (pbd_fn_hook.h).
+	void EmitFunctionProbe();
+
 #define DEF_VALUE(loc, glb, pos)\
 	llvm::Value*& loc = m_locals[pos];\
 	llvm::Value*& glb = m_globals[pos];

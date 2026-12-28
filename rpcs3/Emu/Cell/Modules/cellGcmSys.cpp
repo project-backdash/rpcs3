@@ -11,7 +11,6 @@
 #include "sysPrxForUser.h"
 
 #include "util/asm.hpp"
-#include "Emu/PBD/core/rollback/pbd_owner_timeline.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
 
 LOG_CHANNEL(cellGcmSys);
@@ -1540,12 +1539,6 @@ s32 cellGcmCallback(ppu_thread& ppu, vm::ptr<CellGcmContextData> context, u32 co
 	context->current.set(newCommandBuffer.first);
 	context->end.set(newCommandBuffer.second);
 
-	// PBD owner timeline (diagnostic, PBD_OWNER_TIMELINE=1): kind 6 = segment-full callback entered (a = new segment offset),
-	// kind 7 = RSX released it (b = busy-wait iterations). The busy wait below is on-CPU time for the calling PPU.
-	const bool pbd_timeline = pbd::owner_timeline::enabled && ppu.id == pbd::owner_timeline::owner_id;
-	u64 pbd_spins = 0;
-	if (pbd_timeline) [[unlikely]]
-		pbd::owner_timeline::record(6, offset, count);
 	// Wait for rsx to "release" the new command buffer
 	while (true)
 	{
@@ -1559,11 +1552,8 @@ s32 cellGcmCallback(ppu_thread& ppu, vm::ptr<CellGcmContextData> context, u32 co
 		}
 
 		busy_wait();
-		pbd_spins++;
 	}
 
-	if (pbd_timeline) [[unlikely]]
-		pbd::owner_timeline::record(7, offset, pbd_spins);
 	return CELL_OK;
 }
 

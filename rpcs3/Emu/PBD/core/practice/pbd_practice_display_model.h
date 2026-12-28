@@ -4,6 +4,7 @@
 // pads or guest memory. Keeping this view separate from the menu file contract lets local Practice share its existing renderer.
 
 #include "Emu/PBD/core/practice/pbd_dummy_move.h"
+#include "Emu/PBD/core/practice/pbd_practice_limits.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/practice/pbd_practice_reference.h"
@@ -21,13 +22,14 @@
 #include <utility>
 
 #include "Emu/PBD/core/practice/pbd_movement_observation.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 namespace pbd::practice
 {
 	inline constexpr std::size_t history_size = 16;
 	inline constexpr std::size_t max_prompts = 8;
 	inline constexpr std::size_t max_pages = 8;
-	inline constexpr std::uint16_t gameplay_mask = 0xf0ff;
+	inline constexpr std::uint16_t gameplay_mask = pad_bits::directions | pad_bits::digital2;
 	// The Practice session raises the claim on the owner thread; pad reads on every guest thread and the window's input
 	// read it, so the focus gate neutralizes both ports wherever the game reads them.
 	struct input_state
@@ -52,15 +54,12 @@ namespace pbd::practice
 	}
 	static_assert(categories::count <= max_pages);
 
-	// Practice Settings' training modes: Offense, Defense, and CPU, listed but unavailable because the game offers no
-	// CPU dummy.
+	// Practice Settings' training modes.
 	enum class training_mode : std::uint8_t
 	{
 		offense,
-		defense,
-		cpu
+		defense
 	};
-	inline constexpr std::uint32_t training_mode_count = 3;
 
 	// Practice Settings rows; every category ends with a Restore Defaults row that asks before resetting.
 	namespace practice_rows
@@ -83,7 +82,7 @@ namespace pbd::practice
 	inline constexpr std::uint32_t after_contact_kinds = 4;
 	// The row's options: None, the plain inputs in reaction_input order, Select from Move List, then Recording, which opens
 	// the recorded Dummy Actions as a list of their own.
-	inline constexpr std::uint32_t reaction_slots = 8, reaction_first_input = 1,
+	inline constexpr std::uint32_t reaction_first_input = 1,
 								   reaction_moves_option = reaction_first_input + pbd::practice::movement::reaction_input_count,
 								   reaction_recording_option = reaction_moves_option + 1, after_contact_options = reaction_recording_option + 1;
 
@@ -168,6 +167,68 @@ namespace pbd::practice
 		inline constexpr std::uint32_t training_overlay = 0, p1_history = 1, p2_history = 2, attack_info = 3, frame_data = 4, control_hints = 5,
 									   movement_streaks = 6, restore = 7, count = 8;
 	}
+	// What the fight shows, live and saved.
+	struct display_settings
+	{
+		// Off hides every other display at once and keeps each one's own choice (shown_displays).
+		bool training_overlay = true;
+		// Each side's command history: P1's at the left edge of the screen, P2's at the right.
+		bool p1_history = true, p2_history = true;
+		bool attack_info = true, frame_data = true;
+		// The in-game control bar; menus always draw their own.
+		bool control_hints = true;
+		// The pop-up for a run of P1's wavedashes or backdash cancels once it ends.
+		bool movement_streaks = true;
+		friend constexpr bool operator==(const display_settings&, const display_settings&) = default;
+	};
+	// One Display Settings row: its setting, the setting's name in profile.json, the row's label and help, and the help of
+	// its two choices, Display and Hide.
+	struct display_row
+	{
+		bool display_settings::* setting;
+		const char* saved_name;
+		const char* label;
+		const char* help;
+		const char* shown;
+		const char* hidden;
+	};
+	// In menu order, so a display_rows value is its row's place here.
+	inline constexpr std::array<display_row, display_rows::restore> display_table{{
+		{&display_settings::training_overlay, "trainingOverlay", "Training Overlay",
+			"Show or hide the displays below during the fight. Recording and notices still show.",
+			"Show the displays set below during the fight.",
+			"Hide every display below. The game's displays still show."},
+		{&display_settings::p1_history, "p1History", "P1 Command History",
+			"Show P1's inputs at the left edge of the screen.",
+			"Show P1's inputs at the left edge of the screen.",
+			"Hide P1's command history."},
+		{&display_settings::p2_history, "p2History", "P2 Command History",
+			"Show P2's inputs at the right edge of the screen.",
+			"Show P2's inputs at the right edge of the screen.",
+			"Hide P2's command history."},
+		{&display_settings::attack_info, "attackInfo", "Attack Info",
+			"Show each side's last hit, its latest combo's hits and damage, and the session's damage during the fight.",
+			"Show each side's last hit, its latest combo's hits and damage, and the session's damage during the fight. "
+			"--- marks a value not read yet.",
+			"Hide the Attack Info panels."},
+		{&display_settings::frame_data, "frameData", "Frame Data",
+			"Show each side's Startup and Frame Advantage, with the outcome for a launch, knockdown, wall hit or throw, "
+			"and whether your attack punished one you blocked.",
+			"Show each side's Startup and Frame Advantage during the fight, with the outcome for a launch, knockdown, wall hit or throw, "
+			"and whether your attack punished one you blocked. --- marks a value not read yet.",
+			"Hide the Frame Data panels."},
+		{&display_settings::control_hints, "controlHints", "Control Hints",
+			"Show the control bar at the bottom of the screen during the fight.",
+			"Show the control bar at the bottom of the screen during the fight.",
+			"Hide the control bar during the fight; menus still show theirs."},
+		{&display_settings::movement_streaks, "movementStreaks", "Movement Streaks",
+			"Grade each backdash cancel; after 3 or more wavedashes or cancels in a row, show how many and how fast.",
+			"Grade each of your backdash cancels, and after 3 or more wavedashes or cancels in a row, show how fast.",
+			"Hide the movement streak pop-up."},
+	}};
+	static_assert(display_table[display_rows::training_overlay].setting == &display_settings::training_overlay &&
+				  display_table[display_rows::movement_streaks].setting == &display_settings::movement_streaks);
+
 	enum class contact : std::uint8_t
 	{
 		unknown,
@@ -258,16 +319,16 @@ namespace pbd::practice
 		std::string value;
 		std::size_t marked_at = 0, marked_size = 0;
 		std::string_view short_label{};
+		// The value is a frame advantage, drawn in the colour of its tone (advantage_tone_of).
+		bool advantage = false;
 	};
 	inline constexpr std::size_t attack_info_lines = 6, frame_data_lines = 2;
-	inline constexpr std::size_t frame_reference_lines = 0, frame_observed_lines = frame_data_lines - frame_reference_lines;
 
-	// Practice keeps practice_fight_phase pending throughout a fight, a phase the game allows a pause in. Require the battle
-	// scene too: loading already uses that phase before the arena exists. Other modes, scenes and phases hide the panels.
-	inline constexpr std::uint32_t practice_mode = pbd::supported_game::practice_mode, practice_fight_scene = 17, practice_fight_phase = 17;
+	// Practice keeps one phase pending throughout a fight, a phase the game allows a pause in. Require the round's play scene
+	// too: loading already uses that phase before the arena exists. Other modes, scenes and phases hide the panels.
 	inline bool practice_fight(std::uint32_t mode, std::uint32_t scene, std::uint32_t pending) noexcept
 	{
-		return mode == practice_mode && scene == practice_fight_scene && pending == practice_fight_phase;
+		namespace game = pbd::supported_game;
+		return mode == game::practice_mode && scene == game::scene::round_play && pending == game::battle_phase::practice_fight;
 	}
-
 } // namespace pbd::practice

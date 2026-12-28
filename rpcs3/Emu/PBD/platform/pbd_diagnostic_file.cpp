@@ -1,5 +1,6 @@
 #include "Emu/PBD/core/session/pbd_diagnostic_file.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
+#include "Emu/PBD/core/util/pbd_env_parse.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX

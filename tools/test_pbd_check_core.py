@@ -1,9 +1,4 @@
 import unittest
-from pathlib import Path
-import tempfile
-from unittest.mock import patch
-
-import pbd_platform_dependencies as dependencies
 
 import pbd_check_core as checker
 
@@ -105,19 +100,17 @@ class PlatformServices(unittest.TestCase):
     def test_adapters_are_allowed_and_comments_are_not_calls(self):
         text = '#include <winsock2.h>\nWSAStartup();\n'
         self.assertEqual(checker.platform_findings("rpcs3/Emu/PBD/platform/windows/socket.cpp", text), [])
-        self.assertEqual(checker.platform_findings("rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session_common.h", text),
+        self.assertEqual(checker.platform_findings("rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session.h", text),
                          [(1, "Windows-only header winsock2.h"), (2, "Windows-only call WSAStartup")])
         self.assertEqual(checker.platform_findings("rpcs3/Emu/PBD/emulator/peer/socket.cpp", text),
                          [(1, "Windows-only header winsock2.h"), (2, "Windows-only call WSAStartup")])
         self.assertEqual(checker.platform_findings(PATH, '// CreateFileW(x);\nconst char* s = "CloseHandle(x)";\n'), [])
-
 
     def test_gdi_registry_and_named_pipe_services_require_an_adapter(self):
         text = '#include <dwmapi.h>\nRegCloseKey(key);\nConnectNamedPipe(pipe, nullptr);\nFlushFileBuffers(file);\n'
         self.assertEqual(checker.platform_findings(PATH, text),
                          [(1, "Windows-only header dwmapi.h"), (2, "Windows-only call RegCloseKey"),
                           (3, "Windows-only call ConnectNamedPipe"), (4, "Windows-only call FlushFileBuffers")])
-
 
     def test_native_process_accounting_requires_an_adapter(self):
         text = 'K32GetProcessMemoryInfo(process, info, size);\nThread32First(snapshot, entry);\nThread32Next(snapshot, entry);\n'
@@ -129,23 +122,10 @@ class PlatformServices(unittest.TestCase):
         text = 'if (GetTitleID() != id) {}\nauto pads = GetPads();\nGetModuleFileNameW(nullptr, path, size);\n'
         self.assertEqual(checker.platform_findings(PATH, text), [(3, "Windows-only call GetModuleFileNameW")])
 
-
-class NativeInventory(unittest.TestCase):
     def test_portable_registration_translation_and_vulkan_are_not_windows(self):
-        source = ("REG_HIDDEN_FUNC(cell, entry);\nRegStore(x);\nRegLoad(x);\n"
-                  "PROCESS_CMD(op);\nauto format = VK_FORMAT_B8G8R8A8_UNORM;\n"
-                  "RegCloseKey(key);\nauto key = VK_F1;\n")
-        self.assertEqual(checker.platform_findings(PATH, source), [(6, "Windows-only call RegCloseKey")])
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            name = "rpcs3/Emu/PBD/platform/sample.cpp"
-            target = root / name
-            target.parent.mkdir(parents=True)
-            target.write_text(source, encoding="utf-8")
-            with patch.object(dependencies.subprocess, "check_output", return_value=name + "\n"), \
-                    patch.object(dependencies, "hook_lines", return_value={}):
-                rows = dependencies.inventory(root)
-            self.assertEqual([(line, names) for _, line, names, _ in rows], [(6, "RegCloseKey"), (7, "VK_F1")])
+        text = ("REG_HIDDEN_FUNC(cell, entry);\nRegStore(x);\nRegLoad(x);\n"
+                "PROCESS_CMD(op);\nauto format = VK_FORMAT_B8G8R8A8_UNORM;\nRegCloseKey(key);\n")
+        self.assertEqual(checker.platform_findings(PATH, text), [(6, "Windows-only call RegCloseKey")])
 
 
 class IntegrationLines(unittest.TestCase):

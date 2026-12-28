@@ -2,6 +2,9 @@
 <!-- The PBD unit tests in rpcs3_test. They build with C++ exceptions, since a failed check throws to end its test
      (see pbd_test.h); the rest of the project builds without them. -->
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <PbdFFmpegInclude>$(SolutionDir)3rdparty\ffmpeg\include</PbdFFmpegInclude>
+  </PropertyGroup>
   <ItemGroup>
     <ClCompile Include="$(MSBuildThisFileDirectory)peer_key_pipe_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
@@ -46,6 +49,22 @@
       <ExceptionHandling>Sync</ExceptionHandling>
       <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)undo_capture_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_session_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_dummy_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)direct_match_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_precision_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -56,6 +75,9 @@
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)peer_auth_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)peer_recovery_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)direct_fallback_test.cpp">
@@ -73,6 +95,21 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)correction_journal_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)correction_window_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)freeze_health_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)freeze_probe_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)freeze_lock_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)freeze_external_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)prediction_limit_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -87,25 +124,115 @@
       <ExceptionHandling>Sync</ExceptionHandling>
       <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)lobby_session_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)session_end_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)peer_delay_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)peer_timing_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)segment_barrier_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)peer_state_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)stand_in_fight.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)correction_run_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)throw_break_session_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)peer_link_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)match_settings_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)session_records_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)watch_session_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)replay_session_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\asmjit\asmjit\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClInclude Include="$(MSBuildThisFileDirectory)custom_catalogue_fixture.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)guest_memory.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)lobby_set_driver_model.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)local_fight_fixture.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)pbd_test.h" />
-    <ClInclude Include="$(MSBuildThisFileDirectory)practice_store_model.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)pbd_test_directory.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)peer_auth_fixture.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)peer_match_fixture.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)practice_room_fixtures.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)practice_store_model.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)replay_game_file_fixture.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)select_tables_fixture.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)session_fixture.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)settings_menu_fixture.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)test_ppu.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)test_switches.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)throw_break_cases.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)throw_break_link.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)throw_break_model.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)throw_break_playback.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="$(MSBuildThisFileDirectory)replay_entry_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
-    <ClCompile Include="$(MSBuildThisFileDirectory)pick_transition_test.cpp">
+    <ClCompile Include="$(MSBuildThisFileDirectory)replay_journal_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)character_rule_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)clip_audio_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(PbdFFmpegInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)clip_buffer_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)clip_button_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)clip_sound_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(PbdFFmpegInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)clip_writer_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(PbdFFmpegInclude);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)clip_hud_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)frame_copy_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)display_shape_test.cpp">
@@ -121,6 +248,18 @@
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)controller_mapper_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)controller_prompts_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)controller_settings_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)controller_profile_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)controller_stream_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)player_seats_test.cpp">
@@ -142,13 +281,30 @@
       <ExceptionHandling>Sync</ExceptionHandling>
       <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\stblib\stb;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
-    <ClCompile Include="$(MSBuildThisFileDirectory)custom_online_test.cpp"><ExceptionHandling>Sync</ExceptionHandling></ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)custom_online_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)custom_files_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)catalogue_builder_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)custom_look_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)custom_editor_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)custom_photo_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
       <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\stblib\stb;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)custom_wire_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)custom_catalogue_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)env_parse_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
@@ -165,7 +321,22 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)frame_tags_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)fight_timing_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)present_pacing_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)replay_pacing_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)host_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)host_timing_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)usb_config_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)game_host_test.cpp">
@@ -186,7 +357,16 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)json_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)transport_rows_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)lobby_set_driver_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)lobby_next_set_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)lobby_rank_screens_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)match_recording_test.cpp">
@@ -202,6 +382,9 @@
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)peer_message_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)confirmed_hash_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)peer_message_conformance_test.cpp">
@@ -225,7 +408,40 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_history_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_pause_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_takes_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_menu_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_pointer_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_match_prompt_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_display_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_move_list_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_reference_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)numbered_files_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_whiff_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_advantage_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_start_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_movement_presets_test.cpp">
@@ -243,6 +459,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_store_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)dummy_move_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_sets_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -256,6 +475,9 @@
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)function_hook_config_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)voice_health_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)ppu_object_name_test.cpp">
@@ -291,6 +513,15 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)session_history_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)session_health_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)stall_metrics_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)session_measurement_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)session_policy_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -300,16 +531,28 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)set_channel_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)set_records_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)set_notices_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)settings_menu_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)pause_menu_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)button_layout_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)stage_blur_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)setup_digest_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)util_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)shader_build_test.cpp">
@@ -322,6 +565,15 @@
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)spectator_channel_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)spectator_set_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)spectator_start_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)spectator_view_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)spectator_standby_test.cpp">
@@ -352,19 +604,25 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)spectator_packet_random_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
-    <ClCompile Include="$(MSBuildThisFileDirectory)set_channel_parser_audit_test.cpp">
+    <ClCompile Include="$(MSBuildThisFileDirectory)set_command_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
-    <ClCompile Include="$(MSBuildThisFileDirectory)spectator_parser_audit_test.cpp">
+    <ClCompile Include="$(MSBuildThisFileDirectory)spectator_packet_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
-    <ClCompile Include="$(MSBuildThisFileDirectory)replay_game_file_parser_audit_test.cpp">
+    <ClCompile Include="$(MSBuildThisFileDirectory)replay_game_file_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)replay_load_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)json_reader_randomized_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)replay_carry_codec_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)replay_boot_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)replay_projection_test.cpp">
@@ -391,6 +649,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)input_script_format_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)memory_wait_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)input_live_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -409,7 +670,19 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)throw_break_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)throw_break_rule_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)throw_break_pair_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)throw_break_playback_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)move_capture_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)move_result_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_lesson_test.cpp">
@@ -436,6 +709,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="$(MSBuildThisFileDirectory)boot_stop_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)savestate_gate_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
   </ItemGroup>

@@ -1,13 +1,24 @@
 #pragma once
 
-#include "Emu/PBD/core/rollback/pbd_checkpoint_write_plan.h"
+#include "Emu/PBD/core/session/pbd_session_start.h"
+#include "Emu/PBD/core/replay/pbd_page_journal.h"
+#include "util/v128.hpp"
+#include "Emu/Cell/PPUThread.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
+#include "Emu/PBD/emulator/replay/pbd_direct_match.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_native.h"
 #include "Emu/PBD/core/session/pbd_session_trace.h"
-#include "Emu/PBD/core/practice/pbd_throw_break.h"
+#include "Emu/PBD/core/practice/pbd_practice_guard.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 
 namespace pbd::session_runtime
 {
+	// Every step of a session reads the game's words by this name.
+	using pbd::guest_memory::read_word;
 	using session_clock = std::chrono::steady_clock;
+	// The session clock in microseconds, as the datagrams and the peer link's records carry it.
+	u64 session_us(session_clock::time_point at = session_clock::now());
 	// The values travel in the end message to the other peer (end message offset 20): new reasons are appended, never inserted.
 	// lobby_set_ended (11): the lobby ended the set through the set channel (end_set), which blames neither player.
 	enum finish_reason : u32
@@ -22,7 +33,7 @@ namespace pbd::session_runtime
 		user_stopped,
 		match_ended,
 		left_vs_mode,
-		takeover_relaunch,
+		takeover_relaunch, // not sent any more; it keeps its number
 		lobby_set_ended
 	};
 	enum class replay_control_result : u8
@@ -32,37 +43,32 @@ namespace pbd::session_runtime
 		restored
 	};
 	// Start state expectations, defaulting to the arcade start; another start state declares its own through the
-	// PBD_FIXTURE_* values, and every check still fails closed.
+	// PBD_FIXTURE_* values, and a value that cannot be read still fails its check.
 	struct initial_state_expectations
 	{
 		u32 input_counter = 0x4e0;
 		u32 battle_counter = 0x4e0;
 		std::string player_sha256 = "8d3e9dab0b73143d6806e79bf81aa6307993a04cdf2e8f6a3ad8f5657d56d68e";
-		std::vector<std::pair<u32, u32>> scenes{{17, 44}, {16, 44}};
+		std::vector<std::pair<u32, u32>> scenes{{pbd::supported_game::scene::round_play, pbd::supported_game::scene::nothing_pending},
+			{pbd::supported_game::scene::round_load, pbd::supported_game::scene::nothing_pending}};
 		std::string source = "default_arcade";
 	};
-	inline initial_state_expectations& initial_state() noexcept
-	{
-		static initial_state_expectations value;
-		return value;
-	}
 	inline constexpr u32 counter_address = game_address::input_counter;
 	// The game's input ring: 16 big-endian words per port, port 1's 0x20 bytes after port 0's,
 	// and the count of slots written, which the input thread advances after writing both ports' words.
 	inline constexpr u32 input_ring_address = game_address::input_ring, input_ring_written_address = game_address::input_ring_written;
 	inline constexpr u32 masks_address = game_address::input_masks;
-	// Session buttons in the game's canonical 16-bit word (digital1 in the high byte).
-	inline constexpr u16 session_select_bit = 0x0100, session_start_bit = 0x0800;
 	// Start + Select held for this many accepted local samples (2 s at 60 per second) ends the session (filter_local_sample).
 	inline constexpr u32 session_leave_hold_ticks = 120;
-	// The VS loop passes scene 0 for one boundary between screens; the title screen and main menu stay in it. This many
-	// consecutive scene-0 boundaries (5 s) means the game left VS mode.
+	// The VS loop passes supported_game::scene::none for one boundary between screens; the title screen and main menu
+	// stay in it. This many consecutive boundaries without a scene (5 s) means the game left VS mode.
 	inline constexpr u32 session_left_vs_boundaries = 300;
 	inline constexpr u64 frame_period_us = 16667; // one 60 Hz game frame
 	inline constexpr u32 mapping_pointer = 0x468628;
 	inline constexpr u32 mapping_base = game_address::controller_mappings;
 	// Input load and return occur once per port between boundary entry and tick completion.
-	inline constexpr std::array<u32, 6> stage_pcs{pbd::supported_game::boundary_pc, 0x12f80, 0x12ec0, 0x12f80, 0x12ec0, 0x12efc};
+	inline constexpr std::array<u32, 6> stage_pcs{pbd::supported_game::boundary_pc, pbd::supported_game::input_load, pbd::supported_game::input_return,
+		pbd::supported_game::input_load, pbd::supported_game::input_return, pbd::supported_game::tick_complete};
 	struct session_error
 	{
 		const char* message;
@@ -110,18 +116,27 @@ namespace pbd::session_runtime
 		std::array<pbd::throw_break::port_record, 2> throw_break{};
 	};
 
-	// One-tick frame counters: battle counters written only inside the battle update (the second is the consumer, the
-	// third the round timer) and its pause flag.
-	inline constexpr std::array<u32, 5> battle_counter_addresses{game_address::battle_counter, game_address::battle_consumer_counter, game_address::round_timer, game_address::round_call_counter, game_address::pause_flag};
-	// Canonical combat state hashed at every tick boundary: player records, battle state, input history/masks.
+	// Five words of the game that show whether exactly one battle update ran between two boundaries. Only the battle update
+	// writes the first four. The rows and the refusal codes call the five the witness of the tick.
+	namespace battle_counter
+	{
+		inline constexpr u32 updates = 0;     // one more with every battle update
+		inline constexpr u32 inputs_used = 1; // one more; a new match sets it back, while the input counter starts again at every phase
+		inline constexpr u32 round_timer = 2; // one less
+		inline constexpr u32 round_calls = 3; // one more
+		inline constexpr u32 paused = 4;      // not zero in the pause menu
+	} // namespace battle_counter
+	inline constexpr std::array<u32, 5> battle_counter_addresses{game_address::battle_counter, game_address::battle_consumer_counter, game_address::round_timer,
+		game_address::round_call_counter, game_address::pause_flag};
+	// The combat state hashed at every tick boundary: player records, battle state, input history/masks.
 	inline constexpr std::array<std::pair<u32, u32>, 3> combat_regions{{{replay_memory::actors, replay_memory::actor_records_bytes},
 		{pbd::supported_game::game_mode_address, 0xc54}, {game_address::input_history, 0x80}}};
 	// Region 0 leaves out each fighter's bone-root pointer, whose object two peers may hold at different
-	// addresses (pbd_supported_game.h actor_bone_root). The raw bytes stay in the mismatch bundles.
+	// addresses (actor_field::bone_root). The raw bytes stay in the mismatch bundles.
 	inline constexpr std::array<std::pair<u32, u32>, 2> combat_pointer_spans{
-		{{replay_memory::actor_bone_root, replay_memory::actor_bone_root + 4},
-			{replay_memory::actor_stride + replay_memory::actor_bone_root,
-				replay_memory::actor_stride + replay_memory::actor_bone_root + 4}}};
+		{{actor_field::bone_root, actor_field::bone_root + 4},
+			{replay_memory::actor_stride + actor_field::bone_root,
+				replay_memory::actor_stride + actor_field::bone_root + 4}}};
 	inline constexpr bool combat_pointer_excluded(u32 region, u32 offset) noexcept
 	{
 		if (region != 0)
@@ -137,24 +152,25 @@ namespace pbd::session_runtime
 
 	struct tick_sample
 	{
-		bool read = false;
+		bool read = false;   // This boundary has its record.
+		bool counted = true; // The battle's counters could be read here.
 		bool checked = false;
 		bool one_tick = false;
-		bool held = false;
-		u64 hold_ns = 0;
-		bool round_reset = false;   // Round-transition mode: this boundary re-anchored the consumer expectation.
-		bool fight = false;         // Round lifecycle: this boundary was exactly one battle tick (battle-side consumer stepped).
+		bool round_reset = false;   // The game had set its input counter back at this boundary.
+		bool fight = false;         // Round lifecycle: exactly one battle update ran since the last boundary.
 		bool lockstep = false;      // This boundary ran in phase lockstep (no prediction, no correction).
-		u32 fight_count = 0;        // Round lifecycle: battle ticks since the run start; witness[1] == fixture().battle_counter + fight_count.
-		std::array<u32, 2> scene{}; // Scene selectors read at this boundary (17/44 is the in-battle pair).
+		u32 fight_count = 0;        // Round lifecycle: battle updates since the run's start; start.battle_counter and this make inputs_used.
+		std::array<u32, 2> scene{}; // Scene and subscene words read at this boundary (round_play with nothing pending is the in-battle pair).
 		u32 frame_counter = 0;      // Game-flow frame counter at this boundary (the match / round reseed source).
 		u32 session_segment = 0, gate_hold = 0;
 		std::array<u32, 2> look_slots{};
-		std::array<u32, 5> battle_counters{};
+		std::array<u32, battle_counter_addresses.size()> battle_counters{};
 		bool combat_read = false;
-		std::array<u64, 3> combat{}; // FNV-1a 64 of each combat_regions entry at this boundary (final execution), excluding audio spans.
-		u64 audio_bookkeeping = 0;   // FNV-1a 64 of the excluded sound-engine spans of region 0 (reported, never enforced).
-		bool hash_relaxed = false;   // Non-fight boundary under the round lifecycle: audio/intro spans and the TLS tail left out.
+		// FNV-1a 64 of each combat_regions entry at this boundary (final execution), with combat_pointer_spans as zeros.
+		// The second also takes in the random generator at a match tick; the first is 0 where hash_relaxed is set.
+		std::array<u64, 3> combat{};
+		u64 audio_bookkeeping = 0; // Region 0's hash where combat[0] is 0 (reported, never enforced).
+		bool hash_relaxed = false; // Non-fight boundary under the round lifecycle: region 0, with its sound and intro state, and the TLS tail left out.
 		// Diagnostic, read on the owner before tick index runs: the random generator state digest and the round
 		// countdown.
 		bool generator_read = false;
@@ -173,8 +189,8 @@ namespace pbd::session_runtime
 		// The 64-bit frame-start timebase. At an ordinary boundary t this equals anchor + (t + 1) * F / 60.
 		u64 frame_start = 0;
 		bool frame_start_adapted = false; // the correction adapter wrote this boundary's logical frame start
-		// Diagnostic, snapshotted at this boundary: FNV-1a 64 over each of effect_candidate_regions. The combat hashes
-		// cover the players, the battle state and the input masks only, so this is the only reading of effect state.
+		// Diagnostic builds only: FNV-1a 64 over each of effect_candidate_regions at this boundary. The combat hashes cover the
+		// players, the battle state and the input masks only, so this is the only reading of effect state.
 		bool effect_read = false;
 		std::array<u64, 2> effect{};
 		// Per-page FNV-1a 64 over the same two regions (16 pages each), which says whether a remaining difference sits in a
@@ -186,7 +202,7 @@ namespace pbd::session_runtime
 		u32 rollback_depth = 0;
 		// The parts of the per-tick checkpoint capture, so its cost in every live tick can be attributed.
 		u64 ring_pages_ns = 0, ring_context_ns = 0;
-		u32 ring_calls = 0; // vm::try_read_stream calls for serial capture, or caller/helper shards for parallel capture.
+		u32 ring_calls = 0; // The threads that copied its pages.
 		u32 faults = 0;     // Write-fault capture: faults handled since the previous boundary (any thread) ...
 		u64 fault_ns = 0;   // ... and the time spent inside the handler for them.
 	};
@@ -200,15 +216,14 @@ namespace pbd::session_runtime
 	};
 	using trace_buffer = pbd::session_trace::buffer<trace_snapshot>;
 
-	// Capture-only probe: liblv2 lightweight mutexes and the sys_mutex the main PPU
-	// uses every tick. Observation only; nothing is restored.
-	inline constexpr const auto& sampled_lwmutexes = game_address::lwmutexes;
-	inline constexpr u32 sampled_mutex_id = 0x85006d00;
-
-	// Round trip: spans inside the tick write set that other threads write are never restored: the input thread's two
-	// port rings and its counter, and spans changed while the owner was held.
-	inline constexpr const auto& roundtrip_exclusions = game_address::write_exclusions;
-
+	// The main thread's registers at a boundary. The rest of its processor state is left out because the next tick does not
+	// read what the last one left in it:
+	// - fpscr: recompiled code keeps only the result of the latest float comparison there, no rounding or exception bits.
+	// - sat: stays zero unless the emulator's "PPU Set Saturation Bit" option is on, which it is not by default.
+	// - nj and jm_mask, the vector unit's denormal mode: a setting, not a result. A correction relies on the game not
+	//   switching it during play.
+	// - the reservation: belongs to a load and the conditional store right behind it. The boundary stands in the game's
+	//   frame loop, never between the two.
 	struct owner_context
 	{
 		std::array<u64, 32> gpr{};
@@ -219,65 +234,22 @@ namespace pbd::session_runtime
 		std::array<u8, 4> xer{};
 	};
 
-	inline owner_context read_context(const ppu_thread& ppu) noexcept
-	{
-		owner_context c;
-		std::memcpy(c.gpr.data(), ppu.gpr, sizeof(ppu.gpr));
-		std::memcpy(c.fpr.data(), ppu.fpr, sizeof(ppu.fpr));
-		std::memcpy(c.vr.data(), ppu.vr, sizeof(ppu.vr));
-		c.cr = ppu.cr.pack();
-		c.vrsave = ppu.vrsave;
-		c.lr = ppu.lr;
-		c.ctr = ppu.ctr;
-		c.xer = {u8{ppu.xer.so}, u8{ppu.xer.ov}, u8{ppu.xer.ca}, ppu.xer.cnt};
-		return c;
-	}
+	owner_context read_context(const ppu_thread& ppu) noexcept;
+	void write_context(ppu_thread& ppu, const owner_context& c) noexcept;
+	std::string context_differences(const owner_context& a, const owner_context& b);
 
-	inline void write_context(ppu_thread& ppu, const owner_context& c) noexcept
+	// What this PC carries from one tick to the next beside guest memory. A checkpoint holds it, and a restore puts it back
+	// together with the pages.
+	struct tick_carry
 	{
-		std::memcpy(ppu.gpr, c.gpr.data(), sizeof(ppu.gpr));
-		std::memcpy(ppu.fpr, c.fpr.data(), sizeof(ppu.fpr));
-		std::memcpy(ppu.vr, c.vr.data(), sizeof(ppu.vr));
-		ppu.cr.unpack(c.cr);
-		ppu.vrsave = c.vrsave;
-		ppu.lr = c.lr;
-		ppu.ctr = c.ctr;
-		ppu.xer.so = c.xer[0] != 0;
-		ppu.xer.ov = c.xer[1] != 0;
-		ppu.xer.ca = c.xer[2] != 0;
-		ppu.xer.cnt = c.xer[3];
-	}
-
-	inline std::string context_differences(const owner_context& a, const owner_context& b)
-	{
-		std::string out;
-		const auto add = [&](const std::string& name)
-		{
-			if (!out.empty())
-				out += ',';
-			out += '"' + name + '"';
-		};
-		for (u32 i = 0; i < 32; i++)
-		{
-			if (a.gpr[i] != b.gpr[i])
-				add(fmt::format("gpr%u", i));
-			if (std::memcmp(&a.fpr[i], &b.fpr[i], sizeof(f64)))
-				add(fmt::format("fpr%u", i));
-			if (std::memcmp(&a.vr[i], &b.vr[i], sizeof(v128)))
-				add(fmt::format("vr%u", i));
-		}
-		if (a.cr != b.cr)
-			add("cr");
-		if (a.vrsave != b.vrsave)
-			add("vrsave");
-		if (a.lr != b.lr)
-			add("lr");
-		if (a.ctr != b.ctr)
-			add("ctr");
-		if (a.xer != b.xer)
-			add("xer");
-		return out;
-	}
+		// What the input counter differs by from start.input_counter + index. The game restarts the counter at phase changes.
+		s32 consumer_offset = 0;
+		// Corrections are confined to fights plus `delay` boundaries after the last; elsewhere boundaries run lockstep,
+		// because outside fights the render thread drives a shared frame object a restore would rewind.
+		u32 last_fight_index = 0;
+		// Each port's held buttons in the last tick, which decide the next one's presses.
+		std::array<u32, 2> previous_held{};
+	};
 
 	// Checkpoint ring entry for one tick boundary.
 	struct ring_entry
@@ -285,33 +257,29 @@ namespace pbd::session_runtime
 		bool valid = false;
 		u32 index = 0, counter = 0;
 		u64 voice_checkpoint_token = 0;
-		// The input counter expectation at this boundary travels with the checkpoint, so a restore before a phase
-		// change keeps the old offset.
-		s32 consumer_offset = 0;
-		u32 last_fight_index = 0; // Restored with the checkpoint for phase lockstep decisions.
+		tick_carry carried;
+		// start.battle_counter stays out, although a takeover's slot holds it. verify_phase() moves it only at a menu boundary,
+		// and no correction goes back across one: boundaries run in lockstep from the input delay after a fight's last tick on,
+		// long before the battle scene ends.
+		// Should one do so after all, the check of the fight steps ends the run (tick_witness_fight_count).
 		std::vector<u8> pages;
 		owner_context context{};
-		std::array<u32, 2> previous_held{};
-		// Owner timebase reads made while executing this tick (replayed on correction).
-		std::vector<std::pair<u32, u64>> clock;
 		// Pages outside the static write set first stored into by the main PPU during this tick, with their prior bytes.
 		// Write-site diagnostics per undo page: ppu.cia (chained static handlers update it only at chain start, so approximate) and ppu.lr.
 		std::vector<u32> undo_pages, undo_pcs, undo_lrs;
-		std::vector<u32> skip_pages, skip_pcs; // First stored by library (PRX/LLE) code this tick: never undone (diagnostics).
-		std::vector<u32> foreign_pages;        // Write-fault capture: first written this tick by a thread other than the owner.
+		std::vector<u32> foreign_pages; // Write-fault capture: first written this tick by a thread other than the owner.
 		std::vector<u8> undo_bytes;
 		bool undo_overflow = false;
 	};
 
 	// Host state sampled before replay round tracking at a first dispatch. Restoring this slot and redispatching the
-	// boundary makes the session take the same host-side decisions it took the first time.
+	// boundary makes the session take the same host-side decisions it took the first time. It holds more than a ring entry
+	// because a takeover can go back across rounds.
 	struct takeover_host_slot
 	{
-		pbd_replay_cursor cursor{};
-		s32 consumer_offset = 0;
-		u32 last_fight_index = 0;
-		std::array<u32, 2> previous_held{};
-		u32 replay_round = 0, replay_round_start = 0;
+		pbd::replay_cursor cursor{};
+		tick_carry carried;
+		u32 replay_round = 0;
 		bool replay_was_fighting = false, replay_taken = false;
 		u32 replay_control_port = 0;
 		u32 session_segment = 0, session_segment_index = 0, session_segment_scene = 0;
@@ -322,25 +290,26 @@ namespace pbd::session_runtime
 		u32 session_matches = 0, session_match_start = 0, session_scene0_since = ~0u, session_pending_end = 0;
 		u32 battle_counter = 0;
 		u16 replay_pad = 0, replay_pad_prev = 0;
-		bool replay_start_clean = false;
 		u32 session_leave_hold = 0, session_leave_next_source = 0;
 		bool session_leave_start_held = false;
-		usz takeover_rounds_size = 0;
 	};
 
 	struct practice_route_snapshot
 	{
 		bool controlled = false, getup = false;
 		std::array<u32, 2> action{};
-		std::array<u32, 2> written{10, 10};
+		std::array<u32, 2> written{pbd::practice::dummy_action::controller, pbd::practice::dummy_action::controller};
 
 		bool operator==(const practice_route_snapshot&) const = default;
 	};
 
+	// A takeover restore names its action for the record writer; practice_restart is the longest name.
+	using rewind_action_name = std::array<char, sizeof("practice_restart")>;
+
 	struct takeover_anchor
 	{
 		std::shared_ptr<const pbd::practice::native::frame_state> frame_state;
-		bool valid = false, overflow = false;
+		bool valid = false;
 		practice_route_snapshot practice_route;
 		u32 index = 0, match = 0, frame = 0, segment = 0;
 		std::array<u32, 2> scene{};
@@ -351,9 +320,6 @@ namespace pbd::session_runtime
 		// correction consumes a ring entry.
 		ring_entry checkpoint{};
 		takeover_host_slot host{};
-		std::vector<u32> journal_pages;
-		std::vector<u8> journal_bytes;
-		std::unordered_map<u32, usz> journal_index;
+		pbd::replay_checkpoint::page_journal journal;
 	};
-
 } // namespace pbd::session_runtime

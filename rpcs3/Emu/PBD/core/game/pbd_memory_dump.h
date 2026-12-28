@@ -1,12 +1,13 @@
 #pragma once
 
-#include <algorithm>
+#include "Emu/PBD/core/util/pbd_bytes.h"
+#include "Emu/PBD/core/util/pbd_json.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -28,16 +29,11 @@ namespace pbd::memory_dump
 		std::uint32_t end = 0;
 	};
 
-	constexpr std::uint32_t little_u32(const std::uint8_t* bytes) noexcept
-	{
-		return std::uint32_t{bytes[0]} | std::uint32_t{bytes[1]} << 8 | std::uint32_t{bytes[2]} << 16 |
-		       std::uint32_t{bytes[3]} << 24;
-	}
-
 	constexpr std::array<std::uint8_t, 4> little_bytes(std::uint32_t value) noexcept
 	{
-		return {static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value >> 8),
-			static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 24)};
+		std::array<std::uint8_t, 4> out{};
+		bytes::store(out, 0, value);
+		return out;
 	}
 
 	// Where record `index` starts in the file; its page's bytes follow its 4-byte address.
@@ -47,15 +43,7 @@ namespace pbd::memory_dump
 	}
 
 	// The page count `header` declares, when its magic is right and the file is exactly as long as that count needs.
-	inline std::optional<std::uint32_t> page_count(std::span<const std::uint8_t> header, std::uint64_t file_size) noexcept
-	{
-		if (header.size() < header_size || !std::equal(magic.begin(), magic.end(), header.begin()))
-			return std::nullopt;
-		const std::uint32_t count = little_u32(header.data() + magic.size());
-		if (file_size != record_offset(count))
-			return std::nullopt;
-		return count;
-	}
+	std::optional<std::uint32_t> page_count(std::span<const std::uint8_t> header, std::uint64_t file_size) noexcept;
 
 	// Writes the snapshot of `ranges`, the page count last over its placeholder. Returns the page count, or nothing
 	// when a write failed.
@@ -83,15 +71,7 @@ namespace pbd::memory_dump
 
 	// The file offset of each held page's bytes, by guest address; nothing when an address is unaligned or repeats.
 	using page_index = std::unordered_map<std::uint32_t, std::uint64_t>;
-	inline std::optional<page_index> index_pages(std::span<const std::uint32_t> addresses)
-	{
-		page_index pages;
-		pages.reserve(addresses.size());
-		for (std::size_t i = 0; i < addresses.size(); ++i)
-			if (addresses[i] % page_size || !pages.emplace(addresses[i], record_offset(static_cast<std::uint32_t>(i)) + 4).second)
-				return std::nullopt;
-		return pages;
-	}
+	std::optional<page_index> index_pages(std::span<const std::uint32_t> addresses);
 
 	// One copy into guest memory: `size` bytes to `address`, read from `offset` in the snapshot. It never crosses a page.
 	struct piece
@@ -108,22 +88,7 @@ namespace pbd::memory_dump
 	};
 
 	// The copies that paste `wanted` from a snapshot holding `pages`.
-	inline paste_plan plan(const page_index& pages, range wanted)
-	{
-		paste_plan out;
-		for (std::uint64_t at = wanted.begin; at < wanted.end;)
-		{
-			const std::uint64_t page = at - at % page_size;
-			const std::uint64_t stop = std::min<std::uint64_t>(wanted.end, page + page_size);
-			const auto size = static_cast<std::uint32_t>(stop - at);
-			if (const auto found = pages.find(static_cast<std::uint32_t>(page)); found != pages.end())
-				out.pieces.push_back({static_cast<std::uint32_t>(at), size, found->second + (at - page)});
-			else
-				out.absent += size;
-			at = stop;
-		}
-		return out;
-	}
+	paste_plan plan(const page_index& pages, range wanted);
 
 	// What pasting one range did: the bytes written, how many of them differed from what the guest held and where the
 	// first and the last of those were, and the bytes skipped because the snapshot lacks them or the guest cannot write them.
@@ -133,19 +98,7 @@ namespace pbd::memory_dump
 		std::uint32_t first_change = 0, last_change = 0;
 
 		// Adds `pasted`, written at `address` over `held`.
-		void add(std::uint32_t address, std::span<const std::uint8_t> held, std::span<const std::uint8_t> pasted) noexcept
-		{
-			written += pasted.size();
-			for (std::size_t i = 0; i < pasted.size() && i < held.size(); ++i)
-			{
-				if (held[i] == pasted[i])
-					continue;
-				const std::uint32_t at = address + static_cast<std::uint32_t>(i);
-				if (!changed++)
-					first_change = at;
-				last_change = at;
-			}
-		}
+		void add(std::uint32_t address, std::span<const std::uint8_t> held, std::span<const std::uint8_t> pasted) noexcept;
 	};
 
 	// A paste request: "<snapshot file>;<begin>-<end>[,<begin>-<end>...]", each address in hex with or without 0x. The file
@@ -160,18 +113,6 @@ namespace pbd::memory_dump
 	namespace detail
 	{
 		template <typename Char>
-		constexpr int hex_digit(Char c) noexcept
-		{
-			if (c >= '0' && c <= '9')
-				return c - '0';
-			if (c >= 'a' && c <= 'f')
-				return c - 'a' + 10;
-			if (c >= 'A' && c <= 'F')
-				return c - 'A' + 10;
-			return -1;
-		}
-
-		template <typename Char>
 		constexpr bool hex_u32(std::basic_string_view<Char> text, std::uint32_t& value) noexcept
 		{
 			if (text.size() > 2 && text[0] == Char{'0'} && (text[1] == Char{'x'} || text[1] == Char{'X'}))
@@ -181,7 +122,7 @@ namespace pbd::memory_dump
 			std::uint32_t out = 0;
 			for (const Char c : text)
 			{
-				const int digit = hex_digit(c);
+				const int digit = pbd::json::hex_digit(c);
 				if (digit < 0)
 					return false;
 				out = out << 4 | static_cast<std::uint32_t>(digit);

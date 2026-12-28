@@ -7,7 +7,7 @@
 #include <QSet>
 #include <QWindow>
 
-#include "pbd_game_host_shell.h"
+#include "Emu/PBD/platform/windows/pbd_game_host_shell.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
 
 namespace pbd::game_host

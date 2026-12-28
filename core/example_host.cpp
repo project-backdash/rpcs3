@@ -1,11 +1,10 @@
 #include "Emu/PBD/core/util/pbd_platform.h"
 #include "Emu/PBD/core/session/pbd_fight_tape.h"
 #include "Emu/PBD/core/replay/pbd_replay_pacing.h"
-#include "Emu/PBD/core/rollback/pbd_owner_timeline.h"
 #include "Crypto/utils.h"
 
-// Stand-ins for the functions core calls but does not define. The example has no fight tape, CPU-cycle counter,
-// renderer or native platform service.
+// Stand-ins for the functions core calls but does not define. The example has no fight tape, renderer or native
+// platform service.
 namespace pbd
 {
 	bool fight_tape_enabled()
@@ -18,13 +17,6 @@ namespace pbd
 		return {};
 	}
 } // namespace pbd
-namespace pbd::owner_timeline
-{
-	u64 thread_cycles()
-	{
-		return 0;
-	}
-} // namespace pbd::owner_timeline
 namespace pbd::replay_pacing
 {
 	void notify_vblank() {}

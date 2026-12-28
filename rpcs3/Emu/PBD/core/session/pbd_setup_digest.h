@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <span>
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/util/pbd_fnv1a.h"
 
 namespace pbd::setup_digest
 {
@@ -33,9 +34,9 @@ namespace pbd::setup_digest
 	inline constexpr std::array<span, 2> creation{{{0x2d14, 0x2d30}, {0x1d8c0, 0x1d970}}};
 	// Each player's own Sound Options span, which both records leave out so different sound settings still pair.
 	inline constexpr span sound{0x0a, 0x0f};
-	// Fight money buys cosmetics only. Keep each copy's four-byte balance out of peer setup agreement, just as the
-	// player's sound settings stay local. The profile size before it and the name after it remain covered.
-	inline constexpr span fight_money{0x408, 0x40c};
+	// The profile's four-byte balance word is each player's own, like the sound settings, so peer setup agreement leaves
+	// it out of every copy. The profile size before it and the name after it remain covered.
+	inline constexpr span balance_word{0x408, 0x40c};
 
 	struct parts
 	{
@@ -45,12 +46,12 @@ namespace pbd::setup_digest
 		bool complete = true;
 	};
 
-	// FNV-1a over [address, address + size) except the skipped spans (offsets relative to `skip_base`). An unreadable
+	// The digest of [address, address + size) except the skipped spans (offsets relative to `skip_base`). An unreadable
 	// chunk clears `complete` and hashes as 0xee bytes, so the logged values of two PCs stay comparable.
 	template <class Read>
 	u32 hash_range(Read&& read, u32 address, u32 size, std::span<const span> skip, u32 skip_base, bool& complete)
 	{
-		u32 h = 0x811c9dc5u;
+		fnv1a32 digest;
 		std::array<u8, 4096> chunk{};
 		for (u32 offset = 0; offset < size; offset += static_cast<u32>(chunk.size()))
 		{
@@ -65,17 +66,17 @@ namespace pbd::setup_digest
 							return at >= skip_base + s.begin && at < skip_base + s.end;
 						}))
 					continue;
-				h = (h ^ (readable ? chunk[i] : 0xeeu)) * 0x01000193u;
+				digest.add_byte(readable ? chunk[i] : u8{0xee});
 			}
 		}
-		return h;
+		return digest.value();
 	}
 
 	// `read(address, bytes)` fills `bytes` from guest memory and returns false when it cannot.
 	template <class Read>
 	parts digest(Read&& read)
 	{
-		constexpr std::array<span, 4> skip{creation[0], creation[1], sound, fight_money};
+		constexpr std::array<span, 4> skip{creation[0], creation[1], sound, balance_word};
 		parts out;
 		out.save = hash_range(read, save_image, save_size, skip, 0, out.complete);
 		out.record0 = hash_range(read, records, record_stride, skip, record_save, out.complete);

@@ -1,57 +1,102 @@
-# Session input playback and mismatch records
+# Session input files and mismatch records
 
-## Input playback and mismatch bytes
+Two formats of test and problem files: an older text file with the inputs of a session, and the binary file that holds both sides of a difference
+between two games.
 
-Sources: `rpcs3/Emu/PBD/emulator/replay/pbd_replay_playback.h` and
-`rpcs3/Emu/PBD/emulator/peer/pbd_peer_match.h`.
+## Session input file
 
-Single-instance session replay: PBD_SESSION_REPLAY=<file>, made from the logs
-of a two-peer session. Without a peer the session still starts a new segment at every scene change
-(outside a match or into / out of one, like the barrier) and applies the session's per-segment menu sync (frame counter from the
-file's "sync" lines, the generator reseed from the session seed), and both ports take the inputs the game saw in that session by
-segment and offset ("seg <segment> <offset> <p1> <p2>" change points), so loading screens of a different length on this host do not
-shift the picks or the fights. Single instance only (no peer); the other replay settings are the session's (PBD_MATCH_SEED, stage sync).
+`PBD_SESSION_REPLAY` names a file from which a diagnostic build plays both players without an opponent. The replay files of players have
+[another format](game-start-capsule.md). Source: `rpcs3/Emu/PBD/core/input/pbd_input_script_format.h`, limit 64 MiB.
 
-## Transition records
+Lines are ended by a line feed, with or without a carriage return. Empty lines and lines that start with `#` are skipped. Fields are decimal and
+separated by spaces or tabs.
 
-Each peer keeps 128 tagged boundaries. Only the first confirmed mismatch writes
-`mismatch-<tick>.bin`. The file starts with eight ASCII bytes and the failing u32 tick.
-Each retained record covers one boundary from the preceding sixteen through the failure.
-It contains the u32 tick, the three unchanged guest regions (0x11a0, 0xc54, 0x80 bytes)
-and, for `DRMM0002`, the 432 bytes below. Legacy `DRMM0001` ends each record after region 2.
-Ticks and host values are little-endian on supported hosts. Guest fields are big-endian.
+| Line | Fields | Meaning |
+| --- | --- | --- |
+| Header, first | `pbd-tape-1` or `DR2026_SESSION_REPLAY 1` | Both name the same format |
+| `seg` | segment, offset, player 1, player 2 | From this frame of this segment on, the two pads hold these values, 0 to 65535 |
+| `sync` | segment, frame counter | The game's frame counter at the start of the segment. Once for each segment. |
 
-| Byte offset | Observation |
-| --- | --- |
-| 0, 8, 16, 24, 32 | Host u64 owner clock reads, extra vblanks posted, frame start, owner update duration in ns (zero if incomplete), last reported Vulkan guest flip |
-| 40, 48 | Reader and decoder, each an LV2 i32 semaphore value and u32 owner tick at the latest return to the wait site. Negative counts indicate waiters. INT32_MIN means unavailable and UINT32_MAX means no previous job observed. |
-| 56 | Host u32 validity bits for the following reads in order. Bits 13 and 14 cover the animation lengths, bit 15 the frame start, bit 16 a consecutive owner poll interval. |
-| 60, 68, 86 | Current and pending phase (8 bytes), styles (18), eligibility (8) |
-| 94, 98, 102, 106, 110 | Words at 0x10093204, 0x10093214, 0x10423618, 0x10092e98, 0x10425ce0 |
-| 114, 116 | Animation lengths from each actor's animation pointer + 0x24, u16 each |
-| 118, 150 | Four u64 frame and vblank fields from 0x106d4d88, then two input counters from 0x104cce3c |
-| 158, 178, 186 | Reader request (20 bytes), reader result and status (8), frame handshake (4) |
-| 190, 191 | Ready bit per resource in record order, then a reserved byte |
-| 192, 240, 288, 336 | Two resources per side in method order 0x74 then 0x78 |
-| 384, 388 | Counts of reader and decoder polls during the preceding update, host u32 each |
-| 392, 416 | Six reader syscall results (host u32) and sixteen decoder statuses (bytes) |
+- Within a segment the offsets must grow. A wrong line refuses the file with `session_replay_invalid_row`, a file without inputs with
+  `session_replay_empty`.
+- A segment is what lies between two scene changes, as in a session of two players. Because inputs are found by segment and offset, a loading
+  screen of another length does not shift them.
+- At each segment the frame counter is set from the `sync` line, and the random numbers of the menus from `PBD_MATCH_SEED`.
 
-At 0x9a888 the owner has just returned from the try-wait at 0x9a884. At 0x1ebe28 it
-has just loaded the byte returned by 0x1ebe1c. A zero count means no poll when bit 16
-is set. Keep results in order up to the capacity of each list. On overflow its final
-slot always shows the last result. A nonconsecutive boundary discards pending polls.
+## Mismatch record
 
-A resource starts with a u32 group, then one byte each for slot (200 for invalid), validity,
-retry and job status. Next are the handle pointer and serial, entry vtable, entry serial,
-state, frame count, substate, detail, job pointer and job detail, all u32. Validity bits 0
-through 5 mark a readable group, handle, entry header, matching serial, entry tail and
-decoder job respectively. A valid entry at state 7 sets its ready bit. The worker tick
-measures the next wait after work, so it can lag a completion store.
+Two games compare checksums of their confirmed steps. At the first difference that ends the set each writes `mismatch-<tick>.bin` into the folder of its trace, once
+in a session. Comparing the two files shows which bytes differ. One address in each fighter, the root of
+its bones, may differ without harm (`combat_pointer_spans`); the checksum leaves it out. Source: `rpcs3/Emu/PBD/core/session/pbd_mismatch_bundle.h` and
+`pbd_mismatch_transition.h`.
 
-The three combat regions already cover the actors, scene, phase counts, input flags and
-presses. Compare the record at boundary t+1 to see the result of the resource step and
-the phase decision during t. The extra fields never enter the compared hashes.
+| Part | Size in bytes | Content |
+| --- | --- | --- |
+| Magic | 8 | `DRMM0002` |
+| Step | 4 | The step that differs |
+| Records | 8,232 each, at most 17 | The sixteen steps before it and the step itself, as far as the ring of 128 steps still has them |
 
-A complete window holds 139,956 bytes. When the launcher's session record lists
-`parts`, concatenate those hex attachments in the listed order before unpacking the
-seven-bit stream. Known names are cleared before packing.
+A complete file has 139,956 bytes. An older `DRMM0001` file has the same parts without the observations.
+
+| Part of a record | Size in bytes | Content |
+| --- | --- | --- |
+| Step | 4 | |
+| Region 0 | 4,512 (`0x11a0`) | The two fighters |
+| Region 1 | 3,156 (`0xc54`) | From `game_mode_address` on: mode, scene and flow of the round |
+| Region 2 | 128 (`0x80`) | From `input_history` on: the held and pressed buttons |
+| Observations | 432 | Below. They are not part of the checksums. |
+
+Numbers of the host are little-endian. Values copied from the game keep the game's big-endian order.
+
+### Observations
+
+A record is taken at the start of its step. What a step did therefore shows in the record of the next one.
+
+| Offset | Size | From | Content |
+| --- | --- | --- | --- |
+| 0 | 8 | host | Clock reads of the game |
+| 8 | 8 | host | Extra vertical blanks sent |
+| 16 | 8 | host | The game's time at the start of the frame |
+| 24 | 8 | host | How long the step took, in ns. 0 when it did not finish. |
+| 32 | 8 | host | Last flip the renderer reported |
+| 40, 48 | 8 each | host | File reader and decoder: value of the semaphore they wait on, and the last step after which they waited again |
+| 56 | 4 | host | Which of the values below could be read, one bit each |
+| 60 | 8 | game | Phase now and next, `current_phase` |
+| 68 | 18 | game | Styles, `generated_styles` |
+| 86 | 8 | game | Character unlocks, `character_unlocks` |
+| 94, 98, 102 | 4 each | game | `post_ko_state`, `round_state`, `descriptor_pointer` |
+| 106, 110 | 4 each | game | `input_blocked`, `replay_mode_flag` |
+| 114, 116 | 2 each | game | Length of each fighter's animation |
+| 118 | 32 | game | Four frame and vertical blank numbers from `vblank_count` |
+| 150 | 8 | game | Two input counters from `input_ring_written` |
+| 158, 178 | 20 and 8 | game | `stream_request`, `stream_result` |
+| 186 | 4 | game | `rsx_handshake` |
+| 190, 191 | 1 each | host | One bit for each resource that is ready, and a zero |
+| 192, 240, 288, 336 | 48 each | both | Four resources: for each side the normal and the alternate one |
+| 384, 388 | 4 each | host | How often the game asked the reader and the decoder in the step before |
+| 392 | 24 | host | The first answers of the reader, 4 bytes each |
+| 416 | 16 | host | The first answers of the decoder, 1 byte each |
+
+The addresses behind these names stand in `core/game/pbd_game_addresses.h` and `core/game/pbd_supported_game.h`.
+
+- A semaphore value below zero counts the threads that wait. -2147483648 means unknown, 4294967295 that no work was seen yet.
+- Bits at 56: 0 to 12 the values from 60 to 110 and from 118 to 186 in this order, 13 and 14 the two lengths, 15 the frame's time, 16 that the
+  answers at 384 belong to the step directly before.
+- When there were more answers than places, the last place holds the last answer.
+
+A resource:
+
+| Offset | Size | From | Content |
+| --- | --- | --- | --- |
+| 0 | 4 | game | Group |
+| 4 | 1 | host | Place in the table, 200 when there is none |
+| 5 | 1 | host | Which parts could be read: 0 group, 1 handle, 2 entry, 3 serial matches, 4 rest of the entry, 5 decoder job |
+| 6, 7 | 1 each | game | Tries, state of the job |
+| 8, 12 | 4 each | game | Handle: address and serial |
+| 16, 20 | 4 each | game | Entry: table and serial |
+| 24, 28, 32, 36 | 4 each | game | State (7 is ready), frames, sub-state, detail |
+| 40, 44 | 4 each | game | Job and its detail |
+
+## Tests
+
+`rpcs3/tests/pbd/`: `input_script_format_test.cpp` and `diagnostic_file_test.cpp`.

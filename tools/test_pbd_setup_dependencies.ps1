@@ -13,7 +13,7 @@ try {
     foreach ($directory in @($scripts, $downloads, $payload)) {
         New-Item -ItemType Directory -Force -Path $directory | Out-Null
     }
-    foreach ($file in @('setup-dependencies.ps1', 'storage-guard.ps1')) {
+    foreach ($file in @('setup-dependencies.ps1', 'storage-guard.ps1', 'dependency-definitions.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "pbd\$file") -Destination $scripts
     }
     # The fixture extracts only a few bytes and uses the real storage check.
@@ -21,7 +21,14 @@ try {
         Set-Content -LiteralPath (Join-Path $scripts 'storage-policy.json') -Encoding UTF8
     & git init --quiet $testRoot
     if ($LASTEXITCODE -ne 0) { throw 'Cannot initialize the dependency fixture' }
-    & git -C $testRoot -c user.name='Dependency fixture' -c user.email=fixture@localhost commit --allow-empty --quiet -m 'Dependency fixture'
+    $thirdParty = Join-Path $testRoot '3rdparty'
+    New-Item -ItemType Directory -Path $thirdParty | Out-Null
+    $definition = Join-Path $thirdParty 'fixture.txt'
+    Set-Content -LiteralPath $definition -Value 'pinned' -Encoding ascii
+    & git -C $testRoot add -- 3rdparty
+    if ($LASTEXITCODE) { throw 'Cannot stage the dependency fixture' }
+    & git -C $testRoot -c user.name='Dependency fixture' -c user.email=fixture@localhost `
+        commit --quiet -m 'Record the dependency layout'
     if ($LASTEXITCODE -ne 0) { throw 'Cannot commit the dependency fixture' }
     $baseCommit = (& git -C $testRoot rev-parse HEAD).Trim()
 
@@ -86,6 +93,7 @@ exit 0
     }
     $manifest = [ordered]@{
         rpcs3_commit = $baseCommit
+        thirdparty_tree = (& git -C $testRoot rev-parse --verify 'HEAD:3rdparty').Trim()
         artifacts = @(
             [ordered]@{
                 name = '7zr'
@@ -108,6 +116,21 @@ exit 0
     $unrelated = Join-Path $testRoot 'packages\unrelated.txt'
     Set-Content -LiteralPath $unrelated -Value 'keep' -Encoding UTF8
 
+    # A local edit must stop setup before it replaces the partial package.
+    Set-Content -LiteralPath $definition -Value 'changed' -Encoding ascii
+    $rejection = $null
+    try {
+        & (Join-Path $scripts 'setup-dependencies.ps1') -SkipSubmodules
+    } catch {
+        $rejection = $_
+    }
+    if (!$rejection -or $rejection.Exception.Message -ne 'Dependency definitions have unstaged changes') {
+        throw "An edited definition must stop restoration. Received $rejection"
+    }
+    if ((Get-Content -Raw -LiteralPath (Join-Path $destination 'existing.txt')).Trim() -ne 'partial') {
+        throw 'Setup changed the package before checking its inputs.'
+    }
+    Set-Content -LiteralPath $definition -Value 'pinned' -Encoding ascii
     $setupOutput = & (Join-Path $scripts 'setup-dependencies.ps1') -SkipSubmodules 6>&1 | Out-String -Width 4096
     if (-not $setupOutput.Contains("QTDIR=$(Join-Path $testRoot $qtArtifact.destination)")) {
         throw 'Setup did not report the Qt destination from the lock'
@@ -180,6 +203,27 @@ exit 0
     if (-not $failure -or $failure.ToString() -notmatch 'Extraction failed: vulkansdk' -or
         (Test-Path -LiteralPath $vulkanMarker)) {
         throw 'Failed Vulkan extraction did not preserve its failure and withhold its marker'
+    }
+    # An SDK that is already on the PC is used as it is. The installer, which still fails here, must not run.
+    $installedSdk = Join-Path $testRoot 'installed-sdk'
+    $rejection = $null
+    try {
+        & (Join-Path $scripts 'setup-dependencies.ps1') -SkipSubmodules -VulkanSdk $installedSdk
+    } catch {
+        $rejection = $_
+    }
+    if (-not $rejection -or $rejection.ToString() -notmatch 'No Vulkan SDK in') {
+        throw "A folder without a Vulkan SDK was accepted. Received $rejection"
+    }
+    foreach ($relative in @('Include\vulkan\vulkan.h', 'Lib\vulkan-1.lib')) {
+        $file = Join-Path $installedSdk $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
+        Set-Content -LiteralPath $file -Value 'installed SDK'
+    }
+    $setupOutput = & (Join-Path $scripts 'setup-dependencies.ps1') -SkipSubmodules -VulkanSdk $installedSdk 6>&1 |
+        Out-String -Width 4096
+    if (-not $setupOutput.Contains("VULKAN_SDK=$installedSdk") -or (Test-Path -LiteralPath $vulkanMarker)) {
+        throw 'Setup did not use the installed Vulkan SDK in place of its own'
     }
     Remove-Item -LiteralPath (Join-Path $downloads 'fail-vulkan')
     & (Join-Path $scripts 'setup-dependencies.ps1') -SkipSubmodules

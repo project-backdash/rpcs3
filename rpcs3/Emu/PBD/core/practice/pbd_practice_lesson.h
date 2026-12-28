@@ -3,13 +3,41 @@
 #include <array>
 #include <cstdint>
 
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/match/pbd_stage_rule.h"
+#include "Emu/PBD/core/practice/pbd_practice_limits.h"
 
 namespace pbd::practice
 {
-	enum class lesson_side : std::uint8_t { left, right };
-	enum class lesson_stance : std::uint8_t { standing, crouching };
-	enum class lesson_hit_condition : std::uint8_t { normal, counter };
+	enum class lesson_side : std::uint8_t
+	{
+		left,
+		right
+	};
+	enum class lesson_stance : std::uint8_t
+	{
+		standing,
+		crouching
+	};
+	enum class lesson_hit_condition : std::uint8_t
+	{
+		normal,
+		counter
+	};
+
+	// The words the launcher's lesson files use for them.
+	constexpr const char* lesson_text(lesson_side side) noexcept
+	{
+		return side == lesson_side::right ? "right" : "left";
+	}
+	constexpr const char* lesson_text(lesson_stance stance) noexcept
+	{
+		return stance == lesson_stance::crouching ? "crouching" : "standing";
+	}
+	constexpr const char* lesson_text(lesson_hit_condition condition) noexcept
+	{
+		return condition == lesson_hit_condition::counter ? "counter" : "normal";
+	}
 
 	struct lesson_setup
 	{
@@ -46,12 +74,12 @@ namespace pbd::practice
 	}
 	constexpr lesson_check check_lesson(const lesson_setup& requested, const lesson_game& game) noexcept
 	{
-		if (requested.characters[0] >= 35 || requested.characters[1] >= 35 || requested.side > lesson_side::right ||
-			requested.stance > lesson_stance::crouching || requested.hit_condition > lesson_hit_condition::counter)
+		if (requested.characters[0] >= supported_game::character_count || requested.characters[1] >= supported_game::character_count ||
+			requested.side > lesson_side::right || requested.stance > lesson_stance::crouching || requested.hit_condition > lesson_hit_condition::counter)
 			return lesson_check::invalid_setup;
 		if (!stage_rule::loadable(requested.stage))
 			return lesson_check::unsupported_stage;
-		if (game.mode != 10)
+		if (game.mode != supported_game::practice_mode)
 			return lesson_check::not_practice;
 		if (!game.in_match || game.paused)
 			return lesson_check::not_ready;

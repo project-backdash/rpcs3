@@ -1,9 +1,6 @@
 #pragma once
 
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
-
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -19,17 +16,10 @@ namespace pbd::checkpoint_memory
 	using u64 = std::uint64_t;
 	using usz = std::size_t;
 
-	inline bool default_excluded(u32 address) noexcept
-	{
-		for (const auto& [begin, end] : game_address::write_exclusions)
-			if (address >= begin && address < end)
-				return true;
-		return false;
-	}
-
+	// What a restore writes of the checkpoint's pages: everything but the excluded bytes, in runs as long as they can be. The
+	// calls take the pages the plan was built for. A plan that was never built writes nothing and says so.
 	class write_plan
 	{
-
 		struct write_span
 		{
 			u32 page;
@@ -47,90 +37,26 @@ namespace pbd::checkpoint_memory
 		std::vector<write_run> restore_runs;
 
 	public:
-		bool excluded_at(usz page, u32 offset, u32 address) const noexcept
+		// Asked for each byte that differs between two images, so its body stays in the header.
+		bool excluded_at(usz page, u32 offset) const noexcept
 		{
 			const usz slot = page * 4096 + offset;
-			return slot < exclude_mask.size() ? exclude_mask[slot] != 0 : default_excluded(address);
+			return slot < exclude_mask.size() && exclude_mask[slot];
 		}
 
-	public:
-		void reset(const std::vector<u32>& pages)
-		{
-			exclude_mask.assign(pages.size() * 4096ull, 0);
-			exclude_ranges.clear();
-			restore_spans.clear();
-			restore_runs.clear();
-		}
-		void exclude(u64 begin, u64 end, const std::vector<u32>& pages)
-		{
-			if (begin < end)
-				exclude_ranges.emplace_back(begin, end);
-			for (usz i = 0; i < pages.size(); ++i)
-			{
-				const u64 lo = std::max<u64>(begin, pages[i]), hi = std::min<u64>(end, u64{pages[i]} + 4096);
-				for (u64 a = lo; a < hi; ++a)
-					exclude_mask[i * 4096 + a - pages[i]] = 1;
-			}
-		}
-		void prepare(const std::vector<u32>& pages)
-		{
-			std::sort(exclude_ranges.begin(), exclude_ranges.end());
-			for (u32 i = 0; i < pages.size(); ++i)
-				for (u32 o = 0; o < 4096;)
-				{
-					if (exclude_mask[i * 4096ull + o])
-					{
-						++o;
-						continue;
-					}
-					const u32 first = o;
-					while (o < 4096 && !exclude_mask[i * 4096ull + o])
-						++o;
-					restore_spans.push_back({i, static_cast<u16>(first), static_cast<u16>(o - first)});
-				}
-			for (const auto& span : restore_spans)
-			{
-				const u32 address = pages[span.page] + span.offset;
-				const u64 offset = span.page * 4096ull + span.offset;
-				if (!restore_runs.empty() && u64{restore_runs.back().address} + restore_runs.back().length == address &&
-					restore_runs.back().image_offset + restore_runs.back().length == offset && restore_runs.back().length < 0x100000)
-					restore_runs.back().length += span.length;
-				else
-					restore_runs.push_back({address, offset, span.length});
-			}
-		}
+		// `exclusions` are [begin, end) and come on top of the ranges that no checkpoint writes.
+		void build(const std::vector<u32>& pages, std::vector<std::pair<u64, u64>> exclusions = {});
 
 		template <typename Write>
 		bool write_pages_except(const std::vector<u32>& pages, std::vector<u8>& image, u64& written, Write&& write) const noexcept
 		{
-			if (image.size() != pages.size() * 4096ull)
+			if (image.size() != pages.size() * 4096ull || exclude_mask.size() != image.size())
 				return false;
-			if (exclude_mask.size() == pages.size() * 4096ull)
+			for (const auto& r : restore_runs)
 			{
-				for (const auto& r : restore_runs)
-				{
-					if (!write(r.address, std::span<const u8>{image.data() + r.image_offset, r.length}))
-						return false;
-					written += r.length;
-				}
-				return true;
-			}
-			for (usz i = 0; i < pages.size(); i++)
-			{
-				for (u32 o = 0; o < 4096;)
-				{
-					if (excluded_at(i, o, pages[i] + o))
-					{
-						++o;
-						continue;
-					}
-					const u32 s = o;
-					while (o < 4096 && !excluded_at(i, o, pages[i] + o))
-						++o;
-					if (!write(pages[i] + s, std::span<const u8>{image.data() + i * 4096 + s, o - s}))
-						return false;
-					written += o - s;
-				}
+				if (!write(r.address, std::span<const u8>{image.data() + r.image_offset, r.length}))
+					return false;
+				written += r.length;
 			}
 			return true;
 		}
@@ -140,20 +66,20 @@ namespace pbd::checkpoint_memory
 		template <typename Write>
 		bool write_page_except_ranges(u32 page, const u8* image, u64& excluded, Write&& write) const noexcept
 		{
+			// A built plan holds at least the ranges that no checkpoint writes.
+			if (exclude_ranges.empty())
+				return false;
 			u32 o = 0;
-			if (!exclude_ranges.empty())
+			for (const auto& [begin, end] : exclude_ranges)
 			{
-				for (const auto& [begin, end] : exclude_ranges)
-				{
-					if (end <= page || begin >= page + 4096ull)
-						continue;
-					const u32 lo = static_cast<u32>(std::max<u64>(begin, page) - page), hi = static_cast<u32>(std::min<u64>(end, page + 4096ull) - page);
-					if (lo > o && !write(page + o, std::span<const u8>{image + o, lo - o}))
-						return false;
-					if (hi > o)
-						excluded += hi - std::max(lo, o);
-					o = std::max(o, hi);
-				}
+				if (end <= page || begin >= page + 4096ull)
+					continue;
+				const u32 lo = static_cast<u32>(std::max<u64>(begin, page) - page), hi = static_cast<u32>(std::min<u64>(end, page + 4096ull) - page);
+				if (lo > o && !write(page + o, std::span<const u8>{image + o, lo - o}))
+					return false;
+				if (hi > o)
+					excluded += hi - std::max(lo, o);
+				o = std::max(o, hi);
 			}
 			return o >= 4096 || write(page + o, std::span<const u8>{image + o, 4096 - o});
 		}

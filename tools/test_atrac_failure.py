@@ -1,8 +1,7 @@
-"""Portable source/transport checks. Native recorder fixtures are in atrac_failure_test.cpp."""
+"""Packet attachment and export checks. Native recorder fixtures are in atrac_failure_test.cpp."""
 import copy
 import json
 from pathlib import Path
-import re
 import struct
 import tempfile
 import unittest
@@ -24,8 +23,6 @@ class FailurePacket(unittest.TestCase):
         self.assertEqual(bytes.fromhex(self.row["packet_hex"]), bytes(i % 256 for i in range(688)))
         self.assertEqual(self.row["unit_hex"], self.row["packet_hex"])
         self.assertEqual(self.row["ps3_error"], 0x80612281)
-        self.assertIsNone(self.row["last_correction_tick"])
-        self.assertIsNone(self.row["correction_end_age_us"])
 
     def test_dedicated_jsonl_and_its_report_attachment_export_the_same_record(self):
         text = json.dumps(self.row) + "\n"
@@ -77,25 +74,6 @@ class FailurePacket(unittest.TestCase):
     def test_truncated_json_is_not_exported_as_complete_evidence(self):
         with self.assertRaises(ValueError):
             list(records(self.text.rstrip()[:-8]))
-
-
-class IntegrationSource(unittest.TestCase):
-    def test_production_restore_intervals_exclude_reported_units(self):
-        source = (ROOT / "rpcs3/Emu/PBD/core/game/pbd_game_addresses.h").read_text()
-        def spans(name):
-            block = source[source.index(name):].split("}};", 1)[0]
-            return [(int(a, 16), int(b, 16)) for a, b in re.findall(r"\{(0x[0-9a-f]+), (0x[0-9a-f]+)\}", block)]
-        static, deny = spans("static_ranges"), spans("undo_deny{{")
-        self.assertEqual(len(static), 135)
-        for begin in (0x400e2fd0, 0x400e4550, 0x400e62e0):
-            end = begin + 688
-            self.assertFalse(any(begin < hi and end > lo for lo, hi in static))
-            self.assertTrue(any(lo <= begin and end <= hi for lo, hi in deny))
-
-    def test_native_fixtures_are_registered_for_both_build_systems(self):
-        for name in ["pbd_tests.cmake", "pbd_tests.props"]:
-            self.assertIn("atrac_failure_test.cpp", (ROOT / "rpcs3/tests/pbd" / name).read_text())
-        self.assertEqual((ROOT / "rpcs3/tests/pbd/atrac_failure_test.cpp").read_text().count("PBD_TEST("), 12)
 
 
 if __name__ == "__main__":

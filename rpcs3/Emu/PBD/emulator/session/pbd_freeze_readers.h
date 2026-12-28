@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Emu/PBD/core/session/pbd_freeze_external.h"
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 namespace pbd::freeze_probe
@@ -24,22 +26,7 @@ namespace pbd::freeze_probe
 		return out;
 	}
 
-	inline outside_ppu read_ppu_snapshot(const ppu_snapshot& snapshot)
-	{
-		outside_ppu out;
-		out.available = true;
-		out.state_flags = snapshot.state_flags;
-		out.pc = snapshot.pc;
-		out.lr = snapshot.lr;
-		out.gpr = snapshot.gpr;
-		out.call_args = snapshot.call_args;
-		out.in_function = snapshot.current_function != nullptr;
-		if (snapshot.current_function)
-			out.current_function = snapshot.current_function;
-		if (snapshot.last_function)
-			out.last_function = snapshot.last_function;
-		return out;
-	}
+	outside_ppu read_ppu_snapshot(const ppu_snapshot& snapshot);
 
 	// Called exclusively by the RSX owner. Read the same saved FIFO and semaphore history as RSX dump_regs. GET in the DMA control
 	// can lag EXEC in the FIFO puller, so retain both instead of presenting either as a live host PC.
@@ -69,4 +56,4 @@ namespace pbd::freeze_probe
 		return out;
 	}
 
-}
+} // namespace pbd::freeze_probe

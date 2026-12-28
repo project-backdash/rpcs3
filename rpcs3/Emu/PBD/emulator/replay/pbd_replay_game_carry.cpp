@@ -61,9 +61,8 @@ namespace pbd::replay_carry
 			!captured(read_effect_controller(owner, generation, effects), "effectController") ||
 			!captured(read_background_characters(owner, generation, background), "backgroundCharacters"))
 			return {};
-		return game_values{
-			history, flow, planar, flag, transform, descriptor, deltas, cursor, motion, reaction, conditions, bones, result,
-			contacts, segment_deltas, actor_scalar_bits{scalars.prior_life},
-			actor_scalar_bits{scalars.reaction_scalar}, actor_scalar_bits{scalars.previous_blend_weight}, records, camera, effects, std::move(background), projection};
+		return game_values{history, flow, planar, flag, transform, descriptor, deltas, cursor, motion, reaction, conditions, bones, result, contacts,
+			segment_deltas, actor_scalar_bits{scalars.prior_life}, actor_scalar_bits{scalars.reaction_scalar}, actor_scalar_bits{scalars.previous_blend_weight},
+			records, camera, effects, std::move(background), projection};
 	}
 } // namespace pbd::replay_carry

@@ -217,7 +217,11 @@
     <ClCompile Include="Input\keyboard_pad_handler.cpp" />
     <ClCompile Include="Input\mm_joystick_handler.cpp" />
     <ClCompile Include="Input\pad_thread.cpp" />
-    <ClCompile Include="Input\pbd_controller_backend.cpp" />
+    <ClCompile Include="Emu\PBD\platform\input\pbd_controller_backend.cpp" />
+    <ClCompile Include="Emu\PBD\platform\input\pbd_controller_stream.cpp" />
+    <ClCompile Include="Emu\PBD\platform\input\pbd_launcher_controls.cpp" />
+    <ClCompile Include="Emu\PBD\platform\input\pbd_replay_keys.cpp" />
+    <ClCompile Include="Emu\PBD\platform\input\pbd_sdl_pads.cpp" />
     <ClCompile Include="Input\pbd_controller_ports.cpp" />
     <ClCompile Include="Input\pbd_pad_session.cpp" />
     <ClCompile Include="Input\pbd_pad_spectator.cpp" />
@@ -995,11 +999,17 @@
     <ClCompile Include="rpcs3qt\game_list_frame.cpp" />
     <ClCompile Include="rpcs3qt\gl_gs_frame.cpp" />
     <ClCompile Include="rpcs3qt\gs_frame.cpp" />
-    <ClCompile Include="rpcs3qt\pbd_clips_controller.cpp" />
-    <ClCompile Include="rpcs3qt\pbd_game_host.cpp" />
+    <ClCompile Include="Emu\PBD\platform\qt\pbd_clips_controller.cpp" />
+    <ClCompile Include="Emu\PBD\platform\qt\pbd_game_host.cpp" />
     <ClCompile Include="rpcs3qt\pbd_game_window.cpp" />
-    <ClCompile Include="rpcs3qt\pbd_game_window_settings.cpp" />
-    <ClCompile Include="rpcs3qt\pbd_settings_devices.cpp" />
+    <ClCompile Include="Emu\PBD\platform\qt\pbd_game_window_settings.cpp" />
+    <ClCompile Include="Emu\PBD\platform\qt\pbd_settings_devices.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_input.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_pipe.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_request.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_screen_check.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_visibility.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_window.cpp" />
     <ClCompile Include="rpcs3qt\gui_settings.cpp" />
     <ClCompile Include="rpcs3qt\instruction_editor_dialog.cpp" />
     <ClCompile Include="rpcs3qt\kernel_explorer.cpp" />
@@ -1221,6 +1231,7 @@
     </CustomBuild>
     <ClInclude Include="Input\pad_thread.h" />
     <ClInclude Include="Input\pbd_controller_ports.h" />
+    <ClInclude Include="Input\pbd_menu_input.h" />
     <ClInclude Include="Input\pbd_pad_session.h" />
     <ClInclude Include="Input\pbd_pad_spectator.h" />
     <ClInclude Include="Input\pbd_pad_takeover.h" />
@@ -2471,6 +2482,7 @@
     <Text Include="CMakeLists.txt" />
     <Text Include="rpcs3qt\CMakeLists.txt" />
   </ItemGroup>
+  <Import Project="Emu\PBD\pbd_compile.props" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />
   <ProjectExtensions>

@@ -1,32 +1,31 @@
 #pragma once
 
+#include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
+
 #include <array>
 #include <cstdint>
 #include <optional>
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
 
 namespace pbd::character_rule
 {
-	enum class mode
-	{
-		friend_room,
-		lobby,
-		ranked
-	};
 	enum class rule
 	{
 		stock,
 		ban_jinpachi
 	};
 	inline constexpr std::uint32_t jinpachi = 34, random_cursor = 24, jinpachi_cursor = 35;
+	// The first of Jinpachi's rows in the game's character table. The rule refuses every row from here on.
+	inline constexpr std::uint32_t first_jinpachi_row = 81;
+	// What the digests of the session's start and of a segment take in where Jinpachi is banned.
+	inline constexpr std::uint32_t ban_word = 0x4a494e50u;
 	inline constexpr std::uint64_t jinpachi_bit = std::uint64_t{1} << jinpachi;
 	inline constexpr std::uint64_t roster_mask = (jinpachi_bit << 1) - 1;
-
-	constexpr rule for_session(mode session, bool lobby_allows = false)
-	{
-		return session == mode::friend_room || (session == mode::lobby && lobby_allows) ? rule::stock : rule::ban_jinpachi;
-	}
+	// The game's character availability check (the character in r3) and the return addresses of the two selection
+	// readers' calls this rule answers, the second at the final confirmation.
+	inline constexpr std::uint32_t availability_check = 0x59000, selection_link = 0xaf538, confirmation_link = 0xb0b6c;
+	// The reader of a side's saved fighter, and the return address of its call as stock selection initializes.
+	inline constexpr std::uint32_t saved_fighter_reader = 0x5aa18, saved_fighter_link = 0xb16c8;
 
 	constexpr std::uint64_t candidates(rule policy, std::uint64_t private_mask)
 	{
@@ -35,7 +34,7 @@ namespace pbd::character_rule
 
 	constexpr bool row_available(rule policy, std::uint32_t row)
 	{
-		return row < 85 && (policy == rule::stock || row < 81);
+		return row < supported_game::character_row_count && (policy == rule::stock || row < first_jinpachi_row);
 	}
 
 	template <class Tables>
@@ -51,7 +50,8 @@ namespace pbd::character_rule
 		return character <= jinpachi && (table.availability & (std::uint64_t{1} << character)) != 0;
 	}
 
-	// A loaded select may predate the session rule. Follow the stock left-neighbor skip law before input or presentation.
+	// The select can be loaded before the session's rule is known, with its cursor on a fighter the rule bans. The cursor then
+	// moves the way the game skips a locked fighter, to the left neighbor, before the player sees it or presses anything.
 	template <class Tables>
 	std::optional<std::uint32_t> initial_cursor(rule policy, const Tables& table, std::uint32_t cursor)
 	{
@@ -101,7 +101,7 @@ namespace pbd::character_rule
 		if (!next_cursor || !next_panel)
 			return {};
 		selection_plan plan{*next_cursor, *next_panel, base, row, *next_cursor != cursor,
-			*next_cursor != cursor || base == jinpachi || (row >= 81 && row < 85), *next_panel != panel};
+			*next_cursor != cursor || base == jinpachi || (row >= first_jinpachi_row && row < supported_game::character_row_count), *next_panel != panel};
 		if (plan.preview)
 		{
 			plan.base = plan.cursor == random_cursor ? plan.panel : table.grid[plan.cursor].character;
@@ -134,23 +134,35 @@ namespace pbd::character_rule
 		bool pinned = false;
 	};
 
+	// The call comes from the running session's VS select, on the game's own thread.
+	constexpr bool from_vs_select(const call& value)
+	{
+		const bool this_session = value.pinned && value.generation && value.generation == value.active_generation;
+		const bool main_thread = value.owner == supported_game::main_ppu_id && value.toc == supported_game::toc;
+		return this_session && main_thread && value.mode == supported_game::versus_mode && value.grid_mode == game_address::fighter_grid &&
+		       value.cursor <= jinpachi_cursor;
+	}
+
 	// Only the two selection readers receive a rule override. The stage and the style-copying fighter's readers keep the
 	// save's availability mask.
 	constexpr predicate selection_predicate(rule policy, const call& value)
 	{
-		if (policy == rule::stock || value.character != jinpachi || (value.link != 0xaf538 && value.link != 0xb0b6c))
+		if (policy == rule::stock || value.character != jinpachi || (value.link != selection_link && value.link != confirmation_link))
 			return predicate::stock;
-		// Direct loading reaches the final availability call in subscene 2; confirmation can move to 4 and a rematch
-		// can clear the scene in the same tick, in the same order on both peers.
-		const bool confirmation = value.link == 0xb0b6c;
-		const bool scene_ok = value.scene == 3 || (confirmation && value.scene == 0 && value.subscene == 44);
-		const bool subscene_ok = value.subscene == 44 ||
-		                         (confirmation && value.scene == 3 && (value.subscene == 2 || value.subscene == 4));
-		if (!value.pinned || !value.generation || value.generation != value.active_generation || value.owner != supported_game::main_ppu_id ||
-			value.toc != supported_game::toc || value.mode != 4 || !scene_ok || !subscene_ok || value.grid_mode != 1 ||
-			(value.record != game_address::select_record(0) && value.record != game_address::select_record(1)) || value.cursor > jinpachi_cursor)
+		// Direct loading reaches the final availability call with resource_load pending; confirmation can move the pending
+		// scene to select_exit and a rematch can clear the scene in the same tick, in the same order on both peers.
+		const bool confirmation = value.link == confirmation_link;
+		const bool scene_ok = value.scene == supported_game::scene::character_select ||
+		                      (confirmation && value.scene == supported_game::scene::none &&
+								  value.subscene == supported_game::scene::nothing_pending);
+		const bool subscene_ok = value.subscene == supported_game::scene::nothing_pending ||
+		                         (confirmation && value.scene == supported_game::scene::character_select &&
+									 (value.subscene == supported_game::scene::resource_load ||
+										 value.subscene == supported_game::scene::select_exit));
+		const bool record_ok = value.record == game_address::select_record(0) || value.record == game_address::select_record(1);
+		if (!from_vs_select(value) || !scene_ok || !subscene_ok || !record_ok)
 			return predicate::unverified;
-		if (value.link == 0xb0b6c)
+		if (value.link == confirmation_link)
 			return predicate::unavailable;
 		if (value.cursor == random_cursor)
 			return predicate::available;
@@ -162,12 +174,10 @@ namespace pbd::character_rule
 	// A prior game's banned fighter cannot replace the eligible cursor during stock selection initialization.
 	constexpr predicate saved_character_predicate(rule policy, const call& value, std::uint32_t side)
 	{
-		if (policy == rule::stock || value.character != jinpachi || value.link != 0xb16c8)
+		if (policy == rule::stock || value.character != jinpachi || value.link != saved_fighter_link)
 			return predicate::stock;
-		if (!value.pinned || !value.generation || value.generation != value.active_generation || value.owner != supported_game::main_ppu_id ||
-			value.toc != supported_game::toc || value.mode != 4 || value.scene != 3 || value.subscene != 44 || value.grid_mode != 1 ||
-			side > 1 || value.record != game_address::select_record(side) || value.cursor > jinpachi_cursor ||
-			value.cursor == jinpachi_cursor)
+		const bool scene_ok = value.scene == supported_game::scene::character_select && value.subscene == supported_game::scene::nothing_pending;
+		if (!from_vs_select(value) || !scene_ok || side > 1 || value.record != game_address::select_record(side) || value.cursor == jinpachi_cursor)
 			return predicate::unverified;
 		return predicate::unavailable;
 	}

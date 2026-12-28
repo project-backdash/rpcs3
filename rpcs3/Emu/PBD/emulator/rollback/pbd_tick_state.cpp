@@ -1,212 +1,211 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/rollback/pbd_tick_recorder.h"
 #include "Emu/PBD/emulator/session/pbd_loader_observation.h"
+#include "Emu/PBD/emulator/session/pbd_session_log.h"
 #include "Emu/Cell/lv2/sys_semaphore.h"
 #include "Emu/IdManager.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/peer/pbd_confirmed_hash.h"
+#include "Emu/PBD/core/session/pbd_tick_witness.h"
+#include "Emu/PBD/core/util/pbd_fnv1a.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
+#include "Emu/PBD/emulator/display/pbd_frame_presentation.h"
 
-bool pbd::session_runtime::tick_dispatch::read_tick_counters(tick_sample& tick, bool soft_mode)
+bool pbd::session_runtime::tick_recorder::read_counters(bool soft_mode)
 {
-	tick.read = true;
 	tick.rtt_us = match.peer.rtt.last_us;
-	tick.rollback_depth = engine.correction.at == index ? engine.correction.depth : 0;
+	tick.rollback_depth = engine.correction.window.at() == index ? engine.correction.window.depth() : 0;
+	tick.counted = true;
 	for (u32 i = 0; i < battle_counter_addresses.size(); i++)
-		tick.read = read_word(battle_counter_addresses[i], tick.battle_counters[i]) && tick.read;
-	if (!tick.read)
+		tick.counted = read_word(battle_counter_addresses[i], tick.battle_counters[i]) && tick.counted;
+	if (!tick.counted)
 	{
-		fail("tick_witness_read_failed");
-		return true;
+		// The game runs on; only this step's count cannot be judged.
+		if (!index || engine.rows.tick_at(index - 1).counted)
+			pbd_session_log.warning("Session: the battle's counters could not be read at boundary %u.", index);
+		return false;
 	}
-	// The battle-side consumer (witness[1]) keeps counting through a reset of the input-side counter, so in round-transition
-	// mode it is compared with the unoffset expectation instead of the re-anchored counter.
-	if (!engine.round_lifecycle && tick.battle_counters[1] != row.before_counter)
+	// Without the round lifecycle a run stays inside one round, where the battle has used as many inputs as the game counted.
+	// At the round's end the input counter starts again and the battle's goes on; PBD_ROUND_TRANSITIONS only records that.
+	if (!engine.round_lifecycle && tick.battle_counters[battle_counter::inputs_used] != row.before_counter)
 	{
 		if (!soft_mode)
 		{
 			fail("tick_witness_counter_mismatch");
 			return true;
 		}
-		soft_fail("tick_witness_counter_mismatch"); // Battle-side consumer frozen or offset: recorded.
+		soft_fail("tick_witness_counter_mismatch");
 	}
 
 	return false;
 }
 
-void pbd::session_runtime::tick_dispatch::hash_tick_combat(tick_sample& tick, bool relaxed_scope)
+void pbd::session_runtime::tick_recorder::hash_combat(bool relaxed_scope)
 {
 	tick.combat_read = true;
+	auto* const kept = engine.session.combat_history.claim(index);
 	for (u32 region = 0; region < combat_regions.size(); region++)
 	{
-		std::array<u8, 0x11a0> bytes{};
+		std::array<u8, combat_regions[0].second> bytes{}; // The players' region is the largest.
 		const auto [address, size] = combat_regions[region];
-		tick.combat_read = vm::try_access(address, bytes.data(), size, false) && tick.combat_read;
-		u64 hash = 0xcbf29ce484222325ull;
+		const bool read = vm::try_access(address, bytes.data(), size, false);
+		tick.combat_read = read && tick.combat_read;
+		pbd::fnv1a64 hash;
 		for (u32 i = 0; i < size; i++)
-			hash = (hash ^ (combat_pointer_excluded(region, i) ? u8{0} : bytes[i])) * 0x100000001b3ull;
+			hash.add_byte(combat_pointer_excluded(region, i) ? u8{0} : bytes[i]);
+		tick.combat[region] = read ? hash.value() : pbd::confirmed_hash::unread_region;
 		// Outside fights region 0 carries sound and intro state a rollback cannot keep identical, so its enforced hash
 		// is 0 until the fight resumes.
 		if (region == 0 && relaxed_scope)
-		{
-			tick.audio_bookkeeping = hash;
-			hash = 0;
-		}
-		tick.combat[region] = hash;
-		if (match.peer.enabled)
-		{
-			if (engine.session.region_ring.empty())
-				engine.session.region_ring.resize(128);
-			auto& slot = engine.session.region_ring[index % 128];
-			if (region == 0)
-			{
-				slot.tag = index + 1;
-				std::memcpy(slot.r0.data(), bytes.data(), std::min<usz>(size, slot.r0.size()));
-			}
-			else if (region == 1)
-				std::memcpy(slot.r1.data(), bytes.data(), std::min<usz>(size, slot.r1.size()));
-			else
-				std::memcpy(slot.r2.data(), bytes.data(), std::min<usz>(size, slot.r2.size()));
-		}
+			tick.audio_bookkeeping = std::exchange(tick.combat[region], 0);
+		if (kept)
+			kept->keep(region, std::span(bytes).first(size));
 	}
 }
 
-void pbd::session_runtime::tick_dispatch::hash_tick_generator(tick_sample& tick, bool relaxed_scope)
+void pbd::session_runtime::tick_recorder::hash_generator(bool relaxed_scope)
 {
+	// The generator's state in this PPU thread's thread-local storage.
+	namespace random_tls = pbd::supported_game::random_tls;
+	tick.generator_base = static_cast<u32>(ppu.gpr[13]);
+	std::array<u8, 4> seed{}; // guest byte order
+	std::array<u8, random_tls::tail_bytes> tail{};
+	tick.generator_read = vm::try_access(tick.generator_base - random_tls::seed_before_r13, seed.data(), seed.size(), false) &&
+	                      vm::try_access(tick.generator_base + random_tls::flag_after_r13, tail.data(), tail.size(), false);
+	tick.generator_seed = read_from_ptr<be_t<u32>>(seed);
+	pbd::fnv1a64 digest;
+	digest.add_bytes(seed);
+	if (!relaxed_scope)
+		digest.add_bytes(tail); // fight boundaries only
+	tick.generator_digest = digest.value();
+	if (engine.session.enabled && engine.rows.match_at(index))
 	{
-		// Owner-thread generator state (in this PPU thread's thread-local storage) and the dependent countdown.
-		tick.generator_base = static_cast<u32>(ppu.gpr[13]);
-		be_t<u32> seed{};
-		std::array<u8, 0x8c> tail{};
-		tick.generator_read = vm::try_access(tick.generator_base - 0x7000, &seed, sizeof(seed), false) &&
-		                      vm::try_access(tick.generator_base + 0x10000 - 0x6f6c, tail.data(), tail.size(), false);
-		tick.generator_seed = seed;
-		u64 digest = 0xcbf29ce484222325ull;
-		std::array<u8, 4> seed_bytes{};
-		std::memcpy(seed_bytes.data(), &seed, seed_bytes.size()); // be_t storage: guest byte order
-		for (u8 b : seed_bytes)
-			digest = (digest ^ b) * 0x100000001b3ull;
-		if (!relaxed_scope)
-			for (u8 b : tail)
-				digest = (digest ^ b) * 0x100000001b3ull; // TLS tail: fight boundaries only
-		tick.generator_digest = digest;
-		if (engine.session.enabled && engine.match_at(index))
-		{
-			// The owner's libc generator joins the enforced hash at match ticks, without the noise word after its
-			// table, so a divergence ends the session at once.
-			u64 g = 0x84222325cbf29ce4ull;
-			for (u8 b : seed_bytes)
-				g = (g ^ b) * 0x100000001b3ull;
-			for (usz i = 0; i < 0x88 && i < tail.size(); i++)
-				g = (g ^ tail[i]) * 0x100000001b3ull;
-			tick.combat[1] ^= g;
-		}
-		be_t<u16> countdown{};
-		tick.countdown_read = vm::try_access(game_address::actor(0) + game_address::actor_countdown, &countdown, sizeof(countdown), false);
-		tick.countdown = countdown;
-		tick.battle_time = engine.battle_clock.enabled ? engine.battle_clock.anchor + (static_cast<u64>(index) + 1) * engine.battle_clock.freq / 60 : 0;
-		tick.battle_reads = engine.battle_clock.reads;
-		tick.battle_clock_version = engine.battle_clock.version;
-		tick.battle_frame_samples = engine.battle_clock.frame_samples;
-		tick.monitor_read = read_word(game_address::load_monitor_state, tick.monitor_state) && read_word(game_address::load_monitor_start, tick.monitor_start) &&
-		                    read_word(game_address::load_monitor_end, tick.monitor_end) && read_word(game_address::load_monitor_index, tick.monitor_index) &&
-		                    read_dword(game_address::frame_start_time, tick.frame_start);
-		tick.frame_start_adapted = engine.correction.frame_start_adapted;
-		if (match.peer.enabled)
-		{
-			auto& slot = engine.session.region_ring[index % 128];
-			auto& witness = slot.witness;
-			witness.capture([](u32 address, void* dst, u32 size)
-				{
-					return vm::try_access(address, dst, size, false);
-				},
-				slot.r0);
-			witness.polls = std::exchange(pbd::loader_observation::pending, {});
-			if (pbd::loader_observation::next_boundary == index)
-				witness.valid |= 1u << 16;
-			else
-				witness.polls = {};
-			pbd::loader_observation::next_boundary = index + 1;
-			witness.reads = tick.battle_reads;
-			witness.posted = engine.pacing.posted.load(std::memory_order_relaxed);
-			witness.flip = pbd::frame_presentation::last_reported_flip.load(std::memory_order_relaxed);
-			if (tick.monitor_read)
-			{
-				witness.frame_start = tick.frame_start;
-				witness.valid |= 1u << 15;
-			}
-			for (usz i = 0; i < witness.workers.size(); ++i)
-			{
-				const auto& worker = pbd::loader_observation::workers[i];
-				if (worker.generation.load(std::memory_order_acquire) != engine.generation)
-					continue;
-				const auto last = worker.last.load(std::memory_order_acquire);
-				const auto sem = idm::check<lv2_obj, lv2_sema>(static_cast<u32>(last >> 32), [](lv2_sema& object)
-					{
-						return +object.val;
-					});
-				if (sem)
-					witness.workers[i] = {sem.ret, static_cast<u32>(last)};
-			}
-		}
-		hash_tick_effects(tick);
+		// The owner's libc generator joins the enforced hash at match ticks, without the noise word after its
+		// table, so a divergence is compared at the tick it happens.
+		pbd::fnv1a64 enforced(0x84222325cbf29ce4ull);
+		enforced.add_bytes(seed);
+		enforced.add_bytes(std::span(tail).first(random_tls::state_bytes));
+		if (tick.generator_read && tick.combat[1] != pbd::confirmed_hash::unread_region)
+			tick.combat[1] ^= enforced.value();
+		else
+			tick.combat[1] = pbd::confirmed_hash::unread_region;
 	}
 }
 
-void pbd::session_runtime::tick_dispatch::hash_tick_effects(tick_sample& tick)
+void pbd::session_runtime::tick_recorder::read_clocks()
 {
-	tick.effect_read = engine.checkpoint.effect_hash == 1 || (engine.checkpoint.effect_hash < 0 && !match.peer.enabled);
-	for (u32 region = 0; tick.effect_read && region < effect_candidate_regions.size(); region++)
-	{
-		u64 hash = 0xcbf29ce484222325ull;
-		std::array<u8, 4096> page{};
-		const u32 base = effect_candidate_regions[region];
-		for (u32 offset = 0; offset < 0x10000; offset += 4096)
+	be_t<u16> countdown{};
+	tick.countdown_read = vm::try_access(game_address::actor(0) + actor_field::countdown, &countdown, sizeof(countdown), false);
+	tick.countdown = countdown;
+	tick.battle_time = engine.battle_clock.enabled() ? engine.battle_clock.time_at(index) : 0;
+	tick.battle_reads = engine.battle_clock.reads();
+	tick.battle_clock_version = engine.battle_clock.version();
+	tick.battle_frame_samples = engine.battle_clock.frame_samples();
+	tick.monitor_read = read_word(game_address::load_monitor_state, tick.monitor_state) && read_word(game_address::load_monitor_start, tick.monitor_start) &&
+	                    read_word(game_address::load_monitor_end, tick.monitor_end) && read_word(game_address::load_monitor_index, tick.monitor_index) &&
+	                    pbd::guest_memory::read(game_address::frame_start_time, tick.frame_start);
+	tick.frame_start_adapted = engine.battle_clock.frame_start_written();
+}
+
+void pbd::session_runtime::tick_recorder::keep_transition()
+{
+	auto* const kept = engine.session.combat_history.find(index);
+	if (!kept)
+		return;
+	auto& out = kept->transition;
+	out.capture([](u32 address, void* dst, u32 size)
 		{
-			tick.effect_read = vm::try_access(base + offset, page.data(), page.size(), false) && tick.effect_read;
-			u64 page_hash = 0xcbf29ce484222325ull;
-			for (u8 b : page)
+			return vm::try_access(address, dst, size, false);
+		},
+		kept->r0);
+	out.polls = std::exchange(pbd::loader_observation::pending, {});
+	if (pbd::loader_observation::next_boundary == index)
+		out.valid |= 1u << 16;
+	else
+		out.polls = {};
+	pbd::loader_observation::next_boundary = index + 1;
+	out.reads = tick.battle_reads;
+	out.posted = engine.pacing.posted.load(std::memory_order_relaxed);
+	out.flip = pbd::frame_presentation::last_reported_flip.load(std::memory_order_relaxed);
+	if (tick.monitor_read)
+	{
+		out.frame_start = tick.frame_start;
+		out.valid |= 1u << 15;
+	}
+	for (usz i = 0; i < out.workers.size(); ++i)
+	{
+		const auto& worker = pbd::loader_observation::workers[i];
+		if (worker.generation.load(std::memory_order_acquire) != engine.generation)
+			continue;
+		const auto last = worker.last.load(std::memory_order_acquire);
+		const auto sem = idm::check<lv2_obj, lv2_sema>(static_cast<u32>(last >> 32), [](lv2_sema& object)
 			{
-				hash = (hash ^ b) * 0x100000001b3ull;
-				page_hash = (page_hash ^ b) * 0x100000001b3ull;
-			}
-			tick.effect_pages[region * 16 + offset / 4096] = page_hash;
-		}
-		tick.effect[region] = hash;
+				return +object.val;
+			});
+		if (sem)
+			out.workers[i] = {sem.ret, static_cast<u32>(last)};
 	}
 }
 
-bool pbd::session_runtime::tick_dispatch::verify_tick_phase(tick_sample& tick, bool round_cut, bool soft_mode)
+bool pbd::session_runtime::tick_recorder::verify_phase(bool soft_mode)
 {
-	if (round_cut)
+	const u32 count_before = index ? engine.rows.tick_at(index - 1).fight_count : 0;
+	if (!tick.counted)
 	{
-		// Initialization replaces the prior round rather than executing one of its battle updates.
-		// Recorded coordinates and hashes still validate this entry below the host frame-counter checks.
-		tick.checked = false;
-		tick.one_tick = false;
 		tick.fight = false;
-		tick.fight_count = index > engine.start_index ? engine.tick_at(index - 1).fight_count : 0;
-		initial_state().battle_counter = tick.battle_counters[1] - tick.fight_count;
+		tick.fight_count = count_before;
+		return false;
 	}
-	else if (index > engine.start_index)
+	if (index > 0 && !engine.rows.tick_at(index - 1).counted)
 	{
-		const auto& previous = engine.tick_at(index - 1);
+		if (!engine.round_lifecycle)
+			return false;
+		u32 unread = 1;
+		while (unread < index && !engine.rows.tick_at(index - 1 - unread).counted)
+			++unread;
+		const u32 used = tick.battle_counters[battle_counter::inputs_used];
+		const auto caught = pbd::tick_witness::after_unread(used, engine.start.battle_counter, count_before, unread);
+		if (!caught && !(engine.session.enabled && !engine.rows.match_at(index)))
+		{
+			fail("tick_witness_fight_count");
+			return true;
+		}
+		tick.fight = caught && caught->fight;
+		tick.fight_count = caught ? caught->fight_count : count_before;
+		// A new match set the count back in a menu.
+		if (!caught)
+			engine.start.battle_counter = used - tick.fight_count;
+		if (tick.fight)
+			engine.carried.last_fight_index = index;
+	}
+	else if (index > 0)
+	{
+		const auto& previous = engine.rows.tick_at(index - 1);
+		const auto& now = tick.battle_counters;
+		const auto& before = previous.battle_counters;
 		tick.checked = true;
-		const bool step = tick.battle_counters[1] == previous.battle_counters[1] + 1;
-		tick.one_tick = previous.read && (previous.battle_counters[4] == 0 || engine.session.enabled) &&
-		                tick.battle_counters[0] == previous.battle_counters[0] + 1 && step &&
-		                tick.battle_counters[2] == previous.battle_counters[2] - 1 && tick.battle_counters[3] == previous.battle_counters[3] + 1;
+		const bool step = now[battle_counter::inputs_used] == before[battle_counter::inputs_used] + 1;
+		tick.one_tick = (before[battle_counter::paused] == 0 || engine.session.enabled) &&
+		                now[battle_counter::updates] == before[battle_counter::updates] + 1 && step &&
+		                now[battle_counter::round_timer] == before[battle_counter::round_timer] - 1 &&
+		                now[battle_counter::round_calls] == before[battle_counter::round_calls] + 1;
 		if (engine.round_lifecycle)
 		{
-			// A fight boundary is exactly one battle tick; a non-fight boundary freezes the battle consumer while
-			// counters may step or reset.
+			// The two kinds of step are in docs/pbd-session-contract.md, "One step of a session". In a step that is no fight
+			// step the inputs used stand still, while the other counters may move or start again.
 			tick.fight = step;
 			tick.fight_count = previous.fight_count + (step ? 1 : 0);
-			// Session mode: a new match initialises the battle-side consumer on a MENU frame (for example 7200 -> 0 in the
-			// transition before match 2); the law's base is re-anchored there. Inside matches the contract is unchanged.
-			const bool rebase = engine.session.enabled && !step && !engine.match_at(index) && tick.battle_counters[1] != previous.battle_counters[1];
-			if (rebase)
+			const bool moved = now[battle_counter::inputs_used] != before[battle_counter::inputs_used];
+			// In a session a new match sets the count back in a menu, for example from 7200 to 0 before the second match. The
+			// fight steps then count from the new value. During a match only a fight step may change it.
+			const bool new_match = engine.session.enabled && !step && !engine.rows.match_at(index) && moved;
+			if (new_match)
 			{
-				initial_state().battle_counter = tick.battle_counters[1] - tick.fight_count;
-				pbd_session_log.warning("Session: battle-side consumer %u -> %u on menu boundary %u (fight law re-anchored)", previous.battle_counters[1], tick.battle_counters[1], index);
+				engine.start.battle_counter = now[battle_counter::inputs_used] - tick.fight_count;
+				pbd_session_log.warning("Session: a new match set the battle's count of used inputs from %u to %u at menu boundary %u.",
+					before[battle_counter::inputs_used], now[battle_counter::inputs_used], index);
 			}
 			if (step && !tick.one_tick)
 			{
@@ -214,18 +213,18 @@ bool pbd::session_runtime::tick_dispatch::verify_tick_phase(tick_sample& tick, b
 				return true;
 			}
 			// Session mode: the pause flag may be set on non-fight boundaries (the pause menu); counted, not a failure.
-			if (!step && !rebase && (tick.battle_counters[1] != previous.battle_counters[1] || (tick.battle_counters[4] != 0 && !engine.session.enabled)))
+			if (!step && !new_match && (moved || (now[battle_counter::paused] != 0 && !engine.session.enabled)))
 			{
-				fail("tick_witness_law");
+				fail("tick_witness_counter_moved");
 				return true;
 			}
-			if (tick.battle_counters[1] != initial_state().battle_counter + tick.fight_count)
+			if (now[battle_counter::inputs_used] != engine.start.battle_counter + tick.fight_count)
 			{
 				fail("tick_witness_fight_count");
 				return true;
 			}
 			if (step)
-				engine.last_fight_index = index;
+				engine.carried.last_fight_index = index;
 		}
 		else if (!tick.one_tick)
 		{
@@ -241,8 +240,9 @@ bool pbd::session_runtime::tick_dispatch::verify_tick_phase(tick_sample& tick, b
 	{
 		tick.fight = false;
 		tick.fight_count = 0;
-		engine.last_fight_index = index; // The savestate is in battle: the first boundary counts as fight for the grace rule.
-		if (tick.battle_counters[1] != initial_state().battle_counter)
+		// The savestate is in battle, so corrections may go back to the first boundary as after a fight step.
+		engine.carried.last_fight_index = index;
+		if (tick.battle_counters[battle_counter::inputs_used] != engine.start.battle_counter)
 		{
 			fail("tick_witness_fight_count");
 			return true;

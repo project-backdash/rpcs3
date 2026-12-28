@@ -8,23 +8,36 @@
 // PBD's peer messages and its spectator files are little-endian.
 namespace pbd::bytes
 {
+	// The big-endian 16-bit word at `bytes`.
+	constexpr std::uint16_t be16(const std::uint8_t* bytes) noexcept
+	{
+		return static_cast<std::uint16_t>(bytes[0] << 8 | bytes[1]);
+	}
+
 	// The big-endian 32-bit word at `bytes`.
 	constexpr std::uint32_t be32(const std::uint8_t* bytes) noexcept
 	{
 		return std::uint32_t{bytes[0]} << 24 | std::uint32_t{bytes[1]} << 16 | std::uint32_t{bytes[2]} << 8 | bytes[3];
 	}
 
-	// The little-endian 32-bit word at `bytes`.
-	constexpr std::uint32_t le32(const std::uint8_t* bytes) noexcept
+	// The big-endian 64-bit word at `bytes`.
+	constexpr std::uint64_t be64(const std::uint8_t* bytes) noexcept
 	{
-		return std::uint32_t{bytes[0]} | std::uint32_t{bytes[1]} << 8 | std::uint32_t{bytes[2]} << 16 |
-		       std::uint32_t{bytes[3]} << 24;
+		return std::uint64_t{be32(bytes)} << 32 | be32(bytes + 4);
 	}
 
-	// The little-endian 64-bit word at `bytes`.
-	constexpr std::uint64_t le64(const std::uint8_t* bytes) noexcept
+	// Writes `value` big-endian at `out`.
+	constexpr void put_be16(std::uint8_t* out, std::uint16_t value) noexcept
 	{
-		return le32(bytes) | std::uint64_t{le32(bytes + 4)} << 32;
+		out[0] = static_cast<std::uint8_t>(value >> 8);
+		out[1] = static_cast<std::uint8_t>(value);
+	}
+
+	// Writes `value` big-endian at `out`.
+	constexpr void put_be32(std::uint8_t* out, std::uint32_t value) noexcept
+	{
+		put_be16(out, static_cast<std::uint16_t>(value >> 16));
+		put_be16(out + 2, static_cast<std::uint16_t>(value));
 	}
 
 	// The little-endian Value at `at` in `in`.

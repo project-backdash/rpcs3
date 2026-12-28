@@ -4,36 +4,31 @@
 // and START + SELECT returns to the launcher.
 
 #include "pbd_hidden_selection.h"
-#include "Emu/PBD/core/match/pbd_stage_names.h"
 #include "Emu/PBD/core/match/pbd_rematch.h"
-#include "Emu/PBD/core/display/pbd_settings_runtime.h"
+#include "Emu/PBD/core/input/pbd_button_layout.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace pbd::versus
 {
 	using u16 = std::uint16_t;
 	using u32 = std::uint32_t;
-	using layout = pbd::settings_menu::layout;
+	using layout = pbd::controllers::settings::layout;
 
-	// The game's 16-bit pad word (digital1 << 8 | digital2).
-	inline constexpr u16 up = 0x1000, right = 0x2000, down = 0x4000, left = 0x8000, start = 0x0800, select = 0x0100;
-	inline constexpr u16 square = 0x80, triangle = 0x10, cross = 0x40, circle = 0x20, r1 = 0x08;
+	using pad_bits::circle, pad_bits::cross, pad_bits::down, pad_bits::left, pad_bits::r1, pad_bits::right;
+	using pad_bits::select, pad_bits::square, pad_bits::start, pad_bits::triangle, pad_bits::up;
 	inline constexpr unsigned sides = 2;
 
 	// The select's per-player states this file acts on.
 	inline constexpr u32 choosing = 3, handicap = 9, stage = 13;
-	// The scenes: the select, the VS load and a game.
-	inline constexpr u32 select_scene = 3, select_subscene = 44, load_scene = 16, game_scene = 17;
-	// Suppress START during the round intro and fight; other phases retain the game's skip action.
-	inline constexpr u32 round_intro_phase = 4, fight_phase = 5;
+	// Past the stage list: waits for the other player or the load (pbd::select_timer::waiting_state).
+	inline constexpr u32 stage_done = 14;
 	// A direct load that has not reached VS in this many frames gives the controllers back (30 s).
 	inline constexpr u32 load_limit = 1800;
 	// How long a notice stays up (4 s).
@@ -81,19 +76,12 @@ namespace pbd::versus
 	};
 
 	// Restore Previous Settings returns to the layout saved when the panel opens.
-	inline void open_setup(setup& s, std::string name, const layout& now, u16 held)
-	{
-		s = {};
-		s.open = true;
-		s.name = std::move(name);
-		s.current = s.previous = now;
-		s.held = held;
-	}
+	void open_setup(setup& s, std::string name, const layout& now, u16 held);
 
 	// An attack keeps a button: only a combination can be left with none.
 	inline bool removable(u32 row) noexcept
 	{
-		return row < action_rows && !pbd::settings_menu::is_attack(action_of(row));
+		return row < action_rows && !pbd::controllers::settings::is_attack(action_of(row));
 	}
 
 	enum class setup_effect
@@ -105,88 +93,10 @@ namespace pbd::versus
 
 	// Read raw buttons before their layout: action rows trade assignments, and Select can clear a combination.
 	// Changes apply immediately; checking only displays input until Select returns to the rows.
-	inline setup_effect step(setup& s, u16 word)
-	{
-		const u16 pressed = static_cast<u16>(word & ~s.held);
-		s.held = word;
-		if (!s.open || !pressed)
-			return setup_effect::none;
-		s.refused = false;
-		if (s.checking)
-		{
-			if (pressed & select)
-				s.checking = false;
-			return setup_effect::none;
-		}
-		if (pressed & start)
-		{
-			s.open = false;
-			return setup_effect::closed;
-		}
-		if (pressed & up)
-			s.focus = (s.focus + setup_rows - 1) % setup_rows;
-		else if (pressed & down)
-			s.focus = (s.focus + 1) % setup_rows;
-		if (s.focus < action_rows)
-		{
-			if (pressed & select)
-			{
-				if (!removable(s.focus))
-					return setup_effect::none;
-				bool changed = false;
-				for (auto& job : s.current)
-					if (job == action_of(s.focus))
-					{
-						job = "off";
-						changed = true;
-					}
-				return changed ? setup_effect::changed : setup_effect::none;
-			}
-			const auto& bits = pbd::controllers::settings::slot_bits;
-			for (u32 slot = 0; slot < bits.size(); ++slot)
-				if (pressed & bits[slot])
-				{
-					const auto result = pbd::settings_menu::assign_slot(s.current, action_of(s.focus), slot);
-					s.refused = result == pbd::settings_menu::assigned::last_attack;
-					return result == pbd::settings_menu::assigned::changed ? setup_effect::changed : setup_effect::none;
-				}
-			return setup_effect::none;
-		}
-		if (pressed & circle)
-		{
-			s.open = false;
-			return setup_effect::closed;
-		}
-		if (!(pressed & cross))
-			return setup_effect::none;
-		switch (static_cast<setup_row>(s.focus))
-		{
-		case setup_row::check: s.checking = true; return setup_effect::none;
-		case setup_row::restore_previous:
-			if (s.current == s.previous)
-				return setup_effect::none;
-			s.current = s.previous;
-			return setup_effect::changed;
-		case setup_row::restore_default:
-			if (s.current == default_layout())
-				return setup_effect::none;
-			s.current = default_layout();
-			return setup_effect::changed;
-		case setup_row::done: s.open = false; return setup_effect::closed;
-		}
-		return setup_effect::none;
-	}
+	setup_effect step(setup& s, u16 word);
 
 	// The attacks (bit 0 Left Punch to bit 3 Right Kick) that `word`'s buttons do under `l`.
-	inline u32 attacks_of(const layout& l, u16 word)
-	{
-		u32 out = 0;
-		const auto& bits = pbd::controllers::settings::slot_bits;
-		for (u32 slot = 0; slot < bits.size(); ++slot)
-			if (word & bits[slot])
-				out |= pbd::settings_menu::limbs(l[slot]);
-		return out;
-	}
+	u32 attacks_of(const layout& l, u16 word);
 
 	// After each game, on the select it returns to.
 	enum class next : u32
@@ -211,37 +121,16 @@ namespace pbd::versus
 	};
 
 	// The losing player works the menu. A button held when it opens acts only once pressed again.
-	inline std::optional<next> step(menu& m, const std::array<u16, sides>& words)
-	{
-		const u16 pressed = static_cast<u16>(words[m.player] & ~m.held[m.player]);
-		m.held = words;
-		if (!m.open)
-			return {};
-		if (pressed & up)
-			m.focus = (m.focus + next_count - 1) % next_count;
-		else if (pressed & down)
-			m.focus = (m.focus + 1) % next_count;
-		if (!(pressed & cross))
-			return {};
-		m.open = false;
-		return static_cast<next>(m.focus);
-	}
+	std::optional<next> step(menu& m, const std::array<u16, sides>& words);
 
-	inline u32 draw_stage(u32 random, std::optional<u32> avoid = {})
-	{
-		std::vector<u32> stages;
-		for (const auto& [id, name] : pbd::stage_names::names)
-			if (pbd::stage_rule::loadable(id) && (!avoid || id != *avoid))
-				stages.push_back(id);
-		return stages[random % stages.size()];
-	}
+	u32 draw_stage(u32 random, std::optional<u32> avoid = {});
 
 	struct setup_view
 	{
 		bool open = false, checking = false, refused = false;
 		u32 focus = 0;
 		std::string name;
-		// Each action row's buttons as glyph tokens ("{square}", "{l1}/{r2}"), or pbd::settings_menu::no_button.
+		// Each action row's buttons as glyph tokens ("{square}", "{l1}/{r2}"), or pbd::controllers::settings::no_button.
 		std::array<std::string, action_rows> buttons{};
 		// While checking: the controller's own buttons and the attacks they do.
 		u16 live = 0;
@@ -298,4 +187,4 @@ namespace pbd::versus
 		std::optional<pbd::rematch::selection> direct_start;
 	};
 
-}
+} // namespace pbd::versus

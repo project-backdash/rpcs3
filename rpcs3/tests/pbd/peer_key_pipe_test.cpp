@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "test_switches.h"
 
 #include "Emu/PBD/core/peer/pbd_peer_key_pipe.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
@@ -37,6 +38,21 @@ namespace
 			bytes[i] = static_cast<std::uint8_t>(i);
 		return bytes;
 	}
+
+	// Ends an exchange that would never end by itself. No test waits for it, so a busy computer has all the time it needs.
+	detail::clock::time_point hang_guard()
+	{
+		return detail::clock::now() + std::chrono::seconds(30);
+	}
+
+	// The game's side of the exchange over one end of a socket pair.
+	bool exchange_over(int socket, pbd::peer_auth::state& state, request_bytes& outgoing, std::uint32_t role, detail::clock::time_point deadline)
+	{
+		return exchange(state, outgoing, role, [&](std::span<std::uint8_t> part, bool writing)
+			{
+				return detail::transfer(socket, part, writing, deadline);
+			});
+	}
 } // namespace
 
 PBD_TEST(PbdPeerKeyPipe, SocketPairMatchesLauncherFrames)
@@ -48,7 +64,7 @@ PBD_TEST(PbdPeerKeyPipe, SocketPairMatchesLauncherFrames)
 		inherited[i] = static_cast<std::uint8_t>(i + 1);
 	auto outgoing = request(1, 0x12345678, "set-one", inherited);
 	check(outgoing);
-	const auto deadline = detail::clock::now() + std::chrono::seconds(2);
+	const auto deadline = hang_guard();
 	bool server_ok = false;
 	std::jthread server([&]
 		{
@@ -81,7 +97,7 @@ PBD_TEST(PbdPeerKeyPipe, SocketPairMatchesLauncherFrames)
 			server_ok = detail::transfer(pair.sockets[1], ack, false, deadline) && ack == expected_ack;
 		});
 	pbd::peer_auth::state state;
-	const bool installed = detail::exchange(state, pair.sockets[0], *outgoing, 1, deadline);
+	const bool installed = exchange_over(pair.sockets[0], state, *outgoing, 1, deadline);
 	server.join();
 	check(installed && server_ok && state.can_learn());
 	const auto reply = response();
@@ -104,7 +120,7 @@ PBD_TEST(PbdPeerKeyPipe, SocketPairRejectsMalformedAndTruncatedResponses)
 		socket_pair pair;
 		auto outgoing = request(0, 42, "set", {});
 		check(outgoing);
-		const auto deadline = detail::clock::now() + std::chrono::seconds(2);
+		const auto deadline = hang_guard();
 		std::jthread server([&]
 			{
 				request_bytes received{};
@@ -117,7 +133,7 @@ PBD_TEST(PbdPeerKeyPipe, SocketPairRejectsMalformedAndTruncatedResponses)
 				::shutdown(pair.sockets[1], SHUT_WR);
 			});
 		pbd::peer_auth::state state;
-		const bool installed = detail::exchange(state, pair.sockets[0], *outgoing, 0, deadline);
+		const bool installed = exchange_over(pair.sockets[0], state, *outgoing, 0, deadline);
 		server.join();
 		check(!installed && !state.can_learn() && state.epoch() == 0);
 	}
@@ -129,7 +145,7 @@ PBD_TEST(PbdPeerKeyPipe, FailedAcknowledgementRetiresInstalledKey)
 	socket_pair pair;
 	auto outgoing = request(0, 42, "set", {});
 	check(outgoing);
-	const auto deadline = detail::clock::now() + std::chrono::seconds(2);
+	const auto deadline = hang_guard();
 	std::jthread server([&]
 		{
 			request_bytes received{};
@@ -140,7 +156,7 @@ PBD_TEST(PbdPeerKeyPipe, FailedAcknowledgementRetiresInstalledKey)
 			detail::transfer(pair.sockets[1], reply, true, deadline);
 		});
 	pbd::peer_auth::state state;
-	const bool installed = detail::exchange(state, pair.sockets[0], *outgoing, 0, deadline);
+	const bool installed = exchange_over(pair.sockets[0], state, *outgoing, 0, deadline);
 	server.join();
 	check(!installed && state.retired() && !state.can_learn());
 }
@@ -152,57 +168,19 @@ PBD_TEST(PbdPeerKeyPipe, SocketTransferHonorsDeadlineAndDisconnect)
 	response_bytes bytes{};
 	check(!detail::transfer(pair.sockets[0], bytes, false, detail::clock::now()));
 	::shutdown(pair.sockets[1], SHUT_WR);
-	check(!detail::transfer(pair.sockets[0], bytes, false, detail::clock::now() + std::chrono::seconds(2)));
+	check(!detail::transfer(pair.sockets[0], bytes, false, hang_guard()));
 }
-
-namespace
-{
-	struct inherited_environment
-	{
-		std::array<const char*, 3> names{"PBD_PEER_AUTH_PIPE", "PBD_PEER_AUTH_NONCE", "PBD_PEER_AUTH_SET_ID"};
-		std::array<std::optional<std::string>, 3> saved;
-		inherited_environment()
-		{
-			for (std::size_t i = 0; i < names.size(); ++i)
-			{
-				if (const auto value = pbd::env::find(names[i]))
-					saved[i] = value;
-				::unsetenv(names[i]);
-			}
-			pbd::configuration::capture();
-		}
-		~inherited_environment()
-		{
-			for (std::size_t i = 0; i < names.size(); ++i)
-			{
-				if (saved[i])
-					::setenv(names[i], saved[i]->c_str(), 1);
-				else
-					::unsetenv(names[i]);
-			}
-			pbd::configuration::capture();
-		}
-	};
-
-	// Sets a switch and refreshes the environment snapshot the key pipe reads.
-	int set_switch(const char* name, const char* value)
-	{
-		const int result = ::setenv(name, value, 1);
-		pbd::configuration::capture();
-		return result;
-	}
-} // namespace
 
 PBD_TEST(PbdPeerKeyPipe, InheritedEndpointAndNonceAreUsedExactly)
 {
 	using namespace pbd::peer_key_pipe;
-	inherited_environment environment;
+	pbd::test::test_switches switches{{"PBD_PEER_AUTH_PIPE", std::nullopt}, {"PBD_PEER_AUTH_NONCE", std::nullopt}, {"PBD_PEER_AUTH_SET_ID", std::nullopt}};
 	check(!inherited_descriptor());
 	const std::string endpoint = "/custom/runtime/pbd-peer-key-00000000-0000-4000-8000-000000000000.sock";
 	const std::string hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-	check(set_switch("PBD_PEER_AUTH_PIPE", endpoint.c_str()) == 0);
-	check(set_switch("PBD_PEER_AUTH_NONCE", hex.c_str()) == 0);
-	check(set_switch("PBD_PEER_AUTH_SET_ID", "standby") == 0);
+	switches.set("PBD_PEER_AUTH_PIPE", endpoint);
+	switches.set("PBD_PEER_AUTH_NONCE", hex);
+	switches.set("PBD_PEER_AUTH_SET_ID", "standby");
 	const auto inherited = inherited_descriptor();
 	check(inherited && inherited->path == endpoint && inherited->initial_set_id == "standby");
 	for (std::size_t i = 0; i < inherited->child_nonce.size(); ++i)
@@ -210,23 +188,23 @@ PBD_TEST(PbdPeerKeyPipe, InheritedEndpointAndNonceAreUsedExactly)
 	for (const auto invalid : {"", "00", "000102030405060708090A0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
 			 "000102030405060708090g0b0c0d0e0f101112131415161718191a1b1c1d1e1f"})
 	{
-		check(set_switch("PBD_PEER_AUTH_NONCE", invalid) == 0);
+		switches.set("PBD_PEER_AUTH_NONCE", invalid);
 		check(!inherited_descriptor());
 	}
-	check(set_switch("PBD_PEER_AUTH_NONCE", hex.c_str()) == 0);
+	switches.set("PBD_PEER_AUTH_NONCE", hex);
 	for (const auto invalid : {"/tmp/pbd-peer-key-short.sock", "/tmp/other-00000000-0000-4000-8000-000000000000.sock",
 			 "/tmp/pbd-peer-key-00000000-0000-4000-8000-000000000000"})
 	{
-		check(set_switch("PBD_PEER_AUTH_PIPE", invalid) == 0);
+		switches.set("PBD_PEER_AUTH_PIPE", invalid);
 		check(!inherited_descriptor());
 	}
 	const auto too_long = "/" + std::string(sizeof(sockaddr_un{}.sun_path), 'a') + endpoint;
-	check(set_switch("PBD_PEER_AUTH_PIPE", too_long.c_str()) == 0);
+	switches.set("PBD_PEER_AUTH_PIPE", too_long);
 	check(!inherited_descriptor());
-	check(set_switch("PBD_PEER_AUTH_PIPE", endpoint.c_str()) == 0);
+	switches.set("PBD_PEER_AUTH_PIPE", endpoint);
 	for (const auto invalid : {std::string{}, std::string("two words"), std::string(65, 'x'), std::string(1, '\x7f')})
 	{
-		check(set_switch("PBD_PEER_AUTH_SET_ID", invalid.c_str()) == 0);
+		switches.set("PBD_PEER_AUTH_SET_ID", invalid);
 		check(!inherited_descriptor());
 	}
 }
@@ -244,7 +222,7 @@ PBD_TEST(PbdPeerKeyPipe, UnixEndpointRotatesNextSetAndRejectsReusedKey)
 			::rmdir(directory.c_str());
 		}
 	} cleanup{directory, std::string(directory) + "/key.sock"};
-	detail::handle listener{::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+	pbd::os_handle listener{::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
 	check(listener.value >= 0);
 	sockaddr_un address{};
 	address.sun_family = AF_UNIX;
@@ -262,13 +240,13 @@ PBD_TEST(PbdPeerKeyPipe, UnixEndpointRotatesNextSetAndRejectsReusedKey)
 		const auto secret = read_response(reply);
 		check(secret);
 		const auto expected = request(1, 42, id, pipe.child_nonce);
-		const auto deadline = detail::clock::now() + std::chrono::seconds(2);
+		const auto deadline = hang_guard();
 		bool server_ok = false;
 		std::jthread server([&]
 			{
 				if (!detail::ready(listener.value, POLLIN, deadline))
 					return;
-				detail::handle client{::accept(listener.value, nullptr, nullptr)};
+				pbd::os_handle client{::accept(listener.value, nullptr, nullptr)};
 				request_bytes received{};
 				if (client.value < 0 || !detail::transfer(client.value, received, false, deadline) || received != *expected ||
 					!detail::transfer(client.value, reply, true, deadline))

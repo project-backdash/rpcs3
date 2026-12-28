@@ -2,14 +2,19 @@ set(PBD_CORE_TESTS
     env_test.cpp
     env_parse_test.cpp
     peer_auth_test.cpp
+    peer_recovery_test.cpp
     peer_message_test.cpp
+    confirmed_hash_test.cpp
     peer_message_conformance_test.cpp
+    transport_rows_test.cpp
     prediction_limit_test.cpp
+    match_bind_test.cpp
     move_capture_test.cpp
     controller_takeover_test.cpp
     input_script_format_test.cpp
     input_taps_direction_test.cpp
     stage_rule_test.cpp
+    stage_sync_test.cpp
     game_profile_test.cpp
     random_caller_test.cpp
     code_digest_test.cpp
@@ -17,31 +22,121 @@ set(PBD_CORE_TESTS
     json_reader_randomized_test.cpp
     portable_parser_random_test.cpp
     match_recording_test.cpp
+    replay_background_test.cpp
+    replay_carry_codec_test.cpp
+    replay_boot_test.cpp
+    replay_entry_test.cpp
+    replay_projection_test.cpp
     replay_bank_offset_test.cpp
     replay_actor_records_test.cpp
     replay_difference_test.cpp
     replay_rewind_test.cpp
     replay_resource_reference_test.cpp
     replay_switches_test.cpp
+    replay_viewer_test.cpp
     correction_journal_test.cpp
+    correction_window_test.cpp
+    diagnostic_file_test.cpp
+    peer_log_test.cpp
+    freeze_health_test.cpp
+    freeze_probe_test.cpp
     undo_restore_test.cpp
     skip_guard_test.cpp
     session_policy_test.cpp
     session_start_test.cpp
+    savestate_gate_test.cpp
     setup_capture_test.cpp
     setup_digest_test.cpp
+    clip_button_test.cpp
     clip_hud_test.cpp
+    advantage_tone_test.cpp
     display_shape_test.cpp
+    game_overlay_test.cpp
+    presentation_rows_test.cpp
+    settings_menu_test.cpp
+    pause_menu_test.cpp
+    button_layout_test.cpp
+    shader_build_test.cpp
+    swapchain_rebuild_test.cpp
     practice_controls_test.cpp
+    practice_dummy_state_test.cpp
+    practice_floor_test.cpp
+    practice_guard_test.cpp
+    practice_history_test.cpp
+    practice_pause_test.cpp
+    practice_takes_test.cpp
     practice_input_delay_test.cpp
+    practice_lesson_test.cpp
+    practice_punish_test.cpp
     practice_random_test.cpp
     practice_recording_guard_test.cpp
     practice_movement_test.cpp
     practice_movement_presets_test.cpp
     practice_precision_test.cpp
+    practice_stage_test.cpp
+    practice_startup_test.cpp
     practice_streak_test.cpp
+    practice_throw_escape_test.cpp
+    practice_wakeup_test.cpp
+    practice_whiff_test.cpp
+    practice_walls_test.cpp
+    throw_break_test.cpp
+    throw_break_rule_test.cpp
+    throw_break_pair_test.cpp
+    throw_break_playback_test.cpp
+    corner_chat_test.cpp
+    search_badge_test.cpp
+    set_command_test.cpp
+    set_notices_test.cpp
+    spectator_channel_test.cpp
+    spectator_set_test.cpp
+    spectator_start_test.cpp
+    spectator_view_test.cpp
+    spectator_packet_random_test.cpp
+    spectator_packet_test.cpp
+    spectator_ui_test.cpp
     rematch_json_test.cpp
     player_seats_test.cpp
     select_band_test.cpp
     select_timer_test.cpp
+    vs_cards_test.cpp
+    atrac_failure_test.cpp
+    character_rule_test.cpp
+    controller_mapper_test.cpp
+    controller_profile_test.cpp
+    controller_prompts_test.cpp
+    controller_settings_test.cpp
+    custom_catalogue_test.cpp
+    custom_online_test.cpp
+    custom_wire_test.cpp
+    dummy_move_test.cpp
+    fight_money_test.cpp
+    frame_copy_test.cpp
+    frame_tags_test.cpp
+    freeze_lock_test.cpp
+    host_timing_test.cpp
+    install_argument_test.cpp
+    lobby_next_set_test.cpp
+    lobby_rank_screens_test.cpp
+    lobby_set_driver_test.cpp
+    memory_dump_test.cpp
+    package_path_test.cpp
+    practice_advantage_test.cpp
+    practice_display_test.cpp
+    practice_match_prompt_test.cpp
+    practice_menu_test.cpp
+    practice_move_list_test.cpp
+    practice_pointer_test.cpp
+    practice_reference_test.cpp
+    render_scale_test.cpp
+    replay_game_file_test.cpp
+    replay_journal_test.cpp
+    session_health_test.cpp
+    session_history_test.cpp
+    numbered_files_test.cpp
+    set_channel_test.cpp
+    set_records_test.cpp
+    stall_metrics_test.cpp
+    util_test.cpp
+    voice_health_test.cpp
 )

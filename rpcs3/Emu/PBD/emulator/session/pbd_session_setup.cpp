@@ -1,7 +1,20 @@
 #include "stdafx.h"
+#include "util/vm.hpp"
+#include "Emu/Cell/lv2/sys_time.h"
+#include "Emu/PBD/emulator/peer/pbd_peer_configuration.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/core/input/pbd_match_pad.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
+#include "Input/pad_thread.h"
+#include "Emu/PBD/emulator/match/pbd_character_rule_native.h"
+#include "Emu/PBD/emulator/session/pbd_session_log.h"
+#include "Emu/PBD/emulator/session/pbd_setup_checks.h"
+#include "Emu/System.h"
+#include "Emu/RSX/RSXThread.h"
+
+#include <sstream>
+
+using namespace pbd::session_runtime;
 
 namespace pbd::session_runtime
 {
@@ -19,7 +32,7 @@ namespace pbd::session_runtime
 void pbd::rollback_session::configure_output(const setup_inputs& sources)
 {
 	const bool quiet_practice = sources.quiet && *sources.quiet;
-	require(!quiet_practice || switch_is(sources.quiet, "1"), "practice_rewind_quiet_invalid");
+	require(!quiet_practice || switch_is(sources.quiet, "1"), "practice_quiet_invalid");
 
 	const bool quiet_spectator = pbd::spectator::requested_directory().has_value() && !(sources.trace && *sources.trace);
 	require((sources.trace && *sources.trace) || quiet_practice || quiet_spectator, "missing_PBD_UPDATE_TRACE");
@@ -29,15 +42,15 @@ void pbd::rollback_session::configure_output(const setup_inputs& sources)
 	auto engine = std::make_unique<rollback_engine>(render->pbd_pacing, sources.configuration);
 	auto practice = std::make_unique<practice_state>();
 	auto spectator = std::make_unique<spectator_state>();
-	practice->rewind_quiet = quiet_practice;
+	practice->quiet = quiet_practice;
 	spectator->quiet = quiet_spectator;
 	if (!quiet_practice && !quiet_spectator)
 	{
 		const std::filesystem::path output(sources.trace);
 		require(output.is_absolute(), "update_trace_requires_absolute_new_path");
 		engine->status_directory = output.parent_path();
-		const auto output_utf8 = output.u8string();
-		const bool opened = engine->file.open(std::string(output_utf8.begin(), output_utf8.end()), fs::write_new + fs::isfile);
+		const auto output_utf8 = pbd::env::to_utf8(output);
+		const bool opened = engine->file.open(output_utf8, fs::write_new + fs::isfile);
 		require(opened || engine->launch.direct(), "cannot_create_update_trace_exclusively");
 	}
 	engine->generation = static_cast<u64>(Emu.GetEmulationIdentifier());
@@ -57,8 +70,8 @@ void pbd::rollback_session::read_input_history(setup_inputs& sources)
 	require(sources.input && *sources.input, "missing_PBD_UPDATE_TAPE");
 	const std::filesystem::path input(sources.input);
 	require(input.is_absolute(), "update_tape_requires_absolute_path");
-	const auto input_utf8 = input.u8string();
-	sources.input_file.open(std::string(input_utf8.begin(), input_utf8.end()), fs::read + fs::isfile);
+	const auto input_utf8 = pbd::env::to_utf8(input);
+	sources.input_file.open(input_utf8, fs::read + fs::isfile);
 	require(!!sources.input_file, "cannot_read_update_tape");
 	const u64 size = sources.input_file.size();
 	require(size <= pbd::update_script_max_bytes, "update_tape_exceeds_64KiB");
@@ -66,108 +79,74 @@ void pbd::rollback_session::read_input_history(setup_inputs& sources)
 	require(sources.input_file.read(text.data(), text.size()) == size && sources.input_file.size() == size, "update_tape_changed_or_short_read");
 	m_engine->input_script_sha256 = hash_hex(text.data(), text.size());
 	std::istringstream input_stream(text);
-	m_engine->input_sequence = pbd::parse_update_script(input_stream);
+	m_engine->rows.inputs = pbd::parse_update_script(input_stream);
 	// A held replay is prepared before its file is selected. Cover the file limit and its neutral continuation.
 	if (pbd::replay_standby::requested())
-		m_engine->input_sequence.resize(std::max<usz>(m_engine->input_sequence.size(), pbd::replay_standby::history_extent));
-	m_engine->history.samples.resize(m_engine->input_sequence.size());
-	m_engine->history.ticks.resize(m_engine->input_sequence.size());
+		m_engine->rows.inputs.resize(std::max<usz>(m_engine->rows.inputs.size(), pbd::replay_standby::history_extent));
+	m_engine->rows.samples.resize(m_engine->rows.inputs.size());
+	m_engine->rows.ticks.resize(m_engine->rows.inputs.size());
 }
 
 #if defined(_WIN32) || defined(__linux__)
-bool pbd::rollback_session::parse_history_index(const char* name, u32& out, const char* message)
-{
-	const auto text = m_engine->configuration.find_native(name);
-	if (!text || !*text)
-		return false;
-	u32 value = 0;
-	require(pbd::env::parse_u32_decimal(text, value) && value < m_engine->input_sequence.size(), message);
-	out = value;
-	return true;
-}
-
 void pbd::rollback_session::configure_input_options()
 {
 	diagnostic_hooks::configure_input_options(*m_engine);
-	// At least one update must follow the first one.
-	require(m_engine->start_index + 1 < m_engine->input_sequence.size(), "native_rollback_window_invalid");
-	m_engine->published.store(m_engine->start_index);
-	m_engine->written_through.store(m_engine->start_index);
-	m_engine->next_index = m_engine->start_index;
 	if (const auto clock = m_engine->configuration.find_native("PBD_BATTLE_CLOCK"); (clock && *clock) || m_engine->launch.direct())
 	{
 		require(!clock || switch_is(clock, "1") || switch_is(clock, "2"), "battle_clock_invalid");
-		m_engine->battle_clock.version = m_engine->launch.direct() || switch_is(clock, "2") ? 2 : 1;
-		m_engine->battle_clock.freq = sys_time_get_timebase_frequency();
-		require(m_engine->battle_clock.freq != 0, "battle_clock_frequency_invalid");
-		m_engine->battle_clock.enabled = true;
+		const u64 frequency = sys_time_get_timebase_frequency();
+		require(frequency != 0, "battle_clock_frequency_invalid");
+		m_engine->battle_clock.enable(m_engine->launch.direct() || switch_is(clock, "2") ? 2 : 1, frequency);
 	}
 }
 
-void pbd::rollback_session::configure_tick_trace()
+void pbd::rollback_session::configure_tick_session()
 {
-	if (const auto tick_trace = m_engine->configuration.find_native("PBD_TICK_TRACE"); (tick_trace && *tick_trace) || m_practice->rewind_quiet || m_spectator->quiet)
+	// Tick records run when a tick trace is written, and in a quiet Practice rewind or a quiet spectator run, which keep
+	// the records without the trace. The checkpoints, replays, session, Practice and peer modes all run on them.
+	const auto tick_trace = m_engine->configuration.find_native("PBD_TICK_TRACE");
+	if (!(tick_trace && *tick_trace) && !m_practice->quiet && !m_spectator->quiet)
+		return;
+	configure_tick_trace(tick_trace);
+	m_engine->checkpoint.tick = true;
+	configure_page_set();
+	configure_checkpoint_checks();
+	configure_initial_state();
+	configure_replay_modes();
+	configure_session();
+	session_runtime::configure_match_replay(*m_engine, *m_playback);
+	configure_practice();
+	if (m_engine->launch.direct() || switch_is(diagnostic_switch(m_engine->configuration, "PBD_REPLAY_VBLANK"), "1"))
 	{
-		// Tick frame counters and enforced hashes remain active without formatting a diagnostic trace.
-		const bool tick_output = !m_practice->rewind_quiet && !m_spectator->quiet;
-		// Practice and spectator runs have no peer, so the diagnostic effect hash would default on; they switch it off here.
-		if (const auto effect = m_engine->configuration.find_native("PBD_TICK_EFFECT_HASH"); effect && *effect)
-			m_engine->checkpoint.effect_hash = switch_is(effect, "0") ? 0 : 1;
-		const std::filesystem::path tick_path = tick_output ? std::filesystem::path(tick_trace) : std::filesystem::path();
-		require(!tick_output || tick_path.is_absolute(), "tick_trace_requires_absolute_new_path");
-		const auto rollback = diagnostic_switch(m_engine->configuration, "PBD_NATIVE_ROLLBACK_STATE");
-		// A tick trace excludes a resumed capture and its rollback state; under LLVM its rollback features are allowed
-		// only with write capture (checked below).
-		require(!m_engine->start_index && !(rollback && *rollback), "tick_boundary_requires_plain_static_run");
-		if (tick_output && m_engine->launch.direct())
-		{
-			m_engine->checkpoint.tick_hold_index = pbd::session_policy::hold_index;
-			m_engine->checkpoint.tick_hold_ms = 1;
-		}
-		else if (tick_output)
-			require(parse_history_index("PBD_TICK_HOLD_INDEX", m_engine->checkpoint.tick_hold_index, "tick_hold_index_invalid") &&
-						m_engine->checkpoint.tick_hold_index + 1 < m_engine->input_sequence.size(),
-				"tick_hold_index_invalid");
-		else
-			m_engine->checkpoint.tick_hold_index = 0;
-		if (const auto ms = m_engine->configuration.find_native("PBD_TICK_HOLD_MS"); ms && *ms && !m_engine->launch.direct())
-		{
-			u32 value = 0;
-			require(pbd::env::parse_u32_decimal(ms, value) && value >= 1 && value <= 1000, "tick_hold_ms_invalid");
-			m_engine->checkpoint.tick_hold_ms = static_cast<u32>(value);
-		}
-		if (tick_output)
-		{
-			const auto tick_utf8 = tick_path.u8string();
-			const bool opened = m_engine->checkpoint.tick_file.open(std::string(tick_utf8.begin(), tick_utf8.end()), fs::write_new + fs::isfile);
-			require(opened || m_engine->launch.direct(), "cannot_create_tick_trace_exclusively");
-		}
-		m_engine->checkpoint.tick = true;
-		configure_page_set();
-		configure_checkpoint_checks();
-		configure_initial_state();
-		configure_replay_modes();
-		configure_session();
-		session_runtime::configure_match_replay(*m_engine, *m_playback);
-		configure_practice();
-		if (m_engine->launch.direct() || switch_is(diagnostic_switch(m_engine->configuration, "PBD_REPLAY_VBLANK"), "1"))
-		{
-			// Catch-up presentation pacing for corrections; meaningless without the checkpoint ring.
-			require(!m_engine->checkpoint.ring.empty(), "replay_vblank_requires_ring");
-			m_playback->replay.vblank = true;
-		}
-		diagnostic_hooks::configure_ledger(*m_engine);
-		configure_peer();
-		if (m_practice->rewind && !m_match->peer.enabled)
-		{
-			// Practice with Input Delay Frames: the throw break rule shifts the player's break presses back by the delay.
-			const auto value = pbd::throw_break::read_setting(m_engine->configuration.find("PBD_THROW_BREAK"));
-			require(value != pbd::throw_break::setting::invalid, "throw_break_switch_invalid");
-			const auto tech = pbd::throw_break::read_setting(diagnostic_text(m_engine->configuration, "PBD_THROW_BREAK_TECH_ROLLS"));
-			require(tech != pbd::throw_break::setting::invalid, "throw_break_switch_invalid");
-			m_engine->throw_break.configure_practice(value, tech);
-		}
-		diagnostic_hooks::configure_correct_at(*m_engine, *m_match);
+		// Catch-up presentation pacing for corrections; meaningless without the checkpoint ring.
+		require(!m_engine->checkpoint.ring.empty(), "replay_vblank_requires_ring");
+		m_playback->replay.vblank = true;
+	}
+	diagnostic_hooks::configure_ledger(*m_engine);
+	session_runtime::configure_peer(*m_engine, *m_match, *m_playback, *m_practice);
+	if (m_practice->enabled && !m_match->peer.enabled)
+	{
+		// Practice with Input Delay Frames: the throw break rule shifts the player's break presses back by the delay.
+		const auto value = pbd::throw_break::read_setting(m_engine->configuration.find("PBD_THROW_BREAK"));
+		require(value != pbd::throw_break::setting::invalid, "throw_break_switch_invalid");
+		const auto tech = pbd::throw_break::read_setting(diagnostic_text(m_engine->configuration, "PBD_THROW_BREAK_TECH_ROLLS"));
+		require(tech != pbd::throw_break::setting::invalid, "throw_break_switch_invalid");
+		m_engine->throw_break.configure_practice(value, tech);
+	}
+	diagnostic_hooks::configure_correct_at(*m_engine, m_match->peer.enabled);
+}
+
+void pbd::rollback_session::configure_tick_trace(const pbd::env::native_char* path)
+{
+	// Tick frame counters and enforced hashes remain active without formatting a diagnostic trace.
+	const bool tick_output = !m_practice->quiet && !m_spectator->quiet;
+	const std::filesystem::path tick_path = tick_output ? std::filesystem::path(path) : std::filesystem::path();
+	require(!tick_output || tick_path.is_absolute(), "tick_trace_requires_absolute_new_path");
+	if (tick_output)
+	{
+		const auto tick_utf8 = pbd::env::to_utf8(tick_path);
+		const bool opened = m_engine->checkpoint.tick_file.open(tick_utf8, fs::write_new + fs::isfile);
+		require(opened || m_engine->launch.direct(), "cannot_create_tick_trace_exclusively");
 	}
 }
 
@@ -177,21 +156,20 @@ void pbd::rollback_session::validate_dispatch_modes(const std::array<ppu_intrp_f
 {
 	if (m_playback->replay.takeover_fast)
 	{
-		const bool replay_mode = (m_playback->replay.session_replay || pbd_direct_match::requested()) &&
+		const bool replay_mode = (m_playback->replay.session_replay || pbd::direct_match::requested()) &&
 		                         !m_match->peer.enabled && m_playback->replay.controls;
-		const bool practice_mode = m_practice->rewind && m_engine->session.enabled && !m_match->peer.enabled &&
+		const bool practice_mode = m_practice->enabled && m_engine->session.enabled && !m_match->peer.enabled &&
 		                           !m_playback->replay.session_replay && !m_playback->replay.controls;
 		require(replay_mode || practice_mode, "fast_takeover_requires_replay_or_practice_session");
-		require(m_engine->checkpoint.capture_tick_state && m_engine->checkpoint.ring.empty(),
+		require(!m_engine->checkpoint.pages.empty() && m_engine->checkpoint.ring.empty(),
 			"fast_takeover_requires_fault_probe_without_ring");
 		// Game-owned pages inside the RSX I/O aperture belong to the restored object graph;
 		// omitting those spans splits it across restored and live pages.
-		require(!m_engine->undo.armed_io_spans.empty(), "fast_takeover_requires_session_undo_admit_spans");
+		require(!m_engine->writes.rules.armed_io_spans.empty(), "fast_takeover_requires_session_undo_admit_spans");
 	}
-	require(!m_playback->takeover.audit || m_playback->replay.takeover_fast, "takeover_audit_requires_fast_mode");
-	// LLVM restores need write-fault capture, which a page set brings, because compiled stores bypass interpreter tracking.
-	const bool compiled_capture = compiled && m_engine->checkpoint.capture_tick_state;
-	require(!compiled || compiled_capture || (m_engine->checkpoint.ring.empty() && !m_engine->correction.active),
+	// LLVM restores need write-fault capture, which a page set brings, because an ordinary store reports nothing.
+	const bool compiled_capture = compiled && !m_engine->checkpoint.pages.empty();
+	require(!compiled || compiled_capture || (m_engine->checkpoint.ring.empty() && !m_engine->correction.enabled),
 		"tick_rollback_requires_static_interpreter_or_compiled_capture");
 	diagnostic_hooks::validate(*m_engine, !compiled || compiled_capture);
 	// Peer mode corrects from transport inputs and shares the compiled capture requirement.
@@ -206,16 +184,16 @@ void pbd::rollback_session::configure_local_modes()
 {
 	// A replay boots the game fresh, so power-on is not its start state: its checks run once the boot reaches VS select
 	// (pbd_replay_boot.cpp wait_for_replay_boot), before any recorded input is applied.
-	if (!pbd_direct_match::requested())
+	if (!pbd::direct_match::requested())
 	{
 		try
 		{
 			session_runtime::check_start_state(*m_engine);
-			m_engine->checkpoint_usable = true;
+			m_start_state_usable = true;
 		}
 		catch (const session_error&)
 		{
-			m_engine->checkpoint_usable = false;
+			m_start_state_usable = false;
 			throw;
 		}
 	}
@@ -236,7 +214,9 @@ void pbd::rollback_session::configure_local_modes()
 			},
 			[&]
 			{
-				return Emu.IsStopped() || (!m_engine->stop_file.empty() && fs::is_file(m_engine->stop_file));
+				// No record writer runs yet to look for the file.
+				m_engine->stop_file.look();
+				return Emu.IsStopped() || m_engine->stop_file.written();
 			},
 			[&]
 			{
@@ -253,13 +233,13 @@ void pbd::rollback_session::configure_local_modes()
 	}
 	if (!m_match->lobby.match_standby)
 		session_runtime::configure_live_recording(*m_engine, *m_match, *m_playback, *m_practice);
-	require(m_engine->direct_match.configure(m_engine->generation,
-				m_engine->session.enabled && m_engine->round_lifecycle && !m_match->peer.enabled && !m_playback->replay.session_replay &&
-					!m_practice->rewind &&
-					!m_engine->correction.active && !m_match->lobby.set &&
-					m_engine->start_index == 0,
-				m_engine->session.seed),
-		"direct_match_configuration_invalid");
+	// Rounds in a row on this PC alone, with no recorded session and no corrections: what a direct replay and rolling Practice
+	// both stand on.
+	const bool local_session = m_engine->session.enabled && m_engine->round_lifecycle && !m_match->peer.enabled &&
+	                           !m_playback->replay.session_replay && !m_engine->correction.enabled;
+	const bool replay_accepted = m_engine->direct_match.configure(m_engine->generation,
+		local_session && !m_practice->enabled && !m_match->lobby.set, m_engine->session.seed);
+	require(replay_accepted, m_engine->direct_match.refusal());
 	if (m_engine->direct_match.enabled() && !m_engine->direct_match.live_inputs())
 	{
 		const char* refusal = configure_throw_break_playback();
@@ -267,67 +247,91 @@ void pbd::rollback_session::configure_local_modes()
 	}
 	if (switch_is(m_engine->configuration.find_native("PBD_PRACTICE_ROLLING"), "1"))
 	{
-		require(m_practice->rewind && m_engine->session.enabled && m_engine->round_lifecycle && !m_match->peer.enabled && !m_playback->replay.session_replay && !m_playback->replay.controls &&
-					!m_engine->correction.active && !diagnostic_hooks::experiment_active(*m_engine) && !m_engine->checkpoint.late_index &&
-					!m_engine->session.mask_start && !m_engine->session.start_skip && m_engine->start_index == 0,
+		const bool start_untouched = !m_engine->session.mask_start && !m_engine->session.start_skip;
+		require(local_session && m_practice->enabled && !m_playback->replay.controls && start_untouched && !diagnostic_hooks::experiment_active(*m_engine),
 			"practice_rolling_requires_isolated_ordinary_practice");
-		m_engine->history.practice_continuous = true;
+		m_engine->rows.practice_continuous = true;
 		// Continuous Practice keeps 2048 history slots; spectator history keeps the input count declared at startup.
-		m_engine->history.samples.resize(2048);
-		m_engine->history.ticks.resize(2048);
+		m_engine->rows.samples.resize(2048);
+		m_engine->rows.ticks.resize(2048);
 	}
 }
 
 void pbd::rollback_session::write_setup_headers()
 {
 	const bool local_replay = m_engine->session.enabled && !m_match->peer.enabled &&
-	                          !m_engine->history.session_continuous &&
-	                          (m_playback->replay.session_replay || pbd_direct_match::requested());
+	                          !m_engine->rows.session_continuous &&
+	                          (m_playback->replay.session_replay || pbd::direct_match::requested());
 	if (local_replay)
-		m_engine->history.extend(m_engine->extent(), m_playback->match_replay.requested, true);
-	require(m_engine->input_sequence.size() <= max_updates || m_engine->history.session_history_rolling || local_replay,
+		m_engine->rows.extend(m_playback->match_replay.requested, true);
+	require(m_engine->rows.inputs.size() <= max_updates || m_engine->rows.session_history_rolling || local_replay,
 		"long_history_requires_peer_session");
-	m_engine->initial_validation_passed = true;
+	m_setup_validated = true;
 	const bool header = write_header();
 	require(header || m_engine->launch.direct(), "header_write_failed");
-	if (m_engine->checkpoint.tick && !m_practice->rewind_quiet && !m_spectator->quiet)
+	if (m_engine->checkpoint.tick && !m_practice->quiet && !m_spectator->quiet)
 	{
-		const auto& w = battle_counter_addresses;
-		const auto tick_header = fmt::format(
-			"{\"type\":\"header\",\"schema\":1,\"source\":\"tick_boundary\",\"game_id\":\"NPUB30009\",\"unit\":\"battle_update_call\","
-			"\"update_entry_pc\":%u,\"update_return_pc\":%u,\"boundary_pc\":%u,\"witness_addresses\":[%u,%u,%u,%u,%u],"
-			"\"hold_index\":%u,\"hold_ms\":%u,\"hold_scope\":\"owner_ppu_only\",\"emulation_generation\":%u,\"combat_hash\":\"combat-v4-p8c0-libc140\","
-			"\"hash_definition\":{\"version\":4,\"id\":\"combat-v4-p8c0-libc140\",\"session\":%s,\"round_lifecycle\":%s}}\n",
-			0x15458, 0x50bac, pcs[0], w[0], w[1], w[2], w[3], w[4], m_engine->checkpoint.tick_hold_index, m_engine->checkpoint.tick_hold_ms, m_engine->generation,
-			m_engine->session.enabled ? "true" : "false", m_engine->round_lifecycle ? "true" : "false");
+		const auto hash_definition = pbd::json::object_writer{}
+		                                 .integer("version", 4)
+		                                 .string("id", "combat-v4-p8c0-libc140")
+		                                 .boolean("session", m_engine->session.enabled)
+		                                 .boolean("round_lifecycle", m_engine->round_lifecycle)
+		                                 .text();
+		const auto tick_header = pbd::json::object_writer{}
+		                             .string("type", "header")
+		                             .integer("schema", 1)
+		                             .string("source", "tick_boundary")
+		                             .string("game_id", pbd::supported_game::title_id)
+		                             .string("unit", "battle_update_call")
+		                             .integer("update_entry_pc", pbd::supported_game::battle_update)
+		                             .integer("update_return_pc", pbd::supported_game::battle_update_return)
+		                             .integer("boundary_pc", boundary_pc)
+		                             .integer_array("witness_addresses", battle_counter_addresses)
+		                             .integer("emulation_generation", m_engine->generation)
+		                             .string("combat_hash", "combat-v4-p8c0-libc140")
+		                             .value("hash_definition", hash_definition)
+		                             .line();
 		const bool written = m_engine->checkpoint.tick_file.write(tick_header.data(), tick_header.size()) == tick_header.size();
 		require(written || m_engine->launch.direct(), "tick_header_write_failed");
 	}
 }
 
-void pbd::rollback_session::start_session_workers(const std::array<ppu_intrp_func_t, 4>& originals)
+void pbd::rollback_session::initialize_pacing()
 {
-	pbd_session_log.notice("Preparing input history for %u guarded updates; continuous peers retain a rolling window.", m_engine->extent());
-	prepare_undo_capture();
-	for (u32 index = 0; index < originals.size(); index++)
-		m_originals[index].store(originals[index]);
 	m_engine->pacing.credits.store(0);
 	m_engine->pacing.armed.store(m_playback->replay.vblank ? 1u : 0u);
 	m_engine->pacing.slew_us.store(0);
 	m_engine->pacing.markers_missed.store(0);
-	m_engine->pacing.exact.store(m_engine->correction.withhold_exact && m_engine->correction.replay_skip_draws ? 1u : 0u);
-	// PBD_NET_OVERLAY: publish the stats block only when the connection line may show (decided once per process, off by default).
-	m_engine->live_stats = pbd::live_stats::publishing();
+	// A held replay keeps exact timing for rewind until it binds to a live set.
+	const bool watching = m_spectator->channel || (m_spectator->standby && !m_playback->replay.takeover_fast);
+	m_engine->pacing.exact.store(!watching && m_engine->correction.frames == replayed_frames::withheld ? 1u : 0u);
+}
+
+// What the connection line calls this run.
+static u32 stats_mode(bool session, bool practice, bool peer, u32 ledger_delay)
+{
+	if (practice)
+		return pbd::live_stats::mode_practice;
+	if (peer)
+		return session ? pbd::live_stats::mode_session : pbd::live_stats::mode_peer;
+	return ledger_delay ? pbd::live_stats::mode_rolling : pbd::live_stats::mode_straight;
+}
+
+void pbd::rollback_session::start_session_workers(const std::array<ppu_intrp_func_t, 4>& originals)
+{
+	pbd_session_log.notice("Preparing input history for %u guarded updates; continuous peers retain a rolling window.",
+		m_engine->rows.extent());
+	prepare_undo_capture(utils::get_page_size());
+	for (u32 index = 0; index < originals.size(); index++)
+		m_originals[index].store(originals[index]);
+	initialize_pacing();
+	m_engine->live_stats = pbd::live_stats::publishing(m_playback->replay.controls);
 	if (m_engine->live_stats)
 	{
 		const u32 ledger_delay = diagnostic_hooks::ledger_delay(*m_engine);
-		m_engine->live_pub.configure({m_practice->rewind    ? pbd::live_stats::mode_practice :
-									  m_match->peer.enabled ? (m_engine->session.enabled ? pbd::live_stats::mode_session : pbd::live_stats::mode_peer) :
-									  ledger_delay          ? pbd::live_stats::mode_rolling :
-															  pbd::live_stats::mode_straight,
-			m_match->peer.role, m_match->peer.session,
-			m_match->peer.enabled ? m_match->peer.input_delay : ledger_delay, m_match->peer.max_prediction, m_match->peer.enabled ? m_match->peer.delay : ledger_delay,
-			m_match->peer.enabled && m_match->peer.link.relayed});
+		m_engine->live_pub.configure({stats_mode(m_engine->session.enabled, m_practice->enabled, m_match->peer.enabled, ledger_delay),
+			m_match->peer.enabled ? m_match->peer.delay.input_delay : ledger_delay,
+			m_match->peer.enabled && m_match->peer.link.route == pbd::peer_endpoint::route::relay});
 	}
 	m_engine->active.store(true);
 	m_engine->writer = std::thread([this]
@@ -335,7 +339,7 @@ void pbd::rollback_session::start_session_workers(const std::array<ppu_intrp_fun
 			write_records();
 		});
 #if defined(_WIN32) || defined(__linux__)
-	session_runtime::start_peer_receiver(*m_engine, *m_match);
+	session_runtime::start_peer_receiver(m_engine->checkpoint, m_engine->session, m_match->peer);
 #endif
 }
 
@@ -365,9 +369,9 @@ void pbd::rollback_session::abort_setup()
 	{
 		// A failed/partial header must remain available for diagnosis; do not append a
 		// second header to the same file. Never retry an attempted header write.
-		if (!m_engine->header_attempted)
+		if (!m_header_attempted)
 			write_header();
-		if (m_engine->header_written && !writer_started)
+		if (m_header_written && !writer_started)
 			write_records();
 	}
 }
@@ -386,7 +390,7 @@ bool pbd::rollback_session::configure(const std::array<ppu_intrp_func_t, 4>& ori
 		read_input_history(sources);
 #if defined(_WIN32) || defined(__linux__)
 		configure_input_options();
-		configure_tick_trace();
+		configure_tick_session();
 #else
 		require(false, "session_platform_not_available");
 #endif

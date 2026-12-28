@@ -3,12 +3,14 @@
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_native.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/System.h"
 #include "Emu/Memory/vm.h"
 
 #include <atomic>
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/emulator/game/pbd_supported_executable.h"
 
 namespace pbd::practice::paint
 {
@@ -30,20 +32,15 @@ namespace pbd::practice::paint
 		};
 		thread_local paint_thread_state paint;
 		// The pause menu code the paint callbacks depend on, by digest (pbd::code_digest).
-		constexpr code_digest::site<4> menu_resource_code{{0x108248, 0x10824c, 0x1082c4, 0x1082c8}, code_digest::parse("e2c01bafd72c23431c846d692f52fc3159b6ed79f898351181bb30abdfb23aae")};
-		constexpr code_digest::site<4> pause_entry_code{{0x1eed14, 0x1eed18, 0x1eed1c, 0x1eed20}, code_digest::parse("9d00091460376438ade959dc623efb291b08d87acdf56f0edb06f5034106f035")};
-		constexpr code_digest::site<5> pause_frame_code{{0x1eed14, 0x1eed18, 0x1eed58, 0x1eede4, 0x1eedd0},
+		constexpr code_digest::site<4> menu_resource_code{
+			{menu_resource_draw, 0x10824c, 0x1082c4, 0x1082c8}, code_digest::parse("e2c01bafd72c23431c846d692f52fc3159b6ed79f898351181bb30abdfb23aae")};
+		constexpr code_digest::site<4> pause_entry_code{
+			{pause_draw, 0x1eed18, 0x1eed1c, 0x1eed20}, code_digest::parse("9d00091460376438ade959dc623efb291b08d87acdf56f0edb06f5034106f035")};
+		constexpr code_digest::site<5> pause_frame_code{{pause_draw, 0x1eed18, 0x1eed58, 0x1eede4, pause_draw_exit},
 			code_digest::parse("50177260b53fccfa93957ca73cbef6208a614f18d0cfbca95c394d99b8138156")};
-		constexpr code_digest::site<4> menu_text_code{{0x139d44, 0x139d48, 0x139d98, 0x139d9c}, code_digest::parse("5a6181ae58b0837925342841060ba2971e09864f5811c2be59ec465edd143395")};
-		u32 word(u32 address) noexcept
-		{
-			be_t<u32> value{};
-			return vm::try_access(address, &value, sizeof(value), false) ? u32{value} : ~0u;
-		}
-		bool supported() noexcept
-		{
-			return Emu.GetTitleID() == supported_game::title_id && Emu.GetExecutableHash() == supported_game::executable_hash;
-		}
+		constexpr code_digest::site<4> menu_text_code{
+			{menu_text_draw, 0x139d48, 0x139d98, 0x139d9c}, code_digest::parse("5a6181ae58b0837925342841060ba2971e09864f5811c2be59ec465edd143395")};
+		using pbd::guest_memory::word;
 	} // namespace
 
 	void claim_paint(bool owned, u64 generation) noexcept
@@ -63,33 +60,36 @@ namespace pbd::practice::paint
 			// Its update and allocation callbacks must still run while the final resource draw belongs to the PBD pause.
 			return resource && word(paint.pause_object + 0x54) == resource && word(resource) == game_address::pause_resource_class &&
 			       word(resource + 0x0c) == word(paint.pause_object + 0x58) && word(resource + 0x58) != 0 &&
-			       word(game_address::pause_resource_draw) == 0x44dbd0 && word(0x44dbd0) == 0x108248 && word(0x44dbd4) == supported_game::toc &&
+			       word(game_address::pause_resource_draw) == game_address::pause_resource_draw_descriptor &&
+			       word(game_address::pause_resource_draw_descriptor) == menu_resource_draw &&
+			       word(game_address::pause_resource_draw_descriptor + 4) == supported_game::toc &&
 			       pbd::guest_code::matches(menu_resource_code);
 		}
 	} // namespace
 	bool suppress_paint(ppu_thread& ppu, u32 address) noexcept
 	{
-		if (address == 0x1eed14 && ppu.id == supported_game::main_ppu_id && supported() && word(static_cast<u32>(ppu.gpr[3]) + 0x5c) == 6 &&
-			pbd::guest_code::matches(pause_entry_code))
+		if (address == pause_draw && ppu.id == supported_game::main_ppu_id && supported_executable::running() &&
+			word(static_cast<u32>(ppu.gpr[3]) + 0x5c) == 6 && pbd::guest_code::matches(pause_entry_code))
 		{
 			paint.pause_object = static_cast<u32>(ppu.gpr[3]);
 			paint.pause_object_generation = static_cast<u64>(Emu.GetEmulationIdentifier());
 		}
 		const u64 generation = paint_generation.load(std::memory_order_acquire);
-		if (!generation || generation != static_cast<u64>(Emu.GetEmulationIdentifier()) || ppu.id != supported_game::main_ppu_id || !supported())
+		if (!generation || generation != static_cast<u64>(Emu.GetEmulationIdentifier()) || ppu.id != supported_game::main_ppu_id ||
+			!supported_executable::running())
 		{
 			paint.frame = {};
 			return false;
 		}
-		if (address == 0x108248)
+		if (address == menu_resource_draw)
 			return suppress_menu_resource(ppu, generation);
-		if (address == 0x1eedd0)
+		if (address == pause_draw_exit)
 		{
 			if (paint.frame.generation == generation && ppu.gpr[1] == paint.frame.sp && ppu.lr == paint.frame.lr)
 				paint.frame = {};
 			return false;
 		}
-		if (address == 0x1eed14)
+		if (address == pause_draw)
 		{
 			const u32 object = static_cast<u32>(ppu.gpr[3]);
 			const auto owner = pbd::practice::native::inspect(true);
@@ -99,7 +99,7 @@ namespace pbd::practice::paint
 			return false;
 		}
 		// Suppress formatted menu text within the dispatcher. Persistent artwork has a separate resource callback.
-		return address == 0x139d44 && paint.frame.generation == generation && ppu.gpr[1] < paint.frame.sp &&
+		return address == menu_text_draw && paint.frame.generation == generation && ppu.gpr[1] < paint.frame.sp &&
 		       word(paint.frame.object + 0x5c) == 6 && pbd::practice::native::inspect(true).pause_acknowledged &&
 		       pbd::guest_code::matches(menu_text_code);
 	}

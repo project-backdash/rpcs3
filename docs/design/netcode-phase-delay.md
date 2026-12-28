@@ -1,8 +1,8 @@
 # Phase delay in lockstep phases
 
-On whenever the live controller feeds the session, whose entry sample it places. Code: the `peer.phase_delay` fields of the session state in
-`rpcs3/Emu/PBD/emulator/peer/pbd_peer_match.h`, and `rpcs3/Emu/PBD/emulator/rollback/pbd_phase_input_steps.h`, called by
-`assign_phase_delay()` in `pbd_rollback_session_correction.cpp` (the push model that fixes each sample's tick).
+Phase delay decides which tick each controller sample feeds. It is on in every peer session that a live controller plays.
+Code: `assign_phase_delay()` in `rpcs3/Emu/PBD/emulator/rollback/pbd_phase_input.cpp`. Its state is the `peer` part of
+the session state in `rpcs3/Emu/PBD/emulator/peer/pbd_peer_match.h`.
 
 ## Why
 
@@ -20,13 +20,14 @@ peer's input of that tick. With an input delay D below the one-way time, a locks
   The sender's throw-break lookahead is added to that allowance. L is the larger of D and the greatest such
   request in the current lockstep phase. It resets when a new lockstep phase begins or character-select
   classification changes; it does not decrease inside that phase.
-- Ticks skipped when the delay grows repeat the newest fixed value ("fill" rows).
+- Ticks skipped when the delay grows repeat the newest fixed value (`fills` in the
+  record of the session's end, which counts the cases below too).
 - Back in the fight the target delay returns to D. An identical sample whose target is already fixed is redundant;
-  a changed sample goes to the next free tick when available ("deferred"). Predicted-start predrops, the forced
+  a changed sample goes to the next free tick when available (`deferred`). Predicted-start predrops, the forced
   limit below, an exhausted input extent or no free destination can discard a sample. The
   [fight-start rules](netcode-fight-start-prediction.md) describe the button-edge handling for predrops.
-- After 60 boundaries still above D, one sample per boundary is dropped regardless ("forced"). These count as lost
-  input.
+- After 60 changed samples that found their tick taken, each further one is dropped (`forced`) until a sample finds its
+  own tick free again. Forced samples count as lost input.
 
 ## No input delay
 

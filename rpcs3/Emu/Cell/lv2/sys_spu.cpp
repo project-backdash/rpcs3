@@ -5,6 +5,8 @@
 #include "Emu/system_config.h"
 #include "Emu/IdManager.h"
 #include "Emu/savestate_utils.hpp"
+#include "Emu/PBD/core/session/pbd_savestate_gate.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Crypto/unself.h"
 #include "Crypto/unedat.h"
 #include "Crypto/sha1.h"
@@ -1277,22 +1279,21 @@ error_code sys_spu_thread_group_start(ppu_thread& ppu, u32 id)
 		return CELL_ESRCH;
 	}
 
-	// A SPURS group start replaces its image, registers, and entry PC as one
-	// transaction. Protect that mutation from savestate capture, but do not put
-	// short-lived audio groups on the global HLE gate: games may restart those
-	// every frame and starve a one-shot capture indefinitely.
+	// PBD: starting a group replaces its program, registers and entry address, and a savestate taken in between would hold half
+	// of that. So the group of the SPURS kernel does not start while a save is about to be taken, and none is taken while it
+	// starts. The short audio groups are left out: the game may restart them every frame, and a save would never get its turn.
 	std::unique_lock<hle_locks_t> savestate_lock{g_fxo->get<hle_locks_t>(), std::defer_lock};
 
-	if (group->name.ends_with("CellSpursKernelGroup") && Emu.IsStateClosePending())
+	if (pbd::supported_title::running() && group->name.ends_with("CellSpursKernelGroup"))
 	{
-		ppu.state += cpu_flag::again;
-		return {};
-	}
-
-	if (group->name.ends_with("CellSpursKernelGroup") && !savestate_lock.try_lock())
-	{
-		ppu.state += cpu_flag::again;
-		return {};
+		// Nothing takes `again` back, so it is set only when the thread ends for the save.
+		if (!pbd::savestate_gate::enter(
+				[] { return Emu.IsStateClosePending(); }, [&] { return ppu.is_stopped(); },
+				[] { thread_ctrl::wait_for(1'000); }, [&] { return savestate_lock.try_lock(); }))
+		{
+			ppu.state += cpu_flag::again;
+			return {};
+		}
 	}
 
 	struct notify_on_exit

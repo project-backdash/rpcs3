@@ -1,15 +1,27 @@
 #pragma once
 
-#include "Emu/PBD/emulator/game/pbd_native_call.h"
+#include "Emu/PBD/core/util/pbd_fnv1a.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/practice/pbd_practice_walls.h"
+#include "Emu/PBD/emulator/game/pbd_game_lifecycle.h"
 
 namespace pbd::game_lifecycle::detail
 {
-	// The game's full reset: its entry, the kind Restart asks it for, and the two phases the placement writes at.
-	constexpr u32 reset_entry = 0x159f0, full_reset_kind = 0x14, reset_phase = 0x15f5c, wall_phase = 0x16018;
+	// The game's full reset: its entry and the kind Restart asks it for. The placement writes at reset_phase and wall_phase.
+	constexpr u32 reset_entry = pbd::replay_memory::match_initialize, full_reset_kind = 0x14;
+	// The title's routine that clears Practice's damage and command statistics.
+	constexpr u32 statistics_clear = 0x2d844;
+	// The stock centre placement, whose constants read_centre_pair reads (game_address::centre_placement_constants).
+	constexpr u32 centre_placement = 0x1b3a4;
+	// The routine that returns the move table loaded for a fighter's port, the one that binds the fighter to a table and
+	// its animation banks, and the bank setup that binding ends by running.
+	constexpr u32 own_table_entry = 0x2a92c, own_table_bind = 0x13cc8, own_table_banks = 0x13c34;
+	// The pose code a wall restart relies on, checked by digest.
+	constexpr std::array<u32, 4> pose_code{0x14c4c, 0x28c0f0, 0x28de50, 0x28dcd4};
 	struct collision_view
 	{
 		u32 source = 0, query = 0, objects = 0, count = 0;
-		u64 digest = 0;
+		pbd::fnv1a64 digest;
 		pbd::practice::walls::boundary geometry;
 		bool floor_only = false;
 	};

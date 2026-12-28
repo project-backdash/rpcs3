@@ -182,4 +182,4 @@ namespace rsx::FIFO
 	{
 		wait_at_buffer_end(s_buffer_last + 4 - 1024);
 	}
-}
+} // namespace rsx::FIFO

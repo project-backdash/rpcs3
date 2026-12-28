@@ -3,7 +3,9 @@
 #include "VKGSRender.h"
 #include "Emu/PBD/emulator/display/pbd_frame_presentation.h"
 #include "Emu/PBD/emulator/display/pbd_present_identity.h"
-#include "Emu/PBD/emulator/display/pbd_present_pacing.h"
+#ifdef PBD_DIAGNOSTIC_BUILD
+#include "Emu/PBD/emulator/display/pbd_exact_frame_capture.h"
+#endif
 #include "Emu/PBD/emulator/session/pbd_ordinary_metrics.h"
 #include "vkutils/buffer_object.h"
 #include "vkutils/memory.h"
@@ -12,7 +14,8 @@
 #include "Emu/Cell/Modules/cellVideoOut.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
 #include "Emu/PBD/core/display/pbd_display_shape.h"
-#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
+#include "Emu/PBD/core/session/pbd_fight_timing.h"
 #include "Emu/System.h"
 #include "Emu/PBD/emulator/customs/pbd_custom_photo.h"
 
@@ -30,74 +33,6 @@ extern atomic_t<recording_mode> g_recording_mode;
 
 namespace
 {
-	// Black-frame probe (PBD_BLACK_PROBE=<absolute .jsonl>).
-	// Record only: rows are written on the RSX thread when a sampled frame's swap command buffer has completed.
-	constexpr u32 pbd_bp_grid_x = 32, pbd_bp_grid_y = 18, pbd_bp_samples = pbd_bp_grid_x * pbd_bp_grid_y;
-	struct pbd_black_probe_out
-	{
-		fs::file output;
-		std::mutex mutex;
-		bool enabled = false;
-		pbd_black_probe_out() noexcept
-		{
-			try
-			{
-#ifdef _WIN32
-				const auto requested = pbd::frame_presentation::black_probe_output();
-				if (!requested || !*requested)
-					return;
-				const std::filesystem::path path(requested);
-				if (!path.is_absolute())
-					return;
-				const auto utf8 = path.u8string();
-				if (!output.open(std::string(utf8.begin(), utf8.end()), fs::write_new + fs::isfile))
-					return;
-				const std::string header = fmt::format("{\"type\":\"header\",\"schema\":1,\"grid\":[%u,%u],\"black_luma\":10,"
-													   "\"kinds\":{\"1\":\"post_window\",\"2\":\"in_flight_at_restore\",\"3\":\"baseline\"},"
-													   "\"src\":{\"0\":\"none\",\"1\":\"surface_store\",\"2\":\"texture_cache\",\"3\":\"guest_upload\",\"+10\":\"force_cast\"}}\n",
-					pbd_bp_grid_x, pbd_bp_grid_y);
-				enabled = output.write(header.data(), header.size()) == header.size();
-#endif
-			}
-			catch (...)
-			{
-				enabled = false;
-			}
-		}
-		static pbd_black_probe_out& get()
-		{
-			static pbd_black_probe_out instance;
-			return instance;
-		}
-		void write(const std::string& text) noexcept
-		{
-			std::lock_guard lock(mutex);
-			if (enabled && output.write(text.data(), text.size()) != text.size())
-				enabled = false;
-		}
-	};
-
-#ifdef _WIN32
-	const char* pbd_dpi_awareness(DPI_AWARENESS_CONTEXT context)
-	{
-		if (!context)
-			return "none";
-		if (AreDpiAwarenessContextsEqual(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
-			return "per-monitor v2";
-		switch (GetAwarenessFromDpiAwarenessContext(context))
-		{
-		case DPI_AWARENESS_PER_MONITOR_AWARE: return "per-monitor";
-		case DPI_AWARENESS_SYSTEM_AWARE: return "system";
-		case DPI_AWARENESS_UNAWARE: return "unaware";
-		default: return "unknown";
-		}
-	}
-#endif
-
-	u64 pbd_bp_now_ns()
-	{
-		return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-	}
 	VkFormat RSX_display_format_to_vk_format(u8 format)
 	{
 		switch (format)
@@ -115,170 +50,14 @@ namespace
 	}
 }
 
-// False when the presented frame could not be read back; the caller counts it as dropped. `left` is the first column read.
-bool VKGSRender::clips_record(vk::image* image, u32 width, u32 height, u32 left)
-{
-	if (!m_current_frame || !image || !width || !height || width > 8192 || height > 8192)
-		return false;
-	if (image->format() != VK_FORMAT_B8G8R8A8_UNORM && image->format() != VK_FORMAT_B8G8R8A8_SRGB &&
-		image->format() != VK_FORMAT_R8G8B8A8_UNORM && image->format() != VK_FORMAT_R8G8B8A8_SRGB)
-		return false;
-	const auto index = static_cast<usz>(m_current_frame - m_frame_context_storage.data());
-	if (index >= m_frame_context_storage.size())
-		return false;
-	// A ring of readbacks, not one per frame context: a buffer stays leased until the copy thread has taken its pixels,
-	// which can be after its frame context comes round again. Two spares cover that copy; buffers are made on first use.
-	if (m_clip_readbacks.size() < m_frame_context_storage.size() + 2)
-		m_clip_readbacks.resize(m_frame_context_storage.size() + 2);
-	clip_readback* spare = nullptr;
-	for (auto& item : m_clip_readbacks)
-	{
-		if (!item)
-			item = std::make_unique<clip_readback>();
-		if (!item->pending && !item->copying->load(std::memory_order_acquire))
-		{
-			spare = item.get();
-			break;
-		}
-	}
-	if (!spare)
-		return false;
-	auto& slot = *spare;
-	if (!slot.pixels || slot.width != width || slot.height != height)
-	{
-		if (slot.mapped)
-		{
-			slot.pixels->unmap();
-			slot.mapped = nullptr;
-		}
-		slot.pixels = std::make_unique<vk::buffer>(*m_device, static_cast<u64>(width) * height * 4,
-			m_device->get_memory_mapping().host_visible_coherent, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
-		slot.width = width;
-		slot.height = height;
-		slot.mapped = slot.pixels->map(0, static_cast<u64>(width) * height * 4);
-	}
-	if (!slot.mapped)
-		return false;
-	slot.bgra = image->format() == VK_FORMAT_B8G8R8A8_UNORM || image->format() == VK_FORMAT_B8G8R8A8_SRGB;
-	slot.time_us = get_system_time();
-	VkBufferImageCopy region{};
-	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	region.imageSubresource.layerCount = 1;
-	region.imageOffset = {static_cast<s32>(left), 0, 0};
-	region.imageExtent = {width, height, 1};
-	image->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	vk::copy_image_to_buffer(*m_current_command_buffer, image, slot.pixels.get(), region);
-	vk::insert_buffer_memory_barrier(*m_current_command_buffer, slot.pixels->value, 0, static_cast<u64>(width) * height * 4,
-		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-	image->pop_layout(*m_current_command_buffer);
-	slot.frame = m_current_frame;
-	slot.pending = true;
-	return true;
-}
-
-void VKGSRender::clips_resolve(vk::frame_context_t* ctx)
-{
-	// check_present_status cleans up every frame that finished since the last check, oldest first, so several
-	// readbacks can be offered here back to back; the copy queue keeps them all and a refusal is counted.
-	for (auto& item : m_clip_readbacks)
-	{
-		if (!item || !item->pending || item->frame != ctx)
-			continue;
-		auto& slot = *item;
-		slot.pending = false;
-		if (!m_clip_copies.offer(slot.mapped, slot.width * 4, slot.width, slot.height, slot.bgra, slot.time_us, slot.copying,
-				[this](std::vector<u8>&& pixels, unsigned pitch, unsigned width, unsigned height, bool bgra, u64 time)
-				{
-					m_frame->present_frame_timed(std::move(pixels), pitch, width, height, bgra, time);
-				}))
-		{
-			g_fxo->get<utils::video_provider>().frame_dropped();
-		}
-	}
-}
-
-uptr VKGSRender::pbd_window_monitor() const
-{
-#ifdef _WIN32
-	return reinterpret_cast<uptr>(MonitorFromWindow(m_frame->handle(), MONITOR_DEFAULTTONEAREST));
-#else
-	return 0;
-#endif
-}
-
-void VKGSRender::pbd_suboptimal()
-{
-	// A report while the window's size or monitor differs from the swapchain's is real and always followed: the size poll in
-	// flip() runs only on drivers without automatic window reports, and none watches the monitor.
-	const bool follow = m_pbd_rebuilds.suboptimal();
-	const bool window_changed = m_swapchain_dims.width != m_frame->client_width() + 0u ||
-	                            m_swapchain_dims.height != m_frame->client_height() + 0u || m_pbd_monitor != pbd_window_monitor();
-	if (follow || window_changed)
-		should_reinitialize_swapchain = true;
-	else if (m_pbd_rebuilds.report_held())
-		rsx_log.warning("PBD present: the driver calls every new swapchain suboptimal at %ux%u; kept until the window changes.",
-			m_swapchain_dims.width, m_swapchain_dims.height);
-}
-
-void VKGSRender::pbd_log_status(const char* call, VkResult status)
-{
-	// The numbers as the driver returns them: 1000001003 suboptimal, -1000001004 out of date, -1000000000 surface lost.
-	if (pbd::swapchain_rebuild::log_status(++m_pbd_status_count))
-		rsx_log.notice("PBD present: %s returned %d on swapchain %u (%u results other than success so far)", call,
-			static_cast<s32>(status), m_pbd_swapchain_number, m_pbd_status_count);
-}
-
-void VKGSRender::pbd_log_window(std::string_view made_for)
-{
-	// The swapchain takes the surface's current extent, which is the window's client size in physical pixels only when the
-	// window and the thread reading its size are both DPI aware; a mismatch shows here as images unlike the client size.
-	// Called on the thread that made the swapchain, so the thread awareness is the one its sizes were read with.
-	std::string window = fmt::format("shown %s", m_frame->shown() ? "yes" : "no");
-#ifdef _WIN32
-	const HWND handle = m_frame->handle();
-	RECT rect{};
-	GetClientRect(handle, &rect);
-	window += fmt::format(", visible %s, rect %dx%d, dpi %u, window awareness %s, making thread awareness %s", IsWindowVisible(handle) ? "yes" : "no",
-		rect.right - rect.left, rect.bottom - rect.top, GetDpiForWindow(handle), pbd_dpi_awareness(GetWindowDpiAwarenessContext(handle)),
-		pbd_dpi_awareness(GetThreadDpiAwarenessContext()));
-#endif
-	const auto images = m_swapchain->get_image_extent();
-	rsx_log.notice("PBD present: swapchain %u (%s); window client %ux%u, images %ux%u, %s", m_pbd_swapchain_number, made_for,
-		m_swapchain_dims.width, m_swapchain_dims.height, images.width, images.height, window);
-}
-
 bool VKGSRender::reinitialize_swapchain()
 {
 	const sizeu previous = m_swapchain_dims;
 	m_swapchain_dims.width = m_frame->client_width();
 	m_swapchain_dims.height = m_frame->client_height();
 
-	// PBD: a rebuild that only a suboptimal report asked for, for the size and monitor the replaced swapchain was made for,
-	// counts toward keeping the swapchain (Emu/PBD/core/display/pbd_swapchain_rebuild.h). The reasons are named in the log line of the
-	// new swapchain.
-	const bool same_size = previous.width == m_swapchain_dims.width && previous.height == m_swapchain_dims.height;
 	const uptr monitor = pbd_window_monitor();
-	const bool same_monitor = monitor == m_pbd_monitor;
-	m_pbd_rebuilds.rebuilding(should_reinitialize_swapchain && !swapchain_unavailable, same_size && same_monitor);
-	std::string pbd_reason;
-	const auto pbd_because = [&pbd_reason](std::string_view part)
-	{
-		pbd_reason += pbd_reason.empty() ? "" : ", ";
-		pbd_reason += part;
-	};
-	if (!same_size)
-		pbd_because(fmt::format("window %ux%u -> %ux%u", previous.width, previous.height, m_swapchain_dims.width, m_swapchain_dims.height));
-	if (!same_monitor)
-		pbd_because("monitor changed");
-	if (m_vsync_mode != g_cfg.video.vsync)
-		pbd_because("vsync setting changed");
-	if (m_pbd_surface_lost)
-		pbd_because("surface lost");
-	if (should_reinitialize_swapchain)
-		pbd_because(same_size && same_monitor ? fmt::format("suboptimal, %u for this window", m_pbd_rebuilds.same_window_rebuilds()) : "suboptimal");
-	if (pbd_reason.empty())
-		pbd_because(swapchain_unavailable ? "unavailable" : "a request");
+	const std::string pbd_reason = pbd_note_rebuild(previous, monitor);
 
 	// Reject requests to acquire new swapchain if the window is minimized
 	// The NVIDIA driver will spam VK_ERROR_OUT_OF_DATE_KHR if you try to acquire an image from the swapchain and the window is minimized
@@ -331,11 +110,7 @@ bool VKGSRender::reinitialize_swapchain()
 	}
 
 	// Reset frame context storage
-	for (auto& slot : m_clip_readbacks)
-		if (slot && std::exchange(slot->pending, false))
-			g_fxo->get<utils::video_provider>().frame_dropped();
-	for (auto& slot : m_pbd_screen_slots)
-		slot.pending = false;
+	pbd_drop_readbacks();
 	for (auto& ctx : m_frame_context_storage)
 	{
 		ctx.destroy(*m_device);
@@ -345,9 +120,9 @@ bool VKGSRender::reinitialize_swapchain()
 	m_current_queue_index = 0;
 	m_frame_context_storage.clear();
 
-	// PBD: the game host can move the render window into a top-level window of its own (rpcs3qt/pbd_game_host_window.h);
+	// PBD: the game host can move the render window into a top-level window of its own (Emu/PBD/platform/windows/pbd_game_host_window.h);
 	// a driver that loses the surface on such a move gets a new surface for the same window instead of ending the game.
-	if (std::exchange(m_pbd_surface_lost, false))
+	if (m_pbd_surface_lost)
 	{
 		const bool replaced = m_swapchain->replace_surface([this]()
 			{
@@ -356,9 +131,11 @@ bool VKGSRender::reinitialize_swapchain()
 		rsx_log.warning("PBD swapchain: the window surface was lost and %s.", replaced ? "was created again" : "could not be created again");
 		if (!replaced)
 		{
+			// The surface stays lost, so the next try asks for one again.
 			swapchain_unavailable = true;
 			return false;
 		}
+		m_pbd_surface_lost = false;
 	}
 
 	// Rebuild swapchain. Old swapchain destruction is handled by the init_swapchain call
@@ -420,26 +197,6 @@ bool VKGSRender::reinitialize_swapchain()
 	return true;
 }
 
-bool VKGSRender::pbd_rebuild_swapchain()
-{
-	// PBD: the retries flip() makes at its start, also made when an acquire calls the swapchain out of date or its surface
-	// lost, as after the game host moves the window. A failure that keeps the frame contexts (a window with no size) is not
-	// fatal and needs no retry.
-	const auto attempt = [this]()
-	{
-		return reinitialize_swapchain() || m_current_frame;
-	};
-	const auto stopped = []()
-	{
-		return Emu.IsStopped();
-	};
-	const auto wait = []()
-	{
-		std::this_thread::sleep_for(100ms);
-	};
-	return pbd::swapchain_rebuild::rebuild_with_retries(10, attempt, stopped, wait);
-}
-
 void VKGSRender::present(vk::frame_context_t *ctx)
 {
 	ensure(ctx->present_image != umax);
@@ -450,7 +207,7 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 	if (!swapchain_unavailable)
 	{
 		// PBD (record only): the queue-present call itself, inside the "vulkan_flip" scope of the same frame.
-		::pbd::ordinary_metrics::scope measure_present(4, "vulkan_queue_present");
+		pbd::ordinary_metrics::scope measure_present(4, "vulkan_queue_present");
 		const VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image);
 		if (error != VK_SUCCESS)
 			pbd_log_status("present", error);
@@ -566,10 +323,7 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 	}
 	else
 	{
-		pbd_black_probe_resolve(ctx);
-		pbd_photo_resolve(ctx);
-		pbd_screen_check_resolve(ctx);
-		clips_resolve(ctx);
+		pbd_read_back(ctx);
 	}
 
 	// Resource cleanup.
@@ -621,244 +375,6 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 	}
 
 	vk::advance_completed_frame_counter();
-}
-
-// Copy before overlays and read only after the ordinary frame fence completes, without a queue flush or device wait.
-void VKGSRender::pbd_photo_record(vk::image* image, u32 width, u32 height, u64 ticket, u64 generation, u64 flip)
-{
-	if (!m_current_frame || m_frame_context_storage.empty() || !image || !width || !height || width > 4096 || height > 4096 ||
-		(image->format() != VK_FORMAT_B8G8R8A8_UNORM && image->format() != VK_FORMAT_R8G8B8A8_UNORM))
-	{
-		::pbd::custom_photo::pending.deliver(ticket, generation, flip, {}, 0, 0, false, false);
-		return;
-	}
-	const auto index = static_cast<usz>(m_current_frame - m_frame_context_storage.data());
-	if (index >= m_frame_context_storage.size())
-		return;
-	m_pbd_photo_slots.resize(m_frame_context_storage.size());
-	auto& slot = m_pbd_photo_slots[index];
-	if (slot.ticket)
-		return;
-	const u64 size = u64{width} * height * 4;
-	slot.buffer = std::make_unique<vk::buffer>(*m_device, size, m_device->get_memory_mapping().host_visible_coherent,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
-	slot.ticket = ticket;
-	slot.generation = generation;
-	slot.flip = flip;
-	slot.width = width;
-	slot.height = height;
-	slot.bgra = image->format() == VK_FORMAT_B8G8R8A8_UNORM;
-	VkBufferImageCopy copy{};
-	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	copy.imageSubresource.layerCount = 1;
-	copy.imageExtent = {width, height, 1};
-	image->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	vk::copy_image_to_buffer(*m_current_command_buffer, image, slot.buffer.get(), copy);
-	vk::insert_buffer_memory_barrier(*m_current_command_buffer, slot.buffer->value, 0, size, VK_PIPELINE_STAGE_TRANSFER_BIT,
-		VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-	image->pop_layout(*m_current_command_buffer);
-}
-
-void VKGSRender::pbd_photo_resolve(vk::frame_context_t* ctx)
-{
-	if (m_pbd_photo_slots.empty() || m_frame_context_storage.empty())
-		return;
-	const auto index = static_cast<usz>(ctx - m_frame_context_storage.data());
-	if (index >= m_pbd_photo_slots.size())
-		return;
-	auto& slot = m_pbd_photo_slots[index];
-	if (!slot.ticket || !slot.buffer)
-		return;
-	const u64 size = u64{slot.width} * slot.height * 4;
-	const auto* bytes = static_cast<const u8*>(slot.buffer->map(0, size));
-	::pbd::custom_photo::pending.deliver(slot.ticket, slot.generation, slot.flip,
-		bytes ? std::span<const u8>(bytes, size) : std::span<const u8>{}, slot.width, slot.height, slot.bgra, bytes != nullptr);
-	if (bytes)
-		slot.buffer->unmap();
-	slot.ticket = 0;
-	slot.buffer.reset();
-}
-
-void VKGSRender::pbd_black_probe_record(const rsx::display_flip_info_t& info, vk::viewable_image* image, u32 w, u32 h, u64 flip)
-{
-	auto& out = pbd_black_probe_out::get();
-	if (!out.enabled || !info.pbd_bp_kind || !m_current_frame || m_frame_context_storage.empty())
-		return;
-	const auto index = static_cast<usz>(m_current_frame - m_frame_context_storage.data());
-	if (index >= m_frame_context_storage.size())
-		return;
-	if (m_pbd_bp_slots.size() != m_frame_context_storage.size())
-		m_pbd_bp_slots.resize(m_frame_context_storage.size());
-	auto& slot = m_pbd_bp_slots[index];
-	slot.pending = false;
-	slot.kind = info.pbd_bp_kind;
-	slot.marker = info.pbd_bp_marker;
-	slot.index = info.pbd_bp_index;
-	slot.flip = flip;
-	slot.t_ns = pbd_bp_now_ns();
-	slot.src = m_pbd_present_src;
-	slot.w = image ? std::min<u32>(w, image->width()) : 0;
-	slot.h = image ? std::min<u32>(h, image->height()) : 0;
-	slot.fmt = image ? static_cast<u32>(image->format()) : 0;
-	slot.samples = 0;
-	const bool four_bytes = image && (image->format() == VK_FORMAT_B8G8R8A8_UNORM || image->format() == VK_FORMAT_R8G8B8A8_UNORM ||
-										 image->format() == VK_FORMAT_B8G8R8A8_SRGB || image->format() == VK_FORMAT_R8G8B8A8_SRGB);
-	if (!image || !four_bytes || slot.w < pbd_bp_grid_x || slot.h < pbd_bp_grid_y)
-	{
-		// No source (the window is cleared to black) or an unsampled format: the row is written now, without pixels.
-		out.write(fmt::format("{\"type\":\"frame\",\"t_ns\":%u,\"kind\":%u,\"marker\":%u,\"index\":%u,\"flip\":%u,\"src\":%u,\"w\":%u,\"h\":%u,\"fmt\":%u,"
-							  "\"sampled\":false,\"no_source\":%s}\n",
-			slot.t_ns, slot.kind, slot.marker, slot.index, slot.flip, slot.src, slot.w, slot.h, slot.fmt,
-			image ? "false" : "true"));
-		return;
-	}
-	if (!slot.buf)
-	{
-		slot.buf = std::make_unique<vk::buffer>(*m_device, 0x1000, m_device->get_memory_mapping().host_visible_coherent,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
-	}
-	std::array<VkBufferImageCopy, pbd_bp_samples> regions{};
-	for (u32 y = 0; y < pbd_bp_grid_y; ++y)
-	{
-		for (u32 x = 0; x < pbd_bp_grid_x; ++x)
-		{
-			auto& r = regions[y * pbd_bp_grid_x + x];
-			r.bufferOffset = (y * pbd_bp_grid_x + x) * 4;
-			r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			r.imageSubresource.layerCount = 1;
-			r.imageOffset.x = static_cast<s32>(((2 * x + 1) * slot.w) / (2 * pbd_bp_grid_x));
-			r.imageOffset.y = static_cast<s32>(((2 * y + 1) * slot.h) / (2 * pbd_bp_grid_y));
-			r.imageExtent = {1, 1, 1};
-		}
-	}
-	image->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	vkCmdCopyImageToBuffer(*m_current_command_buffer, image->value, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.buf->value, pbd_bp_samples, regions.data());
-	vk::insert_buffer_memory_barrier(*m_current_command_buffer, slot.buf->value, 0, pbd_bp_samples * 4, VK_PIPELINE_STAGE_TRANSFER_BIT,
-		VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-	image->pop_layout(*m_current_command_buffer);
-	slot.samples = pbd_bp_samples;
-	slot.pending = true;
-}
-
-void VKGSRender::pbd_black_probe_resolve(vk::frame_context_t* ctx)
-{
-	if (m_pbd_bp_slots.empty() || m_frame_context_storage.empty())
-		return;
-	const auto index = static_cast<usz>(ctx - m_frame_context_storage.data());
-	if (index >= m_pbd_bp_slots.size())
-		return;
-	auto& slot = m_pbd_bp_slots[index];
-	if (!slot.pending || !slot.buf)
-		return;
-	slot.pending = false;
-	const bool bgra = slot.fmt == static_cast<u32>(VK_FORMAT_B8G8R8A8_UNORM) || slot.fmt == static_cast<u32>(VK_FORMAT_B8G8R8A8_SRGB);
-	const auto* px = static_cast<const u8*>(slot.buf->map(0, pbd_bp_samples * 4));
-	if (!px)
-		return;
-	double sum = 0, sum2 = 0, max_y = 0;
-	u32 black = 0;
-	for (u32 i = 0; i < slot.samples; ++i)
-	{
-		const u8* p = px + i * 4;
-		const double r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
-		const double y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-		sum += y;
-		sum2 += y * y;
-		max_y = std::max(max_y, y);
-		black += y < 10.0;
-	}
-	slot.buf->unmap();
-	const double n = slot.samples ? slot.samples : 1;
-	const double mean = sum / n;
-	const double sd = std::sqrt(std::max(0.0, sum2 / n - mean * mean));
-	pbd_black_probe_out::get().write(fmt::format("{\"type\":\"frame\",\"t_ns\":%u,\"done_ns\":%u,\"kind\":%u,\"marker\":%u,\"index\":%u,\"flip\":%u,"
-												 "\"src\":%u,\"w\":%u,\"h\":%u,\"fmt\":%u,\"sampled\":true,\"mean\":%.2f,\"sd\":%.2f,\"max\":%.1f,\"black_share\":%.4f}\n",
-		slot.t_ns, pbd_bp_now_ns(), slot.kind, slot.marker, slot.index, slot.flip, slot.src, slot.w, slot.h, slot.fmt, mean, sd, max_y, black / n));
-}
-
-void VKGSRender::pbd_screen_check_record(VkImage target, VkImageLayout& layout, const VkImageSubresourceRange& range)
-{
-	// The swapchain's images take the surface's size, which a driver can fix larger than the window, while the frame is drawn
-	// over the window size the swapchain was made for (m_swapchain_dims) from their top left; the rest is cleared or left
-	// alone. So the points are placed over the drawn part, within the images, as a copy outside them is invalid, and both
-	// sizes go with the colours: the game host reads the screen where the window can show the points
-	// (pbd::screen_check::client_x).
-	const auto images = m_swapchain->get_image_extent();
-	const u32 drawn_width = std::min<u32>(images.width, m_swapchain_dims.width), drawn_height = std::min<u32>(images.height, m_swapchain_dims.height);
-	if (!m_current_frame || m_frame_context_storage.empty() || !m_swapchain->readable() || !drawn_width || !drawn_height)
-		return;
-	const auto index = static_cast<usz>(m_current_frame - m_frame_context_storage.data());
-	if (index >= m_frame_context_storage.size())
-		return;
-	const auto format = m_swapchain->get_surface_format();
-	const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
-	const bool rgba = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB;
-	// A surface format this check cannot read leaves the request unanswered; the screen is then judged without the frame.
-	if (!bgra && !rgba)
-		return;
-	auto& frames = pbd::screen_check::frames();
-	const auto request = frames.claim();
-	if (!request)
-		return;
-	if (m_pbd_screen_slots.size() != m_frame_context_storage.size())
-		m_pbd_screen_slots.resize(m_frame_context_storage.size());
-	auto& slot = m_pbd_screen_slots[index];
-	if (!slot.buf)
-	{
-		slot.buf = std::make_unique<vk::buffer>(*m_device, 0x100, m_device->get_memory_mapping().host_visible_coherent,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
-	}
-	slot.colours = {};
-	slot.colours.width = drawn_width;
-	slot.colours.height = drawn_height;
-	slot.colours.image_width = images.width;
-	slot.colours.image_height = images.height;
-	slot.colours.request = request;
-	slot.bgra = bgra;
-	// The same places the game host reads from the window's client area (pbd::screen_check::point_x/point_y).
-	std::array<VkBufferImageCopy, pbd::screen_check::points> regions{};
-	for (u32 i = 0; i < pbd::screen_check::points; ++i)
-	{
-		auto& region = regions[i];
-		region.bufferOffset = i * 4;
-		region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		region.imageSubresource.layerCount = 1;
-		region.imageOffset.x = static_cast<s32>(pbd::screen_check::point_x(i, slot.colours.width));
-		region.imageOffset.y = static_cast<s32>(pbd::screen_check::point_y(i, slot.colours.height));
-		region.imageExtent = {1, 1, 1};
-	}
-	// The presented image's own layout follows; the caller moves it from here to the present layout.
-	vk::change_image_layout(*m_current_command_buffer, target, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, range);
-	layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-	vkCmdCopyImageToBuffer(*m_current_command_buffer, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.buf->value, pbd::screen_check::points, regions.data());
-	vk::insert_buffer_memory_barrier(*m_current_command_buffer, slot.buf->value, 0, pbd::screen_check::points * 4, VK_PIPELINE_STAGE_TRANSFER_BIT,
-		VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-	slot.pending = true;
-}
-
-void VKGSRender::pbd_screen_check_resolve(vk::frame_context_t* ctx)
-{
-	if (m_pbd_screen_slots.empty() || m_frame_context_storage.empty())
-		return;
-	const auto index = static_cast<usz>(ctx - m_frame_context_storage.data());
-	if (index >= m_pbd_screen_slots.size())
-		return;
-	auto& slot = m_pbd_screen_slots[index];
-	if (!slot.pending)
-		return;
-	slot.pending = false;
-	const auto* px = slot.buf ? static_cast<const u8*>(slot.buf->map(0, pbd::screen_check::points * 4)) : nullptr;
-	if (!px)
-		return;
-	auto colours = slot.colours;
-	for (u32 i = 0; i < pbd::screen_check::points; ++i)
-	{
-		const u8* p = px + i * 4;
-		const u32 r = slot.bgra ? p[2] : p[0], g = p[1], b = slot.bgra ? p[0] : p[2];
-		colours.rgb[i] = (r << 16) | (g << 8) | b;
-	}
-	slot.buf->unmap();
-	pbd::screen_check::frames().answer(colours);
 }
 
 vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surface_info* info, const rsx::avconf& avconfig)
@@ -1004,13 +520,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		return false;
 	// PBD: a frame flipped without its draw calls (replay draw skipping) shows nothing new; named apart so the
 	// presented-frame intervals can be computed over frames that reached the screen.
-	::pbd::ordinary_metrics::scope measure_flip(4, info.skip_frame ? "vulkan_flip_skipped" : "vulkan_flip", info.emu_flip);
-	const u64 pbd_flip = RSX(m_ctx)->display_ctrl().get_flip_index() + ::pbd::frame_presentation::flip_base.load(std::memory_order_acquire);
+	pbd::ordinary_metrics::scope measure_flip(4, info.skip_frame ? "vulkan_flip_skipped" : "vulkan_flip", info.emu_flip);
+	const u64 pbd_flip = RSX(m_ctx)->display_ctrl().get_flip_index() + pbd::frame_presentation::flip_base.load(std::memory_order_acquire);
 	if (info.emu_flip && pbd::fight_timing::requested() && !m_frame->shown())
 		pbd::fight_timing::samples.delivered(info.pbd_token.session_epoch, info.pbd_token.boundary,
 			1, info.pbd_token.live, false, false);
 	if (info.emu_flip)
-		::pbd::frame_presentation::last_reported_flip.store(pbd_flip, std::memory_order_release);
+		pbd::frame_presentation::last_reported_flip.store(pbd_flip, std::memory_order_release);
 	// Check swapchain condition/status
 	if (!m_swapchain->supports_automatic_wm_reports())
 	{
@@ -1031,10 +547,15 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		// Reinitializing the swapchain is a failable operation. However, not all failures are fatal (e.g minimized window).
 		// In the worst case, we can have the driver refuse to create the swapchain while we already deleted the previous one.
 		// In such scenarios, we have to retry a few times before giving up as we cannot proceed without a swapchain.
-		if (!pbd_rebuild_swapchain() && Emu.IsStopped())
+		if (!pbd_rebuild_swapchain())
 		{
-			m_frame->flip(m_context, true);
-			return false;
+			if (m_device->is_lost())
+				return false;
+			if (Emu.IsStopped())
+			{
+				m_frame->flip(m_context, true);
+				return false;
+			}
 		}
 	}
 
@@ -1069,18 +590,14 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// PBD: also ends a flip whose acquire found the window with no size (below).
 	const auto flip_without_present = [&]()
 	{
-		if (info.emu_flip && ::pbd::frame_presentation::queue_tags_enabled())
-			::pbd::frame_presentation::tag_trace::get().token_state(info.skip_frame ? "image_withheld" : "faulted",
+		if (info.emu_flip && pbd::frame_presentation::queue_tags_enabled())
+			pbd::frame_presentation::tag_trace::get().token_state(info.skip_frame ? "image_withheld" : "faulted",
 				info.pbd_token, pbd_flip, info.skip_frame ? "frame_skip_or_replay_withhold" : "swapchain_unavailable");
 		if (!info.skip_frame)
 		{
 			ensure(swapchain_unavailable);
 
-			// Perform a mini-flip here without invoking present code
-			m_current_frame->swap_command_buffer = m_current_command_buffer;
-			flush_command_queue(true);
-			vk::advance_frame_counter();
-			frame_context_cleanup(m_current_frame);
+			pbd_queue_unshown_frame();
 		}
 
 		m_frame->flip(m_context, true);
@@ -1209,7 +726,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			swapchain_unavailable = true;
 			break;
 		case VK_ERROR_SURFACE_LOST_KHR:
-			// PBD: the game host moved the render window (rpcs3qt/pbd_game_host_window.h) and the driver dropped its surface.
+			// PBD: the game host moved the render window (Emu/PBD/platform/windows/pbd_game_host_window.h) and the driver dropped its surface.
 			pbd_log_status("acquire", status);
 			rsx_log.warning("vkAcquireNextImageKHR failed with VK_ERROR_SURFACE_LOST_KHR. The window surface is created again.");
 			m_pbd_surface_lost = true;
@@ -1227,10 +744,15 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 		// PBD: an out-of-date or lost swapchain gets the same bounded retries as at the start of flip(), since the driver
 		// can refuse a new one for a moment while the window moves.
-		if (!pbd_rebuild_swapchain() && Emu.IsStopped())
+		if (!pbd_rebuild_swapchain())
 		{
-			m_frame->flip(m_context, true);
-			return false;
+			if (m_device->is_lost())
+				return false;
+			if (Emu.IsStopped())
+			{
+				m_frame->flip(m_context, true);
+				return false;
+			}
 		}
 		ensure(m_current_frame, "Could not reinitialize swapchain after VK_ERROR_OUT_OF_DATE_KHR or VK_ERROR_SURFACE_LOST_KHR!");
 
@@ -1261,9 +783,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	}
 	// PBD: a 4:3 player sees the picture in a 4:3 rectangle; the overlays keep the area a 16:9 picture has.
 	const areai overlay_area = aspect_ratio;
-	if (::pbd::display_shape::requested() == ::pbd::display_shape::shape::standard && Emu.GetTitleID() == ::pbd::supported_game::title_id)
+	if (pbd::display_shape::requested() == pbd::display_shape::shape::standard && pbd::supported_title::running())
 	{
-		aspect_ratio = static_cast<areai>(avconfig.aspect_convert_region({buffer_width, buffer_height}, m_swapchain_dims, ::pbd::display_shape::standard_aspect));
+		aspect_ratio = static_cast<areai>(avconfig.aspect_convert_region({buffer_width, buffer_height}, m_swapchain_dims, pbd::display_shape::standard_aspect));
 	}
 
 	// Blit contents to screen..
@@ -1282,17 +804,22 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	const bool has_overlay = (overlay_manager && overlay_manager->has_visible());
 	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
 	const bool user_is_recording = (g_recording_mode != recording_mode::stopped && m_frame->can_consume_frame());
-	const bool pbd_capture = info.emu_flip && ::pbd::frame_presentation::capture::get().wants_frame();
-	if (info.emu_flip && ::pbd::frame_presentation::queue_tags_enabled())
-		::pbd::frame_presentation::tag_trace::get().present(info.pbd_context, pbd_flip, info.buffer, info.pbd_sequence, info.pbd_boundary, info.pbd_live);
-	const bool pbd_identity_capture = info.emu_flip && ::pbd::frame_presentation::identity_capture::get().wants_frame(pbd_flip,
+	const bool pbd_capture = info.emu_flip && pbd::frame_presentation::capture::get().wants_frame();
+	if (info.emu_flip && pbd::frame_presentation::queue_tags_enabled())
+		pbd::frame_presentation::tag_trace::get().present(info.pbd_context, pbd_flip, info.buffer, info.pbd_sequence, info.pbd_boundary, info.pbd_live);
+#ifdef PBD_DIAGNOSTIC_BUILD
+	const bool pbd_identity_capture = info.emu_flip && pbd::frame_presentation::identity_capture::get().wants_frame(pbd_flip,
 														   info.pbd_context, info.pbd_sequence, info.pbd_boundary, info.pbd_live, info.pbd_token);
-	const bool pbd_target_capture = info.emu_flip && ::pbd::frame_presentation::target_capture::get().wants_frame(pbd_flip, info.pbd_token);
+	const bool pbd_target_capture = info.emu_flip && pbd::frame_presentation::target_capture::get().wants_frame(pbd_flip, info.pbd_token);
+	const bool pbd_exact_capture = pbd_identity_capture || pbd_target_capture;
+#else
+	constexpr bool pbd_exact_capture = false;
+#endif
 	const u64 pbd_photo_generation = static_cast<u64>(Emu.GetEmulationIdentifier());
-	const u64 pbd_photo_ticket = info.emu_flip ? ::pbd::custom_photo::pending.wants_frame(pbd_photo_generation, pbd_flip) : 0;
+	const u64 pbd_photo_ticket = info.emu_flip ? pbd::custom_photo::pending.wants_frame(pbd_photo_generation, pbd_flip) : 0;
 	if (pbd_photo_ticket)
 		pbd_photo_record(image_to_flip, buffer_width, buffer_height, pbd_photo_ticket, pbd_photo_generation, pbd_flip);
-	const bool need_media_capture = user_asked_for_screenshot || user_is_recording || pbd_capture || pbd_identity_capture || pbd_target_capture;
+	const bool need_media_capture = user_asked_for_screenshot || user_is_recording || pbd_capture || pbd_exact_capture;
 
 	const auto render_overlays = [&](vk::framebuffer_holder* fbo, const areau& area, bool capture)
 	{
@@ -1335,14 +862,14 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 		vk::image* image_to_copy = image_to_flip;
 
-		const bool asynchronous = user_is_recording && m_frame->asynchronous_capture() && !user_asked_for_screenshot && !pbd_capture && !pbd_identity_capture && !pbd_target_capture;
+		const bool asynchronous = user_is_recording && m_frame->asynchronous_capture() && !user_asked_for_screenshot && !pbd_capture && !pbd_exact_capture;
 		// PBD: a 4:3 player's clip composes the overlays on the 16:9 area around the picture, as the screen shows them; the
 		// display buffer sits at clip_canvas.buffer_left and the clip reads only its columns (pbd_display_shape.h).
-		const auto clip_canvas = asynchronous && Emu.GetTitleID() == ::pbd::supported_game::title_id ?
-		                             ::pbd::display_shape::clip_canvas(::pbd::display_shape::requested(), buffer_width) :
-		                             ::pbd::display_shape::capture_canvas{buffer_width, 0};
+		const auto clip_canvas = asynchronous && pbd::supported_title::running() ?
+		                             pbd::display_shape::clip_canvas(pbd::display_shape::requested(), buffer_width) :
+		                             pbd::display_shape::capture_canvas{buffer_width, 0};
 		u32 clip_left = 0;
-		if (!pbd_capture && !pbd_identity_capture && !pbd_target_capture && (g_cfg.video.record_with_overlays || asynchronous) && has_overlay)
+		if (!pbd_capture && !pbd_exact_capture && (g_cfg.video.record_with_overlays || asynchronous) && has_overlay)
 		{
 			const u32 recording_width = image_to_flip->width() + 2 * clip_canvas.buffer_left;
 			const auto key = vk::get_renderpass_key(m_swapchain->get_surface_format());
@@ -1401,7 +928,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			image_to_copy->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 			vk::copy_image_to_buffer(*m_current_command_buffer, image_to_copy, &sshot_vkbuf, copy_info);
 			// PBD: make the transfer write available to the host read below (coherence removes only the invalidate).
-			if (pbd_identity_capture || pbd_target_capture)
+			if (pbd_exact_capture)
 				vk::insert_buffer_memory_barrier(*m_current_command_buffer, sshot_vkbuf.value, 0, sshot_size, VK_PIPELINE_STAGE_TRANSFER_BIT,
 					VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
 			image_to_copy->pop_layout(*m_current_command_buffer);
@@ -1412,11 +939,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			driver_manager.set_enabled(false);
 
 			flush_command_queue(true);
-			// PBD: an identity capture additionally waits for the whole device before the host read, so no queued work
+#ifdef PBD_DIAGNOSTIC_BUILD
+			// PBD: an exact capture additionally waits for the whole device before the host read, so no queued work
 			// can still write the copied image or the buffer; the wait's result gates the capture.
-			const bool pbd_device_fence = (pbd_identity_capture || pbd_target_capture) && ::pbd::frame_presentation::queue_tags_enabled();
+			const bool pbd_device_fence = pbd_exact_capture && pbd::frame_presentation::queue_tags_enabled();
 			const VkResult pbd_fence = pbd_device_fence ? vkDeviceWaitIdle(*m_device) : VK_SUCCESS;
 			const char* pbd_fence_name = pbd_device_fence ? "flush_command_queue_hard_sync+device_wait_idle" : "flush_command_queue_hard_sync";
+#endif
 			const auto src = sshot_vkbuf.map(0, sshot_size);
 			std::vector<u8> sshot_frame(sshot_size);
 			memcpy(sshot_frame.data(), src, sshot_size);
@@ -1425,19 +954,20 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			// Restore the driver manager state to keep things from crashing...
 			driver_manager.set_enabled(true);
 			const bool is_bgra = image_to_copy->format() == VK_FORMAT_B8G8R8A8_UNORM;
-			if (pbd_identity_capture && ::pbd::frame_presentation::queue_tags_enabled())
-				::pbd::frame_presentation::tag_trace::get().token_state("readback_complete", info.pbd_token, pbd_flip,
+			if (pbd_capture)
+				pbd::frame_presentation::capture::get().append(sshot_frame, buffer_width, buffer_height, is_bgra, info.buffer, pbd_flip);
+#ifdef PBD_DIAGNOSTIC_BUILD
+			if (pbd_identity_capture && pbd::frame_presentation::queue_tags_enabled())
+				pbd::frame_presentation::tag_trace::get().token_state("readback_complete", info.pbd_token, pbd_flip,
 					pbd_fence == VK_SUCCESS ? "captured" : "fence_failed", buffer_width, buffer_height, buffer_pitch, buffer_width * 4,
 					static_cast<u32>(image_to_copy->format()), pbd_fence_name);
-
-			if (pbd_capture)
-				::pbd::frame_presentation::capture::get().append(sshot_frame, buffer_width, buffer_height, is_bgra, info.buffer, pbd_flip);
 			if (pbd_identity_capture)
-				::pbd::frame_presentation::identity_capture::get().append(sshot_frame, buffer_width, buffer_height, is_bgra, info.buffer,
+				pbd::frame_presentation::identity_capture::get().append(sshot_frame, buffer_width, buffer_height, is_bgra, info.buffer,
 					pbd_flip, buffer_pitch, static_cast<u32>(image_to_copy->format()), pbd_fence_name, pbd_fence == VK_SUCCESS);
 			if (pbd_target_capture)
-				::pbd::frame_presentation::target_capture::get().append(sshot_frame, buffer_width, buffer_height, is_bgra, info.buffer,
+				pbd::frame_presentation::target_capture::get().append(sshot_frame, buffer_width, buffer_height, is_bgra, info.buffer,
 					pbd_flip, buffer_pitch, static_cast<u32>(image_to_copy->format()), pbd_fence_name, pbd_fence == VK_SUCCESS);
+#endif
 
 			if (user_asked_for_screenshot)
 			{
@@ -1450,9 +980,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
+#ifdef PBD_DIAGNOSTIC_BUILD
 	// Black-frame probe (record only; no stall: read back in frame_context_cleanup once this frame completed).
-	if (info.emu_flip && info.pbd_bp_kind)
+	if (info.emu_flip)
 		pbd_black_probe_record(info, image_to_flip, buffer_width, buffer_height, pbd_flip);
+#endif
 
 	if (!image_to_flip || aspect_ratio.x1 || aspect_ratio.y1)
 	{
@@ -1660,55 +1192,12 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
 	}
 
-	// A frame early flush handed over waits for its slot on the game's rhythm (pbd_present_pacing.h); every 600 such frames
-	// the renderer reports where their time went (microseconds) and how evenly they left.
 	if (info.emu_flip && !info.skip_frame)
-	{
-		static ::pbd::present_pacing::cadence s_pbd_rhythm;
-		static ::pbd::present_pacing::stats s_pbd_pacing;
-		const u64 paced = s_pbd_pacing.paced;
-		::pbd::present_pacing::hold(s_pbd_rhythm, s_pbd_pacing);
-		if (s_pbd_pacing.paced != paced && s_pbd_pacing.paced % 600 == 0)
-		{
-			const auto& p = s_pbd_pacing;
-			const s32 period = static_cast<s32>(::pbd::present_pacing::period_us.load());
-			rsx_log.notice("PBD present pacing: %u frames, %u late, mean hold %u; flip written after vblank p10/50/90 %d/%d/%d; "
-						   "to renderer p50/90 %d/%d; shown every p10/50/90 %d/%d/%d, %u of %u within 1 ms of %d",
-				p.paced, p.late, p.held_us / p.paced, p.after_vblank.percentile(10), p.after_vblank.percentile(50),
-				p.after_vblank.percentile(90), p.to_renderer.percentile(50), p.to_renderer.percentile(90),
-				p.intervals.percentile(10), p.intervals.percentile(50), p.intervals.percentile(90),
-				p.intervals.within(period - 1'000, period + 1'000), p.intervals.count(), period);
-		}
-	}
+		pbd_hold_present();
 
 	queue_swap_request();
-	if (info.emu_flip && pbd::held_presentation::output().play_image(info.pbd_token,
-							 static_cast<u64>(Emu.GetEmulationIdentifier()), image_to_flip && !swapchain_unavailable))
-		pbd::stall_metrics::point("match_vs_image_ready", info.pbd_token.boundary, info.pbd_token.session_epoch, info.pbd_token.scene);
-	if (info.emu_flip && pbd::fight_timing::requested())
-	{
-		const auto& token = info.pbd_token;
-		const bool proved = token.verified();
-		const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-		pbd::fight_timing::samples.delivered(token.session_epoch, token.boundary, static_cast<u64>(now), token.live,
-			proved, image_to_flip && !swapchain_unavailable && m_frame->shown());
-		// Carry the command's proved boundary, never the PPU's newer temporal label. Joining scene8/12 in tick-boundary
-		// identifies the first VS image accepted for presentation; this is not a monitor scan-out timestamp.
-		if (token.live && proved && image_to_flip && !swapchain_unavailable && m_frame->shown())
-			pbd::stall_metrics::point("image_present_accepted", token.boundary, token.session_epoch, token.token_segment);
-		else if (image_to_flip && !swapchain_unavailable)
-		{
-			const u64 state = (m_frame->shown() ? 1ull : 0ull) | (token.live ? 2ull : 0ull) | (proved ? 4ull : 0ull) |
-			                  (static_cast<u64>(token.command) << 8) | (token.accepted ? 0x10000ull : 0ull) | (token.flip_head_verified ? 0x20000ull : 0ull);
-			pbd::stall_metrics::point("image_present_unavailable", token.boundary, token.caller_thread, state);
-		}
-	}
-	if (info.emu_flip && image_to_flip && !swapchain_unavailable)
-		pbd::held_presentation::output().picture(m_frame->shown());
-	if (info.emu_flip && ::pbd::frame_presentation::queue_tags_enabled())
-		::pbd::frame_presentation::tag_trace::get().token_state("image_displayed", info.pbd_token, pbd_flip,
-			image_to_flip ? "present_queue_accepted" : "present_queue_accepted_no_source_image", buffer_width, buffer_height, buffer_pitch,
-			buffer_width * 4, image_to_flip ? static_cast<u32>(image_to_flip->format()) : 0u);
+	if (info.emu_flip)
+		pbd_note_presented(info, image_to_flip, pbd_flip, buffer_width, buffer_height, buffer_pitch);
 
 	m_ctx->stats.flip_time = m_profiler.duration();
 

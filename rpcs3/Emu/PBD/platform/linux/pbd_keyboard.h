@@ -3,21 +3,22 @@
 #include "Emu/PBD/core/input/pbd_physical_key.h"
 
 #include <QEvent>
-#include <QGuiApplication>
-#include <QKeyEvent>
 #include <QString>
 #include <QStringView>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string_view>
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
 
 namespace pbd::linux_keyboard
 {
 	inline std::mutex mutex;
 	inline std::set<int> held;
-	inline constexpr int physical = pbd::supported_game::data_block.begin, keypad = 0x20000000, side = 0x40000000;
+	// The key each place on the keyboard gave when it went down. Its release names another one when the modifier that chose
+	// the character is let go first (AltGr+8 is "[" on a German keyboard).
+	inline std::map<int, int> pressed_at;
+	// Marks in a held key's number, above every Qt::Key: a key by its place on the keyboard, a keypad key, a left or right modifier.
+	inline constexpr int physical = 0x10000000, keypad = 0x20000000, side = 0x40000000;
 
 	// Qt's XCB and Wayland events carry XKB keycodes, eight above the Linux key number.
 	inline unsigned position(unsigned scan, QStringView platform)
@@ -46,45 +47,16 @@ namespace pbd::linux_keyboard
 		return text.size() == 1 ? text.front().unicode() : 0;
 	}
 
-	inline bool pressed(std::string_view name)
+	inline bool pressed(int key)
 	{
-		const int key = code(name);
 		std::lock_guard lock(mutex);
 		return key && held.contains(key);
 	}
+	inline bool pressed(std::string_view name)
+	{
+		return pressed(code(name));
+	}
 
 	// Qt owns foreground keyboard events on both X11 and Wayland. Losing activation clears every held key.
-	inline void observe(QEvent* event)
-	{
-		std::lock_guard lock(mutex);
-		if (event->type() == QEvent::FocusOut || event->type() == QEvent::WindowDeactivate)
-		{
-			held.clear();
-			return;
-		}
-		if (event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
-			return;
-		const auto& key = *static_cast<QKeyEvent*>(event);
-		if (key.isAutoRepeat())
-			return;
-		const auto scan = static_cast<int>(position(key.nativeScanCode(), QGuiApplication::platformName()));
-		int value = key.key() | (key.modifiers().testFlag(Qt::KeypadModifier) ? keypad : 0);
-		if (key.key() == Qt::Key_Shift || key.key() == Qt::Key_Control || key.key() == Qt::Key_Alt)
-		{
-			if (scan == 42 || scan == 54 || scan == 29 || scan == 97 || scan == 56 || scan == 100)
-				value = side | scan;
-		}
-		if (event->type() == QEvent::KeyPress)
-		{
-			held.insert(value);
-			if (scan > 0 && scan < 128)
-				held.insert(physical | scan);
-		}
-		else
-		{
-			held.erase(value);
-			if (scan > 0 && scan < 128)
-				held.erase(physical | scan);
-		}
-	}
+	void observe(QEvent* event);
 } // namespace pbd::linux_keyboard

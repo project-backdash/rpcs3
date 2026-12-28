@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/stats/pbd_move_capture.h"
 #include "Emu/PBD/core/stats/pbd_tick_rows.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -192,7 +193,7 @@ PBD_TEST(PbdMoveCapture, ARandomRollbackSessionKeepsExactlyTheStraightThroughRow
 
 PBD_TEST(PbdMoveCapture, EachLobbySessionIsRecordedToAFileNamedByItsIdAndNoOtherName)
 {
-	check(trace_name("IGWNXPLYW6MQLL2G-467207") == std::optional<std::string>("IGWNXPLYW6MQLL2G-467207.rows"));
+	check(trace_name("ABCDEFGHJKLMNPQR-000001") == std::optional<std::string>("ABCDEFGHJKLMNPQR-000001.rows"));
 	check(trace_name("warm-0123456789abcdef_x") == std::optional<std::string>("warm-0123456789abcdef_x.rows"));
 	for (const char* refused : {"", "..", "a/b", "a\\b", "C:x", "a b", "a.rows"})
 		check(!trace_name(refused), "a session id that could leave the folder or rename the file");
@@ -202,9 +203,9 @@ PBD_TEST(PbdMoveCapture, EachLobbySessionIsRecordedToAFileNamedByItsIdAndNoOther
 PBD_TEST(PbdMoveCapture, OnlyTheReaderRecordsASessionFromItsStartAndASpectatorNever)
 {
 	check(!records_from_start("", false, false), "Practice, offline Versus, Arcade and a replay played back record nothing");
-	check(records_from_start("lms-accept-game1", false, false), "the reader's saved game, whole");
-	check(!records_from_start("", true, false) && !records_from_start("lms-accept-game1", true, false), "a spectator records nothing");
-	check(!records_from_start("", false, true) && !records_from_start("lms-accept-game1", false, true),
+	check(records_from_start("saved-game-1", false, false), "the reader's saved game, whole");
+	check(!records_from_start("", true, false) && !records_from_start("saved-game-1", true, false), "a spectator records nothing");
+	check(!records_from_start("", false, true) && !records_from_start("saved-game-1", false, true),
 		"a lobby set or a held game records only from its bind");
 	check(!records_from_start("../x", false, false), "a name that could leave the folder");
 }
@@ -258,5 +259,31 @@ PBD_TEST(PbdMoveCapture, ATickRowCopiesBothFightersFieldsAndNamesTheMoveInItsTab
 	const std::array<std::array<std::uint32_t, tr::fighter_words>, 2> both{words, words};
 	const auto row = tr::make(42, facts, both);
 	check(row[1] == 42 && row[2] == 1 && row[5] == 7 && row[6] == 0x44fa0000 && row[tr::head_words + tr::fighter_words] == words[0] &&
-		  row.size() == tr::words && tr::words == 89 && tr::format_version == 2);
+		  row.size() == tr::words);
+	// The readers of the rows know a row's length by the version its file names.
+	check(tr::words == 89 && tr::format_version == 2);
+}
+
+PBD_TEST(PbdMoveCapture, ARowIsCompleteOnlyWhenBothFightersAndTheMatchFactsWereRead)
+{
+	namespace tr = pbd::tick_rows;
+	const auto sample_without = [](u32 missing)
+	{
+		return tr::sample(42, [missing](u32 address, std::uint8_t* out, u32 bytes)
+			{
+				if (address == missing)
+					return false;
+				std::fill_n(out, bytes, std::uint8_t{});
+				if (address == tr::ground_distance)
+				{
+					out[3] = 8;
+					out[7] = 9;
+				}
+				return true;
+			});
+	};
+	const auto whole = sample_without(0);
+	check(whole.complete && whole.values[1] == 42 && whole.values[2] == 9 && whole.values[6] == 8);
+	for (const u32 missing : {pbd::replay_memory::actors, pbd::replay_memory::actors + pbd::replay_memory::actor_stride, tr::ground_distance, tr::phase})
+		check(!sample_without(missing).complete, "a row with an unread part passed for a complete one");
 }

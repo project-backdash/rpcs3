@@ -3,14 +3,16 @@
 #include "Emu/IdManager.h"
 #include "Emu//Cell/Modules/cellAudioOut.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include <cstring>
 #include <cmath>
-#include "WindowsAudioSessionIdentity.h"
+#include "Emu/PBD/platform/windows/pbd_audio_session_identity.h"
 
 AudioBackend::AudioBackend()
 {
 #ifdef _WIN32
-	pbd::audio_session::start();
+	if (pbd::supported_title::running())
+		pbd::audio_session::start();
 #endif
 }
 

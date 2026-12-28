@@ -51,7 +51,7 @@ namespace pbd::settings_devices
 
 	std::vector<pbd::settings_menu::option> audio_outputs()
 	{
-		std::vector<pbd::settings_menu::option> out{{std::string(pbd::settings_menu::default_audio_output), "Windows default"}};
+		std::vector<pbd::settings_menu::option> out{{std::string(pbd::settings_menu::default_audio_output), std::string(pbd::settings_menu::default_audio_label)}};
 		try
 		{
 			if (const auto& factory = g_emu_callbacks.get_audio_enumerator)

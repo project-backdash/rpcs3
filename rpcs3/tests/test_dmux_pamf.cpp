@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include <gmock/gmock.h>
 #include "Emu/Cell/Modules/cellDmuxPamf.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Crypto/sha1.h"
 #include "test_dmux_pamf.h"
 
@@ -22,6 +23,16 @@ struct DmuxPamfTest : Test
 	MockFunction<void(u32 check_point_number)> check_point;
 	std::array<u8, 0x3000> au_queue_buffer{};
 	InSequence seq;
+
+	DmuxPamfTest()
+	{
+		pbd::supported_title::note_boot(pbd::supported_game::title_id);
+	}
+
+	~DmuxPamfTest() override
+	{
+		pbd::supported_title::note_boot({});
+	}
 };
 
 MATCHER_P(Sha1Is, expected_sha1, "") { std::array<u8, 20> sha1_buf{}; sha1(arg.data(), arg.size(), sha1_buf.data()); return sha1_buf == expected_sha1; }
@@ -73,6 +84,22 @@ INSTANTIATE_TEST_SUITE_P(PackStartCodeNotAtBeginning, DmuxPamfSinglePack, Values
 																				  return pack;
 																			  }(),
 																			  AVC_SINGLE_PACK_EXPECTED_AU_1, AVC_SINGLE_PACK_EXPECTED_AU_2}));
+
+// Every other title keeps upstream's handling: a section without a start code at its beginning is skipped.
+TEST_F(DmuxPamfTest, PackStartCodeNotAtBeginningInAnotherTitle)
+{
+	pbd::supported_title::note_boot("BLES00000");
+
+	auto stream = AVC_SINGLE_PACK_STREAM;
+	std::copy_n(stream.begin(), 4, stream.begin() + 0x93);
+	std::fill_n(stream.begin(), 4, 0);
+
+	EXPECT_CALL(demuxer, on_demux_done()).WillOnce(Return(true));
+
+	demuxer.enable_es(0xe0, 0, true, au_queue_buffer, 0x800, false, 0x12345678);
+	demuxer.set_stream(stream, false);
+	demuxer.process_next_pack();
+}
 
 struct DmuxPamfMultiplePackSingleAu : DmuxPamfTest, WithParamInterface<std::tuple<u8, u8, bool, u32, std::vector<u8>, AccessUnit>> {};
 

@@ -431,7 +431,7 @@ namespace rsx
 				{
 					// Once per fight: the backend drew the pass with the centre sample alone, in place of the stage's weights.
 					const auto guest = static_cast<const u8*>(m_ctx->program.fragment_program.get_data());
-					const auto weights = ::pbd::stage_blur::decode(std::span<const u8, 16>(guest + ::pbd::stage_blur::weight_offsets[0], 16));
+					const auto weights = pbd::stage_blur::decode(std::span<const u8, 16>(guest + pbd::stage_blur::weight_offsets[0], 16));
 					rsx_log.notice("Stage blur: stage %u's resolve pass drew with its centre sample alone (the stage's weights: centre %g, outer %g)",
 						m_pbd_stage_blur.active_stage(), f64{weights[1]}, f64{weights[0]});
 				}
@@ -464,7 +464,7 @@ namespace rsx
 		post_draw_hook();
 	}
 
-	void core_renderer::stage_blur_frame_end(bool enabled, ::pbd::stage_blur::frame_words words)
+	void core_renderer::stage_blur_frame_end(bool enabled, pbd::stage_blur::frame_words words)
 	{
 		const u32 before = m_pbd_stage_blur.active_stage();
 		m_pbd_stage_blur.frame_end(enabled, words);
@@ -481,7 +481,7 @@ namespace rsx
 	{
 		// Cheap checks first: the gate is closed outside the listed stages' fights, and the pass's ucode has one length.
 		auto& fp = m_ctx->program.fragment_program;
-		if (!m_pbd_stage_blur.active() || !fp.valid || fp.ucode_length != ::pbd::stage_blur::resolve_ucode_length || !fp.get_data())
+		if (!m_pbd_stage_blur.active() || !fp.valid || fp.ucode_length != pbd::stage_blur::resolve_ucode_length || !fp.get_data())
 		{
 			return false;
 		}
@@ -501,7 +501,7 @@ namespace rsx
 		}
 
 		const auto& descriptors = RSX(m_ctx)->renderer()->fragment_sampler_descriptors();
-		::pbd::stage_blur::draw_facts draw;
+		pbd::stage_blur::draw_facts draw;
 		draw.fragment_hash = program_hash_util::fragment_program_utils::get_fragment_program_ucode_hash(fp);
 		draw.vertex_hash = program_hash_util::vertex_program_utils::get_vertex_program_ucode_hash(m_ctx->program.vertex_program);
 		draw.fragment_ucode = {static_cast<const u8*>(fp.get_data()), fp.ucode_length};
@@ -514,14 +514,14 @@ namespace rsx
 		draw.blend = regs.blend_enabled();
 		draw.texture_units = m_ctx->program.fp_metadata.referenced_textures_mask;
 		draw.samples_render_target = descriptors[0] && descriptors[0]->upload_context == rsx::texture_upload_context::framebuffer_storage;
-		if (!::pbd::stage_blur::matches(draw))
+		if (!pbd::stage_blur::matches(draw))
 		{
 			return false;
 		}
 
 		// The backend uploads the fragment constants from this copy, and the shader interpreter its ucode; the guest's ucode
 		// stays as the game wrote it.
-		m_pbd_sharpened = ::pbd::stage_blur::sharpened(draw.fragment_ucode);
+		m_pbd_sharpened = pbd::stage_blur::sharpened(draw.fragment_ucode);
 		m_pbd_guest_ucode = std::move(fp.data);
 		fp.data = RSXFragmentProgram::data_storage_helper(m_pbd_sharpened.data());
 		m_ctx->draw_state.dirty.set(draw_state_t::group::fragment_constants);

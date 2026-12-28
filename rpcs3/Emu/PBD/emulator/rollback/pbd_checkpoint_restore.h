@@ -1,13 +1,23 @@
 #pragma once
 
-// A checkpoint restore: the undo journal, the static pages, the readback and the owner's registers, written under the
-// voice lease and, when the correction asks for it, with every other guest CPU thread suspended.
+// A checkpoint restore: the undo journal, the static pages, the readback and the owner's registers, written while no guest
+// thread is claiming a voice.
+
+#include "Emu/PBD/emulator/rollback/pbd_rollback_engine.h"
+
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace pbd::session_runtime
 {
 	struct checkpoint_restore_options
 	{
-		bool readback, strict_readback, count_present_restore;
+		bool readback;        // read the restored memory again and note what differs
+		bool strict_readback; // and let a difference fail the restore
+		bool count_present_restore;
 	};
 	struct checkpoint_restore_result
 	{
@@ -19,30 +29,10 @@ namespace pbd::session_runtime
 		const char* suspend_skipped = nullptr;
 		std::string readback_spans;
 	};
-	class checkpoint_voice_lease
-	{
-		ppu_thread& m_owner;
-		bool m_acquired;
-
-	public:
-		explicit checkpoint_voice_lease(ppu_thread& owner) noexcept
-			: m_owner(owner), m_acquired(pbd::fn_hook::voice_restore_begin(owner)) {}
-		~checkpoint_voice_lease() noexcept
-		{
-			if (m_acquired)
-				pbd::fn_hook::voice_restore_end();
-		}
-		checkpoint_voice_lease(const checkpoint_voice_lease&) = delete;
-		checkpoint_voice_lease& operator=(const checkpoint_voice_lease&) = delete;
-		bool owns(const ppu_thread& owner) const noexcept
-		{
-			return m_acquired && &m_owner == &owner;
-		}
-	};
 
 	u32 write_memdump(const std::filesystem::path& stem, const std::vector<std::pair<u64, u64>>* only = nullptr);
-	bool restore_checkpoint_memory_leased(rollback_engine& engine, ppu_thread& ppu, const checkpoint_voice_lease& voice_lease,
-		ring_entry& entry, u32 from, auto&& apply_undo, checkpoint_restore_options options, checkpoint_restore_result& result);
-	bool restore_checkpoint_memory(rollback_engine& engine, ppu_thread& ppu, ring_entry& entry, u32 from, auto&& apply_undo,
-		checkpoint_restore_options options, checkpoint_restore_result& result);
+	// `apply_undo` is the caller's own walk through its journal, run before the static pages are written; false when a write
+	// failed.
+	bool restore_checkpoint_memory(rollback_engine& engine, ppu_thread& ppu, ring_entry& entry, u32 from,
+		const std::function<bool()>& apply_undo, checkpoint_restore_options options, checkpoint_restore_result& result);
 } // namespace pbd::session_runtime

@@ -5,22 +5,34 @@
 
 using pbd::test::check;
 
-static void selection_call_guards()
+PBD_TEST(PbdCharacterRule, PredicatesAnswerOnlyVerifiedCallsOfTheSelect)
 {
 	using namespace pbd::character_rule;
-	call value{1, 1, 0x01000000, 0x470540, 4, 3, 44, 1, 0xaf538, jinpachi, 0x10093f58, random_cursor, true};
+	call value{.generation = 1,
+		.active_generation = 1,
+		.owner = pbd::supported_game::main_ppu_id,
+		.toc = pbd::supported_game::toc,
+		.mode = pbd::supported_game::versus_mode,
+		.scene = pbd::supported_game::scene::character_select,
+		.subscene = pbd::supported_game::scene::nothing_pending,
+		.grid_mode = pbd::game_address::fighter_grid,
+		.link = selection_link,
+		.character = jinpachi,
+		.record = pbd::game_address::select_record(0),
+		.cursor = random_cursor,
+		.pinned = true};
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::available);
 	value.cursor = jinpachi_cursor;
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::unavailable);
 	check(selection_predicate(rule::stock, value) == predicate::stock);
-	value.link = 0xb0b6c;
+	value.link = confirmation_link;
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::unavailable);
 	for (const auto link : {0x5a468u, 0x5a498u, 0x5a4c8u, 0x5a514u, 0x5ba74u, 0x615f8u, 0xafcd4u, 0x1033c4u})
 	{
 		value.link = link;
 		check(selection_predicate(rule::ban_jinpachi, value) == predicate::stock);
 	}
-	value.link = 0xaf538;
+	value.link = selection_link;
 	auto wrong = value;
 	wrong.active_generation++;
 	check(selection_predicate(rule::ban_jinpachi, wrong) == predicate::unverified);
@@ -39,26 +51,21 @@ static void selection_call_guards()
 	wrong = value;
 	wrong.record += std::uint64_t{1} << 32;
 	check(selection_predicate(rule::ban_jinpachi, wrong) == predicate::unverified);
-	value.link = 0xb16c8;
+	value.link = saved_fighter_link;
 	value.cursor = 34;
 	check(saved_character_predicate(rule::ban_jinpachi, value, 0) == predicate::unavailable);
 	check(saved_character_predicate(rule::stock, value, 0) == predicate::stock);
 	check(saved_character_predicate(rule::ban_jinpachi, value, 1) == predicate::unverified);
-	value.record = 0x10093fd0;
+	value.record = pbd::game_address::select_record(1);
 	check(saved_character_predicate(rule::ban_jinpachi, value, 1) == predicate::unavailable);
 	value.cursor = jinpachi_cursor;
 	check(saved_character_predicate(rule::ban_jinpachi, value, 1) == predicate::unverified);
 }
 
-PBD_TEST(PbdCharacterRule, Checks)
+// A verified select table with every fighter in it; Left of the boss is cell 34.
+static pbd::hidden_selection::tables whole_roster()
 {
 	using namespace pbd::character_rule;
-	check(for_session(mode::friend_room) == rule::stock);
-	check(for_session(mode::lobby) == rule::ban_jinpachi);
-	check(for_session(mode::lobby, true) == rule::stock);
-	check(for_session(mode::ranked, true) == rule::ban_jinpachi);
-	check(candidates(rule::stock, roster_mask) == roster_mask);
-	check(candidates(rule::ban_jinpachi, roster_mask) == 0x3ffffffffull);
 	pbd::hidden_selection::tables table;
 	table.verified = true;
 	table.availability = roster_mask;
@@ -69,6 +76,20 @@ PBD_TEST(PbdCharacterRule, Checks)
 	}
 	table.grid[random_cursor].character = 35;
 	table.grid[jinpachi_cursor].character = jinpachi;
+	return table;
+}
+
+PBD_TEST(PbdCharacterRule, TheBanTakesOneFighterFromThePicks)
+{
+	using namespace pbd::character_rule;
+	check(candidates(rule::stock, roster_mask) == roster_mask);
+	check(candidates(rule::ban_jinpachi, roster_mask) == 0x3ffffffffull);
+}
+
+PBD_TEST(PbdCharacterRule, TheFirstCursorIsNeverOnTheBannedBoss)
+{
+	using namespace pbd::character_rule;
+	auto table = whole_roster();
 	for (const auto mask : {roster_mask, roster_mask & ~jinpachi_bit})
 	{
 		table.availability = mask;
@@ -85,8 +106,12 @@ PBD_TEST(PbdCharacterRule, Checks)
 	check(!initial_cursor(rule::ban_jinpachi, table, jinpachi_cursor));
 	table.verified = false;
 	check(!initial_cursor(rule::ban_jinpachi, table, 0));
-	table.verified = true;
-	table.grid[jinpachi_cursor].neighbor[2] = 34;
+}
+
+PBD_TEST(PbdCharacterRule, ASavedSelectionOfTheBannedBossIsReplaced)
+{
+	using namespace pbd::character_rule;
+	auto table = whole_roster();
 	table.grid[34].character = 30;
 	for (std::uint32_t base = 0; base < 34; ++base)
 		table.costumes[base].rows = {base};
@@ -103,11 +128,21 @@ PBD_TEST(PbdCharacterRule, Checks)
 	check(!initial_selection(table, random_cursor, jinpachi, jinpachi, 83, jinpachi_bit));
 	table.costumes[30].rows.clear();
 	check(!initial_selection(table, jinpachi_cursor, 0, jinpachi, 81, roster_mask));
+}
+
+PBD_TEST(PbdCharacterRule, TheRowsOfTheBannedBossAreUnavailable)
+{
+	using namespace pbd::character_rule;
 	for (std::uint32_t row = 0; row < 90; ++row)
 	{
 		check(row_available(rule::ban_jinpachi, row) == (row < 81));
 		check(row_available(rule::stock, row) == (row < 85));
 	}
+}
+
+PBD_TEST(PbdCharacterRule, TheFirstPanelIsNeverTheBannedBoss)
+{
+	using namespace pbd::character_rule;
 	for (std::uint32_t first = 0; first < 35; ++first)
 	{
 		const auto panel = initial_panel(rule::ban_jinpachi, first, roster_mask, roster_mask);
@@ -118,34 +153,44 @@ PBD_TEST(PbdCharacterRule, Checks)
 	check(!initial_panel(rule::ban_jinpachi, jinpachi, roster_mask, jinpachi_bit));
 	check(!initial_panel(rule::ban_jinpachi, 35, roster_mask, roster_mask));
 	check(!initial_panel(rule::ban_jinpachi, 0, roster_mask << 1, roster_mask));
-
-	selection_call_guards();
 }
 
-PBD_TEST(PbdCharacterRule, SelectionConfirmation)
+PBD_TEST(PbdCharacterRule, ABannedCharacterIsUnavailableWhenItIsConfirmed)
 {
 	using namespace pbd::character_rule;
 	// Selection confirmation accepts subscenes 2, 4 and 44 at the verified handler call.
-	call value{1, 1, 0x01000000, 0x470540, 4, 3, 4, 1, 0xb0b6c, jinpachi, 0x10093f58, 7, true};
+	call value{.generation = 1,
+		.active_generation = 1,
+		.owner = pbd::supported_game::main_ppu_id,
+		.toc = pbd::supported_game::toc,
+		.mode = pbd::supported_game::versus_mode,
+		.scene = pbd::supported_game::scene::character_select,
+		.subscene = pbd::supported_game::scene::select_exit,
+		.grid_mode = pbd::game_address::fighter_grid,
+		.link = confirmation_link,
+		.character = jinpachi,
+		.record = pbd::game_address::select_record(0),
+		.cursor = 7,
+		.pinned = true};
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::unavailable);
-	value.record = 0x10093fd0;
+	value.record = pbd::game_address::select_record(1);
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::unavailable);
-	value.link = 0xaf538;
+	value.link = selection_link;
 	value.cursor = random_cursor;
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::unverified);
-	value.link = 0xb16c8;
+	value.link = saved_fighter_link;
 	check(saved_character_predicate(rule::ban_jinpachi, value, 1) == predicate::unverified);
-	value.link = 0xb0b6c;
+	value.link = confirmation_link;
 	for (std::uint32_t phase = 0; phase < 64; ++phase)
 	{
 		value.subscene = phase;
 		check(selection_predicate(rule::ban_jinpachi, value) ==
 			  (phase == 2 || phase == 4 || phase == 44 ? predicate::unavailable : predicate::unverified));
 	}
-	value.link = 0xaf538;
+	value.link = selection_link;
 	value.subscene = 2;
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::unverified);
-	value.link = 0xb0b6c;
+	value.link = confirmation_link;
 	value.subscene = 4;
 	for (const auto phase : {4u, 44u})
 	{
@@ -186,6 +231,6 @@ PBD_TEST(PbdCharacterRule, SelectionConfirmation)
 	value.subscene = 4;
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::unverified);
 	value.subscene = 44;
-	value.link = 0xaf538;
+	value.link = selection_link;
 	check(selection_predicate(rule::ban_jinpachi, value) == predicate::unverified);
 }

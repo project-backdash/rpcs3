@@ -1,12 +1,18 @@
 #include "pbd_test.h"
+#include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/session/pbd_output_gain.h"
 #include "Emu/PBD/core/session/pbd_player_audio.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/emulator/session/pbd_player_volume.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
+#include "Emu/IdManager.h"
+#include "Emu/Audio/audio_utils.h"
+#include "Emu/system_config.h"
 
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using pbd::test::check;
@@ -16,7 +22,7 @@ PBD_TEST(PbdOutputGain, RememberedMuteAndHostMutePreserveTheChosenLevel)
 	using namespace pbd::player_audio;
 	check(startup_muted(R"({"audio":{"masterVolume":60,"muted":true}})"));
 	for (const auto settings : {"", "{}", R"({"audio":{"muted":false}})", R"({"audio":{"muted":"true"}})", "{"})
-		check(!startup_muted(settings));
+		check(!startup_muted(settings), settings);
 	check(audible_volume(60, false, false) == 60);
 	check(audible_volume(60, true, false) == 0);
 	check(audible_volume(75, true, true) == 0);
@@ -25,27 +31,27 @@ PBD_TEST(PbdOutputGain, RememberedMuteAndHostMutePreserveTheChosenLevel)
 	check(audible_volume(-1, false, false) == 0 && audible_volume(201, false, false) == 200);
 }
 
-PBD_TEST(PbdOutputGain, LivePlayerChoicesCannotReleaseAHostMute)
+namespace
 {
-	using namespace pbd::player_volume;
-	struct restore_state
+	// The player's volume and its mutes as a test found them.
+	struct restore_volume
 	{
 		int configured = static_cast<int>(g_cfg.audio.volume.get());
 		int player;
 		bool host_muted, user_muted;
 		std::uint64_t revision;
-		restore_state()
+		restore_volume()
 		{
-			auto& s = state();
+			auto& s = pbd::player_volume::state();
 			std::lock_guard lock(s.mutex);
 			player = s.player;
 			host_muted = s.muted;
 			user_muted = s.player_muted;
 			revision = s.launcher_revision;
 		}
-		~restore_state()
+		~restore_volume()
 		{
-			auto& s = state();
+			auto& s = pbd::player_volume::state();
 			std::lock_guard lock(s.mutex);
 			s.player = player;
 			s.muted = host_muted;
@@ -53,7 +59,13 @@ PBD_TEST(PbdOutputGain, LivePlayerChoicesCannotReleaseAHostMute)
 			s.launcher_revision = revision;
 			g_cfg.audio.volume.set(configured);
 		}
-	} saved;
+	};
+} // namespace
+
+PBD_TEST(PbdOutputGain, LivePlayerChoicesCannotReleaseAHostMute)
+{
+	using namespace pbd::player_volume;
+	const restore_volume saved;
 	{
 		auto& s = state();
 		std::lock_guard lock(s.mutex);
@@ -83,6 +95,33 @@ PBD_TEST(PbdOutputGain, LivePlayerChoicesCannotReleaseAHostMute)
 	check(output() == 0, "unmuting the player keeps a host mute");
 	restore();
 	check(output() == 80 && read().revision == 3);
+}
+
+PBD_TEST(PbdOutputGain, OnlyTheSupportedTitlePlaysOnTheVolumeCurve)
+{
+	const restore_volume saved;
+	struct running_game
+	{
+		const bool supported = pbd::supported_title::running();
+		running_game()
+		{
+			g_fxo->reset();
+			g_fxo->init<audio::audio_fxo>();
+		}
+		~running_game()
+		{
+			g_fxo->clear();
+			pbd::supported_title::note_boot(supported ? pbd::supported_game::title_id : std::string_view{});
+		}
+	} const game;
+	pbd::player_volume::set(50, false, 1);
+	pbd::player_volume::restore();
+	pbd::supported_title::note_boot("BLES00000");
+	check(audio::get_volume() == 0.5f, "another game keeps the level its volume names");
+	pbd::supported_title::note_boot(pbd::supported_game::title_id);
+	check(audio::get_volume() == 0.25f);
+	g_fxo->get<audio::audio_fxo>().audio_muted = true;
+	check(audio::get_volume() == 0.0f);
 }
 
 namespace
@@ -273,7 +312,7 @@ PBD_TEST(PbdOutputGain, TheVolumeCurveIsSquaredUpTo100)
 
 PBD_TEST(PbdOutputGain, ReplayChecksDoNotUnhideOrUnmuteStandby)
 {
-	pbd::held_presentation::lifecycle presentation(true);
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
 	gate g(&presentation);
 	settle(g, 1.0f);
 	check(!presentation.can_show() && presentation.hold_audio());
@@ -282,7 +321,7 @@ PBD_TEST(PbdOutputGain, ReplayChecksDoNotUnhideOrUnmuteStandby)
 	presentation.picture(true);
 	presentation.audio(1.0f);
 	presentation.submitted(true);
-	check(!presentation.ready() && !presentation.can_show(), "file admission cannot acknowledge picture or sound");
+	check(!presentation.ready() && !presentation.can_show(), "accepting the file does not stand for a picture or sound");
 	const auto silent = run(g, 2, 1.0f);
 	for (const auto sample : silent)
 		check(sample == 0.0f);
@@ -290,7 +329,7 @@ PBD_TEST(PbdOutputGain, ReplayChecksDoNotUnhideOrUnmuteStandby)
 
 PBD_TEST(PbdOutputGain, ReplaySoundWaitsForVisiblePictureThenRestoresTheCurrentVolume)
 {
-	pbd::held_presentation::lifecycle presentation(true);
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
 	gate g(&presentation);
 	check(presentation.bound());
 	presentation.play(1234);
@@ -314,7 +353,7 @@ PBD_TEST(PbdOutputGain, ReplaySoundWaitsForVisiblePictureThenRestoresTheCurrentV
 
 PBD_TEST(PbdOutputGain, ReplayReadinessPreservesAnIntentionalPlayerMute)
 {
-	pbd::held_presentation::lifecycle presentation(true);
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
 	gate g(&presentation);
 	check(presentation.bound());
 	presentation.play(5);
@@ -327,7 +366,7 @@ PBD_TEST(PbdOutputGain, ReplayReadinessPreservesAnIntentionalPlayerMute)
 
 PBD_TEST(PbdOutputGain, EndingReplayStandbyIsTerminalAndImmediatelySilent)
 {
-	pbd::held_presentation::lifecycle presentation(true);
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
 	gate g(&presentation);
 	check(presentation.bound());
 	presentation.play(3);
@@ -345,7 +384,7 @@ PBD_TEST(PbdOutputGain, EndingReplayStandbyIsTerminalAndImmediatelySilent)
 
 PBD_TEST(PbdOutputGain, OrdinaryPlaybackNeedsNoStandbyAcknowledgement)
 {
-	pbd::held_presentation::lifecycle presentation;
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::none);
 	gate g(&presentation);
 	check(!presentation.active() && presentation.can_show() && !presentation.hold_audio());
 	presentation.end();
@@ -363,11 +402,11 @@ PBD_TEST(PbdOutputGain, HeldMatchWaitsForItsOwnBindAndVisiblePicture)
 	g.open(fade_in_ms);
 	presentation.play(0);
 	presentation.picture(true);
-	check(!presentation.can_show() && !presentation.bound(), "replay admission cannot release a held match");
+	check(!presentation.can_show() && !presentation.bound(), "a replay cannot take a game held for a match");
 	for (const auto sample : run(g, 2, level(80)))
 		check(sample == 0.0f);
 	check(presentation.bound(held::purpose::match));
-	check(!presentation.can_show() && presentation.hold_audio(), "match admission alone is not play");
+	check(!presentation.can_show() && presentation.hold_audio(), "taking the match is not yet showing it");
 	presentation.play(7);
 	check(!presentation.can_show());
 	pbd::frame_presentation::frame_tag_queue::record token;
@@ -431,9 +470,9 @@ PBD_TEST(PbdOutputGain, HeldLobbySelectShowsAfterAdmissionButFixedPicksWaitForVs
 	namespace held = pbd::held_presentation;
 	held::lifecycle lobby(held::purpose::match);
 	lobby.play(0);
-	check(!lobby.can_show(), "a parked game stays hidden before admission");
+	check(!lobby.can_show(), "a waiting game stays hidden before it has a match");
 	check(lobby.bound_match(false));
-	check(!lobby.can_show(), "admission alone does not show the parked game");
+	check(!lobby.can_show(), "having a match does not yet show the waiting game");
 	lobby.play(0);
 	check(lobby.can_show(), "in-game picks must be visible at the first live boundary");
 	check(lobby.hold_audio(), "sound waits for a visible picture");
@@ -494,7 +533,7 @@ PBD_TEST(PbdOutputGain, MatchAndReplayCallbacksShareOnePresentationGate)
 	check(held::requested("0", "") == held::purpose::none);
 	check(held::requested("1", "") == held::purpose::replay);
 	held::lifecycle replay(held::purpose::replay);
-	check(!replay.bound(held::purpose::match) && replay.bound(), "match admission cannot release a replay hold");
+	check(!replay.bound(held::purpose::match) && replay.bound(), "a match cannot take a game held for a replay");
 }
 
 PBD_TEST(PbdOutputGain, StandbyPresentationAcknowledgesOnlyTheAdmittedReplay)
@@ -502,7 +541,7 @@ PBD_TEST(PbdOutputGain, StandbyPresentationAcknowledgesOnlyTheAdmittedReplay)
 	namespace standby = pbd::replay_standby;
 	const standby::bind_record binding{123, 456, {}, std::string(64, 'a'), std::string(64, 'b'),
 		std::string(64, 'c'), std::string(64, 'd')};
-	pbd::held_presentation::lifecycle presentation(true);
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
 	check(presentation.bound());
 	check(standby::presentation_text(binding, presentation).empty());
 	check(standby::picture_text(binding, presentation).empty());
@@ -510,30 +549,55 @@ PBD_TEST(PbdOutputGain, StandbyPresentationAcknowledgesOnlyTheAdmittedReplay)
 	presentation.picture(false);
 	check(standby::picture_text(binding, presentation).empty(), "hidden picture is not presentation");
 	presentation.picture(true);
-	const auto picture = pbd::set_channel::detail::json_parser(standby::picture_text(binding, presentation), 64).parse();
-	check(picture.value && pbd::set_channel::detail::is(picture.value->find("schema"), standby::picture_schema) &&
-			  pbd::set_channel::detail::is(picture.value->find("type"), "picture-ready"),
+	const auto picture = pbd::json::json_parser(standby::picture_text(binding, presentation), 64).parse();
+	check(picture.value && pbd::json::is(picture.value->find("schema"), standby::picture_schema) &&
+			  pbd::json::is(picture.value->find("type"), "picture-ready"),
 		"first picture must not wait for audio");
-	check(pbd::set_channel::detail::serialize(*picture.value->find("startBoundary")) == "1234");
-	check(pbd::set_channel::detail::serialize(*picture.value->find("pictureElapsedUs")) == std::to_string(presentation.picture_us()));
+	check(pbd::json::serialize(*picture.value->find("startBoundary")) == "1234");
+	check(pbd::json::serialize(*picture.value->find("pictureElapsedUs")) == std::to_string(presentation.picture_us()));
 	presentation.audio(0.36f);
 	check(standby::presentation_text(binding, presentation).empty(), "mixing is not a device acknowledgement");
 	presentation.submitted(true);
-	const auto bound = pbd::set_channel::detail::json_parser(standby::bound_text(binding), 64).parse();
-	const auto shown = pbd::set_channel::detail::json_parser(standby::presentation_text(binding, presentation), 64).parse();
+	const auto bound = pbd::json::json_parser(standby::bound_text(binding), 64).parse();
+	const auto shown = pbd::json::json_parser(standby::presentation_text(binding, presentation), 64).parse();
 	check(bound.value && shown.value &&
-			  pbd::set_channel::detail::is(shown.value->find("schema"), standby::presentation_schema) &&
-			  pbd::set_channel::detail::is(shown.value->find("type"), "presentation-ready"),
+			  pbd::json::is(shown.value->find("schema"), standby::presentation_schema) &&
+			  pbd::json::is(shown.value->find("type"), "presentation-ready"),
 		"presentation report does not parse");
 	for (const auto* key : {"nativeGeneration", "seed", "checkpointSha256", "emulatorSha256", "recipeSha256", "replaySha256"})
-		check(pbd::set_channel::detail::serialize(*shown.value->find(key)) ==
-				  pbd::set_channel::detail::serialize(*bound.value->find(key)),
+		check(pbd::json::serialize(*shown.value->find(key)) ==
+				  pbd::json::serialize(*bound.value->find(key)),
 			"presentation acknowledged another binding");
 	for (const auto* key : {"nativeGeneration", "seed", "checkpointSha256", "emulatorSha256", "recipeSha256", "replaySha256"})
-		check(pbd::set_channel::detail::serialize(*picture.value->find(key)) ==
-				  pbd::set_channel::detail::serialize(*bound.value->find(key)),
+		check(pbd::json::serialize(*picture.value->find(key)) ==
+				  pbd::json::serialize(*bound.value->find(key)),
 			"picture acknowledged another binding");
 	presentation.end();
 	check(standby::presentation_text(binding, presentation).empty(), "ended standby publishes ready");
 	check(standby::picture_text(binding, presentation).empty(), "ended standby publishes picture");
+}
+
+// The launcher's folder refusing a report is no playback failure: the report waits for the folder.
+PBD_TEST(PbdOutputGain, APresentationReportThatCannotBeWrittenYetKeepsTheReplayPlayingAndArrivesLater)
+{
+	namespace standby = pbd::replay_standby;
+	const pbd::test::temporary_directory scratch;
+	const auto root = scratch.path / "session";
+	const standby::bind_record binding{123, 456, {}, std::string(64, 'a'), std::string(64, 'b'),
+		std::string(64, 'c'), std::string(64, 'd')};
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
+	check(standby::bind_presentation(root, binding, presentation));
+	presentation.play(1234);
+	presentation.picture(true);
+	presentation.audio(0.36f);
+	presentation.submitted(true);
+	for (int frame = 0; frame < 3; ++frame)
+		check(standby::playback_publish_presentation(presentation), "a report that could not be written yet ended playback");
+	std::filesystem::create_directory(root);
+	const auto shown = root / "replay-standby-presentation.json";
+	for (int wait = 0; wait < 500 && !std::filesystem::exists(shown); ++wait)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	check(std::filesystem::exists(shown) && std::filesystem::exists(root / "replay-standby-picture.json"));
+	check(standby::playback_publish_presentation(presentation));
+	standby::current_report() = {};
 }

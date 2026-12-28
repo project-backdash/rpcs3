@@ -118,7 +118,7 @@ namespace rsx
 		u64 get_vblank_count() const { return vblank_count; }
 
 		// Records the finished frame of a context for the next guest flip
-		display_flip_info_t& queue_frame(const context* ctx, u32 buffer, const ::pbd::frame_presentation::frame_tag_queue::record& token = {});
+		display_flip_info_t& queue_frame(const context* ctx, u32 buffer, const pbd::frame_presentation::frame_tag_queue::record& token = {});
 		const display_flip_info_t& queued_flip() const
 		{
 			return m_queued_flip;

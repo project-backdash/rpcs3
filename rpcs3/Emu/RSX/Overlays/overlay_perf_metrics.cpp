@@ -928,14 +928,14 @@ namespace rsx
 
 		extern void reset_performance_overlay()
 		{
-			// PROJECT BACKDASH: its net overlay switch is decided and logged before the native-UI check.
+			// PBD: its net overlay switch is decided and logged before the native-UI check.
 			const bool net_overlay_wanted = pbd_net_overlay_wanted();
 			if (!g_cfg.misc.use_native_interface)
 				return;
 
 			if (auto manager = g_fxo->try_get<rsx::overlays::display_manager>())
 			{
-				// PROJECT BACKDASH: its overlays (pbd/pbd_overlays.cpp), created before the performance overlay.
+				// PBD: its overlays (pbd/pbd_overlays.cpp), created before the performance overlay.
 				create_pbd_overlays(*manager, net_overlay_wanted);
 
 				auto& perf_settings = g_cfg.video.perf_overlay;

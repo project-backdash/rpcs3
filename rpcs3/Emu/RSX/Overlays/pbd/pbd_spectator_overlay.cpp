@@ -1,13 +1,17 @@
 #include "stdafx.h"
 #include "pbd_overlays.h"
-#include "overlay_pbd_draw.h"
+#include "pbd_overlay_drawing.h"
+#include "pbd_notice_drawing.h"
 #include "pbd_score_strip_drawing.h"
 #include "Emu/PBD/core/match/pbd_spectator_mouse.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Emu/System.h"
 
 #include <algorithm>
 #include <cmath>
 #include <string_view>
+#include <utility>
 
 // A watcher's screen over the watched game, and the corner chat.
 
@@ -15,71 +19,77 @@ namespace rsx
 {
 	namespace overlays
 	{
+		using namespace pbd_ui;
+		namespace ui = pbd::spectator_ui;
+		namespace pointer = pbd::spectator::mouse;
+
+		// A chat message as it is drawn: its author in gold and the text after it, wrapped to two lines.
+		struct chat_message
+		{
+			static constexpr f32 pitch = 22.f;
+			std::u32string author; // empty: the text stands alone
+			std::array<std::u32string, 2> lines{};
+			usz count = 0;
+
+			void wrap(const fonts& type, std::string_view name, std::string_view text, f32 width)
+			{
+				if (!name.empty())
+					author = utf8_to_u32string(name);
+				const f32 name_w = author.empty() ? 0.f : text_width(type.caption, author) + 8.f;
+				count = std::max<usz>(1, wrap_text(type.body, utf8_to_u32string(text), width - name_w, width, lines.data(), lines.size()));
+			}
+			// `centre`: the first line's centre, moved under the message.
+			void draw(layer& out, const fonts& type, f32 left, f32& centre, color4f ink, f32 opacity = 1.f) const
+			{
+				f32 x = left;
+				if (!author.empty())
+					x += out.text(type.caption, faded(gold, opacity), x, baseline(type.caption, centre), author) + 8.f;
+				for (usz i = 0; i < count; ++i)
+				{
+					out.text(type.body, faded(ink, opacity), i ? left : x, baseline(type.body, centre), lines[i]);
+					centre += pitch;
+				}
+			}
+		};
+
 		void pbd_corner_chat_overlay::init()
 		{
-			pbd::preload_fonts();
-			pbd::assets::get();
+			pbd_ui::preload_fonts();
+			pbd_ui::assets::get();
 			m_compiled.clear();
 			visible = false;
 		}
 
 		void pbd_corner_chat_overlay::update(u64)
 		{
-			using namespace pbd;
-			m_snapshot = ::pbd::corner_chat::load();
+			m_snapshot = pbd::corner_chat::load();
 			visible = !Emu.IsStopped() && m_snapshot.generation == static_cast<u64>(Emu.GetEmulationIdentifier()) && m_snapshot.count;
 			m_compiled.clear();
 			if (!visible)
 				return;
 			static const fonts type = preload_fonts();
-			// Bottom-left panel (the feedback panel's translucent fill, no box), newest message at the bottom. Each message is
-			// its author in gold and the text in light ink, wrapped to two lines; a message fades as a whole and the panel
-			// follows the newest one.
-			constexpr f32 left = 34.f, width = 420.f, pad = 12.f, pitch = 22.f, bottom = 696.f;
-			constexpr usz wrap_lines = 2;
-			struct chat_entry
-			{
-				std::u32string author;
-				std::array<std::u32string, wrap_lines> lines{};
-				usz count = 0;
-				f32 opacity = 0.f;
-			};
-			std::array<chat_entry, ::pbd::corner_chat::max_lines> messages{};
+			// Bottom-left panel (the feedback panel's translucent fill, no box), newest message at the bottom. A message fades as
+			// a whole and the panel follows the newest one.
+			constexpr f32 left = 34.f, width = 420.f, pad = 12.f, bottom = 696.f;
+			std::array<chat_message, pbd::corner_chat::max_lines> messages{};
 			const usz count = std::min<usz>(m_snapshot.count, messages.size());
 			usz total = 0;
 			f32 panel_alpha = 0.f;
 			for (usz i = 0; i < count; ++i)
 			{
 				const auto& line = m_snapshot.lines[i];
-				auto& item = messages[i];
-				item.opacity = line.opacity;
-				if (!line.author.empty())
-					item.author = utf8_to_u32string(line.author);
-				const f32 name_w = item.author.empty() ? 0.f : text_width(type.caption, item.author) + 8.f;
-				const f32 inner = width - 2.f * pad;
-				const auto body = utf8_to_u32string(line.author.empty() ? line.text : line.body);
-				item.count = std::max<usz>(1, pbd::wrap_text(type.body, body, inner - name_w, inner, item.lines.data(), item.lines.size()));
-				total += item.count;
+				messages[i].wrap(type, line.author, line.author.empty() ? line.text : line.body, width - 2.f * pad);
+				total += messages[i].count;
 				panel_alpha = std::max(panel_alpha, line.opacity);
 			}
-			const f32 top = bottom - (2.f * 8.f + pitch * total);
+			const f32 top = bottom - (2.f * 8.f + chat_message::pitch * total);
 			layer out;
 			out.image(layer::b_under, &assets::get().panel, rgb(0xFFFFFF, .62f * panel_alpha), left, top, left + width, bottom);
 			out.rect(layer::b_lines, faded(top_edge, panel_alpha), left, top, width, 1.f);
 			out.rect(layer::b_lines, faded(edge_dark, panel_alpha), left, bottom - 2.f, width, 2.f);
-			f32 centre = top + 8.f + pitch / 2.f;
+			f32 centre = top + 8.f + chat_message::pitch / 2.f;
 			for (usz i = 0; i < count; ++i)
-			{
-				const auto& item = messages[i];
-				f32 x = left + pad;
-				if (!item.author.empty())
-					x += out.text(type.caption, faded(gold, item.opacity), x, baseline(type.caption, centre), item.author) + 8.f;
-				for (usz k = 0; k < item.count; ++k)
-				{
-					out.text(type.body, faded(text_1, item.opacity), k ? left + pad : x, baseline(type.body, centre), item.lines[k]);
-					centre += pitch;
-				}
-			}
+				messages[i].draw(out, type, left + pad, centre, text_1, m_snapshot.lines[i].opacity);
 			out.flush(m_compiled);
 		}
 
@@ -87,21 +97,17 @@ namespace rsx
 		{
 			if (!visible || Emu.IsStopped() || m_snapshot.generation != static_cast<u64>(Emu.GetEmulationIdentifier()))
 				return {};
-			return ::pbd::corner_chat::compile_if_current(m_snapshot, [&]()
+			return pbd::corner_chat::compile_if_current(m_snapshot, [&]()
 				{
 					return m_compiled;
 				});
 		}
 
-		using namespace pbd;
-		namespace ui = ::pbd::spectator_ui;
-		namespace pointer = ::pbd::spectator::mouse;
-
 		// A control-bar group as a click target: the bar's 32-unit line around its centre.
 		static void clickable(pointer::layout& targets, f32 x, f32 centre, f32 width, std::string_view keys)
 		{
-			if (const u16 bit = ui::pad::of(keys))
-				targets.add({x, centre - 16.f, width, 32.f, bit == ui::pad::up ? pointer::kind::view : pointer::kind::button, bit});
+			if (const u16 bit = ui::prompt_button(keys))
+				targets.add({x, centre - 16.f, width, 32.f, bit == pbd::pad_bits::up ? pointer::kind::view : pointer::kind::button, bit});
 		}
 
 		struct watcher_screen_drawing
@@ -113,7 +119,6 @@ namespace rsx
 			u64 now_ms;
 			pointer::layout& targets;
 			const ui::screen_parts& parts;
-			static constexpr f32 canvas_w = 1280.f, canvas_h = 720.f, bar_centre = 693.f;
 			static constexpr f32 chat_left = 40.f, chat_top = 196.f, chat_width = 480.f, chat_height = 412.f, chat_pad = 14.f, chat_inner = chat_width - 2.f * chat_pad;
 
 			void bar()
@@ -122,28 +127,12 @@ namespace rsx
 				// The names and the set score are the strip's, at the top.
 				if (parts.bar && screen.bar)
 				{
-					out.image(layer::b_under, &assets::get().scrim, white, 0.f, 628.f, canvas_w, canvas_h);
-					const rich_style keys{type.caption, text_1, 16.f};
-					const f32 limit = 1224.f;
-					f32 cursor = 56.f;
-					bool first = true;
-					for (const auto& item : ui::bar_items(screen))
-					{
-						const auto label = utf8_to_u32string(item.label);
-						const auto badge = item.badge ? utf8_to_u32string(std::to_string(item.badge)) : std::u32string{};
-						const f32 badge_w = badge.empty() ? 0.f : 6.f + text_width(type.caption, badge) + 18.f;
-						const f32 width = rich_text(nullptr, atlas, keys, 0.f, bar_centre, item.keys) + 7.f + text_width(type.caption, label) + badge_w;
-						const f32 at = first ? cursor : cursor + 26.f;
-						if (at + width > limit)
-							break;
-						const f32 k = rich_text(&out, atlas, keys, at, bar_centre, item.keys);
-						clickable(targets, at, bar_centre, width, item.keys);
-						const f32 label_w = out.text(type.caption, text_1, at + k + 7.f, baseline(type.caption, bar_centre), label);
-						if (!badge.empty())
-							tag(out, type.caption, gold, rgb(0x0B0304), at + k + 7.f + label_w + 6.f, false, bar_centre - 10.f, badge);
-						cursor = at + width;
-						first = false;
-					}
+					bar_scrim(out);
+					const auto items = ui::bar_items(screen);
+					prompt_bar(out, atlas, type.caption, control_bar::left, control_bar::centre, control_bar::right, items, [&](usz i, f32 at, f32 width)
+						{
+							clickable(targets, at, control_bar::centre, width, items[i].keys);
+						});
 				}
 			}
 
@@ -200,68 +189,28 @@ namespace rsx
 			void chat_log()
 			{
 				const auto& chat = *screen.chat;
-				// The log: an author in gold and the text wrapped to two lines; a lobby line in the dim ink without an author. As
-				// many of the newest lines as fit, the newest at the bottom.
-				constexpr f32 pitch = 22.f;
+				// A lobby line stands in the dim ink without an author. As many of the newest lines as fit, the newest at the bottom.
+				constexpr f32 pitch = chat_message::pitch;
 				const f32 log_top = chat_top + 46.f, log_bottom = chat_top + chat_height - 64.f;
-				struct log_entry
-				{
-					std::u32string author;
-					std::array<std::u32string, 2> lines{};
-					usz count = 0;
-					bool system = false;
-				};
-				std::vector<log_entry> entries;
+				std::vector<std::pair<chat_message, color4f>> entries;
 				usz rows = 0;
 				const usz max_rows = static_cast<usz>((log_bottom - log_top) / pitch);
 				for (usz i = chat.lines.size(); i-- > 0;)
 				{
 					const auto& line = chat.lines[i];
-					log_entry entry;
-					entry.system = line.system;
-					if (!line.system && !line.author.empty())
-						entry.author = utf8_to_u32string(line.author);
-					const f32 name_w = entry.author.empty() ? 0.f : text_width(type.caption, entry.author) + 8.f;
-					const auto body = utf8_to_u32string(line.text);
-					entry.count = std::max<usz>(1, wrap_text(type.body, body, chat_inner - name_w, chat_inner, entry.lines.data(), entry.lines.size()));
-					if (rows + entry.count > max_rows)
+					chat_message message;
+					message.wrap(type, line.system ? std::string_view{} : line.author, line.text, chat_inner);
+					if (rows + message.count > max_rows)
 						break;
-					rows += entry.count;
-					entries.push_back(std::move(entry));
+					rows += message.count;
+					entries.emplace_back(std::move(message), line.system ? text_3 : text_1);
 				}
 				f32 centre = log_bottom - pitch * static_cast<f32>(rows) + pitch / 2.f;
 				for (usz i = entries.size(); i-- > 0;)
-				{
-					const auto& entry = entries[i];
-					f32 cx = chat_left + chat_pad;
-					if (!entry.author.empty())
-						cx += out.text(type.caption, gold, cx, baseline(type.caption, centre), entry.author) + 8.f;
-					for (usz k = 0; k < entry.count; ++k)
-					{
-						out.text(type.body, entry.system ? text_3 : text_1, k ? chat_left + chat_pad : cx, baseline(type.body, centre), entry.lines[k]);
-						centre += pitch;
-					}
-				}
+					entries[i].first.draw(out, type, chat_left + chat_pad, centre, entries[i].second);
 				out.rect(layer::b_lines, top_edge, chat_left + chat_pad, chat_top + chat_height - 60.f, chat_inner, 1.f);
 				if (!chat.to.empty())
 					out.text(type.caption, text_2, chat_left + chat_pad, baseline(type.caption, chat_top + chat_height - 46.f), fit_text(type.caption, utf8_to_u32string(chat.to), chat_inner));
-			}
-
-			void profiles()
-			{
-				constexpr f32 w = 360.f, gap = 24.f, top = 176.f;
-				for (usz side = 0; side < 2; ++side)
-				{
-					const auto& person = (*screen.profiles)[side];
-					const f32 h = 74.f + 26.f * static_cast<f32>(person.lines.size());
-					const f32 x = side ? 640.f + gap / 2.f : 640.f - gap / 2.f - w;
-					dialog_frame(out, x, top, w, h);
-					out.text(type.caption, text_3, x + 20.f, baseline(type.caption, top + 22.f), side ? U"RIGHT SIDE" : U"LEFT SIDE");
-					out.text(type.label, text_1, x + 20.f, baseline(type.label, top + 50.f), fit_text(type.label, utf8_to_u32string(person.name), w - 40.f));
-					for (usz i = 0; i < person.lines.size(); ++i)
-						out.text(type.body, text_2, x + 20.f, baseline(type.body, top + 84.f + 26.f * static_cast<f32>(i)),
-							fit_text(type.body, utf8_to_u32string(person.lines[i]), w - 40.f));
-				}
 			}
 
 			void draw()
@@ -273,8 +222,6 @@ namespace rsx
 					chat_tabs();
 					chat_log();
 				}
-				else if (parts.profiles)
-					profiles();
 			}
 		};
 
@@ -284,12 +231,7 @@ namespace rsx
 		{
 			if (alpha <= 0.f)
 				return;
-			const auto text = fit_text(type.caption, utf8_to_u32string(notice.text), 900.f);
-			const f32 content = text_width(type.caption, text);
-			const f32 left = std::round(640.f - content / 2.f) - 72.f, right = left + content + 144.f;
-			band_strip(out, layer::b_under, faded(band_fill, alpha), left, right, 92.f, 126.f);
-			band_strip(out, layer::b_lines, rgb(0xE9EEED, .16f * alpha), left, right, 92.f, 93.f);
-			out.text(type.caption, faded(text_1, alpha), left + 72.f, baseline(type.caption, 109.f), text);
+			message_band(out, type.caption, fit_text(type.caption, utf8_to_u32string(notice.text), 900.f), alpha);
 		}
 
 		// The watcher's own turn in the lobby: YOUR TURN in the notices' gold chrome headline with the launcher's line under it, on
@@ -307,25 +249,23 @@ namespace rsx
 			// notices::line gives it (drawn here, since that helper does not cut the line).
 			static constexpr f32 line_y = 172.f, line_room = 600.f;
 			static constexpr f32 shadow_x = 1.f, shadow_y = 1.5f, shadow_alpha = .8f;
-			// The hairline along the top and the gold rule along the foot. The band's ends fade over band_strip's band_ramp.
-			static constexpr u32 hairline_rgb = 0xE9EEED;
-			static constexpr f32 hairline_alpha = .16f, rule_h = 2.f, rule_alpha = .85f;
+			// The gold rule along the foot.
+			static constexpr f32 rule_h = 2.f, rule_alpha = .85f;
 		};
 
 		static void draw_turn(layer& out, const ui::turn_notice& turn)
 		{
 			using look = turn_look;
-			font* face = pbd::notices::type().line;
+			font* face = pbd_ui::notices::type().line;
 			const auto line = face ? fit_text(face, utf8_to_u32string(turn.text), look::line_room) : std::u32string{};
 			const f32 line_w = face ? text_width(face, line) : 0.f;
-			const f32 content = std::max(pbd::notices::chrome(nullptr, 0.f, 0.f, look::title, look::title_em, true), line_w);
+			const f32 content = std::max(pbd_ui::notices::chrome(nullptr, 0.f, 0.f, look::title, look::title_em, true), line_w);
 			if (content <= 0.f)
 				return;
-			const f32 left = std::round(look::centre_x - content / 2.f) - band_ramp, right = left + content + 2.f * band_ramp;
-			band_strip(out, layer::b_under, band_fill, left, right, look::top, look::bottom);
-			band_strip(out, layer::b_lines, rgb(look::hairline_rgb, look::hairline_alpha), left, right, look::top, look::top + 1.f);
-			band_strip(out, layer::b_lines, faded(gold, look::rule_alpha), left, right, look::bottom - look::rule_h, look::bottom);
-			pbd::notices::chrome(&out, look::centre_x, look::title_y, look::title, look::title_em, true, pbd::notices::align::centre);
+			const auto at = centred_band(content);
+			band_frame(out, at, look::top, look::bottom);
+			band_strip(out, layer::b_lines, faded(gold, look::rule_alpha), at.left, at.right, look::bottom - look::rule_h, look::bottom);
+			pbd_ui::notices::chrome(&out, look::centre_x, look::title_y, look::title, look::title_em, true, pbd_ui::notices::align::centre);
 			if (line.empty())
 				return;
 			const f32 x = std::round(look::centre_x - line_w / 2.f), base = baseline(face, look::line_y);
@@ -335,21 +275,15 @@ namespace rsx
 
 		void pbd_spectator_overlay::init()
 		{
-			pbd::preload_fonts();
-			pbd::assets::get();
-			pbd::score_strip::preload();
+			pbd_ui::preload_fonts();
+			pbd_ui::assets::get();
+			pbd_ui::score_strip::preload();
 			m_compiled.clear();
 			visible = true;
 			update(0);
 		}
 
-		void pbd_spectator_overlay::set_render_viewport(u16 width, u16 height)
-		{
-			if (width && height)
-				m_output_scale = std::min(width / 1280.f, height / 720.f);
-		}
-
-		static void draw_watch_preparation(layer& out, const fonts& type, const ::pbd::spectator::presentation& display, bool offer_skip,
+		static void draw_watch_preparation(layer& out, const fonts& type, const pbd::spectator::presentation& display, bool offer_skip,
 			f32 output_scale, pointer::layout& targets)
 		{
 			const auto centred = [&](font* f, color4f ink, f32 centre_y, std::string_view text)
@@ -360,7 +294,7 @@ namespace rsx
 			// Preparation hides the game completely: the panel gradient across the screen with the state centred on it.
 			out.image(layer::b_under, &assets::get().panel, white, 0.f, 0.f, overlay::virtual_width, overlay::virtual_height);
 			centred(type.caption, text_3, 326.f, "PROJECT BACKDASH");
-			// A watch that ended without a fault (a drawn game is replayed under its own number) says why.
+			// Between a drawn game and its replay.
 			if (!display.notice.empty())
 			{
 				centred(type.title, text_1, 352.f, "DRAW");
@@ -381,16 +315,22 @@ namespace rsx
 			{
 				const auto atlas = atlas_ref::pick(output_scale, pbd_xbox_glyphs());
 				const std::array<prompt_item, 2> items{{{"{circle}", "Stop Watching"}, {"{start}", "Skip to Live"}}};
-				prompt_bar(out, atlas, type.caption, 56.f, 693.f, 1224.f,
+				prompt_bar(out, atlas, type.caption, control_bar::left, control_bar::centre, control_bar::right,
 					std::span<const prompt_item>(items.data(), display.catch_up && offer_skip ? 2 : 1),
 					[&](usz i, f32 at, f32 width)
 					{
-						clickable(targets, at, 693.f, width, items[i].keys);
+						clickable(targets, at, control_bar::centre, width, items[i].keys);
 					});
 			}
 		}
 
-		static void draw_watcher_status(layer& out, const fonts& type, const ::pbd::spectator::presentation& display)
+		// Whether the analysis history draws: the game shows and has played at least one frame.
+		static bool analyzing(const pbd::spectator::presentation& display)
+		{
+			return !display.hidden && display.analyze && display.native_through != 0;
+		}
+
+		static void draw_watcher_status(layer& out, const fonts& type, const pbd::spectator::presentation& display)
 		{
 			// Watcher status: a top-centre band under the stock HUD. The mode, the players with the set score between them,
 			// then how far behind live the view runs (or the analyzed game, frame and sync state), separated by thin rules.
@@ -423,10 +363,9 @@ namespace rsx
 			f32 content = 0.f;
 			for (usz i = 0; i < count; ++i)
 				content += text_width(runs[i].f, runs[i].text) + (i ? 2.f * gap + 1.f : 0.f);
-			const f32 left = std::round(640.f - content / 2.f) - 72.f, right = left + content + 144.f;
-			band_strip(out, layer::b_under, band_fill, left, right, 92.f, 126.f);
-			band_strip(out, layer::b_lines, rgb(0xE9EEED, .16f), left, right, 92.f, 93.f);
-			f32 x = left + 72.f;
+			const auto at = centred_band(content);
+			band_frame(out, at, 92.f, 126.f);
+			f32 x = at.text();
 			for (usz i = 0; i < count; ++i)
 			{
 				if (i)
@@ -438,14 +377,14 @@ namespace rsx
 			}
 		}
 
-		static void draw_analysis_history(layer& out, const atlas_ref& atlas, const ::pbd::spectator::presentation& display)
+		static void draw_analysis_history(layer& out, const atlas_ref& atlas, const pbd::spectator::presentation& display)
 		{
 			// Both pads' executed history in the Practice columns, newest on top, the attack buttons as the watcher's own
 			// controller shows them. A count in gold marks a run whose applied word differs from the recorded one.
-			const auto faces = face_diamond_for(::pbd::controllers::read_display());
+			const auto faces = face_diamond_for(pbd::controllers::read_display());
 			for (u32 port = 0; port < 2; ++port)
 			{
-				const u32 runs_held = std::min<u32>(display.history_count[port], ::pbd::spectator::presentation::history_runs);
+				const u32 runs_held = std::min<u32>(display.history_count[port], pbd::spectator::presentation::history_runs);
 				history_column(out, atlas, port, runs_held, [&](u32 i)
 					{
 						const auto& held = display.history[port][runs_held - 1 - i];
@@ -469,19 +408,19 @@ namespace rsx
 				visible = false;
 				return;
 			}
-			const auto display = ::pbd::spectator::load_presentation(static_cast<u64>(Emu.GetEmulationIdentifier()));
+			const auto display = pbd::spectator::load_presentation(static_cast<u64>(Emu.GetEmulationIdentifier()));
 			visible = display.active;
 			m_compiled.clear();
 			if (!visible)
 				return;
 			m_cover = display.hidden;
-			m_analyze = !m_cover && display.analyze && display.native_through != 0;
+			m_analyze = analyzing(display);
 			static const fonts type = preload_fonts();
 			// The revisions are read before their values, so a screen or a view published meanwhile is drawn by the next update
 			// (get_compiled checks both). The watcher's turn in the lobby shows over the cover as over the game (turn_shown).
-			m_screen_revision = ::pbd::spectator_ui::revision();
-			m_view_revision = ::pbd::watch_view::revision();
-			const auto screen = ::pbd::spectator_ui::load(static_cast<u64>(Emu.GetEmulationIdentifier()));
+			m_screen_revision = pbd::spectator_ui::revision();
+			m_view_revision = pbd::watch_view::revision();
+			const auto screen = pbd::spectator_ui::load(static_cast<u64>(Emu.GetEmulationIdentifier()));
 			layer out;
 			if (m_cover)
 			{
@@ -497,17 +436,17 @@ namespace rsx
 			// and only while a fight is on screen: nothing in the intros, at a K.O. or between rounds. The tournament score strip
 			// over the life bars has its own rule (strip_shown): it stays in a broadcast and between fights. The view the player
 			// chose (pbd_watch_view.h), read once here, says which groups draw.
-			const auto parts = ui::parts(screen, ::pbd::watch_view::current(), m_analyze, display.broadcast);
-			const u64 now_ms = ::pbd::spectator_ui::steady_ms();
+			const auto parts = ui::parts(screen, pbd::watch_view::current(), m_analyze, display.broadcast);
+			const u64 now_ms = pbd::steady_ms();
 			if (parts.strip)
-				pbd::score_strip::draw(out, ui::strip_of(screen));
+				pbd_ui::score_strip::draw(out, ui::strip_of(screen));
 			if (parts.status)
 				draw_watcher_status(out, type, display);
 			if (parts.notice)
 				draw_notice(out, type, *screen.notice, ui::preview_opacity(screen.notice_since_ms, now_ms));
 			if (parts.turn)
 				draw_turn(out, *screen.turn);
-			if (parts.bar || parts.preview || parts.chat || parts.profiles)
+			if (parts.bar || parts.preview || parts.chat)
 			{
 				const auto atlas = atlas_ref::pick(m_output_scale, pbd_xbox_glyphs());
 				watcher_screen_drawing draw{out, type, atlas, screen, now_ms, targets, parts};
@@ -524,9 +463,9 @@ namespace rsx
 			if (Emu.IsStopped())
 				return {};
 			// A newly requested hide cannot compose a stale exposed frame between update and compilation.
-			const auto display = ::pbd::spectator::load_presentation(static_cast<u64>(Emu.GetEmulationIdentifier()));
-			if (display.active != visible || display.hidden != m_cover || m_analyze != (!display.hidden && display.analyze && display.native_through != 0) ||
-				m_screen_revision != ::pbd::spectator_ui::revision() || m_view_revision != ::pbd::watch_view::revision())
+			const auto display = pbd::spectator::load_presentation(static_cast<u64>(Emu.GetEmulationIdentifier()));
+			const bool picture_changed = display.active != visible || display.hidden != m_cover || analyzing(display) != m_analyze;
+			if (picture_changed || m_screen_revision != pbd::spectator_ui::revision() || m_view_revision != pbd::watch_view::revision())
 				update(0);
 			return m_compiled;
 		}

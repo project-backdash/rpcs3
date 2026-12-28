@@ -1,24 +1,93 @@
-# Paired starts for continued-game watching
+# Paired game starts
 
-`pbd-paired-game-start-1` keeps both complete original canonical envelopes, named `left` and `right`, with each PC's native generation and original envelope identity. The source is always `left`, the existing canonical input publisher. Neither envelope is edited to agree with the other. Paired publication also carries player display records.
+A watcher can join a set that is already past its first game. Its copy of the game then starts from a
+[start capsule](game-start-capsule.md) instead of a fresh boot. Both fighters' games write a capsule for the same game. A
+paired start carries both, so that one player's file alone cannot decide what the watcher sees.
 
-Agreement compares all fields, array elements and actor bytes except this fixed list:
+Source: `rpcs3/Emu/PBD/core/match/pbd_paired_game_start.cpp`. The pair travels in the watcher's
+[session file](spectator-wire.md#session-file) as `capsuleStart.pairedStart`.
 
-| Local value | Source and playback policy |
-| --- | --- |
-| `capsule.generatorContext.mt.index` and `.words`, and the same fields beneath `carryOver.styleProducer.generatorContext` | `pbd_function_hook_state.h` documents the ambient-sound manager's host-derived MT seed. The index remains bounded to 0–624 and the inventory to 624 u32 words. Stability/coherence claims must still agree. Paired playback leaves the watcher's own MT inventory in place at both generator restores. Every simulation generator is restored as before. |
-| `capsule.carryOver.nativeInputContext.counter` | `pbd_tick_input.cpp` documents where the game increments this counter and where it resets it asynchronously. Playback retains the local clock, as the replay initializer already does. |
-| The bone-root pointer word of each actor record | That pointer belongs to the boot that made it. `pbd_replay_actor_records.h` validates its local back-link and retains that local object during restoration. All other 4,504 actor bytes must agree. |
+## Fields
 
-Unknown differences refuse. Missing carried fields refuse. The list is code, never supplied by a capture or derived from observed differences. Neither player capture nor player execution changes.
+| Field | Value |
+|---|---|
+| `schema` | `pbd-paired-game-start-1` |
+| `source` | Always `left`: the watcher plays the left player's capsule and inputs |
+| `captures.left`, `captures.right` | One capture for each player, unedited |
+| `proof` | The facts of the first frame after the start |
 
-The service builds a paired start only from both authenticated fighter publications, the agreed native round start, and the actual paired confirmed successor input. Its `proof` contains the original 48 bytes of that first frame's sync facts, its digital frame ordinal and the existing sync encoding/definition. A full sync mask of 7 is required for the first frame. The capsule's original initializer segment and the successor's input segment remain distinct. The launcher checks the proof against the first retained input; the native channel checks the same bytes before receipt. Existing native coordinate and combat-hash checks gate every executed frame. A mismatch stops watching and the continued-set recovery waits for the next game.
+A capture has exactly these fields:
 
-Negotiation requires the existing capsule switch plus `PBD_SPECTATOR_PAIRED_STARTS_ENABLED=1`, the publisher/consumer capability `spectate-capsule-2`, and watch capability `spectator-native-3`. Older services, publishers and watchers keep the exact-agreement contract. A native paired session uses `pbd-spectator-session-2` and the explicit `PBD_SPECTATOR_NATIVE_3=1` gate as well as the capsule initializer gate. Older native readers reject that session version. A session of version 1 cannot contain a paired start.
+| Field | Value | Limit |
+|---|---|---|
+| `generation` | The generation of the game that wrote it, as decimal text | 1 to 20 digits, no leading zero |
+| `envelope` | The envelope as text, exactly as that game wrote it | 65,536 bytes, 16,384 JSON values |
+| `envelopeIdentity` | The envelope's SHA-256 as the launcher checked it | 64 lower-case hex digits |
+| `buildFamily` | The build family of the emulator that wrote it, in both captures or in neither | 64 lower-case hex digits |
 
-The native binding covers both complete envelopes, the first-frame proof and the selected capsule. It distinguishes the verified local `emulatorSha256` from `capsuleStart.recordingEmulatorSha256`, the immutable source build identity. The source build identity is retained when the consumer build differs. The game executable identity and complete capsule schema remain exact, and execution must reproduce the original frame facts before a live picture is accepted.
+A Windows and a Linux player run two emulator files of one build family, which their match required of both. Their captures name it. Without it
+both sides must be the same file.
 
-The two `rpcs3/tests/pbd/fixtures/paired-start-*.json` files contain launcher manifests for both sides of paired
-game starts, with the actor-record bytes zero-filled and synthetic set ids, member ids and names. Native tests read those manifests, reject version downgrade, missing capability and unlisted RNG
-differences, bind the recorded first frame, and stop on a changed input proof or executed combat hash. These
-examples exercise protocol validation. Confirming game execution also requires native tests and two-PC playback.
+The envelope uses schema `pbd-game-start-capsule-envelope-1` and has exactly `schema`, `game`, `sourceBoundary`, `build` and
+`capsule`. `build` has exactly `capsuleSchema`, `emulatorSha256` and `gameExecutableSha256`.
+
+The proof has exactly these fields:
+
+| Field | Value |
+|---|---|
+| `encoding` | `pbd-sync-facts-v1` |
+| `definition` | `pbd-peer-sync-v3` |
+| `firstFrame` | The number of the first input frame, equal to `capsuleStart.firstFrame` |
+| `factsHex` | The 48 bytes of that frame's [sync record](spectator-wire.md#sync-record), in lower-case hex |
+
+The record must name the boundary after `sourceBoundary`, the segment in `inputSegment`, all three hashes (mask 7), a scene of at
+most 32 and a gate hold of 0 or 1.
+
+## What must agree
+
+The two envelopes must be equal in every field, array element and actor byte. The list of exceptions is part of the code. A
+capture cannot add to it.
+
+| Value | Why the two PCs may differ | What the watcher uses |
+|---|---|---|
+| `generatorContext.mt.index` and `mt.words` | The game seeds its ambient sound from the PC | Its own values |
+| The same two fields in `carryOver.styleProducer.generatorContext` | The same | Its own values |
+| `carryOver.nativeInputContext.counter` | The game resets this counter outside the frame loop | Its own counter |
+| The bone-root pointer in each actor record | It points at an object of one boot | Its own pointer |
+| `quiet` and `words` of each person in `carryOver.backgroundCharacters` | Where background people stand is only drawn, and the fight never reads it | The left player's |
+| `build.emulatorSha256`, when the captures name one build family | Each envelope keeps the hash of its own file | Neither |
+
+The excepted values are still checked: an index is at most 624, there are 624 words of 32 bits, and a counter and each value of a background
+person are 32-bit numbers. The number of background people, their order and each `kind` must be equal. The actor records are 4,512 bytes; all
+but the two pointers of 4 bytes must be equal.
+
+The left capsule must also equal `capsuleStart.capsule`, without exceptions. Both capsules must hold every carried field, because a
+fresh boot cannot rebuild a value that the last game left behind.
+
+## Checks
+
+| Step | Check | Refusal |
+|---|---|---|
+| Session file | Schema `pbd-spectator-session-2` and a paired start come together, never one without the other | `spectator_paired_start_required` |
+| Launch | `PBD_SPECTATOR_NATIVE_3=1`, besides `PBD_SPECTATOR_NATIVE_2=1` for any capsule start | `spectator_paired_start_unavailable` |
+| Pair | Two captures that name a build family name the same one | `spectator_paired_start_build_family` |
+| Pair | The rules above, and the left capture comes from the emulator named in `recordingEmulatorSha256` | `spectator_paired_start_invalid` |
+| First input packet | Its first sync record equals the proof, byte for byte | `capsule_proof_mismatch` |
+| First frame | Coordinates equal the record; a difference in a hash is noted and played on, unless the session asks for exact hashes | `peer_sync_hash_mismatch` |
+
+`emulatorSha256` in the session file is the watcher's own emulator. `recordingEmulatorSha256` is the players' emulator. The two may
+differ. The game executable and the capsule schema must be the same in both captures.
+
+The service collects the captures and offers paired starts, and the launcher checks each envelope against its identity. Their switches
+and capability names belong to those repositories.
+
+## Tests
+
+`rpcs3/tests/pbd/spectator_start_test.cpp` builds paired session files in code; there are no recorded sample files.
+
+- `OriginalPairedGameStartsRequireTheirOwnSessionVersion` accepts two made-up pairs. It refuses them under the older schema, without the
+  launch switch and with a generator difference that is not on the list.
+- `PairedFirstFrameMustExecuteItsOriginalFullProof` refuses a first packet that does not carry the proof, and a first frame whose fighter
+  or input-history hash differs.
+
+They check the reader. Whether a joined game plays on correctly needs a watched match between two PCs.

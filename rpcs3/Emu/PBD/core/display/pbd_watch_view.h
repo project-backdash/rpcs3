@@ -1,8 +1,5 @@
 #pragma once
 
-#include "Emu/PBD/core/session/pbd_environment_snapshot.h"
-#include "Emu/PBD/core/util/pbd_json_reader.h"
-
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -84,36 +81,14 @@ namespace pbd::watch_view
 	}
 
 	// game.watchView in the launcher's saved settings (PBD_GAME_SETTINGS_JSON); Full when it is absent or unknown.
-	inline view saved(std::string_view settings)
-	{
-		const auto parsed = pbd::json::detail::json_parser(settings).parse();
-		const auto* game = parsed.value ? parsed.value->find("game") : nullptr;
-		const auto* choice = game && game->kind == pbd::json::json_kind::object ? game->find("watchView") : nullptr;
-		return choice && choice->kind == pbd::json::json_kind::string ? parse(choice->text) : view::full;
-	}
+	view saved(std::string_view settings);
 
 	// A game held ready before the player's last press was saved still starts from what was saved when it booted, so the
 	// launcher hands it the saved view as it binds the held game to a replay or a set: watch-view.json in the held game's
 	// channel folder, written before the bind, {"schema":"pbd-watch-view-1","view":"clean"}. Exactly those two fields and one
 	// of the four names; anything else is ignored and the view stays as the game started.
 	inline constexpr std::string_view file_name = "watch-view.json";
-	inline constexpr std::string_view file_schema = "pbd-watch-view-1";
-	inline std::optional<view> handed(std::string_view text)
-	{
-		if (text.empty() || text.size() > 256)
-			return std::nullopt;
-		const auto parsed = pbd::json::detail::json_parser(text, 8, 256).parse();
-		if (!parsed.value || parsed.value->kind != pbd::json::json_kind::object || parsed.value->fields.size() != 2 ||
-			!pbd::json::detail::is(parsed.value->find("schema"), file_schema))
-			return std::nullopt;
-		const auto* choice = parsed.value->find("view");
-		if (!choice || choice->kind != pbd::json::json_kind::string)
-			return std::nullopt;
-		const auto picked = parse(choice->text);
-		if (name(picked) != choice->text)
-			return std::nullopt;
-		return picked;
-	}
+	std::optional<view> handed(std::string_view text);
 
 	// The view of this run. Only the start-up read, the handed view and the player write it; each overlay reads it once per
 	// compose, so all of its layers agree, and rebuilds when the revision moves.
@@ -127,70 +102,27 @@ namespace pbd::watch_view
 	{
 		inline state shared;
 
-		inline void store(state& s, view v) noexcept
-		{
-			if (s.value.exchange(static_cast<std::uint8_t>(v), std::memory_order_acq_rel) != static_cast<std::uint8_t>(v))
-				s.revision.fetch_add(1, std::memory_order_acq_rel);
-		}
+		void store(state& s, view v) noexcept;
 	} // namespace detail
 
-	inline view current(const state& s = detail::shared) noexcept
-	{
-		const auto value = s.value.load(std::memory_order_acquire);
-		return value < view_count ? static_cast<view>(value) : view::full;
-	}
-	inline std::uint64_t revision(const state& s = detail::shared) noexcept
-	{
-		return s.revision.load(std::memory_order_acquire);
-	}
+	view current(const state& s = detail::shared) noexcept;
+	std::uint64_t revision(const state& s = detail::shared) noexcept;
 	// Changed by the player in this run. The settings carry it from then on, even when it is back at the start value.
-	inline bool changed(const state& s = detail::shared) noexcept
-	{
-		return s.changed.load(std::memory_order_acquire);
-	}
+	bool changed(const state& s = detail::shared) noexcept;
 
 	// The value this run starts with, set once when a replay's viewer or a watch is configured, before its first frame is
 	// drawn, so a saved Clean never shows the controls first. A later call, or one after the player's press, changes nothing.
-	inline void start(view saved_view, state& s = detail::shared) noexcept
-	{
-		if (s.started.exchange(true, std::memory_order_acq_rel) || changed(s))
-			return;
-		detail::store(s, saved_view);
-	}
-	inline void start_from_environment(state& s = detail::shared)
-	{
-		const char* settings = pbd::configuration::current().find("PBD_GAME_SETTINGS_JSON");
-		start(settings ? saved(settings) : view::full, s);
-	}
+	void start(view saved_view, state& s = detail::shared) noexcept;
+	void start_from_environment(state& s = detail::shared);
 
 	// The view handed to a held game at bind. It is the launcher's saved value, not a change of this run's.
-	inline void hand(view v, state& s = detail::shared) noexcept
-	{
-		s.started.store(true, std::memory_order_release);
-		if (!changed(s))
-			detail::store(s, v);
-	}
+	void hand(view v, state& s = detail::shared) noexcept;
 
 	// The HUD button: the next view.
-	inline void cycle(state& s = detail::shared) noexcept
-	{
-		s.started.store(true, std::memory_order_release);
-		s.changed.store(true, std::memory_order_release);
-		auto value = s.value.load(std::memory_order_acquire);
-		while (!s.value.compare_exchange_weak(value, static_cast<std::uint8_t>(next(value < view_count ? static_cast<view>(value) : view::full)),
-			std::memory_order_acq_rel))
-		{
-		}
-		s.revision.fetch_add(1, std::memory_order_acq_rel);
-	}
+	void cycle(state& s = detail::shared) noexcept;
 
 	// A click on the picture while the view hides the controls: everything comes back.
-	inline void show_all(state& s = detail::shared) noexcept
-	{
-		s.started.store(true, std::memory_order_release);
-		s.changed.store(true, std::memory_order_release);
-		detail::store(s, view::full);
-	}
+	void show_all(state& s = detail::shared) noexcept;
 
 	// An absent set leaves only the name tabs and crest. A zero length keeps the score blocks, even at 0-0, but leaves
 	// the FIRST TO caption off the crest.
@@ -221,12 +153,7 @@ namespace pbd::watch_view
 
 	public:
 		// Any pointer event; true when it is a press on a window that already had the focus.
-		bool pointer(bool press, bool focused) noexcept
-		{
-			const bool counted = press && m_focused;
-			m_focused = focused;
-			return counted;
-		}
+		bool pointer(bool press, bool focused) noexcept;
 		void lost() noexcept
 		{
 			m_focused = false;

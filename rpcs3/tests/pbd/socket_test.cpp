@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <string_view>
+#include <utility>
 
 #ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
@@ -62,7 +63,8 @@ namespace
 		}
 		void send(std::string_view bytes)
 		{
-			check(::sendto(sender, bytes.data(), static_cast<int>(bytes.size()), 0, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) == static_cast<int>(bytes.size()));
+			check(::sendto(sender, bytes.data(), static_cast<int>(bytes.size()), 0, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) ==
+				  static_cast<int>(bytes.size()));
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 			while (!pbd::socket::readable(receiver, pbd::socket::invalid).direct)
 				check(std::chrono::steady_clock::now() < deadline);
@@ -102,6 +104,21 @@ PBD_TEST(PbdSocket, OversizedDatagramIsRejectedAndConsumed)
 	check(source.ss_family == AF_INET);
 	const auto next = receive(pair.receiver, bytes.data(), bytes.size(), source, length);
 	check(next.status == receive_status::nothing);
+}
+
+PBD_TEST(PbdSocket, AWaitThatFailsNamesItsErrorAndTakesItsTime)
+{
+	using namespace pbd::socket;
+	udp_pair pair;
+	check(pair.open());
+	const auto quiet = readable(pair.receiver, invalid);
+	check(!quiet.error && !quiet.direct && !quiet.local);
+	const auto closed = std::exchange(pair.receiver, invalid);
+	pbd::socket::close(closed);
+	const auto began = std::chrono::steady_clock::now();
+	const auto broken = readable(closed, invalid);
+	check(broken.error && !broken.direct && !broken.local, "a closed socket looked like a quiet one");
+	check(std::chrono::steady_clock::now() - began >= std::chrono::milliseconds(wait_ms / 2), "a failed wait returned at once");
 }
 
 PBD_TEST(PbdSocket, SendErrorsUseTheNativeSocketResult)

@@ -399,7 +399,7 @@ public:
 	ppu_thread* next_ppu{}; // LV2 PPU running queue's node link
 	bool ack_suspend = false;
 
-	// PBD: allocated once, retained independently by a census during teardown.
+	// PBD: the registers this thread hands to a freeze report. The report shares it, so it can still read when the thread is gone.
 	const std::shared_ptr<pbd::requested_snapshot<pbd::freeze_probe::ppu_snapshot>> pbd_freeze_snapshot =
 		pbd::freeze_probe::make_ppu_snapshot();
 	void cpu_work() override;

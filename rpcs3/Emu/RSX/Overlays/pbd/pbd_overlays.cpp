@@ -1,15 +1,20 @@
 #include "stdafx.h"
 #include "pbd_overlays.h"
-#include "overlay_pbd_draw.h"
+#include "pbd_overlay_drawing.h"
 #include "Emu/RSX/Overlays/overlay_manager.h"
 #include "Emu/Io/pad_config.h"
+#include "Emu/PBD/core/display/pbd_settings_run.h"
 #include "Emu/PBD/core/match/pbd_set_channel.h"
-#include "Emu/PBD/emulator/match/pbd_direct_match.h"
+#include "Emu/PBD/core/practice/pbd_advantage_tone.h"
+#include "Emu/PBD/core/replay/pbd_replay_viewer_model.h"
+#include "Emu/PBD/emulator/replay/pbd_direct_match.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "Emu/PBD/emulator/customs/pbd_costume_panel.h"
+
+#include <algorithm>
 
 // The PBD overlays' creation order and the helpers they share.
 
@@ -17,44 +22,35 @@ namespace rsx
 {
 	namespace overlays
 	{
-		// Net overlay: decided and logged once per process.
 		bool pbd_net_overlay_wanted()
 		{
-			static const bool wanted = []
-			{
-				const auto& decision = ::pbd::live_stats::net_process_decision();
-				if (decision.compact)
-					rsx_log.notice("Showing both input delays during the set");
-				else if (decision.why == ::pbd::live_stats::note::on)
-					rsx_log.notice("PBD_NET_OVERLAY=1: connection line on (host-side only; frame-gate captures force it off)");
-				else if (decision.why != ::pbd::live_stats::note::none)
-					rsx_log.warning("PBD_NET_OVERLAY off (%s%s)", ::pbd::live_stats::describe(decision.why), decision.variable ? decision.variable : "");
-				if (decision.show() && !g_cfg.misc.use_native_interface)
+			static pbd::configuration::decoded_switch<bool> wanted;
+			return wanted.get([](const auto&)
 				{
-					rsx_log.warning("PBD_NET_OVERLAY ignored: native UI off");
-					return false;
-				}
-				return decision.show();
-			}();
-			return wanted;
+					const auto& decision = pbd::live_stats::net_decision();
+					if (decision.compact)
+						rsx_log.notice("Showing both input delays during the set");
+					else if (decision.why == pbd::live_stats::note::on)
+						rsx_log.notice("PBD_NET_OVERLAY=1: connection line on (captured frames never show it)");
+					else if (decision.why != pbd::live_stats::note::none)
+						rsx_log.warning("PBD_NET_OVERLAY off (%s%s)", pbd::live_stats::describe(decision.why), decision.variable ? decision.variable : "");
+					if (decision.show() && !g_cfg.misc.use_native_interface)
+					{
+						rsx_log.warning("PBD_NET_OVERLAY ignored: native UI off");
+						return false;
+					}
+					return decision.show();
+				});
 		}
 
 		// The active controller selects Xbox plates for Xbox and Steam Deck, PlayStation plates otherwise. Without an active
 		// controller, PBD_PRACTICE_GLYPHS overrides the first player's XInput/PlayStation fallback.
-		bool pbd_xbox_glyphs()
+		bool pbd_xbox_glyphs(const pbd::controllers::display& shown)
 		{
-			const auto live = ::pbd::controllers::read_display();
-			if (live.active)
-				return live.family == "xbox" || live.family == "steamdeck";
-			static const int forced = []
-			{
-				const char* value = ::pbd::configuration::current().find("PBD_PRACTICE_GLYPHS");
-				if (!value || !*value)
-					return -1;
-				return std::string_view(value) == "xbox" ? 1 : 0;
-			}();
-			if (forced >= 0)
-				return forced == 1;
+			if (shown.active)
+				return pbd_ui::xbox_plates(shown);
+			if (const char* forced = pbd::configuration::current().find("PBD_PRACTICE_GLYPHS"); forced && *forced)
+				return std::string_view(forced) == "xbox";
 #ifdef _WIN32
 			return g_cfg_input.player[0]->handler.get() == pad_handler::xinput;
 #else
@@ -65,23 +61,42 @@ namespace rsx
 		// The label of an Attack Info or Frame Data row, drawn at the left of a cell whose value is right-aligned in the
 		// same room. The full label shows while the value leaves space for it; a longer value takes the line's short label,
 		// and whichever label is left is cut to the space that remains, so the value never runs into it.
-		std::u32string pbd_panel_label(font* f, const ::pbd::practice::panel_line& line, std::string_view label, f32 room)
+		static std::u32string panel_label(font* f, const pbd::practice::panel_line& line, f32 room)
 		{
 			constexpr f32 gap = 8.f;
-			const f32 space = room - gap - pbd::text_width(f, utf8_to_u32string(line.value));
-			const auto full = utf8_to_u32string(label);
-			if (line.short_label.empty() || pbd::text_width(f, full) <= space)
-				return pbd::fit_text(f, full, space);
-			return pbd::fit_text(f, utf8_to_u32string(line.short_label), space);
+			const f32 space = room - gap - pbd_ui::text_width(f, utf8_to_u32string(line.value));
+			const auto full = utf8_to_u32string(line.label);
+			if (line.short_label.empty() || pbd_ui::text_width(f, full) <= space)
+				return pbd_ui::fit_text(f, full, space);
+			return pbd_ui::fit_text(f, utf8_to_u32string(line.short_label), space);
 		}
 
-		// Practice and replay share the value's tone and gold marking for the chosen reaction branch.
-		void pbd_panel_value(pbd::layer& out, font* f, const ::pbd::practice::panel_line& line, f32 right, f32 y)
+		static color4f advantage_colour(pbd::practice::advantage_tone tone)
 		{
-			using namespace pbd;
-			color4f tint = line.value == ::pbd::practice::unknown_value ? text_3 : text_1;
-			if (line.label == "Frame Advantage" && line.value != ::pbd::practice::unknown_value)
-				tint = advantage_colour(::pbd::practice::advantage_tone_of(line.value));
+			using namespace pbd_ui;
+			using pbd::practice::advantage_tone;
+			switch (tone)
+			{
+			case advantage_tone::green:
+				return rgb(0x72D68C);
+			case advantage_tone::yellow:
+				return rgb(0xF2DD6E);
+			case advantage_tone::orange:
+				return rgb(0xF59A52);
+			case advantage_tone::red:
+				return crimson;
+			default:
+				return text_1;
+			}
+		}
+
+		// The value, right-aligned: a frame advantage in the colour of its tone, and the part the line marks in gold.
+		static void panel_value(pbd_ui::layer& out, font* f, const pbd::practice::panel_line& line, f32 right, f32 y)
+		{
+			using namespace pbd_ui;
+			color4f tint = line.value == pbd::practice::unknown_value ? text_3 : text_1;
+			if (line.advantage && line.value != pbd::practice::unknown_value)
+				tint = advantage_colour(pbd::practice::advantage_tone_of(line.value));
 			const auto value = utf8_to_u32string(line.value);
 			const f32 x = right - text_width(f, value);
 			const usz marked_at = std::min<usz>(line.marked_at, value.size());
@@ -98,94 +113,71 @@ namespace rsx
 			out.text(f, tint, mark_x + text_width(f, mark), y, whole.substr(marked_at + marked_size));
 		}
 
+		// Attack Info or Frame Data over the fight, the same in Practice and in a replay: a light colourless shade keeps the
+		// words readable without tinting the picture.
+		void pbd_panel(pbd_ui::layer& out, font* f, const pbd::practice::panel_rect& rect, std::span<const pbd::practice::panel_line> lines)
+		{
+			using namespace pbd_ui;
+			constexpr f32 inset = 11.f;
+			out.rect(layer::b_under, rgb(0x000000, .34f), rect.x, rect.y, rect.w, rect.h);
+			out.rect(layer::b_lines, top_edge, rect.x, rect.y, rect.w, 1.f);
+			out.rect(layer::b_lines, hairline, rect.x, rect.y + rect.h - 1.f, rect.w, 1.f);
+			for (usz i = 0; i < lines.size(); i++)
+			{
+				const auto cell = pbd::practice::panel_line_rect(rect, i, lines.size());
+				const f32 base = baseline(f, cell.y + cell.h / 2.f);
+				out.text(f, text_2, cell.x + inset, base, panel_label(f, lines[i], cell.w - 2.f * inset));
+				panel_value(out, f, lines[i], cell.x + cell.w - inset, base);
+			}
+		}
+
+		void pbd_scaled_overlay::set_render_viewport(u16 width, u16 height)
+		{
+			if (width && height)
+				m_output_scale = std::min(width / 1280.f, height / 720.f);
+		}
+
+		// Creates the overlay when it is wanted and does not exist yet.
+		template <typename Overlay>
+		static void create_missing(display_manager& manager, bool wanted)
+		{
+			if (!wanted || manager.get<Overlay>())
+				return;
+			auto created = manager.create<Overlay>();
+			std::lock_guard lock(manager);
+			created->init();
+		}
+
 		void create_pbd_overlays(display_manager& manager, bool net_wanted)
 		{
-			if (::pbd::practice::requested() && !manager.get<rsx::overlays::pbd_practice_overlay>())
-			{
-				auto practice_overlay = manager.create<rsx::overlays::pbd_practice_overlay>();
-				std::lock_guard lock(manager);
-				practice_overlay->init();
-			}
-			if (!manager.get<rsx::overlays::pbd_clip_overlay>())
-			{
-				auto clip_overlay = manager.create<rsx::overlays::pbd_clip_overlay>();
-				std::lock_guard lock(manager);
-				clip_overlay->init();
-			}
-			const bool spectator = ::pbd::spectator::watch_capable();
-			if ((::pbd::corner_chat::requested() || spectator) && !manager.get<rsx::overlays::pbd_corner_chat_overlay>())
-			{
-				auto chat_overlay = manager.create<rsx::overlays::pbd_corner_chat_overlay>();
-				std::lock_guard lock(manager);
-				chat_overlay->init();
-			}
-			if (spectator && !manager.get<rsx::overlays::pbd_spectator_overlay>())
-			{
-				auto watch_overlay = manager.create<rsx::overlays::pbd_spectator_overlay>();
-				std::lock_guard lock(manager);
-				watch_overlay->init();
-			}
+			const bool practice = pbd::practice::requested();
+			const bool spectator = pbd::spectator::watch_capable();
+			const bool set_screens = pbd::set_channel::set_screens_requested();
+			create_missing<pbd_practice_overlay>(manager, practice);
+			create_missing<pbd_clip_overlay>(manager, true);
+			create_missing<pbd_corner_chat_overlay>(manager, pbd::corner_chat::requested() || spectator);
+			create_missing<pbd_spectator_overlay>(manager, spectator);
 			// Held games bind their set after renderer startup, so reserve the costume layer for standby as well.
 			// Create it before the menu overlay so menu panels and waiting modals remain above it.
-			if (::pbd::costume_panel::requested(::pbd::set_channel::set_screens_requested(), ::pbd::practice::requested(), ::pbd::session_mode::customize(), ::pbd::session_mode::offline_versus()) &&
-				!manager.get<rsx::overlays::pbd_select_band_overlay>())
-			{
-				auto band_overlay = manager.create<rsx::overlays::pbd_select_band_overlay>();
-				std::lock_guard lock(manager);
-				band_overlay->init();
-			}
+			create_missing<pbd_select_band_overlay>(manager,
+				pbd::costume_panel::requested(set_screens, practice, pbd::session_mode::customize(), pbd::session_mode::offline_versus()));
 			// The VS cards: a lobby set has the launcher's card data, and so does a watcher (its watch_ui), whose cards draw
 			// while the watched game passes its VS screen, over the cover when it is up (pbd::vs_cards::watch_over_cover). A game
 			// held ready for a set gets them too, since it binds the set only after this. Before the menu overlay, like the
 			// band, and after the spectator overlay, so they draw above the cover.
-			if ((::pbd::set_channel::set_screens_requested() || spectator) && !manager.get<rsx::overlays::pbd_vs_cards_overlay>())
-			{
-				auto cards_overlay = manager.create<rsx::overlays::pbd_vs_cards_overlay>();
-				std::lock_guard lock(manager);
-				cards_overlay->init();
-			}
+			create_missing<pbd_vs_cards_overlay>(manager, set_screens || spectator);
 			// The same Ranked notices draw over live sets and saved replays, including games held before their file binds.
 			// Before the menu overlay, like the cards; without a published notice they remain invisible.
-			if ((::pbd::set_channel::set_screens_requested() || pbd_direct_match::requested()) && !manager.get<rsx::overlays::pbd_notice_overlay>())
-			{
-				auto notice_overlay = manager.create<rsx::overlays::pbd_notice_overlay>();
-				std::lock_guard lock(manager);
-				notice_overlay->init();
-			}
-			if ((::pbd::game_overlay::requested() || ::pbd::practice::requested()) && !manager.get<rsx::overlays::pbd_game_menu_overlay>())
-			{
-				auto menu_overlay = manager.create<rsx::overlays::pbd_game_menu_overlay>();
-				std::lock_guard lock(manager);
-				menu_overlay->init();
-			}
+			create_missing<pbd_notice_overlay>(manager, set_screens || pbd::direct_match::requested());
+			create_missing<pbd_game_menu_overlay>(manager, pbd::game_overlay::requested() || practice);
 			// After the menu overlay, so the search line stays on screen over Practice's pause menu.
-			if (::pbd::game_overlay::requested() && !manager.get<rsx::overlays::pbd_search_overlay>())
-			{
-				auto search_overlay = manager.create<rsx::overlays::pbd_search_overlay>();
-				std::lock_guard lock(manager);
-				search_overlay->init();
-			}
+			create_missing<pbd_search_overlay>(manager, pbd::game_overlay::requested());
 			// After the menu overlay, so the waits draw above the lobby's loading cover.
-			if (::pbd::session_wait::requested() && !manager.get<rsx::overlays::pbd_wait_overlay>())
-			{
-				auto wait_overlay = manager.create<rsx::overlays::pbd_wait_overlay>();
-				std::lock_guard lock(manager);
-				wait_overlay->init();
-			}
-			if (net_wanted && !manager.get<rsx::overlays::pbd_net_overlay>())
-			{
-				auto net_overlay = manager.create<rsx::overlays::pbd_net_overlay>();
-				std::lock_guard lock(manager);
-				net_overlay->init();
-			}
-
+			create_missing<pbd_wait_overlay>(manager, pbd::session_wait::requested());
+			create_missing<pbd_net_overlay>(manager, net_wanted);
+			create_missing<pbd_replay_overlay>(manager, pbd::replay_viewer::requested() && !pbd::live_stats::frames_captured());
 			// Last of the PBD overlays, so the in-game Settings menu draws over every other one.
-			if (::pbd::settings_menu::available() && !manager.get<rsx::overlays::pbd_settings_overlay>())
-			{
-				auto settings_overlay = manager.create<rsx::overlays::pbd_settings_overlay>();
-				std::lock_guard lock(manager);
-				settings_overlay->init();
-			}
+			create_missing<pbd_settings_overlay>(manager, pbd::settings_menu::available());
 		}
 	} // namespace overlays
 } // namespace rsx

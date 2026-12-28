@@ -9,6 +9,7 @@
 #include "util/vm.hpp"
 #include "util/asm.hpp"
 #include "Crypto/unzip.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 
 #include <charconv>
 
@@ -572,11 +573,12 @@ std::string jit_compiler::cpu(std::string_view _cpu)
 {
 	std::string m_cpu = std::string(_cpu);
 
-	if (m_cpu.empty() && utils::has_avx2() && utils::has_fma3())
+	if (m_cpu.empty() && utils::has_avx2() && utils::has_fma3() && pbd::supported_title::running())
 	{
-		// One baseline for every PC with AVX2 and FMA3 (Intel Haswell, AMD Zen and later), so two players run the same
-		// translated code whatever their CPU generation. cpu_translator::initialize picks its FMA and AVX-512 paths from this
-		// name: the host's own name would send AVX-512 CPUs down arithmetic paths the others never take.
+		// In the supported title one baseline for every PC with AVX2 and FMA3 (Intel Haswell, AMD Zen and later), so two
+		// players run the same translated code whatever their CPU generation. cpu_translator::initialize picks its FMA and
+		// AVX-512 paths from this name: the host's own name would send AVX-512 CPUs down arithmetic paths the others never
+		// take.
 		m_cpu = "haswell";
 	}
 

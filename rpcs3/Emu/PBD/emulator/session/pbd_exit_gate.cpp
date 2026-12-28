@@ -1,119 +1,102 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/session/pbd_agreement_wait.h"
+#include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 
-bool pbd::session_runtime::boundary::wait_exit_gate(u32 s, u32 b, u32 lag)
+bool pbd::session_runtime::segment_agreement::exit_gate(u32 index)
 {
-	if (!exit_gate_decided(s, b, lag))
+	auto& gate = engine.session.gate;
+	if (!engine.session.enabled || !gate.enabled || !match.peer.enabled)
+		return false;
+	bool hold = false;
+	if (gate.seg && gate.seg == engine.session.segments.number)
 	{
-		const auto from = session_clock::now();
-		const auto pause_credit = peer_pause_credit();
-		auto last_send = from;
-		bool held = false;
-		const u32 announce = b > 0 ? b - 1 : 0;
-		bool emu_stopping = false, left_waiting = false, lobby_ended = false, stop_seen = false;
-		auto stop_read = from;
-		session_wait_modal waiting{session_wait_leave()};
-		peer_send(announce);
-		for (;;)
+		const u32 s = gate.seg, b = index, lag = gate.lag;
+		if (!gate.ready)
+			gate.ready = pbd::fn_hook::gate_ready_tick.load();
+		gate.through = b; // every test of an index below b has run (the handler of tick b runs after this boundary)
+
+		hold = !gate.opened; // once open, it stays open for its segment
+		if (hold && gate.ready && gate.ready - 1 + lag <= b)
 		{
-			peer_poll(announce);
-			if (lobby_wait_end())
+			// Open at b only if the other peer was ready at b - lag too. Undecided while its first ready index is unknown and its tests are
+			// not yet recorded through b - lag (with lockstep menus and lag > input delay this does not wait in practice).
+			if (exit_gate_hold_expired(s, b) || wait_exit_gate(s, b, lag))
+				return true;
+			const u32 r = gate.peer_ready.known(s) ? gate.peer_ready.slot(s).value : 0u;
+			// Widened: the other PC's index near the top of its range must not wrap into an early open on this PC alone.
+			if (r && u64{r} - 1 + lag <= b)
 			{
-				lobby_ended = true;
-				break;
+				hold = false;
+				gate.opened = true;
+				const auto text = pbd::json::object_writer{}
+				                      .string("type", "session_gate")
+				                      .integer("segment", s)
+				                      .integer("scene", engine.session.segments.scene)
+				                      .integer("local_ready", gate.ready - 1)
+				                      .integer("remote_ready", r - 1)
+				                      .integer("open", b)
+				                      .integer("lag", lag)
+				                      .line();
+				match.peer.file.write(text.data(), text.size());
 			}
-			if (match.peer.fault || exit_gate_decided(s, b, lag))
-				break;
-			if (pbd_emulation_stopping(ppu))
-			{
-				emu_stopping = true;
-				break;
-			}
-			if (!held)
-			{
-				held = true;
-				vm::temporary_unlock(ppu);
-			}
-			if (waiting.poll())
-			{
-				left_waiting = true;
-				break;
-			}
-			if (stop_file_written(stop_read))
-			{
-				stop_seen = true;
-				break;
-			}
-			if (session_clock::now() - last_send > std::chrono::milliseconds(10))
-			{
-				peer_send(announce);
-				last_send = session_clock::now();
-			}
-			if (peer_wait_expired(from, 60, pause_credit))
-			{
-				if (!match.peer.fault)
-					match.peer.fault = "session_exit_gate_timeout";
-				break;
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
-		waiting.end();
-		if (lobby_ended)
-		{
-			engine.end_callback();
-			return true;
-		}
-		if (emu_stopping || left_waiting || stop_seen)
-		{
-			if (emu_stopping)
-			{
-				pbd_session_log.warning("Emulation stopped at the exit gate of segment %u (boundary %u).", s, b);
-				finish(emulation_stopped);
-			}
-			else if (stop_seen)
-			{
-				pbd_session_log.warning("Stop seen at the exit gate of segment %u (boundary %u): session ended by the player.", s, b);
-				finish(engine.session.pending_end != collecting ? engine.session.pending_end : user_stopped);
-			}
-			else
-				leave_session_wait(b);
-			engine.end_callback();
-			return true;
-		}
-		if (match.peer.fault)
-		{
-			pbd_session_log.error("Guard '%s' failed at the exit gate of segment %u (boundary %u).", match.peer.fault, s, b);
-			finish(guard_failed);
-			engine.end_callback();
-			return true;
-		}
+	}
+	pbd::fn_hook::gate_hold.store(hold ? 1u : 0u);
+	return false;
+}
+
+bool pbd::session_runtime::segment_agreement::wait_exit_gate(u32 s, u32 b, u32 lag)
+{
+	if (exit_gate_decided(s, b, lag))
+		return false;
+	agreement_wait waiting{*this, b > 0 ? b - 1 : 0};
+	for (;;)
+	{
+		waiting.poll();
+		if (waiting.lobby_ended() || match.peer.fault || exit_gate_decided(s, b, lag))
+			break;
+		if (waiting.emulation_stopping() || waiting.left() || waiting.stop_seen())
+			break;
+		waiting.resend();
+		if (waiting.expired(60, "session_exit_gate_timeout"))
+			break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	const std::string place = fmt::format("at the exit gate of segment %u (boundary %u)", s, b);
+	if (waiting.close(place, b))
+		return true;
+	if (match.peer.fault)
+	{
+		pbd_session_log.error("Guard '%s' failed %s.", match.peer.fault, place);
+		finish(guard_failed);
+		return true;
 	}
 	return false;
 }
 
-bool pbd::session_runtime::boundary::exit_gate_decided(u32 s, u32 b, u32 lag)
+bool pbd::session_runtime::segment_agreement::exit_gate_decided(u32 s, u32 b, u32 lag)
 {
-	const u32 ready = engine.session.gate.peer_ready_seg[s % 8] == s ? engine.session.gate.peer_ready[s % 8] : 0u;
-	return ready != 0 || u64{engine.session.gate.peer_through_seg[s % 8] == s ? engine.session.gate.peer_through[s % 8] : 0u} + lag > b;
+	const auto& gate = engine.session.gate;
+	const u32 ready = gate.peer_ready.known(s) ? gate.peer_ready.slot(s).value : 0u;
+	return ready != 0 || u64{gate.peer_through.known(s) ? gate.peer_through.slot(s).value : 0u} + lag > b;
 }
 
 // This PC holds the screen until the other is ready, bounded like a blocked wait and never renewed by packets; past it
 // the session ends rather than opening the gate alone.
-bool pbd::session_runtime::boundary::exit_gate_hold_expired(u32 s, u32 b)
+bool pbd::session_runtime::segment_agreement::exit_gate_hold_expired(u32 s, u32 b)
 {
 	auto& gate = engine.session.gate;
 	if (!gate.waiting)
 	{
 		gate.waiting = true;
 		gate.waiting_from = session_clock::now();
-		gate.waiting_credit = peer_pause_credit();
+		gate.waiting_credit = peer().pause_credit();
 	}
-	if (!peer_wait_expired(gate.waiting_from, 60, gate.waiting_credit))
+	if (!peer().wait_expired(gate.waiting_from, 60, gate.waiting_credit))
 		return false;
 	if (!match.peer.fault)
 		match.peer.fault = "session_exit_gate_timeout";
 	pbd_session_log.error("Guard '%s' failed holding the exit gate of segment %u (boundary %u).", match.peer.fault, s, b);
 	finish(guard_failed);
-	engine.end_callback();
 	return true;
 }

@@ -1,6 +1,17 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/game/pbd_native_call.h"
+#include "Emu/PBD/emulator/replay/pbd_replay_native.h"
+#include "Emu/PBD/emulator/game/pbd_guest_call.h"
+#include "Emu/PBD/emulator/game/pbd_guest_code.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
+#include "Emu/PBD/emulator/game/pbd_supported_executable.h"
+#include "Emu/PBD/core/match/pbd_stage_rule.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_native.h"
+#include "Emu/PBD/emulator/rollback/pbd_owner_flags.h"
+#include "Emu/Cell/PPUThread.h"
+#include "Emu/System.h"
 
 LOG_CHANNEL(pbd_resource_log, "PBD Resource request");
 
@@ -12,6 +23,17 @@ namespace pbd::replay_native
 		// Accumulate flags deferred by the outermost owner_guard for prepare_resources diagnostics.
 		thread_local u32 deferred_flags = 0;
 		thread_local bool deferred_preemption = false;
+
+		// Refuses a request: names the reason to a caller that asked for it, and answers false.
+		auto refusing_through(const char** refusal) noexcept
+		{
+			return [refusal](const char* reason) noexcept
+			{
+				if (refusal)
+					*refusal = reason;
+				return false;
+			};
+		}
 
 		bool owner_flags_ok(const ppu_thread& ppu) noexcept
 		{
@@ -25,15 +47,21 @@ namespace pbd::replay_native
 			return true;
 		}
 
+		bool scene_manager_in_place() noexcept
+		{
+			return std::ranges::all_of(game_address::scene_manager_toc_slots, [](u32 slot)
+				{
+					return pbd::guest_memory::word(slot) == game_address::scene_manager;
+				});
+		}
 		bool owner_context_ok(ppu_thread& ppu, u64 generation, resource_mode mode = resource_mode::versus) noexcept
 		{
-			return pbd::practice::native::supported() && generation == static_cast<u64>(Emu.GetEmulationIdentifier()) &&
+			return pbd::supported_executable::running() && generation == static_cast<u64>(Emu.GetEmulationIdentifier()) &&
 			       get_current_cpu_thread() == &ppu && ppu.id == pbd::supported_game::main_ppu_id && ppu.gpr[2] == pbd::supported_game::toc &&
 			       !ppu.current_function && !pbd::practice::native::in_native_call() &&
 			       (mode == resource_mode::versus || mode == resource_mode::practice) &&
-			       pbd::practice::native::word(pbd::supported_game::game_mode_address) == static_cast<u32>(mode) &&
-			       pbd::practice::native::word(pbd::supported_game::toc - 0x7f04) == game_address::scene_manager &&
-			       pbd::practice::native::word(pbd::supported_game::toc - 0x7498) == game_address::scene_manager;
+			       pbd::guest_memory::word(pbd::supported_game::game_mode_address) == static_cast<u32>(mode) &&
+			       scene_manager_in_place();
 		}
 		bool owner_ok(ppu_thread& ppu, u64 generation, resource_mode mode = resource_mode::versus) noexcept
 		{
@@ -41,42 +69,83 @@ namespace pbd::replay_native
 		}
 		bool setters_ok()
 		{
-			return pbd::practice::native::body_matches(0x5ab44, 20, "046829de70f159efd02c9919ace69aea3a866292a7194dc3154aea028db23b86") &&
-			       pbd::practice::native::body_matches(0x1328c, 16, "382c6e79b6bb2b63c712facb6306a0e429ab4e808be7486977360df329a24f86") &&
-			       pbd::practice::native::body_matches(0x25da54, 200, "c43543e2fd2e1d6dacfdf5caa676ea2c4d4d3be30aa0422038079bfc0f480794") &&
-			       pbd::practice::native::body_matches(0x53c88, 620, "8ed063bd13630f70ed9da08e8bd06393f8f3113d5352f653b80faa4d8378d1bc");
+			return pbd::guest_code::body_matches(row_setter, 20, "046829de70f159efd02c9919ace69aea3a866292a7194dc3154aea028db23b86") &&
+			       pbd::guest_code::body_matches(stage_setter, 16, "382c6e79b6bb2b63c712facb6306a0e429ab4e808be7486977360df329a24f86") &&
+			       pbd::guest_code::body_matches(flow_setter, 200, "c43543e2fd2e1d6dacfdf5caa676ea2c4d4d3be30aa0422038079bfc0f480794") &&
+			       pbd::guest_code::body_matches(scene_handler, 620, "8ed063bd13630f70ed9da08e8bd06393f8f3113d5352f653b80faa4d8378d1bc");
+		}
+		bool initializer_ok()
+		{
+			return pbd::guest_code::body_matches(pbd::replay_memory::match_initialize_body);
+		}
+		// A match may only start in the state of the game that the three checks below cover. Each returns the refusal of the
+		// first condition that does not hold, or null.
+		const char* owner_refusal(ppu_thread& ppu, u64 generation) noexcept
+		{
+			if (!pbd::supported_executable::running())
+				return "native_match_title_or_executable_identity";
+			if (generation != static_cast<u64>(Emu.GetEmulationIdentifier()))
+				return "native_match_generation";
+			if (get_current_cpu_thread() != &ppu || ppu.id != pbd::supported_game::main_ppu_id)
+				return "native_match_owner_thread";
+			if (ppu.gpr[2] != pbd::supported_game::toc)
+				return "native_match_TOC";
+			if (ppu.current_function)
+				return "native_match_current_function";
+			return pbd::practice::native::in_native_call() ? "native_match_recursive_call" : nullptr;
+		}
+		const char* flow_refusal() noexcept
+		{
+			if (pbd::guest_memory::word(pbd::supported_game::game_mode_address) != pbd::supported_game::versus_mode)
+				return "native_match_mode";
+			if (!scene_manager_in_place())
+				return "native_match_flow_pointer";
+			return nullptr;
+		}
+		// The initializer reads each fighter's model, which the stock loader installs. Selection and style fields alone do not
+		// establish that a model is ready, so its owner and its header are checked before any write.
+		const char* fighters_refusal()
+		{
+			if (pbd::guest_memory::word(game_address::battle_actor_pointers_toc_slot) != game_address::actor_pointers[0] ||
+				pbd::guest_memory::word(game_address::actor_pointers[0]) != game_address::actor(0) ||
+				pbd::guest_memory::word(game_address::actor_pointers[1]) != game_address::actor(1))
+				return "native_match_actor_ownership";
+			for (u32 actor : {game_address::actor(0), game_address::actor(1)})
+			{
+				const u32 model = pbd::guest_memory::word(actor + actor_field::model);
+				std::array<u8, 0x20> header{};
+				if (!model || !vm::try_access(model, header.data(), header.size(), false))
+					return "native_match_actor_model_not_prepared";
+			}
+			return nullptr;
 		}
 		bool readback(const choices& selected) noexcept
 		{
-			return pbd::practice::native::word(game_address::selected_rows[0]) == selected.left &&
-			       pbd::practice::native::word(game_address::selected_rows[1]) == selected.right &&
-			       pbd::practice::native::word(pbd::supported_game::stage_address) == selected.stage;
+			return pbd::guest_memory::word(game_address::selected_rows[0]) == selected.left &&
+			       pbd::guest_memory::word(game_address::selected_rows[1]) == selected.right &&
+			       pbd::guest_memory::word(pbd::supported_game::stage_address) == selected.stage;
 		}
 		bool request_resources(ppu_thread& ppu, u64 generation, const choices& selected, const char** refusal, resource_mode mode) noexcept
 		{
-			const auto refuse = [&](const char* reason)
-			{
-				if (refusal)
-					*refusal = reason;
-				return false;
-			};
+			const auto refuse = refusing_through(refusal);
 			try
 			{
 				if (!can_prepare_resources(ppu, generation, selected, refusal, mode))
 					return false;
-				// Request game mode 4 with resource scene 2, keeping the battle type; the handler installs rows and
+				// Request VS mode with the resource load pending, keeping the battle type; the handler installs rows and
 				// styles before models allocate.
-				if (!pbd::practice::native::preserved_call(ppu, 0x5ab44, 0, selected.left))
+				if (!pbd::guest_call::call(ppu, row_setter, {0, selected.left}).done())
 					return refuse("resource_left_setter_failed");
-				if (!pbd::practice::native::preserved_call(ppu, 0x5ab44, 1, selected.right))
+				if (!pbd::guest_call::call(ppu, row_setter, {1, selected.right}).done())
 					return refuse("resource_right_setter_failed");
-				if (!pbd::practice::native::preserved_call(ppu, 0x1328c, selected.stage, 0))
+				if (!pbd::guest_call::call(ppu, stage_setter, {selected.stage}).done())
 					return refuse("resource_stage_setter_failed");
 				if (!readback(selected))
 					return refuse("resource_selection_readback");
-				if (!pbd::practice::native::preserved_call(ppu, 0x25da54, 4, 2))
+				if (!pbd::guest_call::call(ppu, flow_setter, {pbd::supported_game::versus_mode, pbd::supported_game::scene::resource_load}).done())
 					return refuse("resource_flow_setter_failed");
-				if (pbd::practice::native::word(game_address::scene_request) != 4 || pbd::practice::native::word(pbd::supported_game::subscene_address) != 2)
+				if (pbd::guest_memory::word(game_address::scene_request) != pbd::supported_game::versus_mode ||
+					pbd::guest_memory::word(pbd::supported_game::subscene_address) != pbd::supported_game::scene::resource_load)
 					return refuse("resource_flow_readback");
 				return true;
 			}
@@ -102,12 +171,7 @@ namespace pbd::replay_native
 	}
 	bool service_owner(ppu_thread& ppu, u64 generation, const char** refusal) noexcept
 	{
-		const auto refuse = [&](const char* reason)
-		{
-			if (refusal)
-				*refusal = reason;
-			return false;
-		};
+		const auto refuse = refusing_through(refusal);
 		try
 		{
 			if (generation != static_cast<u64>(Emu.GetEmulationIdentifier()) || get_current_cpu_thread() != &ppu)
@@ -147,11 +211,10 @@ namespace pbd::replay_native
 		{
 			// The title's vitality setup reads these per-side handicap halfwords and computes vitality itself.
 			// Character select also writes these fields; this setter supplies those bounded parameters without its input.
-			constexpr u32 vitality_setup = 0x12544;
 			if (!owner_ok(ppu, generation) || !left_percent || left_percent > 200 || !right_percent || right_percent > 200 ||
-				pbd::practice::native::word(pbd::supported_game::toc - 0x7f60) != pbd::supported_game::game_mode_address ||
-				pbd::practice::native::word(pbd::supported_game::toc - 0x60c8) != game_address::handicaps[0] ||
-				!pbd::practice::native::body_matches(vitality_setup, 0xe0,
+				pbd::guest_memory::word(game_address::vitality_mode_toc_slot) != pbd::supported_game::game_mode_address ||
+				pbd::guest_memory::word(game_address::handicaps_toc_slot) != game_address::handicaps[0] ||
+				!pbd::guest_code::body_matches(vitality_setup, 0xe0,
 					"1c83dd79453450c720700e159350e62c6c14f24f05abee1e053f181fd795fe9c"))
 				return false;
 			be_t<u16> left = static_cast<u16>(left_percent), right = static_cast<u16>(right_percent);
@@ -164,17 +227,13 @@ namespace pbd::replay_native
 		}
 		catch (...)
 		{
+			pbd_resource_log.error("Applying the handicap options failed: %s", pbd::current_exception_text());
 			return false;
 		}
 	}
 	bool can_prepare_resources(ppu_thread& ppu, u64 generation, const choices& selected, const char** refusal, resource_mode mode) noexcept
 	{
-		const auto refuse = [&](const char* reason)
-		{
-			if (refusal)
-				*refusal = reason;
-			return false;
-		};
+		const auto refuse = refusing_through(refusal);
 		try
 		{
 			if (!owner_context_ok(ppu, generation, mode))
@@ -185,13 +244,14 @@ namespace pbd::replay_native
 			}
 			if (ppu.cia != pbd::supported_game::boundary_pc || ppu.lr != pbd::supported_game::boundary_lr)
 				return refuse("resource_owner_boundary");
-			if (selected.left >= 85 || selected.right >= 85 || !pbd::stage_rule::loadable(selected.stage))
+			if (selected.left > pbd::supported_game::max_character_row || selected.right > pbd::supported_game::max_character_row ||
+				!pbd::stage_rule::loadable(selected.stage))
 				return refuse("resource_selection_range");
-			if (pbd::practice::native::word(pbd::supported_game::scene_address) != 3 ||
-				pbd::practice::native::word(pbd::supported_game::subscene_address) != 44)
+			if (pbd::guest_memory::word(pbd::supported_game::scene_address) != pbd::supported_game::scene::character_select ||
+				pbd::guest_memory::word(pbd::supported_game::subscene_address) != pbd::supported_game::scene::nothing_pending)
 				return refuse("resource_select_boundary");
-			if (mode == resource_mode::practice && (pbd::practice::native::word(game_address::scene_manager) != 6 ||
-													   pbd::practice::native::word(game_address::scene_request) != 14))
+			if (mode == resource_mode::practice && (pbd::guest_memory::word(game_address::scene_manager) != game_address::manager_on_select ||
+													   pbd::guest_memory::word(game_address::scene_request) != game_address::no_mode_request))
 				return refuse("resource_practice_boundary");
 			if (!setters_ok())
 				return refuse("resource_setters_unverified");
@@ -205,7 +265,7 @@ namespace pbd::replay_native
 		}
 		catch (...)
 		{
-			return refuse("resource_admission_exception");
+			return refuse("resource_check_exception");
 		}
 	}
 	bool prepare_resources(ppu_thread& ppu, u64 generation, const choices& selected, const char** refusal, resource_mode mode) noexcept
@@ -223,39 +283,26 @@ namespace pbd::replay_native
 	{
 		try
 		{
-			// Scene 2 with pending scene 3 leads to model allocation in scene 10; keep the stock transition intact.
-			return owner_ok(ppu, generation) && ppu.cia == 0x53ee4 && setters_ok() && readback(selected) &&
-			       pbd::practice::native::word(pbd::supported_game::scene_address) == 2 &&
-			       pbd::practice::native::word(pbd::supported_game::subscene_address) == 3;
+			// The resource load with the character select pending leads to model allocation on the VS screen; keep the stock
+			// transition intact.
+			return owner_ok(ppu, generation) && ppu.cia == pbd::replay_memory::resource_handoff && setters_ok() && readback(selected) &&
+			       pbd::guest_memory::word(pbd::supported_game::scene_address) == pbd::supported_game::scene::resource_load &&
+			       pbd::guest_memory::word(pbd::supported_game::subscene_address) == pbd::supported_game::scene::character_select;
 		}
 		catch (...)
 		{
+			pbd_resource_log.error("Checking the resource handoff failed: %s", pbd::current_exception_text());
 			return false;
 		}
 	}
 	bool check_match_initializer(ppu_thread& ppu, u64 generation, const choices& selected, const char** refusal, u32* scheduler_flags,
 		bool* scheduler_preemption) noexcept
 	{
-		const auto refuse = [&](const char* reason)
-		{
-			if (refusal)
-				*refusal = reason;
-			return false;
-		};
+		const auto refuse = refusing_through(refusal);
 		try
 		{
-			if (!pbd::practice::native::supported())
-				return refuse("native_match_title_or_executable_identity");
-			if (generation != static_cast<u64>(Emu.GetEmulationIdentifier()))
-				return refuse("native_match_generation");
-			if (get_current_cpu_thread() != &ppu || ppu.id != pbd::supported_game::main_ppu_id)
-				return refuse("native_match_owner_thread");
-			if (ppu.gpr[2] != pbd::supported_game::toc)
-				return refuse("native_match_TOC");
-			if (ppu.current_function)
-				return refuse("native_match_current_function");
-			if (pbd::practice::native::in_native_call())
-				return refuse("native_match_recursive_call");
+			if (const char* const reason = owner_refusal(ppu, generation))
+				return refuse(reason);
 			const auto flags = ppu.state.load();
 			if (scheduler_flags)
 				*scheduler_flags = static_cast<u32>(flags);
@@ -264,242 +311,31 @@ namespace pbd::replay_native
 				*scheduler_preemption = preemption;
 			if (!service_owner(ppu, generation, refusal))
 				return false;
-			if (pbd::practice::native::word(pbd::supported_game::game_mode_address) != 4)
-				return refuse("native_match_mode");
-			if (pbd::practice::native::word(pbd::supported_game::toc - 0x7f04) != game_address::scene_manager ||
-				pbd::practice::native::word(pbd::supported_game::toc - 0x7498) != game_address::scene_manager)
-				return refuse("native_match_flow_pointer");
-			if (ppu.cia != 0x159f0 || ppu.gpr[3] != 2)
+			if (const char* const reason = flow_refusal())
+				return refuse(reason);
+			if (ppu.cia != pbd::replay_memory::match_initialize || ppu.gpr[3] != pbd::replay_memory::match_kind::versus_game)
 				return refuse("native_match_boundary_PC_or_kind");
-			if (ppu.lr != 0x414fc && ppu.lr != 0x44f60 && ppu.lr != 0x51e70)
+			const auto& callers = pbd::replay_memory::match_start_callers;
+			if (std::find(callers.begin(), callers.end(), ppu.lr) == callers.end())
 				return refuse("native_match_stock_caller");
-			if (pbd::practice::native::word(pbd::supported_game::scene_address) != 12)
+			if (pbd::guest_memory::word(pbd::supported_game::scene_address) != pbd::supported_game::scene::pre_battle_load)
 				return refuse("native_match_resource_scene");
-			if (pbd::practice::native::word(pbd::supported_game::subscene_address) != 16)
+			if (pbd::guest_memory::word(pbd::supported_game::subscene_address) != pbd::supported_game::scene::round_load)
 				return refuse("native_match_resource_pending_scene");
 			if (!setters_ok())
 				return refuse("native_match_setter_body_identity");
 			if (!readback(selected))
 				return refuse("native_match_pre_initializer_choice_readback");
-			if (!pbd::practice::native::body_matches(0x159f0, 0x1054,
-					"b45802ad8d90b3bc1584caf64ee76b678b3ec86468682391cb0d059c61e1e2ad"))
+			if (!initializer_ok())
 				return refuse("native_match_initializer_body_identity");
-			// The kind-2 initializer reads each fighter's model, which the stock loader installs.
-			// Selection/style fields alone do not establish model readiness; check ownership and readability before any write.
-			if (pbd::practice::native::word(pbd::supported_game::toc - 0x7ef0) != game_address::actor_pointers[0] ||
-				pbd::practice::native::word(game_address::actor_pointers[0]) != game_address::actor(0) ||
-				pbd::practice::native::word(game_address::actor_pointers[1]) != game_address::actor(1))
-				return refuse("native_match_actor_ownership");
-			for (u32 actor : {game_address::actor(0), game_address::actor(1)})
-			{
-				const u32 model = pbd::practice::native::word(actor + 0x8a4);
-				std::array<u8, 0x20> header{};
-				if (!model || !vm::try_access(model, header.data(), header.size(), false))
-					return refuse("native_match_actor_model_not_prepared");
-			}
+			if (const char* const reason = fighters_refusal())
+				return refuse(reason);
 			// Install the saved generator context at this stock call; the guest runs the initializer and scene transition once.
 			return true;
 		}
 		catch (...)
 		{
 			return refuse("native_match_entry_exception");
-		}
-	}
-	bool can_initialize_round(ppu_thread& ppu, u64 generation, const char** refusal) noexcept
-	{
-		const auto refuse = [&](const char* reason)
-		{
-			if (refusal)
-				*refusal = reason;
-			return false;
-		};
-		try
-		{
-			// Report the first failed prerequisite without servicing the scheduler or mutating guest state.
-			if (!pbd::practice::native::supported())
-				return refuse("native_round_title_or_executable_identity");
-			if (generation != static_cast<u64>(Emu.GetEmulationIdentifier()))
-				return refuse("native_round_generation");
-			if (get_current_cpu_thread() != &ppu || ppu.id != pbd::supported_game::main_ppu_id)
-				return refuse("native_round_owner_thread");
-			if (ppu.gpr[2] != pbd::supported_game::toc)
-				return refuse("native_round_TOC");
-			if (!owner_flags_ok(ppu))
-				return refuse("native_round_cpu_flags");
-			if (ppu.current_function)
-				return refuse("native_round_current_function");
-			if (pbd::practice::native::in_native_call())
-				return refuse("native_round_recursive_call");
-			if (pbd::practice::native::word(pbd::supported_game::game_mode_address) != 4)
-				return refuse("native_round_mode");
-			if (pbd::practice::native::word(pbd::supported_game::toc - 0x7f04) != game_address::scene_manager ||
-				pbd::practice::native::word(pbd::supported_game::toc - 0x7498) != game_address::scene_manager)
-				return refuse("native_round_flow_pointer");
-			if (ppu.cia != pbd::supported_game::boundary_pc || ppu.lr != pbd::supported_game::boundary_lr)
-				return refuse("native_round_boundary_PC_or_caller");
-			const u32 scene = pbd::practice::native::word(pbd::supported_game::scene_address);
-			if (scene != 16 && scene != 17)
-				return refuse("native_round_scene");
-			if (pbd::practice::native::word(pbd::supported_game::toc - 0x7ef0) != game_address::actor_pointers[0] ||
-				pbd::practice::native::word(game_address::actor_pointers[0]) != game_address::actor(0) ||
-				pbd::practice::native::word(game_address::actor_pointers[1]) != game_address::actor(1))
-				return refuse("native_round_actor_ownership");
-			if (!pbd::practice::native::body_matches(0x159f0, 0x1054,
-					"b45802ad8d90b3bc1584caf64ee76b678b3ec86468682391cb0d059c61e1e2ad"))
-				return refuse("native_round_initializer_body_identity");
-			for (u32 actor : {game_address::actor(0), game_address::actor(1)})
-			{
-				const u32 model = pbd::practice::native::word(actor + 0x8a4);
-				std::array<u8, 0x20> header{};
-				if (!model || !vm::try_access(model, header.data(), header.size(), false))
-					return refuse("native_round_actor_model_not_prepared");
-			}
-			return true;
-		}
-		catch (...)
-		{
-			return refuse("native_round_context_exception");
-		}
-	}
-	namespace
-	{
-		bool round_style_plan(ppu_thread& ppu, u64 generation, u32 ordinal, std::array<u16, 2>& wanted,
-			std::array<bool, 2>& change)
-		{
-			if (ordinal >= 32 || !can_initialize_round(ppu, generation) ||
-				pbd::practice::native::word(pbd::supported_game::toc - 0x72a8) != game_address::generated_styles)
-				return false;
-			for (u32 side = 0; side < 2; ++side)
-			{
-				const u32 actor = side ? game_address::actor(1) : game_address::actor(0);
-				const auto character = pbd::practice::native::halfword(actor + 0x40);
-				const auto style = pbd::practice::native::halfword(actor + 0x3e);
-				if (character == ~0u || style == ~0u)
-					return false;
-				wanted[side] = static_cast<u16>(style);
-				if (character != 0x12)
-					continue;
-				// The generated style is zero beyond the nine generated rounds; keep that rule for ties.
-				const auto generated = ordinal > 8 ? 0 : pbd::practice::native::byte(game_address::generated_styles + 9 * side + ordinal);
-				if (generated >= 36)
-					return false; // The style-to-character table has 36 entries.
-				wanted[side] = static_cast<u16>(generated);
-				change[side] = generated != style;
-			}
-			if (!change[0] && !change[1])
-				return true;
-			return pbd::practice::native::word(pbd::supported_game::toc - 0x72a4) == game_address::style_generator &&
-			       pbd::practice::native::word(pbd::supported_game::toc - 0x6f60) == game_address::style_choices &&
-			       pbd::practice::native::word(pbd::supported_game::toc - 0x6f50) == game_address::style_weights &&
-			       pbd::practice::native::word(game_address::style_choices) && pbd::practice::native::word(game_address::style_choices) != ~0u &&
-			       pbd::practice::native::word(game_address::style_weights) && pbd::practice::native::word(game_address::style_weights) != ~0u &&
-			       pbd::practice::native::body_matches(0x59448, 0x2c,
-					   "cde12ca5b64e34736f67b84ccb6c9d761b48e71257567ea8e731a04c09dd9b06") &&
-			       pbd::practice::native::body_matches(0x70a44, 0x7e8,
-					   "305e9eb4d6d849c938a5eedb6f37580f32da39f313db16e3c05c45db12d97217");
-		}
-	} // namespace
-	bool round_spawn_available(ppu_thread& ppu, u64 generation, u32 selector) noexcept
-	{
-		try
-		{
-			constexpr u32 extent_routine = 0xa523c;
-			if (!can_initialize_round(ppu, generation) ||
-				pbd::practice::native::word(pbd::supported_game::toc - 0x7df8) != game_address::spawn_selector ||
-				!pbd::practice::native::body_matches(extent_routine, 0x16c,
-					"1ac93d416fd54fffb8df6d5ba1d6a87f9a1e00128b15576ae58983cec103ca1e"))
-				return false;
-			u32 count = 0;
-			// The title's extent routine covers both the loaded-header and the resource-manager lookup. It returns the extent
-			// the spawn placement uses; no host pointer walk or guessed maximum.
-			return pbd::practice::native::preserved_call(ppu, extent_routine, 0, 0, 0, nullptr, &count) &&
-			       count && count <= 0x7fffffffu && selector < count;
-		}
-		catch (...)
-		{
-			return false;
-		}
-	}
-	bool can_prepare_round_styles(ppu_thread& ppu, u64 generation, u32 ordinal) noexcept
-	{
-		try
-		{
-			std::array<u16, 2> wanted{};
-			std::array<bool, 2> change{};
-			return round_style_plan(ppu, generation, ordinal, wanted, change);
-		}
-		catch (...)
-		{
-			return false;
-		}
-	}
-	bool prepare_round_styles(ppu_thread& ppu, u64 generation, u32 ordinal) noexcept
-	{
-		try
-		{
-			std::array<u16, 2> wanted{};
-			std::array<bool, 2> change{};
-			if (!round_style_plan(ppu, generation, ordinal, wanted, change))
-				return false;
-			if (!change[0] && !change[1])
-				return true;
-			for (u32 side = 0; side < 2; ++side)
-			{
-				if (!change[side])
-					continue;
-				u32 style = ~0u;
-				if (!pbd::practice::native::preserved_call(ppu, 0x59448, side, ordinal, 0, nullptr, &style) ||
-					style != wanted[side])
-					return false;
-			}
-			for (u32 side = 0; side < 2; ++side)
-			{
-				if (!change[side])
-					continue;
-				const u32 actor = side ? game_address::actor(1) : game_address::actor(0);
-				be_t<u16> style = wanted[side];
-				// This is the generated style the round transition stores, followed by its full resource binding call.
-				// No style table, recorded style, move pointer or model pointer is installed from the replay file.
-				if (!vm::try_access(actor + 0x3e, &style, sizeof(style), true) ||
-					pbd::practice::native::halfword(actor + 0x3e) != wanted[side])
-					return false;
-			}
-			if (!pbd::practice::native::preserved_call(ppu, 0x70a44, game_address::actor(0), game_address::actor(1)))
-				return false;
-			for (u32 side = 0; side < 2; ++side)
-			{
-				const u32 actor = side ? game_address::actor(1) : game_address::actor(0);
-				std::array<u8, 16> header{};
-				const u32 moves = pbd::practice::native::word(actor + 0x50);
-				if (pbd::practice::native::halfword(actor + 0x3e) != wanted[side] ||
-					!moves || !vm::try_access(moves, header.data(), header.size(), false))
-					return false;
-			}
-			return true;
-		}
-		catch (...)
-		{
-			return false;
-		}
-	}
-	bool initialize_round(ppu_thread& ppu, u64 generation, u32 kind) noexcept
-	{
-		try
-		{
-			if ((kind != 4 && kind != 5 && kind != 6) || !can_initialize_round(ppu, generation))
-				return false;
-			const u32 ordinal = pbd::practice::native::word(game_address::round_ordinal);
-			if (!pbd::practice::native::preserved_call(ppu, 0x159f0, kind, 0))
-				return false;
-			// Kind6 cleans up the old round without incrementing its ordinal; kind4/5 enter the next round.
-			return kind == 6 ? pbd::practice::native::word(game_address::round_ordinal) == ordinal :
-			                   pbd::practice::native::word(game_address::round_ordinal) == ordinal + 1 &&
-			                       pbd::practice::native::word(game_address::current_phase) == 4 &&
-			                       pbd::practice::native::word(game_address::pending_phase) == 4;
-		}
-		catch (...)
-		{
-			return false;
 		}
 	}
 } // namespace pbd::replay_native
@@ -509,5 +345,10 @@ namespace pbd::replay_carry
 	bool owner_ready(ppu_thread& ppu, u64 generation) noexcept
 	{
 		return pbd::replay_native::owner_ok(ppu, generation);
+	}
+	bool at_game_start(ppu_thread& ppu, u64 generation) noexcept
+	{
+		return owner_ready(ppu, generation) && ppu.cia == pbd::replay_memory::match_initialize &&
+		       ppu.gpr[3] == pbd::replay_memory::match_kind::versus_game;
 	}
 } // namespace pbd::replay_carry

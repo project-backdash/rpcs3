@@ -92,18 +92,23 @@ namespace rsx
 		};
 		mutable std::mutex m_pbd_diagnostic_mutex;
 		pbd_diagnostic_snapshot m_pbd_diagnostic;
+		// The pbd_* functions are in pbd_rsx_thread.cpp.
 		void pbd_publish_debug_state();
 		void pbd_verify_flip_token(display_flip_info_t& info, u32 buffer);
+		void pbd_stage_blur_frame_end(context* ctx);
+		// Queues the frame that just ended for its flip and decides whether it, or the next one, is withheld.
+		void pbd_queue_frame(context* ctx, u32 buffer, bool forced);
+		void pbd_count_withheld(context* ctx);
 
 	public:
 		std::string pbd_debug_state() const;
 		std::string pbd_freeze_state();
-		// PBD (PBD_PRESENT_IDENTITY_QUEUE_TAG=1 only): the FLIP_HEAD header this RSX thread is executing, set by
+		// PBD (pbd::frame_presentation::queue_tags_enabled() only): the FLIP_HEAD header this RSX thread is executing, set by
 		// sys_rsx 0x102 immediately before the flip it requests, consumed once by handle_emu_flip.
 		void pbd_note_flip_head(u32 arg);
 
 	protected:
-		::pbd::frame_presentation::frame_tag_queue::record pbd_pop_flip_token(u32 buffer, bool forced);
+		pbd::frame_presentation::frame_tag_queue::record pbd_pop_flip_token(u32 buffer, bool forced);
 		int pbd_fifo_chain(u32 from, u32 to, bool allow_methods, u32* stop_pos = nullptr, u32* stop_word = nullptr) const;
 		u32 m_pbd_flip_head_address = ~0u;
 		u32 m_pbd_flip_head_arg = 0;
@@ -114,16 +119,14 @@ namespace rsx
 		u32 m_pbd_jump_src = ~0u, m_pbd_jump_dst = ~0u;
 		u32 m_pbd_dq_seq = 0, m_pbd_fh_dq_seq = 0;
 		// PBD catch-up pacing between the session, the vblank thread and this thread; each boot constructs it afresh.
-		::pbd::replay_pacing::channel pbd_pacing;
+		pbd::replay_pacing::channel pbd_pacing;
 
 	protected:
-		u32 m_pbd_marker_read = 0;      // exact withhold: markers consumed (RSX thread only)
+		u32 m_pbd_marker_read = 0;      // restore markers consumed, see pbd_replay_pacing.h (RSX thread only)
 		u32 m_pbd_withhold_left = 0;    // frames still to withhold
 		u32 m_pbd_marker_age = 0;       // frame ends seen while the oldest marker has not been reached
 		bool m_pbd_replay_skip = false; // skip_current_frame was set for a replayed window (pbd_pacing.skip_draws)
-		// Black-frame probe tags (RSX thread only): the last window's marker id (slot + 1), live frames ended since that
-		// window's last withheld frame (1.. = post-window live frame index, 0 = none pending), live frame ends for the baseline sample.
-		u32 m_pbd_bp_marker = 0, m_pbd_bp_after = 0, m_pbd_bp_live = 0;
+		pbd::black_probe::tagger m_pbd_black_probe; // RSX thread only
 
 	public:
 		// FIFO
@@ -505,7 +508,7 @@ namespace rsx
 		}
 
 	private:
-		std::unique_ptr<::pbd::requested_snapshot<::pbd::freeze_probe::outside_graphics>> m_pbd_freeze_snapshot;
+		std::unique_ptr<pbd::requested_snapshot<pbd::freeze_probe::outside_graphics>> m_pbd_freeze_snapshot;
 	};
 
 	inline thread* get_current_renderer()

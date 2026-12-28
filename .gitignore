@@ -78,6 +78,18 @@ rpcs3/x64/*
 rpcs3/git-version.h
 /rpcs3/pbd-build-family.h
 
+# Python
+__pycache__/
+
+# Downloads, caches and results the upstream jobs keep in the checkout
+/.ci/ci-vars.env
+/artifacts
+/ccache
+/dependency_cache
+/kosmickrisp
+/llvm.lock
+/qt-downloader
+
 # cmake
 Makefile
 *CMakeFiles*

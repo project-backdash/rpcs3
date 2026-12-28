@@ -1,44 +1,39 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 
-#include "Emu/Cell/Modules/pbd_input_live.h"
+#include "Emu/PBD/emulator/input/pbd_input_live.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
+#include "Utilities/StrFmt.h"
 
-#include <chrono>
+#include <cstdint>
 #include <fstream>
+#include <utility>
+#include <vector>
 
 namespace pbd::test
 {
 	struct input_live_fixture : input_live
 	{
-		std::filesystem::path directory;
+		const temporary_directory scratch;
+		const std::filesystem::path& directory = scratch.path;
 		input_live_fixture()
 		{
-			const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-			directory = std::filesystem::temp_directory_path() / ("pbd-input-live-" + std::to_string(stamp));
-			pbd::test::check(std::filesystem::create_directory(directory));
 			m_dir = directory;
 			m_run_id = "native-live";
 			m_enabled = true;
 		}
-		~input_live_fixture()
+		void press(u32 hold, u32 release, u32 number = 1)
 		{
-			std::error_code error;
-			if (directory.parent_path() == std::filesystem::temp_directory_path() && directory.filename().string().starts_with("pbd-input-live-"))
-				std::filesystem::remove_all(directory, error);
-		}
-		void press(u32 hold, u32 release)
-		{
-			std::ofstream out(directory / "cmd-000001.txt");
-			out << "DR2026-LIVE-CMD 1\nrun native-live\nseq 1\nop press\nbuttons 16 64\nhold_polls " << hold
+			std::ofstream out(directory / fmt::format("cmd-%06u.txt", number));
+			out << "DR2026-LIVE-CMD 1\nrun native-live\nseq " << number << "\nop press\nbuttons 16 64\nhold_polls " << hold
 				<< "\nrelease_polls " << release << "\nstable_polls 2\nend\n";
 			out.close();
 			pbd::test::check(out.good());
 		}
-		json::json_value observation() const
+		json::json_value observation(u32 number = 1) const
 		{
-			const auto text = json::detail::read_text(directory / "obs-000001.json");
+			const auto text = pbd::json::read_text(directory / fmt::format("obs-%06u.json", number));
 			pbd::test::check(text.value);
-			auto parsed = json::detail::json_parser(*text.value).parse();
+			auto parsed = pbd::json::json_parser(*text.value).parse();
 			pbd::test::check(parsed.value);
 			return std::move(*parsed.value);
 		}
@@ -47,7 +42,7 @@ namespace pbd::test
 
 PBD_TEST(PbdInputLive, CommandsReturnTheRequestedPressAndReleaseCounts)
 {
-	using pbd::json::detail::number;
+	using pbd::json::number;
 	using pbd::test::check;
 	for (const u32 hold : {1u, 2u, 3u, 30u})
 		for (const u32 release : {1u, 2u, 3u, 120u})
@@ -58,7 +53,7 @@ PBD_TEST(PbdInputLive, CommandsReturnTheRequestedPressAndReleaseCounts)
 			for (u32 poll = 0; poll < 256 && !std::filesystem::exists(input.directory / "obs-000001.json"); ++poll)
 				samples.push_back(input.next({}));
 			const auto observed = input.observation();
-			check(pbd::json::detail::is(observed.find("status"), "done"));
+			check(pbd::json::is(observed.find("status"), "done"));
 			std::uint64_t command_poll = 0, press_offset = 0, release_offset = 0, pressed = 0, released = 0, completed = 0;
 			check(number(observed.find("command_poll"), 0, 256, command_poll));
 			check(number(observed.find("press_offset"), 0, 256, press_offset) && press_offset == 2, "two neutral polls precede input");
@@ -78,9 +73,26 @@ PBD_TEST(PbdInputLive, CommandsReturnTheRequestedPressAndReleaseCounts)
 		}
 }
 
+#ifdef __linux__
+PBD_TEST(PbdInputLive, AFullDiskLosesTheObservationAndNotTheRun)
+{
+	pbd::test::input_live_fixture input;
+	input.press(1, 1);
+	const auto pending = input.directory / "obs-000001.json.tmp";
+	std::filesystem::create_symlink("/dev/full", pending);
+	for (u32 poll = 0; poll < 32; ++poll)
+		input.next({});
+	pbd::test::check(std::filesystem::is_symlink(pending), "an observation that was not written took its final name");
+	input.press(1, 1, 2);
+	for (u32 poll = 0; poll < 32; ++poll)
+		input.next({});
+	pbd::test::check(pbd::json::is(input.observation(2).find("status"), "done"), "the next command did not run after the lost observation");
+}
+#endif
+
 PBD_TEST(PbdInputLive, InterceptionKeepsOnlyConsumedPhaseSamples)
 {
-	using pbd::json::detail::number;
+	using pbd::json::number;
 	using pbd::test::check;
 	for (const bool after_release : {false, true})
 	{
@@ -100,7 +112,7 @@ PBD_TEST(PbdInputLive, InterceptionKeepsOnlyConsumedPhaseSamples)
 		input.note_intercepted();
 		const auto observed = input.observation();
 		std::uint64_t consumed = 0;
-		check(pbd::json::detail::is(observed.find("status"), "intercepted"));
+		check(pbd::json::is(observed.find("status"), "intercepted"));
 		check(number(observed.find("pressed_polls"), 0, 30, consumed) && consumed == pressed);
 		check(number(observed.find("released_polls"), 0, 120, consumed) && consumed == released);
 		check(number(observed.find("intercepted_polls"), 0, 1, consumed) && consumed == 1);

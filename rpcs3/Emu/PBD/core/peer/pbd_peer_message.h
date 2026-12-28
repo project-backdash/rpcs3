@@ -1,12 +1,9 @@
 #pragma once
-#include "Emu/PBD/core/util/pbd_bytes.h"
 #include "Emu/PBD/core/peer/pbd_peer_diagnostics.h"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <span>
 
@@ -19,31 +16,17 @@ namespace pbd::peer_message
 	inline constexpr magic input_magic{'P', 'B', 'D', '-', 'P', 'E', 'E', 'R'};
 	inline constexpr magic end_magic{'P', 'B', 'D', '-', 'E', 'N', 'D', '!'};
 
-	// Receivers also accept these older magics for inputs and endings (docs/compatibility-identifiers.md).
-	inline constexpr magic old_input_magic{'D', 'R', '2', '6', 'P', 'E', 'E', 'R'};
-	inline constexpr magic old_end_magic{'D', 'R', '2', '6', 'E', 'N', 'D', '!'};
+	bool starts_with(const void* data, std::size_t size, const magic& expected) noexcept;
 
-	inline bool starts_with(const void* data, std::size_t size, const magic& expected) noexcept
-	{
-		return size >= expected.size() && !std::memcmp(data, expected.data(), expected.size());
-	}
-
-	inline bool is_input(const void* data, std::size_t size) noexcept
-	{
-		return starts_with(data, size, input_magic) || starts_with(data, size, old_input_magic);
-	}
-
-	inline bool is_end(const void* data, std::size_t size) noexcept
-	{
-		return starts_with(data, size, end_magic) || starts_with(data, size, old_end_magic);
-	}
-
-	// Ordinary sessions send version 12; version 13 adds two slot words after its tail only while a custom is picked.
-	inline constexpr std::uint32_t input_version = 12;
-	inline constexpr std::uint32_t custom_input_version = 13;
+	// Ordinary sessions send version 14; version 15 adds two slot words after its tail only while a custom is picked.
+	inline constexpr std::uint32_t input_version = 14;
+	inline constexpr std::uint32_t custom_input_version = 15;
+	inline constexpr std::size_t custom_slot_bytes = 8;
 	// An input message carries at most this many of the sender's own inputs: one window of ticks, so a lost datagram's
 	// inputs arrive in the next ones.
 	inline constexpr std::uint32_t max_inputs = 16;
+	// A custom slot word names one of the ten looks a player may keep for a fighter, from 1; 0 is a stock costume.
+	inline constexpr std::uint32_t max_look_slot = 10;
 
 	// The head of an input message, after the 8-byte magic. Its entries start at `entries`.
 	namespace input_head
@@ -56,7 +39,7 @@ namespace pbd::peer_message
 		inline constexpr std::size_t entries = 48;
 	} // namespace input_head
 
-	// One input entry: the tick, its 16-bit button word at +4 and two zero bytes.
+	// One input entry: the tick, then its 16-bit button word at +4 as a 32-bit value.
 	inline constexpr std::size_t entry_bytes = 8;
 
 	// The fields after the entries, at these offsets from the end of the last entry.
@@ -84,20 +67,18 @@ namespace pbd::peer_message
 		inline constexpr std::size_t stage_digest = 84;
 		inline constexpr std::size_t options_seq = 88; // the newest options digest
 		inline constexpr std::size_t options_digest = 92;
-		inline constexpr std::size_t map_valid = 96; // the button map of the side the sender plays, 32 bytes
-		inline constexpr std::size_t map = 100;
-		inline constexpr std::size_t state_segment = 132; // the newest segment state digest
-		inline constexpr std::size_t state_digest = 136;
-		inline constexpr std::size_t rank_stakes = 140; // the Ranked stakes the sender held as the segment began, then the one before
-		inline constexpr std::size_t prev_rank_stakes = 144;
-		inline constexpr std::size_t records = 148; // the PLAYER DATA numbers the sender would write as the segment began, then the one before
-		inline constexpr std::size_t prev_records = 152;
-		inline constexpr std::size_t size = 156;
+		inline constexpr std::size_t state_segment = 96; // the newest segment state digest
+		inline constexpr std::size_t state_digest = 100;
+		inline constexpr std::size_t rank_stakes = 104; // the Ranked stakes the sender held as the segment began, then the one before
+		inline constexpr std::size_t prev_rank_stakes = 108;
+		inline constexpr std::size_t records = 112; // the PLAYER DATA numbers the sender would write as the segment began, then the one before
+		inline constexpr std::size_t prev_records = 116;
+		inline constexpr std::size_t size = 120;
 	} // namespace input_tail
 
 	inline constexpr std::size_t input_fixed_bytes = input_head::entries + input_tail::size;
-	inline constexpr std::size_t max_input_bytes = input_fixed_bytes + entry_bytes * max_inputs + 8;
-	static_assert(input_fixed_bytes == 204 && max_input_bytes == 340);
+	inline constexpr std::size_t max_input_bytes = input_fixed_bytes + entry_bytes * max_inputs + custom_slot_bytes;
+	static_assert(input_fixed_bytes == 168 && max_input_bytes == 304);
 
 	// The size of an input message with `count` entries.
 	constexpr std::size_t input_bytes(std::uint32_t count) noexcept
@@ -155,8 +136,7 @@ namespace pbd::peer_message
 
 	struct digest_fields
 	{
-		std::uint32_t stage_match = 0, stage = 0, options_seq = 0, options = 0, map_valid = 0;
-		std::array<std::uint8_t, 32> map{};
+		std::uint32_t stage_match = 0, stage = 0, options_seq = 0, options = 0;
 		std::uint32_t state_segment = 0, state = 0;
 		bool operator==(const digest_fields&) const = default;
 	};
@@ -181,184 +161,37 @@ namespace pbd::peer_message
 		bool operator==(const end_message&) const = default;
 	};
 
-	namespace detail
-	{
-		using pbd::bytes::load;
-		using pbd::bytes::store;
-
-		inline void store_tail(const input_message& m, std::span<std::uint8_t> out, std::size_t tail) noexcept
-		{
-			namespace at = input_tail;
-			const auto put32 = [&](std::size_t offset, std::uint32_t value)
-			{
-				store(out, tail + offset, value);
-			};
-			put32(at::session, m.sync.session);
-			store(out, tail + at::send_us, m.sync.send_us);
-			store(out, tail + at::echo_us, m.sync.echo_us);
-			put32(at::echo_held_us, m.sync.echo_held_us);
-			put32(at::boundary, m.sync.boundary);
-			put32(at::delay_announce, m.sync.delay_announce);
-			put32(at::advantage, static_cast<std::uint32_t>(m.sync.advantage_milli));
-			put32(at::advantage_valid, m.sync.advantage_valid);
-			put32(at::segment, m.segment.number);
-			put32(at::segment_first, m.segment.first_index);
-			put32(at::segment_scene, m.segment.scene);
-			put32(at::prev_first, m.segment.prev_first_index);
-			put32(at::prev_scene, m.segment.prev_scene);
-			put32(at::segment_counter, m.segment.counter);
-			put32(at::prev_counter, m.segment.prev_counter);
-			put32(at::gate_segment, m.gate.segment);
-			put32(at::gate_ready, m.gate.ready);
-			put32(at::gate_through, m.gate.through);
-			put32(at::stage_match, m.digests.stage_match);
-			put32(at::stage_digest, m.digests.stage);
-			put32(at::options_seq, m.digests.options_seq);
-			put32(at::options_digest, m.digests.options);
-			put32(at::map_valid, m.digests.map_valid);
-			std::memcpy(out.data() + tail + at::map, m.digests.map.data(), m.digests.map.size());
-			put32(at::state_segment, m.digests.state_segment);
-			put32(at::state_digest, m.digests.state);
-			put32(at::rank_stakes, m.segment.rank_stakes);
-			put32(at::prev_rank_stakes, m.segment.prev_rank_stakes);
-			put32(at::records, m.segment.records);
-			put32(at::prev_records, m.segment.prev_records);
-		}
-
-		inline void load_tail(std::span<const std::uint8_t> in, std::size_t tail, input_message& m) noexcept
-		{
-			namespace at = input_tail;
-			const auto get32 = [&](std::size_t offset)
-			{
-				return load<std::uint32_t>(in, tail + offset);
-			};
-			m.sync = {get32(at::session), load<std::uint64_t>(in, tail + at::send_us), load<std::uint64_t>(in, tail + at::echo_us),
-				get32(at::echo_held_us), get32(at::boundary), get32(at::delay_announce), static_cast<std::int32_t>(get32(at::advantage)),
-				get32(at::advantage_valid)};
-			m.segment = {get32(at::segment), get32(at::segment_first), get32(at::segment_scene), get32(at::prev_first),
-				get32(at::prev_scene), get32(at::segment_counter), get32(at::prev_counter), get32(at::rank_stakes), get32(at::prev_rank_stakes),
-				get32(at::records), get32(at::prev_records)};
-			m.gate = {get32(at::gate_segment), get32(at::gate_ready), get32(at::gate_through)};
-			m.digests = {get32(at::stage_match), get32(at::stage_digest), get32(at::options_seq), get32(at::options_digest),
-				get32(at::map_valid), {}, get32(at::state_segment), get32(at::state_digest)};
-			std::memcpy(m.digests.map.data(), in.data() + tail + at::map, m.digests.map.size());
-		}
-	} // namespace detail
-
 	// Writes `m` into the start of `out` and returns its size, input_bytes(m.count); 0 (nothing written) when m.count is
 	// above max_inputs. The two bytes after each button word are zero.
-	inline std::size_t encode_input(const input_message& m, std::span<std::uint8_t, max_input_bytes> out) noexcept
-	{
-		if (m.count > max_inputs)
-			return 0;
-		const bool custom = m.segment.look_slot || m.segment.prev_look_slot;
-		const std::size_t size = input_bytes(m.count) + (custom ? 8 : 0);
-		std::memset(out.data(), 0, size);
-		std::memcpy(out.data(), input_magic.data(), input_magic.size());
-		detail::store(out, input_head::version, custom ? custom_input_version : input_version);
-		detail::store(out, input_head::role, m.role);
-		detail::store(out, input_head::confirmed, static_cast<std::uint32_t>(m.confirmed));
-		for (std::size_t k = 0; k < m.combat.size(); k++)
-			detail::store(out, input_head::combat + 8 * k, m.combat[k]);
-		detail::store(out, input_head::count, m.count);
-		for (std::uint32_t k = 0; k < m.count; k++)
-		{
-			detail::store(out, input_head::entries + entry_bytes * k, m.inputs[k].tick);
-			detail::store(out, input_head::entries + entry_bytes * k + 4, m.inputs[k].value);
-		}
-		detail::store_tail(m, out, input_head::entries + entry_bytes * m.count);
-		if (custom)
-		{
-			detail::store(out, size - 8, m.segment.look_slot);
-			detail::store(out, size - 4, m.segment.prev_look_slot);
-		}
-		return size;
-	}
+	std::size_t encode_input(const input_message& m, std::span<std::uint8_t, max_input_bytes> out) noexcept;
 
 	// How a receiver classifies a datagram as an input message, in the order it checks.
 	enum class input_check
 	{
 		valid,
-		bad_message,   // too short for the head, not an input magic, another version, or not from the other role
+		bad_message,   // too short for the head, not the input magic, not from the other role, or (read_input) a button word or
+		               // custom slot no sender writes
+		other_version, // an input message of a version this build does not read
 		bad_length,    // more than max_inputs entries, or a length that does not match the entry count
 		other_session, // well formed, but tagged with another session
 		bad_confirmed, // confirmed tick is outside the receiving session's retained/pending window
 	};
 
 	// Checks `in` as an input message to `receiver_role` (0 or 1) in the session tagged `session`, reading no other field.
-	inline input_check check_input(std::span<const std::uint8_t> in, std::uint32_t receiver_role,
-		std::uint32_t session) noexcept
-	{
-		if (in.size() < input_fixed_bytes || !is_input(in.data(), in.size()) ||
-			(detail::load<std::uint32_t>(in, input_head::version) != input_version && detail::load<std::uint32_t>(in, input_head::version) != custom_input_version) ||
-			detail::load<std::uint32_t>(in, input_head::role) != 1 - receiver_role)
-			return input_check::bad_message;
-		const auto count = detail::load<std::uint32_t>(in, input_head::count);
-		if (count > max_inputs || in.size() != input_bytes(count) + (detail::load<std::uint32_t>(in, input_head::version) == custom_input_version ? 8 : 0))
-			return input_check::bad_length;
-		if (detail::load<std::uint32_t>(in, input_head::entries + entry_bytes * count + input_tail::session) != session)
-			return input_check::other_session;
-		return input_check::valid;
-	}
+	input_check check_input(std::span<const std::uint8_t> in, std::uint32_t receiver_role,
+		std::uint32_t session) noexcept;
 
-	// Inspect game fields only after authentication; these labels never alter what the codec accepts.
-	inline pbd::peer_diagnostics::rejection diagnostic_check(std::span<const std::uint8_t> in, std::uint32_t role, std::uint32_t session) noexcept
-	{
-		using pbd::peer_diagnostics::rejection;
-		if (in.size() == end_bytes && is_end(in.data(), in.size()))
-		{
-			if (detail::load<std::uint32_t>(in, end_field::format) != end_format)
-				return rejection::format;
-			if (detail::load<std::uint32_t>(in, end_field::role) != 1 - role)
-				return rejection::role;
-			return detail::load<std::uint32_t>(in, end_field::session) == session ? rejection::none : rejection::session;
-		}
-		const auto check = check_input(in, role, session);
-		if (check == input_check::valid)
-			return rejection::none;
-		if (check == input_check::other_session)
-			return rejection::session;
-		if (in.size() >= input_fixed_bytes && is_input(in.data(), in.size()) &&
-			(detail::load<std::uint32_t>(in, input_head::version) == input_version || detail::load<std::uint32_t>(in, input_head::version) == custom_input_version) &&
-			detail::load<std::uint32_t>(in, input_head::role) != 1 - role)
-			return rejection::role;
-		return rejection::format;
-	}
+	// The version, length, role and session of an authenticated message, input or end. The receive thread counts the link as
+	// alive only while this gives rejection::none; the words and slots inside are checked later, by read_input.
+	pbd::peer_diagnostics::rejection check_message_form(std::span<const std::uint8_t> in, std::uint32_t role, std::uint32_t session) noexcept;
 
 	// The sender's echo of the newest send time it has received from this receiver, read from a message
 	// check_input accepted without decoding the rest: the receive thread reads it for every input.
-	inline std::uint64_t input_echo_us(std::span<const std::uint8_t> in) noexcept
-	{
-		const auto count = detail::load<std::uint32_t>(in, input_head::count);
-		return detail::load<std::uint64_t>(in, input_head::entries + entry_bytes * count + input_tail::echo_us);
-	}
+	std::uint64_t input_echo_us(std::span<const std::uint8_t> in) noexcept;
 
 	// check_input, and for a valid message its fields into `out` (left as it was otherwise).
-	inline input_check read_input(std::span<const std::uint8_t> in, std::uint32_t receiver_role, std::uint32_t session,
-		input_message& out) noexcept
-	{
-		const auto result = check_input(in, receiver_role, session);
-		if (result != input_check::valid)
-			return result;
-		input_message m;
-		m.role = detail::load<std::uint32_t>(in, input_head::role);
-		m.confirmed = static_cast<std::int32_t>(detail::load<std::uint32_t>(in, input_head::confirmed));
-		for (std::size_t k = 0; k < m.combat.size(); k++)
-			m.combat[k] = detail::load<std::uint64_t>(in, input_head::combat + 8 * k);
-		m.count = detail::load<std::uint32_t>(in, input_head::count);
-		for (std::uint32_t k = 0; k < m.count; k++)
-			m.inputs[k] = {detail::load<std::uint32_t>(in, input_head::entries + entry_bytes * k),
-				detail::load<std::uint16_t>(in, input_head::entries + entry_bytes * k + 4)};
-		detail::load_tail(in, input_head::entries + entry_bytes * m.count, m);
-		if (detail::load<std::uint32_t>(in, input_head::version) == custom_input_version)
-		{
-			const auto slot = detail::load<std::uint32_t>(in, in.size() - 8), previous = detail::load<std::uint32_t>(in, in.size() - 4);
-			m.segment.look_slot = slot <= 10 ? slot : 0;
-			m.segment.prev_look_slot = previous <= 10 ? previous : 0;
-		}
-		out = m;
-		return result;
-	}
+	input_check read_input(std::span<const std::uint8_t> in, std::uint32_t receiver_role, std::uint32_t session,
+		input_message& out) noexcept;
 
 	struct confirmed_window
 	{
@@ -366,68 +199,17 @@ namespace pbd::peer_message
 		std::uint32_t segment = 0;
 	};
 	// The receive check, after authentication and before any message field changes session state.
-	// -1 is the wire sentinel; all other confirmations name retained ticks or a bounded pending proof.
-	inline input_check read_session_input(std::span<const std::uint8_t> in, std::uint32_t receiver_role,
-		std::uint32_t session, confirmed_window window, input_message& out) noexcept
-	{
-		input_message message;
-		const auto status = read_input(in, receiver_role, session, message);
-		if (status != input_check::valid)
-			return status;
-		if (message.confirmed != -1)
-		{
-			const auto tick = static_cast<std::uint32_t>(message.confirmed);
-			// A peer may have reached this segment at a later index while this receiver is still at its barrier, and may
-			// even have left it again: a loading scene can last one tick. The start it announces for this segment is the
-			// alignment frontier, bounded by the same session extent as the proof.
-			const bool left = message.segment.number == window.segment + 1;
-			const auto start = left ? message.segment.prev_first_index : message.segment.first_index;
-			const bool aligned = window.segment && (left || message.segment.number == window.segment) &&
-			                     start >= window.first && start < window.end;
-			const auto frontier = aligned ? std::max(window.boundary, start) : window.boundary;
-			if (message.confirmed < 0 || tick < window.first || tick >= window.end || !window.pending)
-				return input_check::bad_confirmed;
-			if (std::uint64_t{tick} >= std::uint64_t{frontier} + window.pending)
-			{
-				// While this peer waits at a barrier, the other may still execute the previous loading segment.
-				// Its future proof has no local tick until alignment; keep its inputs and announcement, not that proof.
-				if (window.segment <= 1 || message.segment.number != window.segment - 1 || message.segment.first_index > window.boundary)
-					return input_check::bad_confirmed;
-				message.confirmed = -1;
-				message.combat = {};
-			}
-		}
-		out = message;
-		return input_check::valid;
-	}
+	// `confirmed` is -1 for none. Any other tick must be one this side still holds, or lie at most `pending` ticks past
+	// its own boundary: its hashes are kept until this side gets there.
+	input_check read_session_input(std::span<const std::uint8_t> in, std::uint32_t receiver_role,
+		std::uint32_t session, confirmed_window window, input_message& out) noexcept;
 
-	inline std::array<std::uint8_t, end_bytes> encode_end(const end_message& m) noexcept
-	{
-		std::array<std::uint8_t, end_bytes> out{};
-		std::memcpy(out.data(), end_magic.data(), end_magic.size());
-		detail::store(out, end_field::format, end_format);
-		detail::store(out, end_field::role, m.role);
-		detail::store(out, end_field::session, m.session);
-		detail::store(out, end_field::reason, m.reason);
-		detail::store(out, end_field::tick, m.tick);
-		return out;
-	}
+	std::array<std::uint8_t, end_bytes> encode_end(const end_message& m) noexcept;
 
 	// Whether `in` has the end message's size and magic. Such a datagram is never read as inputs, whatever it holds.
-	inline bool is_end_message(std::span<const std::uint8_t> in) noexcept
-	{
-		return in.size() == end_bytes && is_end(in.data(), in.size());
-	}
+	bool is_end_message(std::span<const std::uint8_t> in) noexcept;
 
 	// The fields of an end message from the other role in the session tagged `session`; nothing for anything else.
-	inline std::optional<end_message> read_end(std::span<const std::uint8_t> in, std::uint32_t receiver_role,
-		std::uint32_t session) noexcept
-	{
-		if (!is_end_message(in) || detail::load<std::uint32_t>(in, end_field::format) != end_format ||
-			detail::load<std::uint32_t>(in, end_field::role) != 1 - receiver_role ||
-			detail::load<std::uint32_t>(in, end_field::session) != session)
-			return std::nullopt;
-		return end_message{detail::load<std::uint32_t>(in, end_field::role), detail::load<std::uint32_t>(in, end_field::session),
-			detail::load<std::uint32_t>(in, end_field::reason), detail::load<std::uint32_t>(in, end_field::tick)};
-	}
+	std::optional<end_message> read_end(std::span<const std::uint8_t> in, std::uint32_t receiver_role,
+		std::uint32_t session) noexcept;
 } // namespace pbd::peer_message

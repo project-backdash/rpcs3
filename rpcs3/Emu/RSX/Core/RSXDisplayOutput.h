@@ -35,6 +35,6 @@ namespace rsx
 		void prepare_game_window(video_renderer type);
 
 		// Refresh rate of the display the window is on.
-		::pbd::display_rate::sample refresh_rate() const;
+		pbd::display_rate::sample refresh_rate() const;
 	};
 }

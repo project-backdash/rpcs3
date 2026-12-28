@@ -103,15 +103,7 @@ if (NOT ANDROID)
 
     # Build rpcs3 executable
     add_executable(rpcs3 WIN32 MACOSX_BUNDLE)
-    set(pbd_build_family_header "${CMAKE_CURRENT_SOURCE_DIR}/pbd-build-family.h")
-    add_custom_target(pbd_native_build_family
-        COMMAND "${CMAKE_COMMAND}" "-DSOURCE_ROOT=${CMAKE_SOURCE_DIR}"
-            "-DOUTPUT_HEADER=${pbd_build_family_header}"
-            -P "${CMAKE_SOURCE_DIR}/tools/pbd_build_family.cmake"
-        BYPRODUCTS "${pbd_build_family_header}"
-        VERBATIM)
-    add_dependencies(rpcs3 pbd_native_build_family)
-    set_property(SOURCE main.cpp APPEND PROPERTY OBJECT_DEPENDS "${pbd_build_family_header}")
+    include(${CMAKE_CURRENT_SOURCE_DIR}/pbd-build-family.cmake)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_custom_target(pbd_native_fonts
             COMMAND ${CMAKE_COMMAND} -E copy_directory

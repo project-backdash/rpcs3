@@ -69,7 +69,7 @@
     },
     {
       "name": "pbd-linux",
-      "displayName": "PBD Linux x64 qualification",
+      "displayName": "PBD Linux x64",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/linux",
       "cacheVariables": {

@@ -5,15 +5,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <cstdint>
-#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
+#include "Emu/PBD/core/util/pbd_json.h"
 
 #include "Emu/PBD/core/replay/pbd_replay_rewind.h"
 #include "Emu/PBD/core/replay/pbd_replay_takeover.h"
@@ -22,11 +22,11 @@
 
 namespace pbd::replay_viewer
 {
-	using word = std::uint16_t;
-	inline constexpr word select = 0x0100, start = 0x0800, cross = 0x0040, circle = 0x0020;
-	inline constexpr word up = 0x1000, down = 0x4000, left = 0x8000, right = 0x2000;
-	inline constexpr word l1 = 0x0004, r1 = 0x0008, l2 = 0x0001, r2 = 0x0002, l3 = 0x0200, r3 = 0x0400, triangle = 0x0010;
-	inline constexpr word ordinary = 0xf0ff;
+	using word = pad_bits::word;
+	using pad_bits::circle, pad_bits::cross, pad_bits::down, pad_bits::l1, pad_bits::l2, pad_bits::l3, pad_bits::left;
+	using pad_bits::r1, pad_bits::r2, pad_bits::r3, pad_bits::right, pad_bits::select, pad_bits::start, pad_bits::triangle, pad_bits::up;
+	// The buttons that reach a taken fighter: the directions and digital2's eight.
+	inline constexpr word ordinary = pad_bits::directions | pad_bits::digital2;
 	enum class page : std::uint32_t
 	{
 		none,
@@ -45,7 +45,8 @@ namespace pbd::replay_viewer
 	}
 	constexpr bool combat_fight(std::uint32_t mode, std::uint32_t scene, std::uint32_t phase) noexcept
 	{
-		return mode != pbd::practice::practice_mode && pbd::supported_game::battle_scene(scene) && phase == 5;
+		return mode != pbd::supported_game::practice_mode && pbd::supported_game::battle_scene(scene) &&
+		       phase == pbd::supported_game::battle_phase::fight;
 	}
 	enum class command
 	{
@@ -58,8 +59,6 @@ namespace pbd::replay_viewer
 		previous_round,
 		next_round,
 		round,
-		arm,
-		cancel_arm,
 		start_take,
 		retry,
 		return_replay,
@@ -71,6 +70,16 @@ namespace pbd::replay_viewer
 		cycle_view, // the HUD button: the next view (pbd_watch_view.h); no replay state changes
 		full_view   // a click on the picture while the view hides the controls: every layer back
 	};
+	// The bookmark of a taken moment, which the launcher saves.
+	enum class bookmark_state
+	{
+		none,
+		saving,
+		saved,
+		failed
+	};
+	// The row of replay-control.jsonl that asks the launcher to save it. `side` is 1 or 2.
+	std::string bookmark_request(std::uint32_t request, std::uint32_t match, std::uint32_t frame, std::uint32_t side, std::uint32_t seconds);
 	// Pointer rows beyond a menu's own: the bar's Menu (or Back), its hold to leave, a click on nothing, the right button's
 	// Back, the bar's HUD, and the picture itself while the view hides the controls.
 	inline constexpr std::uint32_t pointer_options = 256, pointer_exit = 257, pointer_discard = 258, pointer_back = 259, pointer_view = 260,
@@ -83,11 +92,38 @@ namespace pbd::replay_viewer
 		// Play once the command is done: a round picked from a list that paused a playing replay plays from that round.
 		bool resume = false;
 	};
+	// One round of the replay and the match frame it is played from: its first fight frame once playback has reached it,
+	// until then the start its recording gives it.
 	struct round_row
 	{
-		std::uint32_t match = 0, round = 0, from = 0, fight = 0;
-		std::int32_t end = -1;
+		std::uint32_t match = 0, round = 0, fight = 0;
 	};
+	inline void sort_rounds(std::vector<round_row>& rows)
+	{
+		std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b)
+			{
+				return a.match == b.match ? a.round < b.round : a.match < b.match;
+			});
+	}
+	inline auto* find_round(auto& rows, std::uint32_t match, std::uint32_t round)
+	{
+		const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& r)
+			{
+				return r.match == match && r.round == round;
+			});
+		return found == rows.end() ? nullptr : &*found;
+	}
+	// The round's first fight frame as playback reached it.
+	inline void observe_round(std::vector<round_row>& rows, std::uint32_t match, std::uint32_t round, std::uint32_t fight)
+	{
+		if (auto* known = find_round(rows, match, round))
+		{
+			known->fight = fight;
+			return;
+		}
+		rows.push_back({match, round, fight});
+		sort_rounds(rows);
+	}
 	// A one-game recording uses the viewer's local match number, even when its source was a later game in a set.
 	// Keep observed fight boundaries; unvisited rounds start at their accepted native initializer until watched.
 	template <typename Frame>
@@ -99,78 +135,13 @@ namespace pbd::replay_viewer
 		for (std::uint32_t round = 1; round <= 32; ++round)
 		{
 			const auto from = frame(round);
-			if (!from || std::any_of(rows.begin(), rows.end(), [&](const auto& r)
-							 {
-								 return r.match == match && r.round == round;
-							 }))
+			if (!from || find_round(rows, match, round))
 				continue;
-			rows.push_back({match, round, *from, *from, -1});
+			rows.push_back({match, round, *from});
 			added = true;
 		}
 		if (added)
-			std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b)
-				{
-					return a.match == b.match ? a.round < b.round : a.match < b.match;
-				});
-	}
-
-	// Reject the whole manifest on a malformed/overlarge row: never partially trust replay metadata.
-	inline bool parse_rounds(std::string_view text, std::vector<round_row>& rows)
-	{
-		rows.clear();
-		if (text.empty())
-			return true;
-		if (text.size() > 16384)
-			return false;
-		std::vector<round_row> result;
-		std::size_t at = 0;
-		while (at < text.size())
-		{
-			std::array<std::int32_t, 5> v{};
-			for (std::size_t i = 0; i < v.size(); ++i)
-			{
-				const auto end = text.find(i == 4 ? ';' : ':', at);
-				const auto stop = end == std::string_view::npos ? text.size() : end;
-				if (stop == at || (i != 4 && end == std::string_view::npos))
-					return false;
-				const auto parsed = std::from_chars(text.data() + at, text.data() + stop, v[i]);
-				if (parsed.ec != std::errc{} || parsed.ptr != text.data() + stop)
-					return false;
-				at = stop + (end != std::string_view::npos);
-			}
-			if (v[0] < 1 || v[0] > 65535 || v[1] < 1 || v[1] > 255 || v[2] < 0 || v[3] < v[2] ||
-				v[3] >= 216000 || v[4] < -1 || (v[4] != -1 && (v[4] < v[3] || v[4] >= 216000)))
-				return false;
-			for (const auto& r : result)
-				if (r.match == static_cast<std::uint32_t>(v[0]) && r.round == static_cast<std::uint32_t>(v[1]))
-					return false;
-			result.push_back({static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[1]),
-				static_cast<std::uint32_t>(v[2]), static_cast<std::uint32_t>(v[3]), v[4]});
-			if (result.size() > 256)
-				return false;
-		}
-		std::sort(result.begin(), result.end(), [](const auto& a, const auto& b)
-			{
-				return a.match == b.match ? a.round < b.round : a.match < b.match;
-			});
-		for (std::size_t i = 0; i < result.size(); ++i)
-		{
-			const auto& row = result[i];
-			if (!i || row.match != result[i - 1].match)
-			{
-				if (row.round != 1)
-					return false;
-			}
-			else
-			{
-				const auto& previous = result[i - 1];
-				if (row.round != previous.round + 1 || row.from <= previous.from || row.fight <= previous.fight ||
-					(previous.end != -1 && static_cast<std::uint32_t>(previous.end) > row.from))
-					return false;
-			}
-		}
-		rows = std::move(result);
-		return true;
+			sort_rounds(rows);
 	}
 
 	struct context
@@ -203,12 +174,14 @@ namespace pbd::replay_viewer
 	{
 		return target_match && target_round && (match > target_match || (match == target_match && (!in_match || (fighting && round >= target_round))));
 	}
+	// A take ends this many boundaries after the round's last fight frame (a K.O. or time out), before the round changes.
+	inline constexpr std::uint32_t takeover_grace = 8;
 	// Viewer expiry depends on completed simulation boundaries, including a boundary held by a menu.
 	// A paused boundary below the deadline never expires by wall time; the exact deadline always owns the prompt.
 	constexpr bool takeover_finished(std::uint32_t index, std::uint32_t deadline, bool fighting,
 		std::uint32_t last_fight, std::uint32_t start_index) noexcept
 	{
-		return index >= deadline || (!fighting && last_fight >= start_index && index >= last_fight && index - last_fight >= 8);
+		return index >= deadline || (!fighting && last_fight >= start_index && index >= last_fight && index - last_fight >= takeover_grace);
 	}
 	// The session invokes this before interpreting a host word, including every paused/slowed poll.
 	constexpr bool takeover_prompt_due(pbd::replay_takeover::phase state, std::uint32_t index, std::uint32_t deadline,
@@ -278,6 +251,7 @@ namespace pbd::replay_viewer
 		count
 	};
 	inline constexpr std::uint32_t speed_rows = 5;
+	inline constexpr std::uint32_t end_prompt_rows = 3; // Try Again, Return to Replay, Bookmark This Moment
 	constexpr std::uint32_t row_count(page menu, const context& c) noexcept
 	{
 		switch (menu)
@@ -294,6 +268,4 @@ namespace pbd::replay_viewer
 	{
 		return c.round_count ? std::min(c.round_focus, c.round_count - 1) : 0u;
 	}
-
-	// The replay buttons while watching; Cross stays free.
 } // namespace pbd::replay_viewer

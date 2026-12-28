@@ -9,8 +9,9 @@
 #include <utility>
 #include <vector>
 
-// Strict readers for the numbers in the emulator's switches. Unlike wcstoul they take no space, sign or prefix and refuse
-// a value that does not fit, so a malformed switch is refused instead of being read as 0 or as the largest value.
+// Strict readers for the numbers in the emulator's switches and in the text files beside them. Unlike wcstoul they take no
+// space, sign or prefix and refuse a value that does not fit, so a malformed switch is refused instead of being read as 0 or
+// as the largest value.
 namespace pbd::env
 {
 	// Unsigned decimal, or 0x-prefixed hex when base is zero; base 16 also accepts unprefixed hex.
@@ -137,5 +138,16 @@ namespace pbd::env
 	inline std::optional<std::vector<std::pair<std::uint32_t, std::uint32_t>>> parse_initial_scenes(std::string_view text)
 	{
 		return parse_initial_scenes<char>(text);
+	}
+
+	// The next line of `text` without its line end, in either form; `text` keeps the rest.
+	constexpr std::string_view take_line(std::string_view& text) noexcept
+	{
+		const auto end = text.find('\n');
+		auto line = text.substr(0, end);
+		if (line.ends_with('\r'))
+			line.remove_suffix(1);
+		text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+		return line;
 	}
 } // namespace pbd::env

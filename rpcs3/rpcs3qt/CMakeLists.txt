@@ -50,11 +50,11 @@ add_library(rpcs3_ui STATIC
     gui_application.cpp
     gl_gs_frame.cpp
     gs_frame.cpp
-    pbd_clips_controller.cpp
-    pbd_game_host.cpp
+    ../Emu/PBD/platform/qt/pbd_clips_controller.cpp
+    ../Emu/PBD/platform/qt/pbd_game_host.cpp
     pbd_game_window.cpp
-    pbd_game_window_settings.cpp
-    pbd_settings_devices.cpp
+    ../Emu/PBD/platform/qt/pbd_game_window_settings.cpp
+    ../Emu/PBD/platform/qt/pbd_settings_devices.cpp
     gui_game_info.cpp
     gui_settings.cpp
     infinity_dialog.cpp
@@ -182,7 +182,11 @@ add_library(rpcs3_ui STATIC
     ../Input/mm_joystick_handler.cpp
     ../Input/mouse_gyro_handler.cpp
     ../Input/pad_thread.cpp
-    ../Input/pbd_controller_backend.cpp
+    ../Emu/PBD/platform/input/pbd_controller_backend.cpp
+    ../Emu/PBD/platform/input/pbd_controller_stream.cpp
+    ../Emu/PBD/platform/input/pbd_launcher_controls.cpp
+    ../Emu/PBD/platform/input/pbd_replay_keys.cpp
+    ../Emu/PBD/platform/input/pbd_sdl_pads.cpp
     ../Input/pbd_controller_ports.cpp
     ../Input/pbd_pad_session.cpp
     ../Input/pbd_pad_spectator.cpp
@@ -204,6 +208,24 @@ add_library(rpcs3_ui STATIC
 
     "../resources.qrc"
 )
+
+if(WIN32)
+    target_sources(rpcs3_ui PRIVATE
+        ../Emu/PBD/platform/windows/pbd_game_host_input.cpp
+        ../Emu/PBD/platform/windows/pbd_game_host_pipe.cpp
+        ../Emu/PBD/platform/windows/pbd_game_host_request.cpp
+        ../Emu/PBD/platform/windows/pbd_game_host_screen_check.cpp
+        ../Emu/PBD/platform/windows/pbd_game_host_visibility.cpp
+        ../Emu/PBD/platform/windows/pbd_game_host_window.cpp
+    )
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(rpcs3_ui PRIVATE
+        ../Emu/PBD/platform/linux/pbd_game_host_window.cpp
+        ../Emu/PBD/platform/linux/pbd_host_channel.cpp
+        ../Emu/PBD/platform/linux/pbd_keyboard.cpp
+        ../Emu/PBD/platform/linux/pbd_parent_watch.cpp
+    )
+endif()
 
 # PBD adapters handle host, device and session failures in their owning sources.
 get_target_property(RPCS3_UI_SOURCES rpcs3_ui SOURCES)
@@ -259,6 +281,10 @@ target_link_libraries(rpcs3_ui
         3rdparty::libpng
         3rdparty::7zip
         3rdparty::rtmidi)
+
+# PBD: the emulator asks this library which replay keys are held. A linker that reads each archive once needs it again
+# after the emulator's.
+target_link_libraries(rpcs3_emu INTERFACE $<LINK_ONLY:rpcs3_ui>)
 
 if(TARGET PkgConfig::XKBCOMMON_X11)
     target_link_libraries(rpcs3_ui PRIVATE PkgConfig::XKBCOMMON_X11)

@@ -1,270 +1,503 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
+#include "Emu/PBD/emulator/session/pbd_host_entropy.h"
 #include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
+#include "Emu/PBD/core/util/pbd_env.h"
+#include "Emu/PBD/emulator/session/pbd_json_words.h"
+
+using namespace pbd::session_runtime;
+
+namespace pbd::session_runtime
+{
+	// The restart that waits to be carried out: its log, and keeping it or dropping it when the game does not take it.
+	struct pending_restart
+	{
+		practice_restart_state& restart;
+		pbd::practice::lesson::channel& lessons;
+		practice_view& view;
+		practice_dummy& dummy;
+		const bool& in_match;
+		const u32 index;
+
+		void retry(const pbd::game_lifecycle::practice_reset& command, const pbd::game_lifecycle::receipt& receipt);
+		void abandon(const char* reason);
+		void log_receipt(const pbd::game_lifecycle::practice_reset& command, const pbd::game_lifecycle::receipt& receipt);
+	};
+} // namespace pbd::session_runtime
+
+namespace
+{
+	// The fighters' placements as a JSON array of [x, y, z, facing, yaw], the coordinates as their float bits.
+	std::string placements_json(const std::array<pbd::game_lifecycle::actor_placement, 2>& fighters)
+	{
+		std::string text = "[";
+		for (const auto& p : fighters)
+			fmt::append(text, "%s[%u,%u,%u,%u,%u]", text.size() > 1 ? "," : "", static_cast<u32>(p.x), static_cast<u32>(p.y), static_cast<u32>(p.z),
+				static_cast<u16>(p.facing), p.yaw_bits);
+		return text + ']';
+	}
+} // namespace
 
 std::optional<replay_control_result> pbd::session_runtime::practice_control_steps::apply_reset()
 {
-	if (practice.restart.reset_request)
+	if (!practice.restart.reset_request)
+		return std::nullopt;
+	const auto observed = read_practice_pause();
+	pending_restart pending{practice.restart, practice.lessons, practice.view, practice.dummy, run.in_match, index};
+	// A restart that cannot run is dropped with a log line and a toast, and the fight continues; it is never dropped
+	// without the player seeing it.
+	if (!run.in_match)
 	{
-		const auto observed = read_practice_pause();
-		// A restart that cannot run is dropped with a log line and a toast, and the fight continues; it is never dropped
-		// without the player seeing it.
-
-		if (!engine.session.in_match)
-			abandon_reset("left_match");
-		else if (session_clock::now() >= practice.restart.reset_deadline)
-			abandon_reset("deadline");
-		// Resume acknowledgement can precede a quiescent PPU boundary. Keep input claimed and the request pending
-		// until its existing execution guard admits it.
-		else if (observed.valid && !observed.paused && pbd::game_lifecycle::boundary_ready(ppu))
-		{
-			auto command = *practice.restart.reset_request;
-			practice.restart.reset_request.reset();
-			const auto receipt = pbd::game_lifecycle::execute(ppu, command);
-			if (practice.lessons.reset == command.request_id && (receipt.completed || receipt.attempted))
-				practice.lessons.finish(receipt.completed ? "complete" : "not_ready");
-			log_reset_receipt(command, receipt);
-			if (receipt.completed)
-				complete_reset(command, receipt);
-			else if (receipt.attempted)
-			{
-				// The full reset itself was entered and did not complete, so the fight may be part-way through a
-				// reset. That is contained by retiring this private session, never by replaying the request.
-				practice_dummy_log(fmt::format("{\"type\":\"practice_reset_retired\",\"request_id\":%u,\"boundary\":%u,\"reason\":\"%s\"}\n",
-					receipt.request_id, index, receipt.reason));
-				log_error("Practice: Restart %u failed inside the native reset (%s) at boundary %u; ending Practice.",
-					receipt.request_id, receipt.reason, index);
-				leave();
-				return replay_control_result::stopped;
-			}
-			else
-			{
-				// The reset was not entered, so nothing was half-applied; a refusal that can clear stays pending while
-				// input is withheld.
-				practice.restart.reset_request = command;
-				if (practice.restart.reset_retry_from == umax || index < practice.restart.reset_retry_from)
-					practice.restart.reset_retry_from = index;
-				const u32 waited = index - practice.restart.reset_retry_from;
-				const bool retry = pbd::practice::controls::restart_retryable(receipt.reason) &&
-				                   waited < pbd::practice::controls::restart_retry_frames;
-				// The first refusal, every 30th boundary of the wait and the last, so a wait through a whole throw names what
-				// held the restart without a row per frame.
-				if (!retry || waited % 30 == 0)
-					practice_dummy_log(fmt::format("{\"type\":\"practice_reset_not_taken\",\"request_id\":%u,\"boundary\":%u,\"reason\":\"%s\",\"statistics_attempted\":%s,\"retry\":%s,\"retry_from\":%u,\"waited\":%u}\n",
-						receipt.request_id, index, receipt.reason, json_bool(receipt.statistics_attempted), json_bool(retry), practice.restart.reset_retry_from, waited));
-				if (!retry)
-					abandon_reset(receipt.reason);
-			}
-			if (!practice.restart.reset_request)
-			{
-				practice.dummy.ignore_until_release = true;
-				practice.dummy.mask_ui = true;
-			}
-			publish();
-		}
+		pending.abandon("left_match");
+		return std::nullopt;
 	}
+	if (session_clock::now() >= practice.restart.reset_deadline)
+	{
+		pending.abandon("deadline");
+		return std::nullopt;
+	}
+	// The game can say it runs again before it has reached a point where a restart is safe: the request waits, with the
+	// player's input withheld.
+	if (!observed.valid || observed.paused || !pbd::game_lifecycle::boundary_ready(ppu))
+		return std::nullopt;
+
+	auto command = *practice.restart.reset_request;
+	practice.restart.reset_request.reset();
+	const auto receipt = pbd::game_lifecycle::execute(ppu, command);
+	if (practice.lessons.reset == command.request_id && (receipt.completed || receipt.attempted))
+		practice.lessons.finish(receipt.completed ? "complete" : "not_ready");
+	pending.log_receipt(command, receipt);
+	if (!receipt.completed && receipt.attempted)
+	{
+		// The game began the reset and did not finish it, so the fight may be half-way through one: Practice ends, since trying
+		// again could not put that right.
+		practice.dummy.log(pbd::json::object_writer{}
+				.string("type", "practice_reset_retired")
+				.integer("request_id", receipt.request_id)
+				.integer("boundary", index)
+				.string("reason", receipt.reason)
+				.line());
+		pbd_session_log.error("Practice: Restart %u failed inside the native reset (%s) at boundary %u; ending Practice.",
+			receipt.request_id, receipt.reason, index);
+		leave();
+		return replay_control_result::stopped;
+	}
+	if (receipt.completed)
+		complete_reset(command, receipt);
+	else
+		pending.retry(command, receipt);
+	if (!practice.restart.reset_request)
+	{
+		practice.dummy.ignore_until_release = true;
+		practice.dummy.mask_ui = true;
+	}
+	publish();
 	return std::nullopt;
 }
 
-void pbd::session_runtime::practice_control_steps::abandon_reset(const char* reason)
+// The fight a position belongs to: another match or another start of it makes a remembered position stale.
+pbd::game_lifecycle::scope pbd::session_runtime::fight_scope(u32 matches, u32 match_start)
 {
-	if (practice.lessons.reset == practice.restart.reset_request->request_id)
-		practice.lessons.finish("not_ready");
-	practice_dummy_log(fmt::format("{\"type\":\"practice_reset_abandoned\",\"request_id\":%u,\"boundary\":%u,\"reason\":\"%s\"}\n",
-		practice.restart.reset_request->request_id, index, reason));
-	pbd_session_log.warning("Practice: Restart %u abandoned at boundary %u (%s).", practice.restart.reset_request->request_id, index, reason);
-	if (std::strcmp(reason, "left_match") != 0)
+	const u64 generation = (u64{matches} << 32) | (u64{match_start} + 1);
+	return pbd::game_lifecycle::observe_scope(generation, generation);
+}
+
+void pbd::session_runtime::practice_control_steps::remember_position()
+{
+	const bool native_call_ready = pbd::practice::native::boundary_ready(ppu);
+	const auto token = pbd::game_lifecycle::capture_placement(ppu, lifecycle_scope());
+	if (token)
 	{
-		practice.show_notice("The restart didn't run\tTry it again", std::chrono::seconds(3));
+		practice.restart.placement = token;
+		practice.restart.position = pbd::game_lifecycle::placement::remembered;
+		if (practice.enabled && replays.playback.replay.takeover_fast)
+		{
+			practice.restart.request_moment(token->lifetime);
+			replays.request_takeover_capture(index);
+		}
 	}
-	practice.restart.reset_request.reset();
-	practice.restart.reset_retry_from = umax;
+	practice.view.show_notice(token ? fmt::format("Position remembered\t%s restarts here", pbd::practice::controls::return_buttons(practice.button_map)) :
+								 "Couldn't remember this position",
+		std::chrono::seconds(3));
+	practice.dummy.log(practice_row("practice_placement_capture", index)
+			.boolean("saved", token.has_value())
+			.boolean("native_call_ready", native_call_ready)
+			.integer("stage", token ? token->lifetime.stage : umax)
+			.integer("stage_generation", token ? token->lifetime.stage_generation : 0)
+			.integer("pair_generation", token ? token->lifetime.pair_generation : 0)
+			.value("positions", placements_json(token ? token->positions : std::array<pbd::game_lifecycle::actor_placement, 2>{}))
+			.line());
 	practice.dummy.ignore_until_release = true;
+}
+
+bool pbd::session_runtime::practice_control_steps::refresh_remembered_moment()
+{
+	const bool current = practice.restart.refresh_moment(run.in_match, [this]
+		{
+			return lifecycle_scope();
+		},
+		[this]
+		{
+			replays.forget_takeover();
+		});
+	return current && replays.playback.takeover.keyframe.valid;
+}
+
+// Goes back to the whole remembered fight, not only its position: the game's state at that boundary is restored at once.
+void pbd::session_runtime::practice_control_steps::return_to_moment()
+{
+	restored = replays.restore_takeover(pbd::replay_takeover::action::practice_restart, pbd::replay_takeover::owner::practice, index);
+	if (!restored)
+	{
+		practice.view.show_notice("Couldn't return to this moment\tRemember it again with {r3}", std::chrono::seconds(3));
+		practice.dummy.ignore_until_release = true;
+		return;
+	}
+	restart_after_restore(index);
+	practice.restore_moment_display();
+	pbd::practice::native::frame_restore(replays.playback.takeover.keyframe.frame_state);
+	practice.restart.reset_request.reset();
+	practice.pause.requested = false;
+	practice.pause.resume_watch.clear();
+	// A moment saved from the pause menu resumes through the game's ordinary START path.
+	practice.pause.resume_native = read_practice_pause().paused;
+	pause_menu().close_panel();
+}
+
+// Restarts the fight at a position: at once for a remembered moment, otherwise as a request the next boundaries carry out
+// (apply_reset).
+void pbd::session_runtime::practice_control_steps::queue_reset(pbd::game_lifecycle::placement target,
+	pbd::game_lifecycle::placement_variant variant)
+{
+	if (!pbd::game_lifecycle::requested() || !can_change_situation())
+		return;
+	if (target == pbd::game_lifecycle::placement::remembered && refresh_remembered_moment())
+	{
+		return_to_moment();
+		return;
+	}
+	if (!pbd::game_lifecycle::placement_available(target, lifecycle_scope(), practice.restart.placement))
+	{
+		practice.view.show_notice(target == pbd::game_lifecycle::placement::remembered ? "Remember a position first" :
+																					"This Restart Position isn't available here",
+			std::chrono::seconds(3));
+		practice.dummy.ignore_until_release = true;
+		return;
+	}
+	pbd::game_lifecycle::practice_reset command;
+	command.request_id = ++practice.restart.reset_serial;
+	command.lifetime = lifecycle_scope();
+	command.target = target;
+	command.remembered = practice.restart.placement;
+	command.variant = variant;
+	if (target == pbd::game_lifecycle::placement::random)
+		command.random_seed = host_random_word();
+	// A request still pending is replaced whole, with a fresh retry allowance; its resume is already under way.
+	const bool replacing = practice.restart.reset_request.has_value();
+	if (replacing)
+		practice.dummy.log(pbd::json::object_writer{}
+				.string("type", "practice_reset_replaced")
+				.integer("request_id", command.request_id)
+				.integer("replaced", practice.restart.reset_request->request_id)
+				.integer("boundary", index)
+				.integer("target", static_cast<u32>(target))
+				.line());
+	practice.restart.reset_request = command;
+	// Past restart_retry_frames (ten seconds of frames), so a restart pressed during a throw or a knockdown is never
+	// cut off by the clock before the frame bound.
+	practice.restart.reset_deadline = session_clock::now() + std::chrono::seconds(12);
+	practice.restart.reset_retry_from = umax;
+	// The game must acknowledge the ordinary resume before entering the full reset. Both input ports stay claimed meanwhile.
+	if (!replacing)
+		pause_menu().resume_native();
 	practice.dummy.mask_ui = true;
 }
 
-// A placement drops the pending input now. A rewind releases the held words only after rejoining playback.
-void pbd::session_runtime::practice_state::begin_placement()
+// SELECT with Cross, R3 or a direction. Restart owns the chord's buttons until they are released.
+void pbd::session_runtime::practice_control_steps::restart_chord(u16 chord)
 {
-	history.reset();
-	history_pending = false;
-	health_valid = false;
-	view.fighters = {};
-	combos = {};
-	view.fight_live = false;
-	streak.reset();
-	precision.reset();
-	punish.reset();
-	record_word_valid = false;
-	play_before.valid = false;
-	dummy.play_pos = 0;
-	dummy.wait = 0;
-	dummy.have_play_slot = false;
-	movement.pos = 0;
-	dummy.neutral_run = 0;
+	practice.restart.modifier_held = true;
+	practice.chord_select_held = true;
+	using pbd::game_lifecycle::placement;
+	const auto variant = practice.restart.variant;
+	if (chord & pad_bits::r3)
+		queue_reset(placement::remembered, variant);
+	else if (chord & pad_bits::cross)
+		queue_reset(placement::centre, variant);
+	else if (chord & pad_bits::left)
+		queue_reset(placement::left_wall, variant);
+	else if (chord & pad_bits::right)
+		queue_reset(placement::right_wall, variant);
+	else if (chord & pad_bits::down)
+		queue_reset(placement::foreground_wall, variant);
+	else if (chord & pad_bits::up)
+		queue_reset(placement::background_wall, variant);
+	run.ignore_pad_until_release = true;
 }
 
-void pbd::session_runtime::practice_control_steps::complete_reset(const pbd::game_lifecycle::practice_reset& command, const pbd::game_lifecycle::receipt& receipt)
+// The game did not begin the reset, so nothing is half done. A refusal that can pass keeps the request waiting, with the
+// player's input withheld.
+void pbd::session_runtime::pending_restart::retry(const pbd::game_lifecycle::practice_reset& command, const pbd::game_lifecycle::receipt& receipt)
+{
+	restart.reset_request = command;
+	if (restart.reset_retry_from == umax || index < restart.reset_retry_from)
+		restart.reset_retry_from = index;
+	const u32 waited = index - restart.reset_retry_from;
+	const bool retry = receipt.may_clear && waited < pbd::practice::controls::restart_retry_frames;
+	// The first refusal, every 30th boundary of the wait and the last, so a wait through a whole throw names what
+	// held the restart without a row per frame.
+	if (!retry || waited % 30 == 0)
+		dummy.log(pbd::json::object_writer{}
+				.string("type", "practice_reset_not_taken")
+				.integer("request_id", receipt.request_id)
+				.integer("boundary", index)
+				.string("reason", receipt.reason)
+				.boolean("statistics_attempted", receipt.statistics_attempted)
+				.boolean("retry", retry)
+				.integer("retry_from", restart.reset_retry_from)
+				.integer("waited", waited)
+				.line());
+	if (!retry)
+		abandon(receipt.reason);
+}
+
+void pbd::session_runtime::pending_restart::abandon(const char* reason)
+{
+	if (lessons.reset == restart.reset_request->request_id)
+		lessons.finish("not_ready");
+	dummy.log(pbd::json::object_writer{}
+			.string("type", "practice_reset_abandoned")
+			.integer("request_id", restart.reset_request->request_id)
+			.integer("boundary", index)
+			.string("reason", reason)
+			.line());
+	pbd_session_log.warning("Practice: Restart %u abandoned at boundary %u (%s).", restart.reset_request->request_id, index, reason);
+	if (in_match)
+		view.show_notice("The restart didn't run\tTry it again", std::chrono::seconds(3));
+	restart.reset_request.reset();
+	restart.reset_retry_from = umax;
+	dummy.ignore_until_release = true;
+	dummy.mask_ui = true;
+}
+
+void pbd::session_runtime::pending_restart::log_receipt(const pbd::game_lifecycle::practice_reset& command, const pbd::game_lifecycle::receipt& receipt)
+{
+	const auto scope = [](const pbd::game_lifecycle::scope& lifetime)
+	{
+		return std::array<u64, 4>{lifetime.emulation_generation, lifetime.stage, lifetime.characters[0], lifetime.characters[1]};
+	};
+	dummy.log(pbd::json::object_writer{}
+			.string("type", "practice_reset_receipt")
+			.integer("request_id", receipt.request_id)
+			.integer("boundary", index)
+			.integer("stage", command.lifetime.stage)
+			.integer("stage_generation", receipt.stage_generation)
+			.integer("pair_generation", receipt.pair_generation)
+			.integer("target", static_cast<u32>(command.target))
+			.boolean("switched", command.variant.switched)
+			.boolean("dummy_back", command.variant.dummy_back)
+			.boolean("statistics_attempted", receipt.statistics_attempted)
+			.boolean("attempted", receipt.attempted)
+			.boolean("completed", receipt.completed)
+			.boolean("preserved", receipt.preserved)
+			.boolean("readback", receipt.readback)
+			.boolean("placement_phase", receipt.placement_phase)
+			.boolean("neutral_verified", receipt.neutral_verified)
+			.integer("counter_before", receipt.counter_before)
+			.integer("counter_after", receipt.counter_after)
+			.string("reason", receipt.reason)
+			.integer_array("scope_expected", scope(command.lifetime))
+			.integer_array("scope_observed", scope(receipt.observed_lifetime))
+			.value("applied_positions", placements_json(receipt.applied_positions))
+			.value("positions", placements_json(receipt.positions))
+			.line());
+}
+
+// A placement forgets the situation as a rewind does and drops the pending input now. A rewind releases the held words only
+// after rejoining playback.
+void pbd::session_runtime::practice_state::begin_placement()
+{
+	begin_rewind();
+	completed.pending = false;
+	chosen.clear();
+}
+
+void pbd::session_runtime::practice_control_steps::complete_reset(
+	const pbd::game_lifecycle::practice_reset& command, const pbd::game_lifecycle::receipt& receipt)
 {
 	practice.begin_placement();
-	practice_capture_mark("restart", index);
+	capture().capture_mark("restart", index);
 	if (command.target >= pbd::game_lifecycle::placement::left_wall)
 	{
-		practice.restart.sides_request = receipt.request_id;
-		practice.restart.sides_target = static_cast<u32>(command.target);
-		practice.restart.sides_logged = 0;
-		practice.restart.sides_armed = false;
-		practice.restart.sides_provisional = receipt.provisional_placement;
+		practice.restart.sides = {receipt.request_id, static_cast<u32>(command.target), 0, false, receipt.provisional_placement};
 		if (receipt.phase_sides)
-			practice_sides_row(index, 0, "wall_phase", *receipt.phase_sides, receipt.provisional_placement);
+			side_log().row(index, 0, "wall_phase", *receipt.phase_sides, receipt.provisional_placement);
 	}
 	practice.restart_contact();
-	if (practice.dummy.state == dummy_state::playing && !practice.dummy.preview &&
-		!practice_dummy_begin_routine())
+	if (practice.dummy.state == dummy_state::playing && !playback().dummy_begin_routine())
 		practice.dummy.state = dummy_state::idle;
-	const auto after = read_practice_pause();
-	practice.boundary_counter_valid = after.valid;
-	practice.boundary_counter = after.counter;
+	practice.left_boundary(read_practice_pause());
 	practice.restart.reset_retry_from = umax;
 }
 
-void pbd::session_runtime::practice_control_steps::log_reset_receipt(const pbd::game_lifecycle::practice_reset& command, const pbd::game_lifecycle::receipt& receipt)
+namespace pbd::session_runtime
 {
-	practice_dummy_log(fmt::format("{\"type\":\"practice_reset_receipt\",\"request_id\":%u,\"boundary\":%u,\"stage\":%u,\"stage_generation\":%u,\"pair_generation\":%u,\"native_kind\":%u,\"target\":%u,\"switched\":%s,\"dummy_back\":%s,\"statistics_attempted\":%s,\"attempted\":%s,\"completed\":%s,\"preserved\":%s,\"readback\":%s,\"placement_phase\":%s,\"neutral_verified\":%s,\"counter_before\":%u,\"counter_after\":%u,\"reason\":\"%s\",\"scope_expected\":[%u,%u,%u,%u],\"scope_observed\":[%u,%u,%u,%u],\"applied_positions\":[[%u,%u,%u,%u,%u],[%u,%u,%u,%u,%u]],\"positions\":[[%u,%u,%u,%u,%u],[%u,%u,%u,%u,%u]]}\n",
-		receipt.request_id, index, command.lifetime.stage, receipt.stage_generation, receipt.pair_generation, receipt.native_kind,
-		static_cast<u32>(command.target), json_bool(command.variant.switched), json_bool(command.variant.dummy_back),
-		json_bool(receipt.statistics_attempted), json_bool(receipt.attempted),
-		json_bool(receipt.completed), json_bool(receipt.preserved),
-		json_bool(receipt.readback), json_bool(receipt.placement_phase), json_bool(receipt.neutral_verified),
-		receipt.counter_before, receipt.counter_after, receipt.reason,
-		command.lifetime.emulation_generation, command.lifetime.stage, command.lifetime.characters[0], command.lifetime.characters[1],
-		receipt.observed_lifetime.emulation_generation, receipt.observed_lifetime.stage, receipt.observed_lifetime.characters[0], receipt.observed_lifetime.characters[1],
-		static_cast<u32>(receipt.applied_positions[0].x), static_cast<u32>(receipt.applied_positions[0].y), static_cast<u32>(receipt.applied_positions[0].z),
-		static_cast<u16>(receipt.applied_positions[0].facing), receipt.applied_positions[0].yaw_bits,
-		static_cast<u32>(receipt.applied_positions[1].x), static_cast<u32>(receipt.applied_positions[1].y), static_cast<u32>(receipt.applied_positions[1].z),
-		static_cast<u16>(receipt.applied_positions[1].facing), receipt.applied_positions[1].yaw_bits,
-		static_cast<u32>(receipt.positions[0].x), static_cast<u32>(receipt.positions[0].y), static_cast<u32>(receipt.positions[0].z),
-		static_cast<u16>(receipt.positions[0].facing), receipt.positions[0].yaw_bits,
-		static_cast<u32>(receipt.positions[1].x), static_cast<u32>(receipt.positions[1].y), static_cast<u32>(receipt.positions[1].z),
-		static_cast<u16>(receipt.positions[1].facing), receipt.positions[1].yaw_bits));
+	namespace
+	{
+		// The log of the walls a stage offers restarts at, once per stage load.
+		struct wall_log
+		{
+			practice_wall_survey& survey;
+			practice_dummy& dummy;
+			const std::filesystem::path& directory;
+			const u32 index;
+			void report(const pbd::game_lifecycle::scope& lifetime);
+			void write(u32 stage, const pbd::game_lifecycle::wall_report& report, const std::string& polygon_file);
+			std::string write_polygons(u32 stage, const pbd::game_lifecycle::wall_report& report);
+		};
+	} // namespace
+} // namespace pbd::session_runtime
+
+// Once per stage load, when the fight is there to read: tried again every 30 calls while its walls cannot be read. Counted in
+// calls rather than boundary numbers, which a Practice rewind can move backwards.
+void pbd::session_runtime::practice_control_steps::report_walls()
+{
+	if (!pbd::game_lifecycle::requested() || !run.in_match || !practice.native.pause_valid)
+		return;
+	wall_log{practice.restart.walls, practice.dummy, run.directory, index}.report(lifecycle_scope());
 }
 
-void pbd::session_runtime::practice_control_steps::practice_wall_report()
+void pbd::session_runtime::wall_log::report(const pbd::game_lifecycle::scope& lifetime)
 {
-	if (!pbd::game_lifecycle::requested() || !engine.session.in_match || !practice.native.pause_valid)
-		return;
-	const auto lifetime = lifecycle_scope();
 	if (lifetime.stage == ~0u)
 		return;
-	if (lifetime != practice.restart.wall_scope)
-	{
-		practice.restart.wall_scope = lifetime;
-		practice.restart.wall_reported = false;
-		practice.restart.wall_attempts = 0;
-		practice.restart.wall_wait = 0;
-	}
-	if (practice.restart.wall_reported)
+	if (lifetime != survey.scope)
+		survey = {lifetime};
+	if (survey.reported)
 		return;
-	// Counted in calls rather than boundary numbers, which a Practice rewind can move backwards.
-	if (practice.restart.wall_wait)
+	if (survey.wait)
 	{
-		--practice.restart.wall_wait;
+		--survey.wait;
 		return;
 	}
-	practice.restart.wall_wait = 30;
-	const auto report = pbd::game_lifecycle::survey_walls(lifetime);
-	if (!report.read && ++practice.restart.wall_attempts < 20)
+	survey.wait = 30;
+	const auto walls = pbd::game_lifecycle::survey_walls(lifetime);
+	if (!walls.read && ++survey.attempts < 20)
 		return;
-	practice.restart.wall_reported = true;
-	const bool general = std::strcmp(report.path, "general") == 0;
-	const bool all = std::all_of(report.available.begin(), report.available.end(), [](bool value)
-		{
-			return value;
-		});
-	const auto dump = write_wall_polygons(lifetime, report, general, all);
+	survey.reported = true;
+	write(lifetime.stage, walls, write_polygons(lifetime.stage, walls));
+}
+
+void pbd::session_runtime::wall_log::write(u32 stage, const pbd::game_lifecycle::wall_report& report, const std::string& polygon_file)
+{
 	const auto& count = report.counts;
 	const auto offered = [&](u32 at)
 	{
 		return report.available[at] ? "yes" : "no";
 	};
-	pbd_session_log.warning("Practice walls: stage %u at boundary %u, collision %s: %u polygons, %u walls, %u floors; skipped %u inactive, %u malformed, %u sloped, %u misshapen, %u off the floor, %u facing away (kept as obstacles); path %s%s%s; Left Wall %s, Right Wall %s, Foreground Wall %s, Background Wall %s%s%s.",
-		lifetime.stage, index, report.read ? "read" : "not read", count.polygons, count.walls, count.floors,
+	pbd_session_log.notice("Practice walls: stage %u at boundary %u, collision %s: %u polygons, %u walls, %u floors; "
+							   "skipped %u inactive, %u malformed, %u sloped, %u misshapen, %u off the floor, %u facing away (kept as obstacles); "
+							   "path %s%s%s; Left Wall %s, Right Wall %s, Foreground Wall %s, Background Wall %s%s%s.",
+		stage, index, report.read ? "read" : "not read", count.polygons, count.walls, count.floors,
 		count.inactive, count.malformed, count.sloped, count.shape, count.off_floor, count.facing_away,
 		report.path, *report.reason ? " - " : "", report.reason, offered(0), offered(1), offered(2), offered(3),
-		dump.empty() ? "" : "; polygons in ", dump.c_str());
-	practice_dummy_log(fmt::format("{\"type\":\"practice_walls\",\"boundary\":%u,\"stage\":%u,\"read\":%s,\"reason\":\"%s\",\"path\":\"%s\",\"polygons\":%u,\"walls\":%u,\"floors\":%u,\"skipped\":{\"inactive\":%u,\"malformed\":%u,\"sloped\":%u,\"shape\":%u,\"off_floor\":%u},\"facing_away\":%u,\"available\":[%s,%s,%s,%s],\"dump\":\"%s\"}\n",
-		index, lifetime.stage, json_bool(report.read), report.reason, report.path, count.polygons, count.walls, count.floors,
-		count.inactive, count.malformed, count.sloped, count.shape, count.off_floor, count.facing_away,
-		json_bool(report.available[0]), json_bool(report.available[1]), json_bool(report.available[2]), json_bool(report.available[3]),
-		dump.c_str()));
+		polygon_file.empty() ? "" : "; polygons in ", polygon_file.c_str());
+	const auto skipped = pbd::json::object_writer{}
+	                         .integer("inactive", count.inactive)
+	                         .integer("malformed", count.malformed)
+	                         .integer("sloped", count.sloped)
+	                         .integer("shape", count.shape)
+	                         .integer("off_floor", count.off_floor)
+	                         .text();
+	dummy.log(practice_row("practice_walls", index)
+			.integer("stage", stage)
+			.boolean("read", report.read)
+			.string("reason", report.reason)
+			.string("path", report.path)
+			.integer("polygons", count.polygons)
+			.integer("walls", count.walls)
+			.integer("floors", count.floors)
+			.value("skipped", skipped)
+			.integer("facing_away", count.facing_away)
+			.value("available", fmt::format("[%s,%s,%s,%s]", json_bool(report.available[0]), json_bool(report.available[1]),
+									json_bool(report.available[2]), json_bool(report.available[3])))
+			.string("dump", polygon_file)
+			.line());
 }
 
-std::string pbd::session_runtime::practice_control_steps::write_wall_polygons(const pbd::game_lifecycle::scope& lifetime, const pbd::game_lifecycle::wall_report& report, bool general, bool all)
+namespace
 {
-	// Write the bounded raw polygons and exact float bits when wall detection uses the general path or misses a position.
-	// This diagnostic is optional; file failures must leave Practice running.
-	std::string dump;
-	if (report.read && (general || !all) && !engine.checkpoint.capture_directory.empty())
-		try
+	// Four numbers as a JSON array; a number that is not finite is null.
+	std::string json_numbers(const std::array<float, 4>& values)
+	{
+		std::string list = "[";
+		for (const float value : values)
 		{
-			const auto name = fmt::format("practice-walls-stage-%u.json", lifetime.stage);
-			const auto path = (engine.checkpoint.capture_directory / name).u8string();
-			if (pbd::diagnostic_output out(std::string(path.begin(), path.end()), fs::write_new + fs::isfile); out)
-			{
-				const auto number = [](float value)
-				{
-					return std::isfinite(value) ? fmt::format("%.9g", static_cast<double>(value)) : std::string("null");
-				};
-				std::string text = fmt::format("{\"schema\":1,\"stage\":%u,\"path\":\"%s\",\"reason\":\"%s\",\"objects\":%u,\"digest\":\"%016x\",\"polygons\":[\n",
-					lifetime.stage, report.path, report.reason, report.objects, report.digest);
-				text.reserve(text.size() + report.raw.size() * 640 + 4);
-				for (usz at = 0; at < report.raw.size(); ++at)
-				{
-					const auto& polygon = report.raw[at];
-					std::array<u32, 20> bits{};
-					for (u32 k = 0; k < bits.size(); ++k)
-						bits[k] = std::bit_cast<u32>(k < 16 ? polygon.vertices[k / 4][k % 4] : polygon.normal[k - 16]);
-					text += "{\"vertices\":[";
-					for (u32 v = 0; v < 4; ++v)
-					{
-						text += v ? ",[" : "[";
-						for (u32 k = 0; k < 4; ++k)
-						{
-							if (k)
-								text += ',';
-							text += number(polygon.vertices[v][k]);
-						}
-						text += ']';
-					}
-					text += "],\"normal\":[";
-					for (u32 k = 0; k < 4; ++k)
-					{
-						if (k)
-							text += ',';
-						text += number(polygon.normal[k]);
-					}
-					text += "],\"active\":";
-					text += json_bool(polygon.active);
-					text += ",\"bits\":[";
-					for (u32 k = 0; k < bits.size(); ++k)
-					{
-						if (k)
-							text += ',';
-						text += std::to_string(bits[k]);
-					}
-					text += at + 1 < report.raw.size() ? "]},\n" : "]}\n";
-				}
-				text += "]}\n";
-				out.write(text.data(), text.size());
-				dump = name;
-			}
+			if (list.size() > 1)
+				list += ',';
+			list += std::isfinite(value) ? fmt::format("%.9g", static_cast<double>(value)) : std::string("null");
 		}
-		catch (...)
-		{
-			dump.clear();
-		}
+		return list + ']';
+	}
 
-	return dump;
+	// The stage's polygons as they were read, with the exact bits of their numbers, one polygon to a line.
+	std::string wall_polygons_json(u32 stage, const pbd::game_lifecycle::wall_report& report)
+	{
+		std::string polygons = "[\n";
+		polygons.reserve(report.raw.size() * 640 + 4);
+		for (usz at = 0; at < report.raw.size(); ++at)
+		{
+			const auto& polygon = report.raw[at];
+			std::array<u32, 20> bits{};
+			for (u32 k = 0; k < bits.size(); ++k)
+				bits[k] = std::bit_cast<u32>(k < 16 ? polygon.vertices[k / 4][k % 4] : polygon.normal[k - 16]);
+			std::string vertices = "[";
+			for (u32 v = 0; v < 4; ++v)
+				vertices += (v ? "," : "") + json_numbers(polygon.vertices[v]);
+			polygons += pbd::json::object_writer{}
+			                .value("vertices", vertices + ']')
+			                .value("normal", json_numbers(polygon.normal))
+			                .boolean("active", polygon.active)
+			                .integer_array("bits", bits)
+			                .text();
+			polygons += at + 1 < report.raw.size() ? ",\n" : "\n";
+		}
+		return pbd::json::object_writer{}
+		    .integer("schema", 1)
+		    .integer("stage", stage)
+		    .string("path", report.path)
+		    .string("reason", report.reason)
+		    .integer("objects", report.objects)
+		    .hex("digest", report.digest)
+		    .value("polygons", polygons + ']')
+		    .line();
+	}
+} // namespace
+
+// Writes the polygons to the session's record when the walls came from the general rule or one is missing, and returns the
+// file's name. The file is only for looking into it: one that cannot be written leaves Practice running.
+std::string pbd::session_runtime::wall_log::write_polygons(u32 stage, const pbd::game_lifecycle::wall_report& report)
+{
+	const bool general = std::strcmp(report.path, "general") == 0;
+	const bool complete = std::find(report.available.begin(), report.available.end(), false) == report.available.end();
+	if (!report.read || (!general && complete) || directory.empty())
+		return {};
+	try
+	{
+		const auto name = fmt::format("practice-walls-stage-%u.json", stage);
+		pbd::diagnostic_output out(pbd::env::to_utf8(directory / name), fs::write_new + fs::isfile);
+		if (!out)
+			return {};
+		const auto text = wall_polygons_json(stage, report);
+		out.write(text.data(), text.size());
+		return name;
+	}
+	catch (...)
+	{
+		return {};
+	}
 }
 
 void pbd::session_runtime::practice_state::change_arena()

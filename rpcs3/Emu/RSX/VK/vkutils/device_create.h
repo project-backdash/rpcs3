@@ -26,4 +26,4 @@ namespace vk
 		--stock.enabledExtensionCount;
 		return {vkCreateDevice(gpu, &stock, nullptr, &device), true};
 	}
-}
+} // namespace vk

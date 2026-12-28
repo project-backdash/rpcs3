@@ -641,6 +641,7 @@ constexpr std::common_type_t<T> min_v<T> = min_v<std::common_type_t<T>>;
 template <typename T>
 constexpr T max_v;
 
+// PBD: the casts of -1 in this file and the operators of exact_t without a ";" let core/ compile with every warning an error.
 template <UnsignedInt T>
 constexpr std::common_type_t<T> max_v<T> = static_cast<std::common_type_t<T>>(-1);
 
@@ -1183,26 +1184,14 @@ namespace stx
 		explicit exact_t(T&& _obj) : obj(std::forward<T>(_obj)) {}
 		exact_t& operator=(const exact_t&) = delete;
 
-		template <typename U>
-			requires(std::is_same_v<U&, T>)
-		operator U&() const noexcept
-		{
-			return obj;
-		}
+		template <typename U> requires (std::is_same_v<U&, T>)
+		operator U&() const noexcept { return obj; }
 
-		template <typename U>
-			requires(std::is_same_v<const U&, T>)
-		operator const U&() const noexcept
-		{
-			return obj;
-		}
+		template <typename U> requires (std::is_same_v<const U&, T>)
+		operator const U&() const noexcept { return obj; }
 
-		template <typename U>
-			requires(std::is_same_v<U, T> && std::is_copy_constructible_v<T>)
-		operator U() const noexcept
-		{
-			return obj;
-		}
+		template <typename U> requires (std::is_same_v<U, T> && std::is_copy_constructible_v<T>)
+		operator U() const noexcept { return obj; }
 	};
 
 	template <typename T>

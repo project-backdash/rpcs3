@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- These sources use C++ exceptions. The core precompiled header assumes exceptions are off. -->
+  <ItemGroup>
+    <ClCompile Update="Emu\PBD\**\*.cpp;**\pbd_*.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <PrecompiledHeader Condition="'$(MSBuildProjectName)' == 'emucore'">NotUsing</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
+</Project>

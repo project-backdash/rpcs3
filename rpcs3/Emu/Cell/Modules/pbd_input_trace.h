@@ -63,7 +63,7 @@ namespace pbd
 				pbd_input_trace.notice("Input probe stopped at its 32 MiB byte limit.");
 				return false;
 			}
-			if (m_file.write(line.data(), line.size()) != line.size())
+			if (m_file.write_checked(line.data(), line.size()) != line.size())
 			{
 				m_enabled.store(false, std::memory_order_relaxed);
 				m_file.close();
@@ -78,11 +78,7 @@ namespace pbd
 		{
 			try
 			{
-#ifdef _WIN32
-				const wchar_t* requested_path = pbd::configuration::current().find_wide("PBD_INPUT_TRACE");
-#else
-				const char* requested_path = pbd::configuration::current().find("PBD_INPUT_TRACE");
-#endif
+				const auto* requested_path = pbd::configuration::current().find_native("PBD_INPUT_TRACE");
 				if (!requested_path || !*requested_path)
 				{
 					return;
@@ -103,8 +99,7 @@ namespace pbd
 						return;
 					}
 				}
-				const auto utf8 = path.u8string();
-				if (!m_file.open(std::string(utf8.begin(), utf8.end()), fs::write_new + fs::isfile))
+				if (!m_file.open(pbd::env::to_utf8(path), fs::write_new + fs::isfile))
 				{
 					pbd_input_trace.error("Input probe disabled: could not create a new trace file. Existing files are never overwritten; the parent directory must exist.");
 					return;
@@ -159,19 +154,25 @@ namespace pbd
 				{
 					return present ? fmt::format("%u", number) : std::string("null");
 				};
-				std::string buttons;
-				for (u32 index = 0; index < value.button_count; ++index)
-				{
-					if (index)
-						buttons += ',';
-					buttons += fmt::format("%u", value.button_words[index]);
-				}
 				const bool has_digital = value.button_count >= 4;
-				const std::string line = fmt::format(
-					"{\"type\":\"pad_poll\",\"sequence\":%u,\"host_ns\":%u,\"ppu_thread\":%s,\"ppu_pc\":%s,\"ppu_lr\":%s,\"port\":%u,\"data_address\":%u,\"result\":%u,\"length\":%s,\"digital1\":%s,\"digital2\":%s,\"button_words\":[%s],\"vblank_count\":%s,\"flip_count\":null,\"diagnostic_tape_poll\":%s}\n",
-					m_sequence, static_cast<u64>(host_ns), optional_number(value.has_ppu, value.ppu_id), optional_number(value.has_ppu, value.ppu_pc), optional_number(value.has_ppu, value.ppu_lr),
-					value.port, value.data_address, static_cast<u32>(result), value.has_length ? fmt::format("%d", value.length) : std::string("null"),
-					optional_number(has_digital, value.button_words[2]), optional_number(has_digital, value.button_words[3]), buttons, optional_number(value.has_vblank, value.vblank), optional_number(value.has_script_poll, value.script_poll));
+				const std::string line = pbd::json::object_writer{}
+				                             .string("type", "pad_poll")
+				                             .integer("sequence", m_sequence)
+				                             .integer("host_ns", static_cast<u64>(host_ns))
+				                             .value("ppu_thread", optional_number(value.has_ppu, value.ppu_id))
+				                             .value("ppu_pc", optional_number(value.has_ppu, value.ppu_pc))
+				                             .value("ppu_lr", optional_number(value.has_ppu, value.ppu_lr))
+				                             .integer("port", value.port)
+				                             .integer("data_address", value.data_address)
+				                             .integer("result", static_cast<u32>(result))
+				                             .value("length", value.has_length ? fmt::format("%d", value.length) : std::string("null"))
+				                             .value("digital1", optional_number(has_digital, value.button_words[2]))
+				                             .value("digital2", optional_number(has_digital, value.button_words[3]))
+				                             .integer_array("button_words", std::span(value.button_words).first(value.button_count))
+				                             .value("vblank_count", optional_number(value.has_vblank, value.vblank))
+				                             .value("flip_count", "null")
+				                             .value("diagnostic_tape_poll", optional_number(value.has_script_poll, value.script_poll))
+				                             .line();
 				if (!write_line(line))
 				{
 					return;

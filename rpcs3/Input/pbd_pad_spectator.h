@@ -10,15 +10,10 @@
 
 class PadHandlerBase;
 
-// The watcher's controllers as the game's 16-bit word (digital1 << 8 | digital2) for its own screen; 0 outside spectating.
-u16 pbd_spectator_pad_word() noexcept;
-// The same with the left stick left out of the directions: the HUD button is D-pad Up alone.
-u16 pbd_spectator_dpad_word() noexcept;
-
 namespace pbd::pads
 {
 	// Spectating (Emu/PBD/core/match/pbd_spectator_ui.h): the watcher's controllers, polled through handler instances of its own
-	// (the families a player is likely to hold, as the takeover watches them), each read with its handler's default
+	// (player_handlers, pbd_pad_takeover.h), each read with its handler's default
 	// mapping. The session input callback reads the word for the watcher's screen only; the spectator's game ports stay virtual and
 	// neutral, so nothing here reaches the watched game.
 	class spectator_watch

@@ -1,39 +1,50 @@
+#include "pbd_test.h"
+
 #include "Emu/PBD/core/session/pbd_freeze_lock.h"
 #include "Emu/Memory/vm_read_once.h"
+
+#include <array>
 #include <atomic>
-#include <cassert>
+#include <chrono>
+#include <cstdint>
 #include <future>
-#include <iostream>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <thread>
 
-struct atomic_word
-{
-	std::atomic<std::uint64_t> value{0};
-	auto load() const
-	{
-		return value.load();
-	}
-	void store(std::uint64_t v)
-	{
-		value.store(v);
-	}
-	void release(std::uint64_t v)
-	{
-		value.store(v);
-	}
-	bool compare_and_swap_test(std::uint64_t old, std::uint64_t v)
-	{
-		return value.compare_exchange_strong(old, v);
-	}
-	void fetch_and(std::uint64_t v)
-	{
-		value.fetch_and(v);
-	}
-};
+using pbd::test::check;
 
-int main()
+namespace
+{
+	// The interface vm::read_once uses of the reservation bits and range slots.
+	struct atomic_word
+	{
+		std::atomic<std::uint64_t> value{0};
+		auto load() const
+		{
+			return value.load();
+		}
+		void store(std::uint64_t v)
+		{
+			value.store(v);
+		}
+		void release(std::uint64_t v)
+		{
+			value.store(v);
+		}
+		bool compare_and_swap_test(std::uint64_t old, std::uint64_t v)
+		{
+			return value.compare_exchange_strong(old, v);
+		}
+		void fetch_and(std::uint64_t v)
+		{
+			value.fetch_and(v);
+		}
+	};
+} // namespace
+
+PBD_TEST(PbdFreezeLock, HeldRegistryAndObjectLocksLeaveTheCaptureGoing)
 {
 	std::shared_mutex registry, object;
 	std::promise<void> held, release;
@@ -55,13 +66,19 @@ int main()
 				text += pbd::freeze_probe::lock_busy;
 			return text + "graphics reached\n";
 		});
-	assert(capture.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready);
-	assert(capture.get() == "unavailable: lock busy\nunavailable: lock busy\ngraphics reached\n");
+	const bool returned_while_held = capture.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
+	const auto text = returned_while_held ? capture.get() : std::string();
 	release.set_value();
 	owner.join();
-	assert(pbd::freeze_probe::try_reader(registry));
-	assert(pbd::freeze_probe::try_reader(object));
 
+	check(returned_while_held, "the capture waited for a held lock");
+	check(text == "unavailable: lock busy\nunavailable: lock busy\ngraphics reached\n");
+	check(pbd::freeze_probe::try_reader(registry));
+	check(pbd::freeze_probe::try_reader(object));
+}
+
+PBD_TEST(PbdFreezeLock, MemoryReadDeclinesAnActiveWriter)
+{
 	atomic_word bits;
 	std::array<atomic_word, 64> ranges;
 	unsigned copies = 0;
@@ -73,35 +90,34 @@ int main()
 			});
 	};
 	ranges[63].store(0x8000000000001000ull);
-	assert(read([]
-			   {
-				   return true;
-			   }) == vm::read_result::lock_busy);
-	assert(bits.load() == 0 && ranges[0].load() == 0 && copies == 0);
+	check(read([]
+			  {
+				  return true;
+			  }) == vm::read_result::lock_busy);
+	check(bits.load() == 0 && ranges[0].load() == 0 && copies == 0);
 	ranges[63].store(0);
 	bits.store(0x7fffffffffffffffull);
-	assert(read([]
-			   {
-				   return true;
-			   }) == vm::read_result::lock_busy);
-	assert(bits.load() == 0x7fffffffffffffffull && copies == 0);
+	check(read([]
+			  {
+				  return true;
+			  }) == vm::read_result::lock_busy);
+	check(bits.load() == 0x7fffffffffffffffull && copies == 0);
 	bits.store(0);
-	assert(read([]
-			   {
-				   return false;
-			   }) == vm::read_result::unreadable);
-	assert(bits.load() == 0 && ranges[0].load() == 0);
-	assert(read([&]
-			   {
-				   ranges[63].store(1);
-				   return true;
-			   }) == vm::read_result::lock_busy);
-	assert(bits.load() == 0 && copies == 0);
+	check(read([]
+			  {
+				  return false;
+			  }) == vm::read_result::unreadable);
+	check(bits.load() == 0 && ranges[0].load() == 0);
+	check(read([&]
+			  {
+				  ranges[63].store(1);
+				  return true;
+			  }) == vm::read_result::lock_busy);
+	check(bits.load() == 0 && copies == 0);
 	ranges[63].store(0);
-	assert(read([]
-			   {
-				   return true;
-			   }) == vm::read_result::ok);
-	assert(copies == 1 && bits.load() == 0 && ranges[0].load() == 0);
-	std::cout << "held registry/object and memory-range locks return unavailable; capture continues\n";
+	check(read([]
+			  {
+				  return true;
+			  }) == vm::read_result::ok);
+	check(copies == 1 && bits.load() == 0 && ranges[0].load() == 0);
 }

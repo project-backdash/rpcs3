@@ -21,11 +21,11 @@ If you want to contribute as a developer, please take a look at the following pa
 * [Coding Style](https://github.com/RPCS3/rpcs3/wiki/Coding-Style)
 * [Developer Information](https://github.com/RPCS3/rpcs3/wiki/Developer-Information)
 
-**Before opening a pull request, please read our [contribution guidelines](.github/CONTRIBUTING.md).** In short:
+**Before opening a pull request, please read our [contribution guidelines](.github/CONTRIBUTING.rpcs3.md).** In short:
 
 * Discuss new ideas with the developers first, either in the **#development** channel on [Discord](https://discord.gg/RPCS3) or by opening a GitHub issue.
 * Pull requests from first-time contributors must link an issue that a maintainer has assigned to them (`Fixes #<issue number>` in the description). Pull requests without one are closed automatically.
-* Test your changes before submitting them. AI-assisted contributions must be disclosed, and you must fully understand and own any code you submit. See the [AI use policy](.github/CONTRIBUTING.md#ai-use).
+* Test your changes before submitting them. AI-assisted contributions must be disclosed, and you must fully understand and own any code you submit. See the [AI use policy](.github/CONTRIBUTING.rpcs3.md#ai-use).
 
 ## Building
 

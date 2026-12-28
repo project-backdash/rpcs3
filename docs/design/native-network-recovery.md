@@ -1,55 +1,157 @@
-# Recovering an authenticated match connection
+# Packets between the two games, and recovering a lost path
 
-A live authenticated set detects missing current-peer input after 500 ms. It keeps the same game, input boundary, rollback history and key while attempting recovery. The existing wait panel remains responsive. Unauthenticated diagnostics retain their original timeout policy. A recovery episode has a 90-second lease; exhaustion reports `peer_recovery_timeout`. A confirmed peer-end message, invalid input, state mismatch or explicit player cancellation retains its normal handling.
+Two games of a set exchange UDP packets. Every packet is signed with a key that only the two games have. When packets stop arriving, the
+game waits and the launcher can move the connection to another path. The game, its rollback history and the key stay as they are.
 
-Once current-key peer input has been heard, protected input, exit-gate and segment waits use a 90-second lease from
-the later of wait entry and that key's first contact. Before contact they retain the caller's startup or in-game budget.
-A recovery episode also expires after 90 seconds from its own start. Frozen resends and recovery pulses do not renew
-these deadlines. A new blocked wait gets a new wait-entry time; it does not reset an existing recovery episode.
-A peer that is still heard while its inputs stop is not a lost path, so nothing is repaired. After five seconds of such
-holding the same wait panel appears, and its Leave opens after thirty. Holds count together until the game has played on
-for thirty boundaries with less than a second of waiting, so single inputs do not restart either time.
-Renderer UI may refresh at the completed frame handshake while the recovery panel is shown; it neither satisfies the guest semaphore nor advances a guest update.
+| Part | File in `rpcs3/Emu/PBD/` |
+| --- | --- |
+| Signature and replay window | `core/peer/pbd_peer_auth.h` |
+| Fields of the messages | `core/peer/pbd_peer_message.h` |
+| When a new address may be learned | `core/peer/pbd_peer_endpoint.h` |
+| Recovery state and path commands | `core/peer/pbd_peer_recovery.h` |
+| Counters | `core/peer/pbd_peer_diagnostics.h` |
+| Receiving | `emulator/peer/pbd_peer_receiver.cpp`, `emulator/peer/pbd_peer_poll.cpp` |
+
+The launcher finds the path, runs the relay and writes the path commands. It belongs to another repository.
+
+## Packets
+
+Every packet is little endian. The signed form is used whenever the set has a key:
+
+| Offset | Size | Field | Meaning and limits |
+| ---: | ---: | --- | --- |
+| 0 | 8 | magic | `PBD-AUTH` |
+| 8 | 4 | version | 1 |
+| 12 | 8 | sequence | Grows with every packet sent, from 1. A repeated number is dropped, and so is one that is 64 or more behind the newest. |
+| 20 | 4 | payload size | 1 to 512 |
+| 24 | payload size | payload | One of the two messages below |
+| 24 + payload size | 16 | tag | The first 16 bytes of HMAC-SHA-256 over everything before it |
+
+Each direction has its own key, made from the shared one and the sender's side. A packet that fails any of these checks changes a counter and
+nothing else.
+
+| Payload | Magic | Size | Version | Content |
+| --- | --- | ---: | --- | --- |
+| Input message | `PBD-PEER` | 168 + 8 for each input | 14 | Up to 16 inputs, the hashes of the newest confirmed frame, clocks and digests |
+| Input message with custom costumes | `PBD-PEER` | as above + 8 | 15 | As version 14, then two costume slots, 0 to 10 |
+| End message | `PBD-END!` | 32 | 1 | The sender's side, session, reason and last frame |
+
+The offset of every field is a named constant in `pbd_peer_message.h`, and `rpcs3/tests/pbd/peer_message_test.cpp` holds the layout. An input
+message with another version, another size than its input count gives, a button word above 65,535 or a costume slot above 10 is refused as a
+whole.
+
+## When recovery starts and ends
+
+Recovery exists for a lobby set with a key, while live input is on.
+
+| Event | Limit | Result |
+| --- | --- | --- |
+| No valid input from the other game | 500 ms | Recovery starts |
+| The other game's packets show that it receives none of ours | 500 ms | Recovery starts |
+| A valid input arrives, and it answers ours | | Recovery ends |
+| Recovery lasts | 90 s | The set ends: `peer_recovery_timeout` |
+| One blocked wait after the other game was heard | 90 s | The set ends: `peer_recovery_timeout` |
+| No valid input, in a set that has no recovery | 10 s | The set ends: `peer_silence_timeout` |
+
+- Nothing starts before the other game's first valid input under the current key. Until then it may still be loading.
+- The packets that the game repeats while it waits do not extend a limit.
+- An end message, an invalid input, a state difference or the player's own Leave ends the set as at any other time.
+
+The player sees a waiting panel:
+
+| Situation | Panel after | Leave after |
+| --- | --- | --- |
+| The path is being recovered, or the fight has not begun | 500 ms | 30 s |
+| The other game is heard but sends no inputs | 5 s in all | 30 s |
+
+Waits add up until the game has run 30 frames with less than one second of waiting. Leave is Circle, held for two seconds. The picture is
+refreshed while the panel shows; the game itself does not advance.
 
 ## Status
 
-The ordinary health JSONL and fixed-size health snapshot include `network` for an admitted protected set. A change is published immediately, independently of the normal one-second pulse. Ordinary health remains `waiting` during repair.
+The health record of the session holds `network`. It is written once a second and at every change.
 
-Numeric fields are JSON integers. `sessionId`, `setId`, `commandResult` and `reason` are strings; `recovering`, `sent` and `peerHeard` are booleans. Counters/epochs/serials are in `0..9007199254740991`; active epochs and command serials begin at 1. `peerSession` is in `1..4294967295`. `family` is 4 or 6, and `localPort` is the actual admitted socket's port in `1..65535`. The status carries:
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `sessionId`, `setId` | text | The set these values belong to |
+| `peerSession` | 1 to 4294967295 | The number in every packet |
+| `keyEpoch` | from 1 | Which key is in use. Grows with every new key and when a key is put out of use. |
+| `localPort` | 1 to 65535 | The game's own port |
+| `relayLocalPort` | 0 to 65535 | A second port on `::1`, below. 0: there is none. |
+| `family` | 4 or 6 | IPv4 or IPv6 |
+| `requestId` | number | Grows with every recovery |
+| `recovering` | true or false | A recovery is running |
+| `sent`, `sentAgoMs` | true or false, number | This game has sent under this key, and how long ago it first did |
+| `peerHeard` | true or false | A valid input has arrived under this key |
+| `lastValidReceiveAgoMs` | number | Age of the newest valid input. Before the first one: the time waited for it. |
+| `commandSerial`, `commandResult`, `reason` | number, `none`, `applied` or `refused`, text | The newest path command |
+| `proposalSerial` | number | The path being tried, 0 for none |
+| `verifiedProposalSerial` | number | That path, once a valid input came through it in the last second |
+| `activeProposalSerial` | number | The path switched to last |
+| `observedRtt` | `us`, `at`, optional | A round trip in microseconds and its time. Left out while a path is being recovered or tried. |
+| `socket` | object | Counters, below |
 
-```
-sessionId, setId, peerSession, keyEpoch, localPort, relayLocalPort, family,
-requestId, recovering, sent, sentAgoMs, peerHeard, lastValidReceiveAgoMs,
-commandSerial, commandResult, proposalSerial,
-verifiedProposalSerial, activeProposalSerial, reason, socket
-```
+The counters stop at 4294967295:
 
-`sent` and `peerHeard` are booleans: this game has sent under the current key (at the session start, its start digest went out), and the peer's first valid input under the key has arrived. `sentAgoMs` is the time since that first send, 0 before it. Until `peerHeard`, `lastValidReceiveAgoMs` is the time waited for the other game, not the age of a received input. Native requests recovery only once the peer has been heard, since before that the other game may still be loading. A route that carries nothing either way after the connection test therefore shows on both sides only as `sent` with `peerHeard` false and a growing `sentAgoMs`; the launcher, once it knows the other game is sending as well, stages the replacement path with the same commands. `commandResult` is `none`, `applied` or `refused`. Zero proposal values mean none. A new key or set clears candidates and proofs; the independent path-command cursor remains monotonic for that resident channel. The launcher's writer fences every observation against the admitted session, set and epoch, and treats missing metadata as unavailable.
+| Counter | Counts |
+| --- | --- |
+| `sendOk`, `sendFailed`, `lastSendError` | Results of sending, and the last error of the system |
+| `datagrams`, `sourceMatch`, `sourceMismatch` | Everything that arrived, and whether it came from the current address |
+| `firstDatagramUs` | When the first one arrived, 0 for none |
+| `rejectFormat`, `rejectTag`, `rejectReplay`, `rejectEpoch` | Not a signed packet; wrong signature; repeated or too old; a key no longer used |
+| `rejectRole`, `rejectSession` | Signed, but from the same side or for another set |
+| `rejectVersion` | Signed, but in another version of the message format |
+| `rejectSource` | Signed, but from an address that may not be used |
 
-`socket` contains saturating unsigned 32-bit counters: `sendOk`, `sendFailed`, `lastSendError`, `datagrams`, `sourceMatch`, `sourceMismatch`, `rejectTag`, `rejectRole`, `rejectSession`, `rejectEpoch`, `rejectFormat`, `rejectReplay`, and `rejectSource`. `firstDatagramUs` is the first datagram's monotonic session-clock time in microseconds, or zero before any datagram. Reception counts and source equality are recorded before authentication, including empty and oversized datagrams. Send counts describe actual socket results, including candidate probes; `sent` continues to describe the first sealed attempt. The last socket error survives subsequent successful sends. There is no per-packet output or stored source address or payload. Ordinary one-second health publication carries the counters; receiving invalid traffic does not cause extra health pulses or change liveness.
-
-The wire carries no key epoch. A packet under an earlier key therefore normally fails its tag. `rejectEpoch` counts a retired receive key or an authenticated queued packet whose key retired before admission. Format, role and session labels inspect game fields only after successful authentication. All paths retain the same directional keys and replay window.
-
-`relayLocalPort` is zero when the primary socket can receive the local relay, or a companion socket's port for a pinned public IPv6 source. The companion binds only `::1`, uses nonblocking I/O, and shares the primary socket's receiver, authentication state and replay window. Local relay targets send through it; direct and previous direct targets keep the original pinned socket. It closes with the transport. If the optional companion cannot open, IPv6 startup fallback is unavailable and the ordinary activation bound still applies. Older native versions omit the field and cannot opt into startup fallback.
-
-## Silent startup fallback
-
-After the direct handshake connects, supporting launchers exchange the set-bound `nr1-fallback-1` offer. The `nr1-<peerSession>-activated-1` notice identifies a game sending under its bound key without triggering an older launcher's silent-start detector. Both offers and matching game notices are required for startup fallback. A late notice for another set, session tag or opponent is ignored.
-
-The direct winner retains its prepared relay until the game's first valid current-peer input or the set ends. If the local game remains unheard for three seconds and the peer has reported sending for three seconds, the existing recovery exchange takes ownership of that allocation. A prepared IPv4 shim can be replaced with an IPv6 loopback shim while retaining the allocation and permissions. If preparation failed, the exchange can still request a replacement allocation.
-
-The three-second bound leaves margin over the roughly one-second successful first-contact observations; it measures both games' activation rather than either game's loading time. The normal stage, proof, commit and active messages below coordinate the switch. An initial recovery that cannot open the path in twelve seconds ends the admitted set as `launch_failed`, closes its game, and offers Retry without identifying a Ranked fault. A working committed candidate remains open while a delayed peer acknowledgement is retried. If that candidate also falls silent before agreement, the initial failure bound still applies. An older peer that does not offer support remains on the existing route.
+The address of the other player is in none of these fields.
 
 ## Path commands
 
-One launcher writer publishes immutable `network-path-<serial>.json` files inside the admitted set channel. It waits for each status acknowledgement before allocating another serial. This stream is independent of menu/gameplay commands. Files are exclusive and atomically published; never overwrite a serial.
+The launcher writes `network-path-<serial>.json` into the folder of the [set channel](set-channel.md). The first serial is 1. The emulator
+reads only the next one, so the launcher waits for `commandSerial` before it writes another. A file is at most 4,096 bytes.
 
-Every envelope contains `schema: "pbd-network-path-1"`, `sessionId`, `setId`, `peerSession`, `keyEpoch`, `serial`, `operation` and `proposalSerial`. Unknown fields, duplicate keys, invalid ranges and documents over 4096 bytes are refused. Refusal acknowledges that path serial without changing gameplay or authentication.
+| Field | Value | Meaning and limits |
+| --- | --- | --- |
+| `schema` | `pbd-network-path-1` | |
+| `sessionId`, `setId`, `peerSession`, `keyEpoch` | as in the status | Must be the current ones, otherwise `stale_context` |
+| `serial` | number | The number of the file name |
+| `operation` | `stage`, `commit` or `cancel` | Below |
+| `proposalSerial` | number | For `stage` its own serial, otherwise that of the `stage` |
+| `address`, `port` | text of 1 to 64 bytes, 1 to 65535 | Only in `stage`. An IP address of the same family as the current one, for one host. |
 
-- `stage`: `proposalSerial == serial`; additionally supplies a literal `address` and a host-order `port`. It must be a unicast endpoint of the socket's existing family. Loopback and Tailnet endpoints are permitted. An IPv6 socket therefore uses `::1` for a local relay proxy, and an IPv4 socket uses `127.0.0.1`.
-- `commit`: references the staged proposal, with no endpoint fields. It requires current authenticated candidate input received after staging and within the previous second.
-- `cancel`: references the staged proposal and discards only that candidate.
+| Operation | Effect | Refused with |
+| --- | --- | --- |
+| `stage` | Sends to the new address as well as to the old one | `candidate_pending`, `invalid_endpoint`, `family_mismatch` |
+| `commit` | Makes the staged address the current one | `proposal_mismatch`, `candidate_unverified`, `candidate_stale` |
+| `cancel` | Forgets the staged address | `proposal_mismatch` |
 
-Staging retains the old target and probes both paths using separate fresh authentication sequences, so a faster old route cannot consume the candidate's replay-window entry. When a second candidate overlaps previous-path grace, retransmissions alternate those two extra endpoints: one active send and at most one extra send per poll keeps a 250 ms candidate inside the existing 64-packet replay window, including 100 Hz input holds. Only fully validated current-peer/session input from the exact candidate proves it. Candidate input can repair the same game's missing inputs before commitment. An automatic NAT rebind may adopt a returned non-loopback path; entering or changing a protected loopback route requires the explicit sideband.
+A file with an unknown field, a repeated name or a value outside its limits is refused with `invalid_document`. A refused command changes no path
+and uses up its serial.
 
-The launcher waits for **both** peers' `verifiedProposalSerial`, publishes their commits, then waits for **both** `activeProposalSerial` acknowledgements before closing the old path. The native target changes before its active acknowledgement becomes visible. For 60 seconds after a commit, the previous endpoint can still deliver authenticated input and receives separate fresh-sequence retransmissions. This bounded grace allows an asymmetric peer commit or service acknowledgement to arrive late. It clears on a new set/key and never switches the active target back. Authentication keys and the local game socket stay unchanged. Stale epochs, earlier queued packets and expired proofs cannot commit a route.
+Rules:
+
+- A staged path is proven only by a valid input that came from exactly that address in the last second.
+- The launcher commits after both games have proven the path. It closes the old path after both have switched to it.
+- For 60 seconds after a commit the old address still delivers and still gets packets, because the other game may switch later.
+- With a staged and an old path at once the extra packets take turns. More than two for each step would push slow packets out of the window of
+  64.
+- A new key or a new set forgets staged and old paths. `commandSerial` runs on.
+
+## Addresses
+
+- The game learns a new address by itself only from a signed packet, and only before the first valid input from the current address or after
+  500 ms without one from it. What comes by a staged or an old path does not count.
+- An address on this PC (`127.0.0.1` or `::1`) is where the launcher's relay listens. The game enters or leaves it only by a `commit`.
+- A game that uses a public IPv6 address opens a second socket on `::1` for that relay. Both use the same key and the same window. If it cannot
+  open, `relayLocalPort` is 0 and the relay cannot be used from that game.
+
+## What the launcher does with it
+
+The launcher keeps a relay ready at the start of a set. When neither game hears the other for three seconds after both have started to send, or
+when `recovering` is true, both launchers exchange a relayed address through the lobby and run `stage` and `commit` on both sides. A first
+connection that this does not open within 12 seconds ends the set as a failed launch. These limits are the launcher's own.
+
+## Tests
+
+`rpcs3/tests/pbd/`: `peer_auth_test.cpp`, `peer_recovery_test.cpp`, `peer_endpoint_test.cpp`, `peer_message_test.cpp`,
+`peer_message_conformance_test.cpp`, `peer_link_test.cpp`, `peer_wait_test.cpp` and `freeze_health_test.cpp`.

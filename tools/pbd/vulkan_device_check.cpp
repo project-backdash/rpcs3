@@ -24,9 +24,10 @@ static void check(bool ok, const char* what)
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice gpu, const VkDeviceCreateInfo* info,
 	const VkAllocationCallbacks* allocator, VkDevice* out)
 {
-	if (++calls > 2) std::abort();
+	if (++calls > 2)
+		std::abort();
 	check(gpu == adapter && !allocator && info->pNext == request.pNext && info->pEnabledFeatures == request.pEnabledFeatures &&
-		info->pQueueCreateInfos == request.pQueueCreateInfos && info->queueCreateInfoCount == request.queueCreateInfoCount,
+			  info->pQueueCreateInfos == request.pQueueCreateInfos && info->queueCreateInfoCount == request.queueCreateInfoCount,
 		"adapter, queues, allocator and features preserved");
 	const auto count = request.enabledExtensionCount - (calls == 2 ? 1u : 0u);
 	check(info->enabledExtensionCount == count, "expected extension count");

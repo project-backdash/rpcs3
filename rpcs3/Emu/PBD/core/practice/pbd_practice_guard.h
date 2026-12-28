@@ -16,9 +16,14 @@ namespace pbd::practice
 		random
 	};
 	inline constexpr std::uint32_t guard_option_count = 3;
-	inline constexpr std::uint32_t standing_action = 0, guard_all_action = 4;
-	// The Dummy Action "Movement": the game's Controller action, driven by the dummy's movement technique.
-	inline constexpr std::uint32_t movement_action = 10;
+	// The game's own values for its Dummy Action option. The landing techs are not in the menu's list; Wake-up uses them.
+	namespace dummy_action
+	{
+		inline constexpr std::uint32_t standing = 0, standing_guard = 1, crouching = 2, crouching_guard = 3, guard_all = 4, neutral_guard = 5;
+		inline constexpr std::uint32_t quick_roll_down = 6, quick_roll_up = 7, spring_forward = 8, quick_roll_back = 9;
+		// The dummy takes its input from its port, where Practice gives it. The menu calls it Movement.
+		inline constexpr std::uint32_t controller = 10, highest = controller;
+	} // namespace dummy_action
 	// After First Hit guards follow-ups until half a second of neutral since the last contact.
 	inline constexpr std::uint32_t guard_reset_frames = 30;
 	// An unreadable neutral state releases guard after three seconds without contact.
@@ -28,26 +33,25 @@ namespace pbd::practice
 	struct dummy_action_choice
 	{
 		std::string_view name;
-		std::uint32_t action = 0;
+		std::uint32_t action = dummy_action::standing;
 		guard_option guard = guard_option::game;
 		std::string_view help{};
 	};
-	inline constexpr std::array<dummy_action_choice, 9> dummy_action_choices{{
-		{"Standing", 0},
-		{"Standing Guard", 1},
-		{"Crouching", 2},
-		{"Crouching Guard", 3},
-		{"Guard All", 4},
-		{"Guard After First Hit", 4, guard_option::after_first_hit,
+	inline constexpr std::array<dummy_action_choice, 9> dummy_action_choices{{{"Standing", dummy_action::standing},
+		{"Standing Guard", dummy_action::standing_guard},
+		{"Crouching", dummy_action::crouching},
+		{"Crouching Guard", dummy_action::crouching_guard},
+		{"Guard All", dummy_action::guard_all},
+		{"Guard After First Hit", dummy_action::guard_all, guard_option::after_first_hit,
 			"Guards nothing until you land a hit, then guards everything until the dummy has been in neutral for half a second."},
-		{"Random Guard", 4, guard_option::random, "Guards everything or nothing, chosen again after each hit or block."},
-		{"Neutral Guard", 5},
-		{"Movement", 10}}};
+		{"Random Guard", dummy_action::guard_all, guard_option::random, "Guards everything or nothing, chosen again after each hit or block."},
+		{"Neutral Guard", dummy_action::neutral_guard},
+		{"Movement", dummy_action::controller}}};
 
-	// Guard variants apply only to Guard All; landing techs 6-9 belong to Wake-up.
+	// Guard variants apply only to Guard All.
 	constexpr std::optional<std::uint32_t> dummy_action_option(std::uint32_t action, guard_option guard) noexcept
 	{
-		const auto wanted = action == guard_all_action ? guard : guard_option::game;
+		const auto wanted = action == dummy_action::guard_all ? guard : guard_option::game;
 		for (std::uint32_t at = 0; at < dummy_action_choices.size(); ++at)
 			if (dummy_action_choices[at].action == action && dummy_action_choices[at].guard == wanted)
 				return at;
@@ -118,7 +122,7 @@ namespace pbd::practice
 
 	constexpr std::uint32_t guard_action(std::uint32_t chosen, const guard_state& state) noexcept
 	{
-		return chosen == guard_all_action && state.lifted() ? standing_action : chosen;
+		return chosen == dummy_action::guard_all && state.lifted() ? dummy_action::standing : chosen;
 	}
 
 	// Random supplies Off (0) or On (1) for the game's counter-hit setting on entry and after each contact.

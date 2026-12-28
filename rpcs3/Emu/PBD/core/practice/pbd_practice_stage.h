@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/match/pbd_stage_names.h"
+
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -61,54 +62,8 @@ namespace pbd::practice::stage
 		std::array<std::uint32_t, 2> rows{};
 		bool active = false, left_arena = false, have_counter = false;
 		void begin(std::uint64_t next_generation, std::uint32_t next_boundary, std::uint32_t next_stage,
-			std::array<std::uint32_t, 2> next_rows) noexcept
-		{
-			*this = {};
-			generation = next_generation;
-			boundary = next_boundary;
-			stage = next_stage;
-			rows = next_rows;
-			active = true;
-		}
-		progress finish(progress value) noexcept
-		{
-			active = false;
-			return value;
-		}
-		progress step(const snapshot& now) noexcept
-		{
-			if (!active)
-				return progress::none;
-			if (now.generation != generation)
-			{
-				*this = {};
-				return progress::none;
-			}
-			if (now.mode != 10)
-				return finish(progress::invalid);
-			if (now.boundary - boundary >= 1800)
-				return finish(progress::timed_out);
-			if (now.scene != 17 || now.pending != 44)
-			{
-				left_arena = true;
-				have_counter = false;
-				advancing = 0;
-				return progress::waiting;
-			}
-			if (!left_arena)
-				return progress::waiting;
-			if (now.stage != stage || now.rows != rows)
-				return finish(progress::invalid);
-			if (now.paused || !now.models_ready)
-			{
-				have_counter = false;
-				advancing = 0;
-				return progress::waiting;
-			}
-			advancing = have_counter && now.counter - previous_counter == 1 ? advancing + 1 : 0;
-			previous_counter = now.counter;
-			have_counter = true;
-			return advancing >= 3 ? finish(progress::complete) : progress::waiting;
-		}
+			std::array<std::uint32_t, 2> next_rows) noexcept;
+		progress finish(progress value) noexcept;
+		progress step(const snapshot& now) noexcept;
 	};
 } // namespace pbd::practice::stage

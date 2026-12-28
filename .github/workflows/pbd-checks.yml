@@ -1,7 +1,5 @@
 name: PBD checks
 
-# The checks of CHECKS.md. Upstream's own workflows run beside this one, unchanged.
-
 on:
   push:
   pull_request:
@@ -20,12 +18,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0 # the checks compare against the upstream base commit
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -39,22 +38,29 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python tools/pbd_check_format.py --changed ${{ github.event.pull_request.base.sha }}
 
+      - name: Text encoded twice
+        run: python tools/pbd_check_text.py
+
   core:
     name: Core include and name checks
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: The check's own tests
         run: python -m unittest discover -s tools -p "test_pbd_check_core.py"
+
+      - name: The Windows projects name the same tests as CMake
+        run: python -m unittest discover -s tools -p "test_pbd_native_projects.py"
 
       - name: Includes and names in rpcs3/Emu/PBD/core
         run: python tools/pbd_check_core.py
@@ -67,44 +73,49 @@ jobs:
         if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
         run: python tools/pbd_check_core.py --changed ${{ github.event.before }}
 
-      - name: Windows dependency summary
-        run: python tools/pbd_platform_dependencies.py --check
+      - name: SOURCE.md lists the changed upstream files
+        run: |
+          git diff --name-status --no-renames --diff-filter=MD 47599599a4cea37f350eb0936d7c5e4de6f7bf57 HEAD |
+            diff <(grep $'^[MD]\t' SOURCE.md) -
 
-  probes:
-    name: Policy probes and build identity
+  tool-tests:
+    name: Packet, build and test list checks
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: ATRAC packet transport and concealment policy
-        run: |
-          c++ --version
-          python -m unittest discover -s tools -p "test_atrac_failure.py"
+      - name: ATRAC packet attachment and export
+        run: python -B -m unittest discover -s tools -p "test_atrac_failure.py"
 
-      - name: GCM timestamp policy
-        run: python -m unittest discover -s tools -p "test_gcm_timestamp.py"
-
-      - name: Player settings, incremental build identity and native test inputs
+      - name: Build identity, test lists and formatting checks
         working-directory: tools
         run: |
           ninja --version
-          python -B -m unittest test_pbd_build_family test_pbd_native_projects
+          python -B -m unittest test_pbd_build_family test_pbd_native_projects test_pbd_check_format test_pbd_check_text
 
-      - name: Standalone freeze probes
-        run: python -B -m unittest discover -s tools -p "test_freeze_probe.py"
+      - name: Vulkan device on a driver without fullscreen exclusive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev
+          g++ -std=c++20 -Wall -Irpcs3 -o "$RUNNER_TEMP/vulkan_device_check" tools/pbd/vulkan_device_check.cpp
+          "$RUNNER_TEMP/vulkan_device_check"
 
   core-target:
     name: Core target builds
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: zstd header
         run: git submodule update --init 3rdparty/zstd/zstd
@@ -123,10 +134,86 @@ jobs:
         run: cmake --build build/core
 
       - name: Test
-        run: ctest --test-dir build/core --output-on-failure
+        run: ctest --test-dir build/core --output-on-failure --no-tests=error
 
-  diagnostic:
-    name: Diagnostic flavour compiles
+  windows:
+    name: Windows player
+    if: github.event_name != 'pull_request'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Test dependency restoration
+        run: .\tools\test_pbd_setup_dependencies.ps1
+
+      - name: Test the build script
+        working-directory: tools
+        run: python -B -m unittest test_pbd_build_family.WindowsBuildScript
+
+      - name: Restore the locked Windows dependencies
+        run: .\tools\pbd\setup-dependencies.ps1
+
+      - name: Build the player and tests
+        run: .\tools\pbd\build-rpcs3.ps1 -ReleaseBuild -Jobs 4
+
+      - name: Run the native suites
+        run: |
+          $env:PATH = (Join-Path $PWD 'bin') + ';' + $env:PATH
+          $report = Join-Path $env:RUNNER_TEMP 'native.xml'
+          .\build\lib\Release-x64\rpcs3_test.exe "--gtest_output=xml:$report"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $result = [xml](Get-Content -LiteralPath $report -Raw)
+          $cases = $result.SelectNodes("//testcase[@status='run' and starts-with(@classname,'Pbd')]")
+          if (!$cases.Count) {
+            throw 'The native test program omitted the PBD suites.'
+          }
+
+      - name: Hidden Qt windows of a hosted game
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
+          pwsh -NoProfile -File tools\test_qt_window_shell.ps1
+
+      # The Linux diagnostic job does not see the code inside #ifdef _WIN32. This step is the last one because its objects
+      # replace the player's. The project of the Vulkan renderer brings the emulator core with it.
+      - name: Compile the diagnostic code
+        run: |
+          $artifacts = (Get-Content -Raw tools\pbd\dependencies.lock.json | ConvertFrom-Json).artifacts
+          $env:VULKAN_SDK = Join-Path $PWD ($artifacts | Where-Object name -eq 'vulkansdk').destination
+          $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          & "$studio\MSBuild\Current\Bin\amd64\MSBuild.exe" rpcs3\VKGSRender.vcxproj /nologo /v:minimal "/p:SolutionDir=$PWD\" /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PbdDiagnosticBuild=true
+          exit $LASTEXITCODE
+
+  native:
+    name: Linux ${{ matrix.flavour }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavour: player
+            diagnostics: "OFF"
+            targets: rpcs3 rpcs3_test
+          - flavour: diagnostic
+            diagnostics: "ON"
+            targets: rpcs3_test
+          - flavour: memory-checked
+            diagnostics: "OFF"
+            memory: "ON"
+            targets: rpcs3_test
     runs-on: ubuntu-24.04
     # The image, submodules and CMake options of the Linux GCC job in rpcs3.yml.
     container: rpcs3/rpcs3-ci-jammy:2.3
@@ -135,16 +222,18 @@ jobs:
         shell: bash
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Submodules
         run: |
-          git config --global --add safe.directory '*'
-          git submodule -q update --init $(awk '/path/ && !/llvm/ && !/libsdl-org/ && !/curl/ && !/zlib/ { print $3 }' .gitmodules)
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mapfile -t modules < <(awk '/path/ && !/llvm|libsdl-org|curl|zlib/ { print $3 }' .gitmodules)
+          git submodule -q update --init -- "${modules[@]}"
 
-      - name: Configure with PBD_DIAGNOSTIC_BUILD=ON
+      - name: Configure the Linux build
         run: |
           export CC="${GCC_BINARY}" CXX="${GXX_BINARY}"
           cmake -S . -B build -G Ninja                          \
@@ -166,9 +255,24 @@ jobs:
             -DOpenGL_GL_PREFERENCE=LEGACY                       \
             -DLLVM_DIR=/opt/llvm/lib/cmake/llvm                 \
             -DSTATIC_LINK_LLVM=ON                               \
-            -DBUILD_RPCS3_TESTS=OFF                             \
+            -DCMAKE_BUILD_TYPE=Release                          \
+            -DBUILD_RPCS3_TESTS=ON                              \
             -DRUN_RPCS3_TESTS=OFF                               \
-            -DPBD_DIAGNOSTIC_BUILD=ON
+            -DPBD_DIAGNOSTIC_BUILD=${{ matrix.diagnostics }}    \
+            -DPBD_MEMORY_CHECK=${{ matrix.memory || 'OFF' }}
 
-      - name: Build rpcs3_emu
-        run: cmake --build build --target rpcs3_emu
+      - name: Build ${{ matrix.targets }}
+        run: cmake --build build --target ${{ matrix.targets }}
+
+      # Only the memory-checked flavour reads these. Qt and the drivers keep memory until the process ends.
+      - name: Run the native suites
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: ctest --test-dir build -R '^Pbd' --no-tests=error --output-on-failure
+
+      - name: Run the controller helper
+        if: matrix.flavour == 'player'
+        run: |
+          mkdir -p build/controller-stream
+          python3 tools/pbd/check-controller-stream.py --executable build/bin/rpcs3 --workspace build/controller-stream

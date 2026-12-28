@@ -1,6 +1,7 @@
 // Decodes the packets of a file tools/atrac_failure_packet.py wrote (PBDATR01: rate, channels, block size, then each
 // packet with the FFmpeg error logged for it) with a fresh FFmpeg ATRAC3plus decoder, without an emulator, and counts
-// the packets whose result differs from the logged one.
+// the packets whose result differs from the logged one. Needs the headers and libraries of FFmpeg 5.1 or newer:
+//     g++ -std=c++20 -o atrac_au_replay tools/atrac_au_replay.cpp -lavcodec -lavutil
 extern "C"
 {
 #include <libavcodec/avcodec.h>

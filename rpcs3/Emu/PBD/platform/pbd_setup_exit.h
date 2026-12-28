@@ -17,4 +17,4 @@ namespace pbd::platform
 #endif
 		std::_Exit(status);
 	}
-}
+} // namespace pbd::platform

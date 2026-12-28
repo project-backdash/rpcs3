@@ -1,15 +1,13 @@
 #pragma once
 
-#include "Emu/PBD/core/session/pbd_environment_snapshot.h"
-#include "Emu/PBD/core/util/pbd_env_parse.h"
-#include <algorithm>
+#include "Emu/PBD/core/session/pbd_diagnostic_budget.h"
+#include "Emu/PBD/core/util/pbd_env.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -17,136 +15,9 @@
 
 namespace pbd::diagnostics
 {
-	// Teardown may request cancellation of a writer blocked in the host.
+	// Teardown may request cancellation of a writer blocked in the host. Only Windows can cancel a write; elsewhere this does
+	// nothing, and a caller must be able to leave the writer behind.
 	void cancel_write(std::thread& writer) noexcept;
-
-	inline constexpr std::uint64_t mib = 1024 * 1024;
-	inline constexpr std::uint64_t health_reserve = 4096 + 128;
-	// These five independent ceilings include the start, both tails and stopped markers: 128 MiB per run. The reserves
-	// below come out of the last one.
-	inline constexpr std::array<std::uint64_t, 5> player_limits{16 * mib, 32 * mib, 32 * mib, 32 * mib, 16 * mib};
-	inline std::array<std::uint64_t, 5> configured_limits() noexcept
-	{
-		auto limits = player_limits;
-#ifdef PBD_DIAGNOSTIC_BUILD
-		const auto* mode = pbd::configuration::current().find("PBD_DIAGNOSTIC_TEST_MODE");
-		const auto* text = pbd::configuration::current().find("PBD_DIAGNOSTIC_TEST_SCALE");
-		if (!mode || std::string_view(mode) != "1" || !text)
-			return limits;
-		std::uint64_t scale = 0;
-		// Only PBD_DIAGNOSTIC_TEST_MODE=1 with PBD_DIAGNOSTIC_TEST_SCALE may raise both the aggregate and per-file ceilings.
-		if (pbd::env::parse_unsigned(std::string_view(text), scale, 64, 10) && scale >= 1)
-			for (auto& limit : limits)
-				limit *= scale;
-#endif
-		return limits;
-	}
-	inline std::size_t category(std::string_view name) noexcept
-	{
-		if (name == "update-inputs.jsonl")
-			return 0;
-		if (name == "tick-boundary.jsonl")
-			return 1;
-		if (name == "stall-metrics.csv")
-			return 2;
-		if (name == "tick-correction.jsonl")
-			return 3;
-		return 4;
-	}
-
-	// Category-4 files with their own share, so the records that explain a failure at a long session's end are not
-	// starved by earlier logs.
-	enum class pool : std::size_t
-	{
-		health,
-		peer,
-		mismatch,
-		freeze,
-		shared
-	};
-	// Reserves for the mismatch bundle and the freeze records.
-	inline constexpr std::uint64_t mismatch_reserve = 160 * 1024, freeze_reserve = 512 * 1024;
-	inline pool pool_of(std::string_view name) noexcept
-	{
-		if (name == "session-health.snapshot")
-			return pool::health;
-		if (name == "peer-transport.jsonl")
-			return pool::peer;
-		if (name == "freeze-probe.txt")
-			return pool::freeze;
-		if (name.starts_with("mismatch-") && name.ends_with(".bin"))
-			return pool::mismatch;
-		return pool::shared;
-	}
-
-	// A run keeps its high-water charges after a file closes or reopens. Otherwise distinct probes and rewrites
-	// could each consume the same allowance. No simulation or transport state is reachable through this object.
-	class budget
-	{
-		std::mutex mutex;
-		std::array<std::uint64_t, 5> limits, used{};
-		std::array<std::uint64_t, static_cast<std::size_t>(pool::shared)> reserved{}, reserve_used{};
-		std::map<std::string, std::uint64_t> extents;
-
-	public:
-		explicit budget(std::array<std::uint64_t, 5> values = player_limits, bool with_reserves = true) : limits(values)
-		{
-			if (!with_reserves)
-				return;
-			// The peer share is one category-4 file's whole extent (start, both tails and marker), so peer-transport.jsonl
-			// keeps wrapping to the end of a run.
-			const decltype(reserved) wanted{health_reserve, values[4] / 4, mismatch_reserve, freeze_reserve};
-			for (std::size_t index = 0; index < wanted.size(); ++index)
-			{
-				reserved[index] = std::min(wanted[index], limits[4]);
-				limits[4] -= reserved[index];
-			}
-		}
-		// The bytes a pool's files may write together; 0 when they draw on their category's shared allowance.
-		std::uint64_t reserve(pool kind) const noexcept
-		{
-			return kind == pool::shared ? 0 : reserved[static_cast<std::size_t>(kind)];
-		}
-		// The shared allowance of a category, after the reserves.
-		std::uint64_t ceiling(std::size_t group) const noexcept
-		{
-			return limits[group];
-		}
-		bool grow(const std::string& path, std::size_t group, std::uint64_t end, pool kind = pool::shared)
-		{
-			std::lock_guard lock(mutex);
-			auto& extent = extents[path];
-			if (end <= extent)
-				return true;
-			const auto extra = end - extent;
-			const bool own = group == 4 && reserve(kind);
-			auto& charged = own ? reserve_used[static_cast<std::size_t>(kind)] : used[group];
-			const auto allowed = own ? reserve(kind) : limits[group];
-			if (extra > allowed - charged)
-				return false;
-			charged += extra;
-			extent = end;
-			return true;
-		}
-	};
-	inline std::shared_ptr<budget> run_budget(const std::filesystem::path& directory)
-	{
-		static std::mutex mutex;
-		static std::map<std::filesystem::path, std::shared_ptr<budget>> runs;
-		std::lock_guard lock(mutex);
-		auto root = directory;
-#ifdef _WIN32
-		const auto* configured = pbd::configuration::current().find_wide("PBD_ORDINARY_OUTPUT");
-#else
-		const auto* configured = pbd::configuration::current().find("PBD_ORDINARY_OUTPUT");
-#endif
-		if (configured && *configured && std::filesystem::path(configured).is_absolute())
-			root = configured;
-		auto& value = runs[root.lexically_normal()];
-		if (!value)
-			value = std::make_shared<budget>(configured_limits());
-		return value;
-	}
 
 	// Raw handles return short counts for ENOSPC and cancelled writes.
 	class os_file
@@ -259,9 +130,8 @@ namespace pbd::diagnostics
 			close();
 			name = active = path;
 			replace_existing = replace;
-			const auto file = std::filesystem::path(std::u8string(path.begin(), path.end()));
-			const auto utf8 = file.filename().u8string();
-			const std::string filename(utf8.begin(), utf8.end());
+			const auto file = env::from_utf8(path);
+			const auto filename = env::to_utf8(file.filename());
 			allowance = shared ? std::move(shared) : run_budget(file.parent_path());
 			group = category(filename);
 			kind = group == 4 ? pool_of(filename) : pool::shared;
@@ -372,4 +242,14 @@ namespace pbd::diagnostics
 		}
 	};
 	using file = bounded_file<>;
+
+	// The first stall replaces any previous run's log. Later stalls share the open file and its retention budget.
+	inline bool write_freeze(file& log, const std::filesystem::path& directory, std::string_view record)
+	{
+		if (!log && !log.stopped())
+		{
+			log.open(env::to_utf8(directory / "freeze-probe.txt"), true);
+		}
+		return log && log.write(record.data(), record.size()) == record.size();
+	}
 } // namespace pbd::diagnostics

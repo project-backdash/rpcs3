@@ -11,7 +11,7 @@ namespace pbd::replay_switches
 
 	// The replay refusal list: a replay never starts with any of these set. PBD_TEST_REPLAY_V2_DIRECT_GAME supplies the
 	// file and is not refused.
-	inline constexpr std::array<std::string_view, 19> refused{
+	inline constexpr std::array<std::string_view, 11> refused{
 		"PBD_TEST_ANCHOR_PASTE",
 		"PBD_ANCHOR_DUMP",
 		"PBD_SESSION_MATCH_SNAPSHOT",
@@ -20,17 +20,9 @@ namespace pbd::replay_switches
 		"PBD_TICK_PROBE_OUTPUT",
 		"PBD_TEST_REPLAY_V2_RECORD_SOURCE",
 		"PBD_TEST_STEER_STAGE",
-		"PBD_TEST_STAGE_CAMERA_FORCE",
-		"PBD_TEST_EARLY_FLUSH",
 		"PBD_TEST_SKIP_GUARD_TAINT",
 		"PBD_TEST_SKIP_GUARD_MISSING",
 		"PBD_TEST_VOICE_CLAIM_DELAY_US",
-		"PBD_TEST_VOICE_RENDEZVOUS_US",
-		"PBD_TEST_VOICE_RENDEZVOUS_TICK",
-		"PBD_TEST_VOICE_DROP_MAIN_STOP",
-		"PBD_TEST_FLIP_RESET_DELAY_US",
-		"PBD_TEST_RANK_STAKE",
-		"PBD_TEST_RANK_PROMOTE",
 	};
 
 	// The first refused switch with a non-empty value, or nullptr when there is none or the run opted in (exactly "1").

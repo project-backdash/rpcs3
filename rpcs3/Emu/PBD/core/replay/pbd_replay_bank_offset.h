@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include <algorithm>
 #include <array>
@@ -92,7 +93,7 @@ namespace pbd::replay_bank_offset
 		if (ref.base == base_kind::executable)
 			return !ref.bank_style && ref.byte_offset < executable_table_bytes;
 		if (ref.base == base_kind::stock_left || ref.base == base_kind::stock_right)
-			return ref.byte_offset >= replay_memory::com_payload_offset && ref.byte_offset < max_bank_span;
+			return ref.byte_offset >= moveset_field::payload && ref.byte_offset < max_bank_span;
 		return (ref.base == base_kind::opposing || ref.base == base_kind::own) && ref.byte_offset < max_bank_span;
 	}
 

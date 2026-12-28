@@ -2,6 +2,7 @@
 
 #include "Emu/PBD/emulator/match/pbd_hidden_selection.h"
 
+#include <algorithm>
 #include <numeric>
 
 // The select's tables, in the shape pbd::hidden_selection::read_native_tables returns, for tests that steer it.

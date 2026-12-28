@@ -4,6 +4,8 @@
 #include "Emu/Memory/vm_ptr.h"
 #include "util/types.hpp"
 
+#include <array>
+
 struct CellPadData;
 struct pad_info;
 class pad_thread;
@@ -24,6 +26,10 @@ namespace pbd::pad_read
 		CellPadData& data;
 		pbd::input_observation* observation;
 	};
+
+	// The record a pad with this setting reports for these buttons; the sticks are RX, RY, LX, LY.
+	void fill_canonical(CellPadData& out, u32 setting, u16 digital1, u16 digital2,
+		const std::array<u8, 4>& sticks = {128, 128, 128, 128});
 
 	// When the game last read this port, for the input-age measurement.
 	void note_read(u32 port);

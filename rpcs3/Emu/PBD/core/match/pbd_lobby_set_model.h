@@ -2,11 +2,13 @@
 
 #include "Emu/PBD/core/rollback/pbd_checkpoint_compatibility.h"
 
+#include "Emu/PBD/core/match/pbd_character_rule.h"
 #include "Emu/PBD/core/match/pbd_set_channel.h"
+#include "Emu/PBD/core/match/pbd_sync_facts.h"
 #include "Emu/PBD/core/replay/pbd_match_recording.h"
 #include "Emu/PBD/core/session/pbd_fight_timing.h"
-#include "Emu/PBD/core/display/pbd_game_overlay_model.h"
 #include "Emu/PBD/core/practice/pbd_throw_break.h"
+#include "Emu/PBD/core/util/pbd_fnv1a.h"
 #include <array>
 #include <functional>
 #include <map>
@@ -14,29 +16,33 @@
 #include <optional>
 #include <utility>
 
-// A lobby outcome consumes the same verified native phase law as a replay. Observations remain replaceable until the
-// correction frontier confirms them; host timing, a disconnect and a speculative knockout cannot become a result.
+// A lobby game's result follows from the game's own phases by the same rules as a replay's (pbd_match_recording.h). A
+// frame counts only once both players' inputs for it are confirmed, so a predicted knockout, a disconnect or a slow PC
+// can never become a result.
 namespace pbd::lobby_set
 {
 	using namespace pbd::set_channel;
-	// show_post_set follows the service's agreement of both terminal results. Local completion alone proves no peer receipt.
+	// The launcher sends show_post_set once the lobby has both players' results of the set's last game. That this PC has
+	// finished says nothing about whether the other one received its last inputs.
 	inline bool terminal_results_acknowledged(bool complete, bool terminal, command_kind applied) noexcept
 	{
 		return complete && terminal && applied == command_kind::show_post_set;
 	}
 	using u32 = std::uint32_t;
-	// Short batches bound publication latency even when a source runs slowly, without changing its confirmation frontier.
+	// Confirmed inputs go to the launcher in short batches, so spectators get them soon even from a slow PC.
 	inline constexpr u32 confirmed_chunk_frames = 15;
-	// Mix the start policy in force (keyed draws, the character ban) into the existing full-width options agreement; no
-	// new peer message or mask.
-	inline constexpr u32 start_policy_digest(u32 options, bool keyed_draws, bool ban_jinpachi = false)
+	// Mix the character ban in force into the existing full-width options agreement; no new peer message or mask.
+	inline constexpr u32 start_policy_digest(u32 options, bool ban_jinpachi)
 	{
-		const auto stock = (options ^ (keyed_draws ? 1u : 0u)) * 0x01000193u;
-		return ban_jinpachi ? (stock ^ 0x4a494e50u) * 0x01000193u : stock;
+		fnv1a32 digest(options);
+		digest.add_word(0); // Once the keyed draws switch, a rule that is gone. Both PCs of a match take this step alike.
+		if (ban_jinpachi)
+			digest.add_word(character_rule::ban_word);
+		return digest.value();
 	}
-	inline constexpr const char* start_policy_refusal = "The other player uses a different game setting (keyed draws or match options).";
+	inline constexpr const char* start_policy_refusal = "The other player uses a different game setting (match options).";
 	// Both life bars start full in every lobby game: the applied handicap percents (left, right) must be this.
-	inline constexpr u32 full_handicap = 100;
+	using pbd::rematch::full_handicap;
 	struct context
 	{
 		u32 stage = 0, left_row = 0, right_row = 0, rounds = 0;
@@ -53,15 +59,15 @@ namespace pbd::lobby_set
 		u32 seed = 0;
 		std::uint64_t generation = 0;
 		std::string recipe_sha256, title_id;
-		bool verified = false, selection_accepted = false;
-		std::string checkpoint_sha256;
+		bool verified = false;
+		std::string checkpoint_sha256{};
 		u32 counter = 0;
 		bool natural = false;
-		bool start_skip = false, exit_gate = false, phase_delay = false, keyed_draws = false;
+		bool start_skip = false, exit_gate = false, phase_delay = false;
 		bool ban_jinpachi = false, direct_start = false;
 		u32 battle_clock_version = 0, menu_hash_mask = 0;
 		// The throw break rule the games run with once the agreed delay is applied.
-		pbd::throw_break::lookahead_setting throw_break;
+		pbd::throw_break::lookahead_setting throw_break{};
 		bool require_round_state = false;
 		bool publish_from_start = false;
 	};
@@ -71,41 +77,13 @@ namespace pbd::lobby_set
 		bool verified = false;
 		std::array<u32, 2> look_slots{};
 	};
-	// Byte-exact peer sync facts, sampled on the owner at the input boundary and replaced by corrected execution.
-	struct sync_facts
-	{
-		u32 boundary = 0, segment = 0, counter = 0, scene = 0, mask = 0, gate_hold = 0;
-		std::array<std::uint64_t, 3> combat{};
-		bool verified = false;
-	};
-	inline std::array<std::uint8_t, 48> sync_record(const sync_facts& facts)
-	{
-		std::array<std::uint8_t, 48> out{};
-		const auto word = [&](std::size_t offset, std::uint64_t value, std::size_t bytes)
-		{
-			for (std::size_t i = 0; i < bytes; ++i)
-				out[offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
-		};
-		word(0, facts.boundary, 4);
-		word(4, facts.segment, 4);
-		word(8, facts.counter, 4);
-		word(12, facts.scene, 4);
-		word(16, facts.mask, 4);
-		word(20, facts.gate_hold, 4);
-		for (std::size_t i = 0; i < 3; ++i)
-			word(24 + 8 * i, facts.combat[i], 8);
-		return out;
-	}
 	// The end is an exclusive native update boundary, while final_frame counts only executed digital samples.
-	// Successful publication of the final event tail is distinct from lifecycle completion inside observe().
 	struct sealed_game_result
 	{
-		u32 game_number = 0, origin = 0, end_boundary = 0, confirmed_through = 0, final_frame = 0;
-		u32 round_left = 0, round_right = 0;
-		score games;
+		u32 game_number = 0, end_boundary = 0, final_frame = 0;
+		score games; // the set's, with this game
 		pbd::match_recording::winner outcome = pbd::match_recording::winner::none;
-		std::uint64_t generation = 0, published_event = 0;
-		bool terminal = false, spectator_stream_enabled = false;
+		bool terminal = false; // the game that ended the set
 		// The rows the fighters played (left, right), as the game's result reported them.
 		std::array<u32, 2> rows{};
 	};
@@ -129,120 +107,4 @@ namespace pbd::lobby_set
 	{
 		return {static_cast<std::uint8_t>(buttons), static_cast<std::uint8_t>(buttons >> 8), 0, 0, 0, 0, 0, 0};
 	}
-	inline std::string base64url(const std::vector<std::uint8_t>& bytes)
-	{
-		constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-		std::string text;
-		std::uint32_t bits = 0;
-		unsigned count = 0;
-		for (const auto byte : bytes)
-		{
-			bits = (bits << 8) | byte;
-			count += 8;
-			while (count >= 6)
-			{
-				count -= 6;
-				text += alphabet[(bits >> count) & 63];
-			}
-		}
-		if (count)
-			text += alphabet[(bits << (6 - count)) & 63];
-		return text;
-	}
-	inline bool menu_applied(const command& value, std::uint64_t before, const pbd::game_overlay::snapshot& panel)
-	{
-		using pbd::game_overlay::panel_kind;
-		if (panel.generation <= before || !value.serial || panel.command_serial != value.serial)
-			return false;
-		if (value.kind == command_kind::end_set)
-			return !panel.visible && panel.kind == panel_kind::set_ended;
-		if (!panel.visible || panel.close_on_action)
-			return false;
-		return (value.kind == command_kind::show_post_set && panel.kind == panel_kind::post_set) ||
-		       (value.kind == command_kind::choice_rejected && panel.kind == panel_kind::choice_rejected);
-	}
-	// A panel can be read before the command file it names, because command files arrive on the reader thread's own
-	// poll. Serials only grow, so a shown panel at or past the command's serial applies it; otherwise it waits.
-	inline std::optional<command> take_menu_command(command value, const pbd::game_overlay::snapshot& shown, std::optional<command>& pending,
-		std::uint64_t& before)
-	{
-		if (menu_applied(value, 0, shown))
-			return value;
-		before = shown.generation;
-		pending = std::move(value);
-		return std::nullopt;
-	}
-	// A newly applied panel: the pending command it applies, taken out of `pending`. Nothing waits once it has applied, so the
-	// same panel written again is harmless.
-	inline std::optional<command> menu_panel_applied(const pbd::game_overlay::snapshot& panel, std::optional<command>& pending,
-		std::uint64_t before)
-	{
-		if (!pending || !menu_applied(*pending, before, panel))
-			return std::nullopt;
-		return std::exchange(pending, std::nullopt);
-	}
-	// Commands that end the session while this PC waits at the start with its window hidden, where no panel can be
-	// drawn.
-	inline bool ends_session_start(const command& value)
-	{
-		return value.kind == command_kind::end_set;
-	}
-	// A held boundary may apply display/stream commands and the authoritative ending, in serial order.
-	// Menus and continuations retain their normal boundary requirements and must not be skipped to reach an ending.
-	template <typename Apply, typename End, typename Fail>
-	bool poll_wait_commands(channel& source, std::optional<command>& pending, Apply&& apply, End&& end, Fail&& fail)
-	{
-		if (pending)
-		{
-			if (!ends_session_start(*pending))
-				return false;
-			end(*std::exchange(pending, std::nullopt));
-			return true;
-		}
-		for (;;)
-		{
-			auto next = source.next_command(source.identity().game_number);
-			if (!next.value)
-			{
-				if (next.error == "unavailable")
-					return false;
-				fail(next.error);
-				return true;
-			}
-			const auto& value = *next.value;
-			if (ends_session_start(value))
-			{
-				end(value);
-				return true;
-			}
-			if (value.kind != command_kind::chat_overlay && value.kind != command_kind::vs_cards &&
-				value.kind != command_kind::rank_stakes && value.kind != command_kind::stream_status)
-				return false;
-			if (!apply(value))
-				return true;
-		}
-	}
-
-	// A deliberate quit gives up the seat only if no earlier end or lost peer forced it.
-	// Use the clock and peer status at that first request; publish after the channel's owner has drained.
-	inline constexpr std::uint64_t leave_peer_silence_us = 1000000;
-	struct end_facts
-	{
-		bool user_stop = false, window_close = false, still_collecting = false;
-		bool peer_watched = false, peer_ended = false;
-		// The other PC's last valid datagram and the time of this end, in microseconds of the same clock.
-		std::uint64_t peer_heard_us = 0, now_us = 0;
-	};
-	inline bool peer_still_sending(const end_facts& facts)
-	{
-		if (!facts.peer_watched)
-			return true;
-		return !facts.peer_ended && facts.peer_heard_us &&
-		       (facts.peer_heard_us >= facts.now_us || facts.now_us - facts.peer_heard_us < leave_peer_silence_us);
-	}
-	inline bool leave_on_end(const end_facts& facts)
-	{
-		return (facts.user_stop || facts.window_close) && facts.still_collecting && peer_still_sending(facts);
-	}
-
 } // namespace pbd::lobby_set

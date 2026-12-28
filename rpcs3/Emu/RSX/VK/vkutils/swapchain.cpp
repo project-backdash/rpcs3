@@ -1,7 +1,7 @@
 #include "stdafx.h"
 #include "swapchain.h"
 #include "Emu/system_config.h"
-#include "Emu/PBD/emulator/display/pbd_presentation_journal.h"
+#include "Emu/PBD/platform/display/pbd_presentation_journal.h"
 #include "Emu/PBD/core/display/pbd_swapchain_rebuild.h"
 #include "pbd_present_wait.h"
 
@@ -168,8 +168,18 @@ namespace vk
 		return supported != VK_FALSE;
 	}
 
-	std::pair<VkSurfaceCapabilitiesKHR, bool> swapchain_WSI::init_surface_capabilities()
+	std::optional<std::pair<VkSurfaceCapabilitiesKHR, bool>> swapchain_WSI::init_surface_capabilities()
 	{
+		const auto lost = [this](VkResult asked)
+		{
+			if (asked != VK_ERROR_SURFACE_LOST_KHR)
+			{
+				CHECK_RESULT(asked);
+				return false;
+			}
+			m_last_create_result = asked;
+			return true;
+		};
 #ifdef _WIN32
 		// PBD: the full-screen exclusive structures are valid only with VK_EXT_full_screen_exclusive enabled, which the device
 		// does when it supports it and the setting is not Automatic (device.cpp).
@@ -200,9 +210,10 @@ namespace vk
 					vkGetInstanceProcAddr(dev.gpu(), "vkGetPhysicalDeviceSurfaceCapabilities2KHR")
 					);
 				ensure(getPhysicalDeviceSurfaceCapabilities2KHR);
-				CHECK_RESULT(getPhysicalDeviceSurfaceCapabilities2KHR(dev.gpu(), &pSurfaceInfo, &pSurfaceCapabilities));
+				if (lost(getPhysicalDeviceSurfaceCapabilities2KHR(dev.gpu(), &pSurfaceInfo, &pSurfaceCapabilities)))
+					return std::nullopt;
 
-				return { pSurfaceCapabilities.surfaceCapabilities, !!full_screen_exclusive_capabilities.fullScreenExclusiveSupported };
+				return std::pair{pSurfaceCapabilities.surfaceCapabilities, !!full_screen_exclusive_capabilities.fullScreenExclusiveSupported};
 			}
 			else
 			{
@@ -211,8 +222,9 @@ namespace vk
 		}
 #endif
 		VkSurfaceCapabilitiesKHR surface_descriptors = {};
-		CHECK_RESULT(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev.gpu(), m_surface, &surface_descriptors));
-		return { surface_descriptors, false };
+		if (lost(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev.gpu(), m_surface, &surface_descriptors)))
+			return std::nullopt;
+		return std::pair{surface_descriptors, false};
 	}
 
 	bool swapchain_WSI::init()
@@ -227,7 +239,13 @@ namespace vk
 		VkSwapchainKHR old_swapchain = m_vk_swapchain;
 		vk::physical_device& gpu = const_cast<vk::physical_device&>(dev.gpu());
 
-		auto [surface_descriptors, should_specify_exclusive_full_screen_mode] = init_surface_capabilities();
+		const auto capabilities = init_surface_capabilities();
+		if (!capabilities)
+		{
+			rsx_log.error("Swapchain: The window surface is lost");
+			return false;
+		}
+		const auto [surface_descriptors, should_specify_exclusive_full_screen_mode] = *capabilities;
 
 		if (surface_descriptors.maxImageExtent.width < m_width ||
 			surface_descriptors.maxImageExtent.height < m_height)
@@ -440,7 +458,7 @@ namespace vk
 
 		const VkResult result = _vkQueuePresentKHR(dev.get_present_queue(), &present);
 		if (id && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
-			pbd::present_wait::tracer::get().presented(m_vk_swapchain, id, pbd::present_wait::now_ns());
+			pbd::present_wait::tracer::get().presented(m_vk_swapchain, id);
 		return result;
 	}
 }

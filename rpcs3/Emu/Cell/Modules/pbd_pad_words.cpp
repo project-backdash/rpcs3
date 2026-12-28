@@ -1,5 +1,5 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
+#include "Emu/PBD/emulator/input/pbd_pad_words.h"
 #include "Emu/Io/pad_types.h"
 #include "Input/pad_thread.h"
 #include "Emu/PBD/core/input/pbd_controller_settings.h"

@@ -3,40 +3,17 @@
 // An unassigned pad can become Player 1 in Practice, replays and spectating. The pad thread rebinds under the pad lock,
 // so each sample stays whole; peer sessions are excluded.
 
-#include "Emu/PBD/core/util/pbd_env.h"
-#include "Emu/PBD/core/session/pbd_session_mode.h"
-
-#include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <tuple>
-#include <utility>
 #include <vector>
 
 namespace pbd::controller_takeover
 {
-	// Practice, replays and spectating offer takeover; a diagnostic build's PBD_CONTROLLER_TAKEOVER=0 turns it off.
-	inline bool enabled()
-	{
-		static const bool value = []
-		{
-			namespace mode = pbd::session_mode;
-#ifdef PBD_DIAGNOSTIC_BUILD
-			const char* takeover = pbd::configuration::current().find("PBD_CONTROLLER_TAKEOVER");
-			if (takeover && std::string_view(takeover) == "0")
-				return false;
-#endif
-			if (mode::has_peer_role() || mode::lobby_set())
-				return false;
-			return mode::practice_rewind() || mode::session_replay() || mode::replay_game() || mode::spectator();
-		}();
-		return value;
-	}
+	// Practice, replays and spectating offer takeover.
+	bool enabled();
 
 	// Handler number and its device name together identify a pad.
 	struct device_id
@@ -65,52 +42,11 @@ namespace pbd::controller_takeover
 		bool pressed = false;
 	};
 
-	// Confirm a held press only after Player 1 has been quiet since before it began.
-	// Raw and mapped Player 1 activity reject duplicate handler listings; another takeover needs a release and cooldown.
-	inline constexpr std::uint64_t confirm_ms = 40, quiet_ms = 300, cooldown_ms = 1000;
-
 	class detector
 	{
 	public:
 		// player1_active includes buttons and sticks from all configured ports; others contains unassigned candidates.
-		std::optional<device_id> observe(std::uint64_t now_ms, bool player1_active, const std::vector<reading>& others)
-		{
-			// Player 1 counts as active when watching starts, so a press already under way then never takes over.
-			if (player1_active || !m_started)
-				m_player1_active_ms = now_ms;
-			m_started = true;
-			std::map<device_id, pad_state> next;
-			std::optional<device_id> chosen;
-			for (const auto& pad : others)
-			{
-				// A pad that left the list is forgotten; listed again, it must be seen released before it can take over.
-				const auto found = m_pads.find(pad.id);
-				pad_state state = found == m_pads.end() ? pad_state{} : found->second;
-				if (!pad.pressed)
-				{
-					state.released_seen = true;
-					state.pressing = false;
-				}
-				else if (state.released_seen && !state.pressing)
-				{
-					state.pressing = true;
-					state.pressed_since = now_ms;
-				}
-				if (!chosen && state.pressing && !player1_active && now_ms >= m_cooldown_until && now_ms - state.pressed_since >= confirm_ms &&
-					m_player1_active_ms + quiet_ms <= state.pressed_since)
-					chosen = pad.id;
-				next.emplace(pad.id, state);
-			}
-			m_pads = std::move(next);
-			if (chosen)
-			{
-				m_cooldown_until = now_ms + cooldown_ms;
-				for (auto& entry : m_pads)
-					entry.second = {};
-				m_player1_active_ms = now_ms;
-			}
-			return chosen;
-		}
+		std::optional<device_id> observe(std::uint64_t now_ms, bool player1_active, const std::vector<reading>& others);
 
 	private:
 		struct pad_state
@@ -132,27 +68,10 @@ namespace pbd::controller_takeover
 	class release_hold
 	{
 	public:
-		void start(std::uint64_t now_ms) noexcept
-		{
-			m_active = true;
-			m_seen = false;
-			m_since_ms = now_ms;
-		}
+		void start(std::uint64_t now_ms) noexcept;
 
 		// True while this poll's input must stay out of the game.
-		bool observe(std::uint64_t now_ms, bool any_pressed) noexcept
-		{
-			if (!m_active)
-				return false;
-			if (any_pressed)
-			{
-				m_seen = true;
-				return true;
-			}
-			if (m_seen || now_ms - m_since_ms >= first_poll_ms)
-				m_active = false;
-			return m_active;
-		}
+		bool observe(std::uint64_t now_ms, bool any_pressed) noexcept;
 
 		bool active() const noexcept
 		{
@@ -175,62 +94,11 @@ namespace pbd::controller_takeover
 		std::uint64_t serial = 0;
 	};
 
-	inline std::uint64_t steady_ms() noexcept
-	{
-		return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-	}
-
-	namespace detail
-	{
-		struct shared_notice
-		{
-			std::mutex mutex;
-			notice current;
-		};
-
-		inline shared_notice& state()
-		{
-			static shared_notice value;
-			return value;
-		}
-	} // namespace detail
-
-	inline std::string notice_text(const std::string& device)
-	{
-		return "Controller: " + device;
-	}
-
 	// The same toast in the caller's own words (offline play's players, pbd_player_seats.h).
-	inline void announce_text(std::string text)
-	{
-		auto& shared = detail::state();
-		std::lock_guard lock(shared.mutex);
-		shared.current.text = std::move(text);
-		shared.current.until_ms = steady_ms() + notice_ms;
-		++shared.current.serial;
-	}
-
-	inline void announce(const std::string& device)
-	{
-		announce_text(notice_text(device));
-	}
-
-	inline notice current()
-	{
-		auto& shared = detail::state();
-		std::lock_guard lock(shared.mutex);
-		return shared.current;
-	}
+	void announce_text(std::string text);
+	void announce(const std::string& device);
+	notice current();
 
 	// The notice's text once per takeover: `seen` holds the serial the caller showed last.
-	inline std::optional<std::string> take_new(std::uint64_t& seen)
-	{
-		const auto value = current();
-		if (value.serial == seen)
-			return std::nullopt;
-		seen = value.serial;
-		if (value.text.empty() || steady_ms() >= value.until_ms)
-			return std::nullopt;
-		return value.text;
-	}
+	std::optional<std::string> take_new(std::uint64_t& seen);
 } // namespace pbd::controller_takeover

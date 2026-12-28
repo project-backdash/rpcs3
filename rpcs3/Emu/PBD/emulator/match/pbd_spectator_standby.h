@@ -1,13 +1,10 @@
 #pragma once
 
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/util/pbd_json.h"
-#include "Utilities/File.h"
 
-#include <chrono>
 #include <cstdint>
-#include <filesystem>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -32,21 +29,22 @@ namespace pbd::spectator_standby
 	// (spectator_input_policy_mismatch), so the launcher compares before it binds.
 	struct policy
 	{
-		bool start_skip = true, exit_gate = true, keyed_draws = false;
+		bool start_skip = true, exit_gate = true;
 		std::uint32_t battle_clock_version = 2, menu_hash_mask = 0;
 	};
 
 	inline constexpr const char* keyed_draws_refusal = "spectator_keyed_draws_mismatch";
 	inline constexpr const char* input_policy_refusal = "spectator_input_policy_mismatch";
 
-	// Why a set's manifest cannot be watched by a process running `actual`, or null. Keyed draws are named on their own,
-	// since the launcher shows a sentence for them. A manifest without a policy (an older source) carries none to compare.
+	// Why a set's manifest cannot be watched by a process running `actual`, or null. Keyed draws are a rule that is gone; the
+	// launcher still names it, and one that says it was on is refused under its own name. A manifest without a policy (an
+	// older source) carries none to compare.
 	template <typename Manifest>
 	const char* policy_refusal(const policy& actual, const Manifest& manifest)
 	{
 		if (!manifest.policy_present)
 			return nullptr;
-		if (manifest.keyed_draws != actual.keyed_draws)
+		if (manifest.keyed_draws)
 			return keyed_draws_refusal;
 		if (manifest.start_skip != actual.start_skip || manifest.exit_gate != actual.exit_gate ||
 			manifest.battle_clock_version != actual.battle_clock_version || manifest.menu_hash_mask != actual.menu_hash_mask)
@@ -62,61 +60,5 @@ namespace pbd::spectator_standby
 		policy input;
 	};
 
-	inline std::string ready_text(const ready& value)
-	{
-		const auto flag = [](bool on)
-		{
-			return on ? "true" : "false";
-		};
-		std::string text = "{\"schema\":" + pbd::json::quoted(schema) + ",\"type\":\"ready\",\"nativeGeneration\":\"" +
-		                   std::to_string(value.native_generation) + "\",\"owner\":" + std::to_string(value.owner) +
-		                   ",\"origin\":0,\"scene\":3,\"subscene\":44,\"checkpointSha256\":" + pbd::json::quoted(value.checkpoint) +
-		                   ",\"emulatorSha256\":" + pbd::json::quoted(value.emulator) + ",\"recipeSha256\":" +
-		                   pbd::json::quoted(value.recipe) + ",\"inputPolicy\":{\"sessionStartSkip\":" + flag(value.input.start_skip) +
-		                   ",\"exitGate\":" + flag(value.input.exit_gate) + ",\"keyedDraws\":" + flag(value.input.keyed_draws) +
-		                   ",\"battleClockVersion\":" + std::to_string(value.input.battle_clock_version) +
-		                   ",\"menuHashMask\":" + std::to_string(value.input.menu_hash_mask) + "}}\n";
-		return text;
-	}
-
-	inline std::string end_text(std::string_view reason, std::uint64_t waited_ms)
-	{
-		return "{\"schema\":" + pbd::json::quoted(schema) + ",\"type\":\"ended\",\"reason\":" + pbd::json::quoted(reason) +
-		       ",\"waitedMs\":" + std::to_string(waited_ms) + "}\n";
-	}
-
-	inline const char* end_reason(const char* reason, bool player_closed)
-	{
-		return player_closed ? "window_closed" : reason;
-	}
-
-	// Whether the standby polls again after a failed manifest read: until the bind when absent, up to a second when the
-	// read was denied.
-	class bind_wait
-	{
-		std::optional<std::chrono::steady_clock::time_point> m_denied;
-
-	public:
-		bool again(std::string_view error, std::chrono::steady_clock::time_point now)
-		{
-			if (error != "read_failed")
-			{
-				m_denied.reset();
-				return error == "unavailable";
-			}
-			if (!m_denied)
-				m_denied = now;
-			return now - *m_denied < std::chrono::seconds(1);
-		}
-	};
-
-	// Writes the whole text beside `file` and moves it into place, so the launcher never reads half of it. An existing
-	// file is never replaced.
-	inline bool publish(const std::filesystem::path& file, std::string_view text)
-	{
-		// fs converts UTF-8 paths to extended-length Windows paths for both the write and the rename.
-		const auto path = file.u8string();
-		fs::pending_file out(std::string(path.begin(), path.end()));
-		return out.file && out.file.write_checked(text.data(), text.size()) == text.size() && out.commit(false, true);
-	}
+	std::string ready_text(const ready& value);
 } // namespace pbd::spectator_standby

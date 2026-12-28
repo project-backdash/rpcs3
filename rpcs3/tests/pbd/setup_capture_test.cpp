@@ -194,7 +194,7 @@ PBD_TEST(PbdSetupCapture, FailureRecordRetainsReasonOpenCallsAndBoundaryCount)
 	const auto record = save_record(attempts, "cellSaveDataAutoSave on PPU \"worker\"", attempts.failure());
 	const auto updated = verification_with_save_record("{\"capture_valid\":true,\"checks\":{\"pads\":true}}", record);
 	check(updated.value);
-	const auto parsed = pbd::json::detail::json_parser(*updated.value).parse();
+	const auto parsed = pbd::json::json_parser(*updated.value).parse();
 	check(parsed.value);
 	check(parsed.value->find("capture_valid")->truth);
 	const auto saved = parsed.value->find("checkpoint_save");
@@ -203,7 +203,7 @@ PBD_TEST(PbdSetupCapture, FailureRecordRetainsReasonOpenCallsAndBoundaryCount)
 	check(saved->find("boundaries_tried")->text == "1");
 	check(saved->find("open_hle_calls")->text == "cellSaveDataAutoSave on PPU \"worker\"");
 	const auto replaced = verification_with_save_record(*updated.value, save_record(attempts, "new call", "admitted"));
-	check(replaced.value && pbd::json::detail::json_parser(*replaced.value).parse().value);
+	check(replaced.value && pbd::json::json_parser(*replaced.value).parse().value);
 	check(!verification_with_save_record("[]", record).value);
 	check(!verification_with_save_record("broken", record).value);
 	const auto large = std::string("{\"observations\":\"") + std::string(8192, 'x') + "\"}";

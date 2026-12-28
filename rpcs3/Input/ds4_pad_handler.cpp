@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "ds4_pad_handler.h"
+#include "pbd_menu_input.h"
 #include "Emu/Io/pad_config.h"
 
 #include <limits>
@@ -411,15 +412,8 @@ std::unordered_map<u32, u16> ds4_pad_handler::get_button_values(const std::share
 		}
 	}
 
-	const bool touch_was_down = dev->practice_touchpad.down;
-	const auto system = dev->practice_touchpad.update(keyBuffer[DS4KeyCodes::TouchPad] != 0, touch_x,
-		pbd::practice::controls::touchpad_enabled());
-	if (system && !touch_was_down)
-		ds4_log.notice("Practice: touchpad click is %s", dev->practice_touchpad.describe());
-	if (system & 0x0100)
-		keyBuffer[DS4KeyCodes::Share] = 255;
-	if (system & 0x0800)
-		keyBuffer[DS4KeyCodes::Options] = 255;
+	pbd::menu_input::apply_touchpad_click(dev->practice_touchpad, keyBuffer, DS4KeyCodes::TouchPad, DS4KeyCodes::Share,
+		DS4KeyCodes::Options, touch_x, ds4_log);
 	return keyBuffer;
 }
 

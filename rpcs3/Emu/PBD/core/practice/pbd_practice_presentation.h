@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Emu/PBD/core/practice/pbd_practice_menu_model.h"
-#include "Emu/PBD/core/session/pbd_session_mode.h"
 
 namespace pbd::practice
 {
@@ -29,16 +28,7 @@ namespace pbd::practice
 	{
 		bool active = false;
 		bool hud_visible = false;
-		// Display Settings: each side's command history (P1 at the left edge, P2 at the right), the Attack Info and Frame Data
-		// panels and the in-game control bar. Menus always draw their own control bar.
-		std::array<bool, 2> command_history{true, true};
-		bool attack_info = true;
-		bool frame_data = true;
-		bool control_hints = true;
-		// The pop-up for a run of P1's wavedashes or backdash cancels once it ends.
-		bool movement_streaks = true;
-		// Training Overlay: off hides every display above at once and keeps each one's own choice (shown_displays).
-		bool training_overlay = true;
+		display_settings displays;
 		// The fresh (never re-executed) boundary that published this view was about to run a Practice fight step
 		// (practice_fight). False through loading, a K.O. or the stock selection, so the panels never cover them.
 		bool fight_live = false;
@@ -53,13 +43,9 @@ namespace pbd::practice
 		std::array<feedback, 2> fighters{};
 		// Toast title and optional detail separated by a tab; both may carry {glyph} tokens.
 		std::string toast;
-		std::string dummy_status;
 		// Pause menu contents: categories, the one in use, the header and the control bar.
 		std::array<std::string, max_pages> pages{};
-		std::array<std::string, max_pages> page_notes{};
-		std::array<bool, max_pages> page_unavailable{};
 		std::uint32_t page = 0;
-		std::string list_note;
 		// The rail has focus: its current item carries the focus bar and the help line describes that category. With the
 		// list focused, the current item keeps only the gold underline.
 		bool rail_focus = false;
@@ -68,8 +54,6 @@ namespace pbd::practice
 		menu_layout layout = menu_layout::list;
 		// The dialog's message, centred above its options.
 		std::string dialog_title;
-		// Dialog detail lines are separated by '\n' and may carry {glyph} tokens.
-		std::string dialog_detail;
 		prompt_bar menu_prompts{};
 		dropdown menu_dropdown{};
 		// A Yes / No question stacked over the list (Restore Defaults, Character Selection, Stage Selection, Exit Practice).
@@ -80,8 +64,8 @@ namespace pbd::practice
 		prompt_bar list_legend{};
 		// In-game control bar and the dummy's recording or playback state for the top-centre band.
 		prompt_bar prompts{};
-		dummy_phase dummy = dummy_phase::idle;
-		std::uint32_t dummy_frames = 0, dummy_limit = 1800;
+		dummy_state dummy = dummy_state::idle;
+		std::uint32_t dummy_frames = 0;
 		std::string dummy_slot;
 	};
 
@@ -93,12 +77,7 @@ namespace pbd::practice
 		bool attack_info = false, frame_data = false, control_hints = false, movement_streaks = false;
 		friend constexpr bool operator==(const fight_displays&, const fight_displays&) = default;
 	};
-	inline fight_displays shown_displays(const snapshot& view) noexcept
-	{
-		if (!view.training_overlay)
-			return {};
-		return {view.command_history, view.attack_info, view.frame_data, view.control_hints, view.movement_streaks};
-	}
+	fight_displays shown_displays(const snapshot& view) noexcept;
 
 	struct shared_state
 	{
@@ -106,65 +85,18 @@ namespace pbd::practice
 		snapshot current;
 	};
 
-	inline shared_state& state()
-	{
-		static shared_state value;
-		return value;
-	}
-
-	inline void publish(const snapshot& value)
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		shared.current = value;
-	}
-
-	inline snapshot load()
-	{
-		auto& shared = state();
-		std::lock_guard lock(shared.mutex);
-		return shared.current;
-	}
-
-	inline bool requested() noexcept
-	{
-		return pbd::session_mode::practice_rewind();
-	}
+	shared_state& state();
+	void publish(const snapshot& value);
+	snapshot load();
+	bool requested() noexcept;
 
 	// Sample the mapped game masks once per advancing boundary, after Practice has consumed its own chords. Repeated callbacks and
 	// host pause polls do not add held frames. Restart clears both the history and boundary identity before its first live sample.
 	class history_tracker
 	{
 	public:
-		void reset() noexcept
-		{
-			m_inputs = {};
-			m_boundary.reset();
-		}
-
-		bool sample(std::uint64_t boundary, const std::array<std::uint16_t, 2>& masks, bool advancing = true) noexcept
-		{
-			if (!advancing || (m_boundary && boundary <= *m_boundary))
-				return false;
-			m_boundary = boundary;
-			for (std::size_t port = 0; port < m_inputs.size(); port++)
-			{
-				auto& list = m_inputs[port];
-				const command next{static_cast<std::uint16_t>(masks[port] & gameplay_mask), 1};
-				if (list.count && list.rows[0].mask == next.mask)
-				{
-					if (list.rows[0].frames != 0xffffffffu)
-						list.rows[0].frames++;
-					continue;
-				}
-				const auto count = (std::min)(list.count, static_cast<std::uint32_t>(history_size - 1));
-				for (std::uint32_t row = count; row > 0; row--)
-					list.rows[row] = list.rows[row - 1];
-				list.rows[0] = next;
-				list.count = (std::min)(list.count + 1, static_cast<std::uint32_t>(history_size));
-			}
-			return true;
-		}
+		void reset() noexcept;
+		bool sample(std::uint64_t boundary, const std::array<std::uint16_t, 2>& masks, bool advancing = true) noexcept;
 
 		bool sample(std::uint64_t boundary, const std::array<std::uint32_t, 2>& masks, bool advancing = true) noexcept
 		{
@@ -181,68 +113,8 @@ namespace pbd::practice
 		std::array<history, 2> m_inputs{};
 	};
 
-	inline std::string command_text(std::uint16_t mask)
-	{
-		mask &= gameplay_mask;
-		if (!mask)
-			return "N";
-		std::string text;
-		const auto add = [&](const char* part)
-		{
-			if (!text.empty())
-				text += "+";
-			text += part;
-		};
-		// Screen directions, as the stick was pushed.
-		if (mask & 0x1000)
-			add("U");
-		if (mask & 0x4000)
-			add("D");
-		if (mask & 0x8000)
-			add("L");
-		if (mask & 0x2000)
-			add("R");
-		if (mask & 0x0080)
-			add("1");
-		if (mask & 0x0010)
-			add("2");
-		if (mask & 0x0040)
-			add("3");
-		if (mask & 0x0020)
-			add("4");
-		if (mask & 0x0004)
-			add("L1");
-		if (mask & 0x0008)
-			add("R1");
-		if (mask & 0x0001)
-			add("L2");
-		if (mask & 0x0002)
-			add("R2");
-		return text;
-	}
-
-	namespace detail
-	{
-		inline std::string panel_number(const std::optional<std::uint32_t>& field)
-		{
-			return field ? std::to_string(*field) : std::string(unknown_value);
-		}
-	} // namespace detail
-
 	// Attack Info lines where the game has the fact; the first line is the session's damage since the last restart.
-	inline std::array<panel_line, attack_info_lines> attack_info_text(const feedback& value)
-	{
-		const std::string outcome = value.outcome == contact::hit ? "Hit" : value.outcome == contact::block ? "Block" :
-		                                                                                                      std::string(unknown_value);
-		return {{
-			{"Session Damage", detail::panel_number(value.total_damage)},
-			{"Combo Damage", detail::panel_number(value.combo_damage)},
-			{"Hit Properties", value.hit_level.empty() ? std::string(unknown_value) : std::string(value.hit_level), 0, 0, "Hit Level"},
-			{"Damage", detail::panel_number(value.damage)},
-			{"Hits", detail::panel_number(value.hits)},
-			{"Hit / Block", outcome},
-		}};
-	}
+	std::array<panel_line, attack_info_lines> attack_info_text(const feedback& value);
 
 	// Where Attack Info and Frame Data sit on the 1280x720 canvas: along the bottom, clear of the stock HUD and the
 	// command history.
@@ -259,66 +131,20 @@ namespace pbd::practice
 	inline constexpr float panel_width = 224.f, panel_pitch = 21.f, panel_inset = 4.f, panel_gap = 6.f, panels_bottom = 606.f;
 	// Replays also draw the game's WINS streak below y 550 on both sides.
 	inline constexpr float replay_panels_bottom = 534.f;
-	// The game's HUD and the command history column on the left (P1's side); the right side mirrors them. The top HUD runs
-	// down to the Practice damage line under the name (y 130 to 152 on the 1280x720 canvas).
-	inline constexpr panel_rect game_top_hud{0.f, 0.f, 640.f, 160.f}, game_combo_counter{0.f, 200.f, 520.f, 270.f};
-	// The stock Practice recording prompt at the bottom right (about x 960 to 1260, y 615 to 665). Both sides keep
-	// clear of it, and of its mirror, so the panels stay level.
-	inline constexpr panel_rect game_capture_prompt{960.f, 612.f, 300.f, 56.f};
+	// The command history column on the left (P1's side); the right side mirrors it.
 	inline constexpr panel_rect history_column{34.f, 150.f, 120.f, 360.f};
-	// The control bar's scrim starts here.
-	inline constexpr float control_bar_top = 628.f;
 	inline constexpr panel_rect mirrored(const panel_rect& rect) noexcept
 	{
 		return {1280.f - rect.x - rect.w, rect.y, rect.w, rect.h};
-	}
-	inline constexpr float panel_height(std::size_t lines) noexcept
-	{
-		return panel_pitch * static_cast<float>(lines) + 2.f * panel_inset;
 	}
 	struct panel_layout
 	{
 		std::optional<panel_rect> attack_info, frame_data;
 	};
-	inline panel_layout place_panels(std::size_t side, bool history_shown, bool attack_info, bool frame_data, float bottom = panels_bottom) noexcept
-	{
-		panel_layout out;
-		float x = history_shown ? history_column.x + history_column.w + 22.f : 56.f;
-		const auto place = [&](std::size_t lines)
-		{
-			const float h = panel_height(lines);
-			const panel_rect left{x, bottom - h, panel_width, h};
-			x += panel_width + panel_gap;
-			return side ? mirrored(left) : left;
-		};
-		if (attack_info)
-			out.attack_info = place(attack_info_lines);
-		if (frame_data)
-			out.frame_data = place(frame_observed_lines);
-		return out;
-	}
-	inline panel_rect panel_line_rect(const panel_rect& panel, std::size_t line, std::size_t observed, std::size_t total) noexcept
-	{
-		const bool columns = observed < total, reference = line >= observed;
-		const auto rows = (std::max)(observed, total - observed);
-		const float width = panel.w / (columns ? 2.f : 1.f);
-		const float pitch = (panel.h - 2.f * panel_inset) / static_cast<float>(rows);
-		return {panel.x + (reference ? width : 0.f), panel.y + panel_inset + pitch * static_cast<float>(reference ? line - observed : line), width, pitch};
-	}
+	panel_layout place_panels(std::size_t side, bool history_shown, bool attack_info, bool frame_data, float bottom = panels_bottom) noexcept;
+	panel_rect panel_line_rect(const panel_rect& panel, std::size_t line, std::size_t lines) noexcept;
 
 	// The latest move's startup and frame advantage on block, hit or whiff; contacts without a plain advantage show
 	// their label, drawn beside "Advantage" when the text is long.
-	inline std::array<panel_line, frame_data_lines> frame_data_text(const feedback& value)
-	{
-		const auto advantage = value.on_block ? value.on_block : value.on_hit ? value.on_hit :
-		                                                                        value.on_whiff;
-		std::string shown = !value.advantage_text.empty() ? value.advantage_text :
-		                    advantage                     ? (*advantage > 0 ? "+" : "") + std::to_string(*advantage) :
-		                    !value.result_label.empty()   ? std::string(value.result_label) :
-		                                                    std::string(unknown_value);
-		return {{
-			{"Startup", value.startup ? std::to_string(*value.startup) : std::string(unknown_value)},
-			{"Frame Advantage", std::move(shown), value.advantage_marked_at, value.advantage_marked_size, "Advantage"},
-		}};
-	}
+	std::array<panel_line, frame_data_lines> frame_data_text(const feedback& value);
 } // namespace pbd::practice

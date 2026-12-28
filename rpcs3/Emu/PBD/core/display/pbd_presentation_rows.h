@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Emu/PBD/core/util/pbd_json.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -25,22 +27,22 @@ namespace pbd::presentation
 
 	inline std::string present_row(const present_path& path)
 	{
-		const auto flag = [](bool on)
-		{
-			return on ? "true" : "false";
-		};
-		return std::string("{\"type\":\"present\",\"hosted\":") + flag(path.hosted) + ",\"flip_model\":" + flag(path.flip_model) +
-		       ",\"present_mode\":" + std::to_string(path.present_mode) + "}\n";
+		return json::object_writer{}
+		    .string("type", "present")
+		    .boolean("hosted", path.hosted)
+		    .boolean("flip_model", path.flip_model)
+		    .integer("present_mode", path.present_mode)
+		    .line();
 	}
 
 	// Keys came by raw input on a thread of their own (raw) or by the game window's own key messages.
 	inline std::string keyboard_row(bool raw)
 	{
-		return std::string("{\"type\":\"keyboard\",\"raw\":") + (raw ? "true" : "false") + "}\n";
+		return json::object_writer{}.string("type", "keyboard").boolean("raw", raw).line();
 	}
 
-	// The folder the session writes peer-transport.jsonl into: PBD_TICK_PROBE_OUTPUT, when PBD_TICK_PROBE_PAGES names the
-	// page set beside it and both are absolute. Otherwise the run has none.
+	// PBD_TICK_PROBE_OUTPUT, when PBD_TICK_PROBE_PAGES names the page set beside it and both are absolute. The launcher sets
+	// them only for Practice, so an online set has no such file.
 	inline std::filesystem::path run_folder(const std::filesystem::path& pages, const std::filesystem::path& output)
 	{
 		return pages.is_absolute() && output.is_absolute() ? output : std::filesystem::path();

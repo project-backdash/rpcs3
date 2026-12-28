@@ -1,11 +1,11 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
 #include "pbd_dummy_move_runtime.h"
 #include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
-#include "Emu/PBD/core/practice/pbd_practice_frames.h"
-#include "pbd_practice_start.h"
+#include "Emu/PBD/core/practice/pbd_practice_frame_calculator.h"
 
-namespace start = pbd::practice::start;
+using namespace pbd::session_runtime;
 
 std::optional<replay_control_result> pbd::session_runtime::practice_control_steps::observe_stage_load()
 {
@@ -22,103 +22,87 @@ std::optional<replay_control_result> pbd::session_runtime::practice_control_step
 		return replay_control_result::go;
 	}
 	if (load != pbd::practice::stage::progress::none)
-		practice_dummy_log(fmt::format("{\"type\":\"practice_stage_load\",\"boundary\":%u,\"progress\":%u}\n",
-			index, static_cast<u32>(load)));
+		practice.dummy.log(practice_row("practice_stage_load", index)
+				.integer("progress", static_cast<u32>(load))
+				.line());
 	if (load == pbd::practice::stage::progress::invalid || load == pbd::practice::stage::progress::timed_out)
 	{
-		log_error("Practice stage load did not reach the requested fight.");
-		Emu.CallFromMainThread([]()
-			{
-				Emu.Kill(true, false);
-			});
+		pbd_session_log.error("Practice stage load did not reach the requested fight.");
+		close_practice_game();
 		return replay_control_result::stopped;
 	}
 	if (load == pbd::practice::stage::progress::complete)
 	{
-		practice.native.screen = 0;
+		practice.native.screen = screen_none;
 		practice.dummy.ignore_until_release = true;
 	}
-
 	return std::nullopt;
 }
 
-void pbd::session_runtime::practice_control_steps::scripted_recording()
+void pbd::session_runtime::practice_dummy::stop_full_take(u32 index)
 {
-#ifdef PBD_DIAGNOSTIC_BUILD
-	const u32 offset = engine.session.in_match ? index - engine.session.match_start : 0;
-	if (practice.dummy.enabled && engine.session.in_match && practice.native.pause_valid && practice.dummy.test.start != umax)
-	{
-		if (!practice.dummy.test.started && offset >= practice.dummy.test.start)
-		{
-			practice.dummy.test.started = true;
-			practice_dummy_start_record(index);
-			practice.dummy.ignore_until_release = false;
-		}
-		if (practice.dummy.test.started && !practice.dummy.test.stopped && offset >= practice.dummy.test.stop)
-		{
-			practice.dummy.test.stopped = true;
-			practice_dummy_stop_record(index, "scripted");
-			practice_dummy_accept(index);
-			practice.dummy.ignore_until_release = false;
-		}
-		if (!practice.dummy.test.complete && offset >= practice.dummy.test.end)
-		{
-			practice.dummy.test.complete = true;
-			const auto& slot = practice.dummy.slots[0];
-			practice_dummy_log(fmt::format("{\"type\":\"dummy_test_complete\",\"boundary\":%u,\"frames\":%u,\"cycles\":%u}\n", index, slot.frames.size(), practice.dummy.cycles));
-		}
-	}
-#endif
-	if (practice.dummy.enabled && practice.dummy.state == dummy_state::recording && practice.dummy.pending.words.size() >= 1800)
-		practice_dummy_stop_record(index, "cap");
+	if (enabled && state == dummy_state::recording && pending.words.size() >= pbd::practice::max_take_words)
+		stop_record(index, "cap");
 }
 
+// The moves chosen from the game's move list, for Offense's Action After a Hit or Block and for Defense's slots.
 void pbd::session_runtime::practice_control_steps::update_dummy_moves()
 {
-	{
-		const auto native = pbd::practice::native::inspect(true);
-		auto* memory = practice_memory;
-		practice.move_bank.bind_callbacks();
-		pbd::practice::dummy_move::boundary(practice.move_bank.get(), ppu, {practice.offense.counted, practice.offense.times},
-			practice.dummy.enabled && practice.view.fight_live && !match.peer.enabled && native.practice,
-			// Moves are Offense's Action After a Hit or Block: they play only in Offense, and SELECT+Circle turns them off.
-			(practice.dummy.state == dummy_state::idle ||
-				(practice.dummy.state == dummy_state::playing && !practice.dummy.preview)) &&
-				!practice.lessons.controls_dummy() &&
-				practice.training_mode == pbd::practice::training_mode::offense && !practice.offense.movement_off,
-			practice.native.paused || practice.menu.open || engine.game_overlay.claim ||
-				practice.restart.reset_request.has_value() || !practice.native.pause_valid,
-			native.port ^ 1u, practice.boundary_counter, practice.frame_advanced, memory ? &memory->files : nullptr,
-			[&](u32 slot) -> std::optional<std::vector<u16>>
-			{
-				if (slot >= practice.dummy.slots.size())
-					return {};
-				const auto input_sequence = practice_slot_frames(practice.dummy.slots[slot]);
-				if (input_sequence.empty())
-					return {};
-				return std::vector<u16>(input_sequence.begin(), input_sequence.end());
-			});
-		// Moves set or cleared from the launcher's move picker change Offense's Action After a Hit or Block: the row is Moves
-		// exactly while moves are set.
-		if (const bool moves_set = practice.move_bank.get().link.reactions.enabled();
-			moves_set != (practice.offense.after == pbd::practice::after_contact::moves))
+	namespace dummy_move = pbd::practice::dummy_move;
+	const auto native = pbd::practice::native::inspect(true);
+	auto& moves = practice.move_bank.get();
+	practice.move_bank.bind_callbacks();
+	const bool dummy_free = practice.dummy.state == dummy_state::idle || practice.dummy.state == dummy_state::playing;
+	dummy_move::boundary_state now;
+	now.live = practice.dummy.enabled && practice.view.fight_live && !run.online && native.practice;
+	// They play only in Offense, and SELECT+Circle turns them off.
+	now.react_allowed = dummy_free && !practice.lessons.controls_dummy() &&
+	                    practice.training_mode == pbd::practice::training_mode::offense && !practice.offense_off;
+	now.paused = practice.native.paused || practice.menu.open || run.overlay.claim ||
+	             practice.restart.reset_request.has_value() || !practice.native.pause_valid;
+	now.advanced = practice.frame_advanced;
+	now.port = native.port ^ 1u;
+	now.counter = practice.boundary_counter;
+	dummy_move::boundary(moves, ppu, {practice.offense.counted, practice.offense.times}, now, practice_memory ? &practice_memory->files : nullptr,
+		[&](u32 slot) -> std::optional<std::vector<u16>>
 		{
-			practice.offense.after = moves_set ? pbd::practice::after_contact::moves : pbd::practice::after_contact::none;
-			practice.offense.movement_off = false;
-			practice.contact.watching = false;
-			practice.contact.ready = false;
-			practice.contact.reaction_count.reset();
-			practice_movement_refresh();
-			practice_dummy_log(fmt::format("{\"type\":\"dummy_offense_moves\",\"boundary\":%u,\"set\":%s}\n", index, json_bool(moves_set)));
-		}
-		if (practice_move_reactions_on() && practice.dummy.state == dummy_state::playing && !practice.dummy.preview)
-			practice_dummy_stop_playback(index, "move_reactions");
-		// Slots with moves read their next move from the dummy's list once it is loaded (again).
-		practice_slot_moves_refresh();
-		pbd::practice::dummy_move::consume_events(practice.move_bank.get(), [&](const auto& event)
-			{
-				practice_dummy_log(fmt::format("{\"type\":\"dummy_move\",\"event\":%u,\"counter\":%u,\"id\":%u,\"variant\":%u,\"value\":%u}\n",
-					event.kind, event.counter, event.id, event.variant, event.value));
-			});
-	}
+			if (slot >= practice.dummy.slots.size())
+				return {};
+			const auto frames = practice.dummy.slots[slot].play_words();
+			if (frames.empty())
+				return {};
+			return std::vector<u16>(frames.begin(), frames.end());
+		});
+	follow_chosen_moves(moves.link.reactions.enabled());
+	if (options().move_reactions_on() && practice.dummy.state == dummy_state::playing)
+		practice.dummy.stop_playback(index, "move_reactions", practice.chosen);
+	// Slots with moves read their next move from the dummy's list once it is loaded (again).
+	practice.dummy.slot_moves_refresh(practice.move_bank, practice.menu.slot_moves_epoch);
+	dummy_move::consume_events(moves, [&](const auto& event)
+		{
+			practice.dummy.log(pbd::json::object_writer{}
+					.string("type", "dummy_move")
+					.integer("event", static_cast<u32>(event.kind))
+					.integer("counter", event.counter)
+					.integer("id", event.id)
+					.integer("variant", event.variant)
+					.integer("value", event.value)
+					.line());
+		});
+}
+
+// Moves set or cleared from the launcher's move picker change Offense's Action After a Hit or Block: the row is Moves
+// exactly while moves are set.
+void pbd::session_runtime::practice_control_steps::follow_chosen_moves(bool moves_set)
+{
+	using pbd::practice::after_contact;
+	if (moves_set == (practice.offense.reaction.kind == after_contact::moves))
+		return;
+	practice.offense.reaction.kind = moves_set ? after_contact::moves : after_contact::none;
+	practice.offense_off = false;
+	practice.contact.reset();
+	options().movement_refresh();
+	practice.dummy.log(practice_row("dummy_offense_moves", index)
+			.boolean("set", moves_set)
+			.line());
 }

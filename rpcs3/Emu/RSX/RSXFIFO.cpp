@@ -4,6 +4,7 @@
 #include "RSXFIFO.h"
 #include "RSXThread.h"
 #include "Emu/PBD/core/replay/pbd_replay_pacing.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Capture/rsx_capture.h"
 #include "Core/RSXReservationLock.hpp"
 #include "Emu/Memory/vm_reservation.h"
@@ -743,23 +744,20 @@ namespace rsx
 
 	void thread::run_FIFO()
 	{
-		// PBD exact withhold (see pbd_replay_pacing.h): standing at the PUT position the session published at a
-		// restore means everything submitted before it has been consumed: the frames from here are the re-executed ones.
+		// PBD: the frames a rollback re-executes are skipped (see pbd_replay_pacing.h). Standing at the PUT position the session
+		// published at the restore means everything submitted before it has been consumed: the frames from here are those.
 		if (!m_pbd_withhold_left && m_pbd_marker_read != pbd_pacing.marker_write.load(std::memory_order_relaxed)) [[unlikely]]
 		{
 			const u64 marker = pbd_pacing.markers[m_pbd_marker_read % pbd_pacing.markers.size()].load(std::memory_order_acquire);
 			if (fifo_ctrl->get_pos() == static_cast<u32>(marker))
 			{
 				// Record only: renderer lag at this restore = pre-restore frames ended since it (marker_age).
-				const u32 pbd_k = m_pbd_marker_read % 8;
+				const u32 pbd_k = m_pbd_marker_read % pbd_pacing.marker_slots;
 				pbd_pacing.marker_hit_lag[pbd_k].store(m_pbd_marker_age, std::memory_order_relaxed);
 				pbd_pacing.marker_hit_replayed[pbd_k].store(pbd_pacing.replay_completed.load(std::memory_order_relaxed), std::memory_order_relaxed);
-				pbd_pacing.marker_hit_ns[pbd_k].store(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-														  std::chrono::steady_clock::now().time_since_epoch())
-															  .count()),
-					std::memory_order_relaxed);
+				pbd_pacing.marker_hit_ns[pbd_k].store(pbd::steady_ns(), std::memory_order_relaxed);
 				pbd_pacing.marker_hit_slot[pbd_k].store(m_pbd_marker_read + 1, std::memory_order_release);
-				m_pbd_bp_marker = m_pbd_marker_read + 1;
+				m_pbd_black_probe.window_began(m_pbd_marker_read + 1);
 				m_pbd_withhold_left = static_cast<u32>(marker >> 32);
 				m_pbd_marker_read++;
 				m_pbd_marker_age = 0;
@@ -837,7 +835,7 @@ namespace rsx
 				}
 
 				//rsx_log.warning("rsx jump(0x%x) #addr=0x%x, cmd=0x%x, get=0x%x, put=0x%x", offs, m_ioAddress + get, cmd, get, put);
-				m_pbd_jump_src = fifo_ctrl->get_pos(); // PBD: the command binding follows executed JUMPs
+				m_pbd_jump_src = fifo_ctrl->get_pos(); // PBD: matches the next DRIVER_QUEUE to its frame tag
 				m_pbd_jump_dst = offs;
 				fifo_ctrl->set_get(offs, cmd);
 				return;

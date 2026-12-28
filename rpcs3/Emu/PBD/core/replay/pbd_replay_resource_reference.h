@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace pbd::replay_resource
 {
@@ -9,8 +10,21 @@ namespace pbd::replay_resource
 	{
 		none,
 		records80,
-		samples16
+		samples16,
+		bank_offset // in no section: an offset from a base that pbd_replay_bank_offset.h resolves
 	};
+	// The name a recording gives it.
+	constexpr std::string_view name(section_kind kind) noexcept
+	{
+		switch (kind)
+		{
+		case section_kind::none: return "none";
+		case section_kind::records80: return "records80";
+		case section_kind::samples16: return "samples16";
+		case section_kind::bank_offset: return "bankOffset";
+		}
+		return "";
+	}
 	struct cursor_reference
 	{
 		section_kind kind = section_kind::none;

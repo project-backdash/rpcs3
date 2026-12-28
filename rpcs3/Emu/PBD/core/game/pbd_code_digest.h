@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Crypto/sha256.h"
+#include "Emu/PBD/core/util/pbd_bytes.h"
 
 #include <array>
 #include <cstddef>
@@ -13,7 +14,7 @@
 namespace pbd::code_digest
 {
 	using digest = std::array<std::uint8_t, 32>;
-	// Never publish a digest over fewer than four instructions.
+	// A digest over fewer instructions could be turned back into them by trying the likely ones, and these digests are public.
 	inline constexpr std::size_t min_words = 4;
 	inline constexpr std::size_t max_words = 64;
 
@@ -54,14 +55,6 @@ namespace pbd::code_digest
 		return mbedtls_sha256_ret(bytes.data(), bytes.size(), actual.data(), 0) == 0 && actual == expected;
 	}
 
-	inline void put_big_endian(std::uint8_t* out, std::uint32_t value) noexcept
-	{
-		out[0] = static_cast<std::uint8_t>(value >> 24);
-		out[1] = static_cast<std::uint8_t>(value >> 16);
-		out[2] = static_cast<std::uint8_t>(value >> 8);
-		out[3] = static_cast<std::uint8_t>(value);
-	}
-
 	// Whether the words at `addresses`, read through `read(address, std::uint32_t& value) -> bool`, hash to `expected`.
 	template <typename Read>
 	bool words_match(std::span<const std::uint32_t> addresses, const digest& expected, Read&& read)
@@ -74,7 +67,7 @@ namespace pbd::code_digest
 			std::uint32_t value = 0;
 			if (!read(addresses[i], value))
 				return false;
-			put_big_endian(bytes.data() + 4 * i, value);
+			pbd::bytes::put_be32(bytes.data() + 4 * i, value);
 		}
 		return matches(std::span<const std::uint8_t>(bytes.data(), 4 * addresses.size()), expected);
 	}
@@ -114,7 +107,7 @@ namespace pbd::code_digest
 				return words == m_matched;
 			std::array<std::uint8_t, 4 * N> bytes{};
 			for (std::size_t i = 0; i < N; ++i)
-				put_big_endian(bytes.data() + 4 * i, words[i]);
+				pbd::bytes::put_be32(bytes.data() + 4 * i, words[i]);
 			if (!code_digest::matches(bytes, m_expected))
 				return false;
 			m_matched = words;

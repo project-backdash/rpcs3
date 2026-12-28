@@ -1,6 +1,6 @@
 #pragma once
 
-#include "rpcs3qt/pbd_game_host_policy.h"
+#include "Emu/PBD/core/display/pbd_game_host_policy.h"
 #include <QKeyEvent>
 
 namespace pbd::game_host
@@ -19,4 +19,4 @@ namespace pbd::game_host
 		event->accept();
 		return true;
 	}
-}
+} // namespace pbd::game_host

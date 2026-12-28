@@ -23,6 +23,7 @@ namespace pbd::replay_capture
 		return result;
 	}
 
+	// Whether the switches ask for Take Control, which keeps the moments it goes back to in memory.
 	template <typename Find>
 	bool requested(Find&& find) noexcept
 	{
@@ -31,9 +32,6 @@ namespace pbd::replay_capture
 			const auto* value = find(key);
 			return value && std::string_view(value) == expected;
 		};
-		return is("PBD_REPLAY_CONTROLS", "1") &&
-		       (is("PBD_REPLAY_TAKEOVER", "fast") ||
-				   ((is("PBD_REPLAY_TAKEOVER", "1") || is("PBD_REPLAY_TAKEOVER", "relaunch")) &&
-					   is("PBD_REPLAY_TAKEOVER_FAST", "1")));
+		return is("PBD_REPLAY_CONTROLS", "1") && is("PBD_REPLAY_TAKEOVER", "fast");
 	}
 } // namespace pbd::replay_capture

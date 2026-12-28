@@ -28,8 +28,8 @@ for patches and examples too.
 
 Start with [ARCHITECTURE.md](../ARCHITECTURE.md), the map of what the fork adds and where it connects to RPCS3.
 
-- [CHECKS.md](../CHECKS.md) describes the formatting and test commands that run, and the separate review
-  guidance. [KNOWN-DEBT.md](../KNOWN-DEBT.md) records open structural work without implying that CI enforces it.
+- [CHECKS.md](../CHECKS.md) lists the formatting and test commands.
+  [KNOWN-DEBT.md](../KNOWN-DEBT.md) covers remaining limitations.
 - Follow [BUILDING.md](../BUILDING.md#project-backdash) for Windows or Linux.
   `tools\pbd\build-rpcs3.ps1 -CheckOnly` tells you what is missing without building.
 - The unit tests are GoogleTest tests in `rpcs3\tests\pbd`, one `<module>_test.cpp` each, listed in
@@ -37,10 +37,10 @@ Start with [ARCHITECTURE.md](../ARCHITECTURE.md), the map of what the fork adds 
   `build\lib\Release-x64\rpcs3_test.exe`; `rpcs3_test --gtest_filter=Pbd*` runs them. Use `check` from `pbd_test.h`,
   which also works in release builds. Run the tests of the code you touched, and add one for a bug fix that fails
   without the fix.
-- Changes to the netcode, the session code or the emulator core also need a set played between two PCs. During online
-  play both PCs compare their game state every frame, so a difference shows up as soon as it happens.
+- Changes to the netcode, the session code or the emulator core also need a set played between two PCs, which compare
+  their game state while they play. [CHECKS.md](../CHECKS.md#two-pcs) has the steps. If you cannot play one, say so in the
+  pull request, so that a maintainer can.
 - Include the host, compiler, test filter and results. Distinguish source tests from games played.
-  After staging source changes, regenerate the inventory with `python tools/pbd_source_md.py --staged`.
 - Commits: a subject of 72 characters or less that says what changed, a body that says why and carries the evidence,
   and one logical change per commit.
 - Comments say why the code is the way it is. They never name people, tools or the history of a change; git keeps the

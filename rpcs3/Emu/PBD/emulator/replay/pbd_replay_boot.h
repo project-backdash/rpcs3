@@ -1,10 +1,11 @@
 #pragma once
 
+#include "Emu/PBD/core/game/pbd_supported_game.h"
+
 #include <cstdint>
 
 namespace pbd::replay_boot
 {
-
 	struct observation
 	{
 		std::uint32_t mode = 0, scene = 0, subscene = 0;
@@ -16,7 +17,7 @@ namespace pbd::replay_boot
 	{
 		if (!value.readable)
 			return "replay_start_unreadable";
-		if (value.scene == 16 || value.scene == 17)
+		if (pbd::supported_game::battle_scene(value.scene))
 			return "replay_start_in_battle";
 		if (value.elapsed_ms >= 120000)
 			return "replay_start_timeout";
@@ -24,10 +25,22 @@ namespace pbd::replay_boot
 	}
 	// The setup takes its VS checkpoint only once the select screen has held for this many polls: the screen's own loading
 	// finishes meanwhile, and the game's resource request is refused while it runs. A replay waits as long before it starts.
-	constexpr std::uint32_t select_hold_boundaries = 120;
+	inline constexpr std::uint32_t select_hold_boundaries = 120;
 	inline bool ready(const observation& value) noexcept
 	{
-		return !refusal(value) && value.mode == 4 && value.scene == 3 && value.subscene == 44;
+		return !refusal(value) && value.mode == pbd::supported_game::versus_mode && value.scene == pbd::supported_game::scene::character_select &&
+		       value.subscene == pbd::supported_game::scene::nothing_pending;
 	}
 
+	// Consecutive boundaries on the held select screen.
+	struct select_hold
+	{
+		std::uint32_t boundaries = 0;
+
+		bool observe(const observation& value) noexcept
+		{
+			boundaries = ready(value) ? boundaries + 1 : 0;
+			return boundaries >= select_hold_boundaries;
+		}
+	};
 } // namespace pbd::replay_boot

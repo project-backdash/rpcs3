@@ -2,6 +2,7 @@
 
 #include "pbd_environment_snapshot.h"
 #include <algorithm>
+#include <array>
 
 namespace pbd::diagnostic_harness
 {
@@ -17,24 +18,9 @@ namespace pbd::diagnostic_harness
 		"PBD_TICK_ROLL_BEGIN",
 		"PBD_TICK_ROLL_DELAY",
 		"PBD_TICK_ROLL_END",
-		"PBD_PEER_TRACE_INPUTS",
-		"PBD_REPLAY_SYSCALL_TIMING",
-		"PBD_PRACTICE_DUMMY_TEST",
-		"PBD_PRACTICE_REWIND_TEST",
 		"PBD_REPLAY_CONTROL_TEST",
-		"PBD_REPLAY_VIEWER_EVENTS",
-		"PBD_REPLAY_TAKE_AT",
-		"PBD_REPLAY_TAKE_RESUME_MS",
-		"PBD_TEST_FREEZE_REMATCH",
-		"PBD_TEST_RANK_PROMOTE",
-		"PBD_TEST_RANK_STAKE",
 		"PBD_SAVED_FIGHTER_PROBE_INDEX",
-		"PBD_CUSTOMIZE_TRIAL_ROW",
-		"PBD_CUSTOMIZE_TRIAL_OUTPUT",
-		"PBD_CUSTOMIZE_TRIAL_PAD",
-		"PBD_CHECKPOINT_HOLD_TRIAL",
 		"PBD_SYNC_FRAME_COUNTER",
-		"PBD_PICK_TRANSITION",
 	});
 #else
 	inline constexpr std::array<std::string_view, 0> entries{};
@@ -47,12 +33,6 @@ namespace pbd::diagnostic_harness
 	{
 		return contains(name) ? input.find(name) : nullptr;
 	}
-#ifdef _WIN32
-	inline const wchar_t* find_wide(const configuration::environment& input, std::string_view name) noexcept
-	{
-		return contains(name) ? input.find_wide(name) : nullptr;
-	}
-#endif
 	inline const env::native_char* find_native(const configuration::environment& input, std::string_view name) noexcept
 	{
 		return contains(name) ? input.find_native(name) : nullptr;
@@ -62,12 +42,6 @@ namespace pbd::diagnostic_harness
 	{
 		return find(configuration::current(), name);
 	}
-#ifdef _WIN32
-	inline const wchar_t* find_wide(std::string_view name) noexcept
-	{
-		return find_wide(configuration::current(), name);
-	}
-#endif
 	inline const env::native_char* find_native(std::string_view name) noexcept
 	{
 		return find_native(configuration::current(), name);

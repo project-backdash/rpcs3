@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "dualsense_pad_handler.h"
+#include "pbd_menu_input.h"
 #include "Emu/Io/pad_config.h"
 
 #include <limits>
@@ -774,15 +775,8 @@ std::unordered_map<u32, u16> dualsense_pad_handler::get_button_values(const std:
 		}
 	}
 
-	const bool touch_was_down = dev->practice_touchpad.down;
-	const auto system = dev->practice_touchpad.update(keyBuffer[DualSenseKeyCodes::TouchPad] != 0, touch_x,
-		pbd::practice::controls::touchpad_enabled());
-	if (system && !touch_was_down)
-		dualsense_log.notice("Practice: touchpad click is %s", dev->practice_touchpad.describe());
-	if (system & 0x0100)
-		keyBuffer[DualSenseKeyCodes::Share] = 255;
-	if (system & 0x0800)
-		keyBuffer[DualSenseKeyCodes::Options] = 255;
+	pbd::menu_input::apply_touchpad_click(dev->practice_touchpad, keyBuffer, DualSenseKeyCodes::TouchPad, DualSenseKeyCodes::Share,
+		DualSenseKeyCodes::Options, touch_x, dualsense_log);
 
 	if (dev->feature_set == DualSenseDevice::DualSenseFeatureSet::Edge)
 	{

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "Emu/PBD/core/replay/pbd_replay_bank_offset.h"
+#include "Emu/PBD/core/replay/pbd_replay_resource_reference.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace pbd::replay_carry
@@ -43,11 +45,12 @@ namespace pbd::replay_carry
 	{
 		std::array<std::array<std::uint16_t, 2>, 2> bits{};
 	};
-	// 0=none, 1=records80 and 2=samples16 name a member of the opponent's COM bank; 3=bankOffset is a byte offset from
-	// the base it names (see pbd_replay_bank_offset.h) and leaves index 0.
+	// records80 and samples16 name a member of the opponent's COM bank; bank_offset is a byte offset from the base it
+	// names (see pbd_replay_bank_offset.h) and leaves index 0.
 	struct reaction_cursor_ref
 	{
-		std::uint32_t kind = 0, index = 0, byte_offset = 0;
+		replay_resource::section_kind kind = replay_resource::section_kind::none;
+		std::uint32_t index = 0, byte_offset = 0;
 		std::uint16_t bank_style = 0;
 		replay_bank_offset::base_kind base = replay_bank_offset::base_kind::opposing;
 	};
@@ -77,11 +80,31 @@ namespace pbd::replay_carry
 	{
 		std::array<std::array<bone_segment, 4>, 2> ports{};
 	};
-	// Kinds 1/2 index loaded COM members; kind 3 is a byte offset in the relocated payload prefix; kind 4 is a byte
-	// offset from the base it names (see pbd_replay_bank_offset.h). Kinds 3 and 4 keep the offset in index.
+	enum class result_kind : std::uint32_t
+	{
+		none,
+		command_group, // the member `index` of the loaded COM bank's groups
+		record_entry,  // the member `index` of its records
+		data_prefix,   // `index` is a byte offset in the relocated payload before the records
+		bank_offset    // `index` is a byte offset from the base it names (see pbd_replay_bank_offset.h)
+	};
+	// The name a recording gives it.
+	constexpr std::string_view name(result_kind kind) noexcept
+	{
+		switch (kind)
+		{
+		case result_kind::none: return "none";
+		case result_kind::command_group: return "commandGroup";
+		case result_kind::record_entry: return "recordEntry";
+		case result_kind::data_prefix: return "dataPrefix";
+		case result_kind::bank_offset: return "bankOffset";
+		}
+		return "";
+	}
 	struct reaction_result_ref
 	{
-		std::uint32_t kind = 0, index = 0;
+		result_kind kind = result_kind::none;
+		std::uint32_t index = 0;
 		std::uint16_t bank_style = 0;
 		replay_bank_offset::base_kind base = replay_bank_offset::base_kind::opposing;
 	};
@@ -128,7 +151,9 @@ namespace pbd::replay_carry
 		bool operator==(const actor_records&) const = default;
 	};
 	// The camera state and two stage words a finished game leaves (pbd_supported_game.h camera_block), which the next game
-	// starts from.
+	// starts from. The block is written back as it was read. Besides floats, matrices, a mode and counters it holds the
+	// last game's three camera actions, with addresses and an index in each. The match initializer clears those before
+	// the game reads them, so there is nothing to resolve or bound in the block.
 	struct stage_camera
 	{
 		std::array<std::uint8_t, replay_memory::camera_block_bytes> bytes{};
@@ -142,7 +167,8 @@ namespace pbd::replay_carry
 		bool operator==(const stage_projection&) const = default;
 	};
 	// The effect controller state a finished game leaves (pbd_supported_game.h effect_controller), which the next game
-	// starts from.
+	// starts from. Also written back as it was read: three cooldowns, the frame phase, which the game takes modulo ten, and
+	// movement sums and angles as floats.
 	struct effect_controller
 	{
 		std::array<std::uint8_t, replay_memory::effect_controller_bytes> bytes{};
@@ -181,9 +207,9 @@ namespace pbd::replay_carry
 		std::optional<actor_segment_deltas> segment_deltas;
 		std::optional<actor_scalar_bits> prior_life, reaction_scalar, previous_blend_weight;
 		std::optional<actor_records> records;
-		std::optional<stage_camera> camera;
-		std::optional<effect_controller> effects;
-		std::optional<background_characters> background;
-		std::optional<stage_projection> projection;
+		std::optional<stage_camera> camera{};
+		std::optional<effect_controller> effects{};
+		std::optional<background_characters> background{};
+		std::optional<stage_projection> projection{};
 	};
 } // namespace pbd::replay_carry

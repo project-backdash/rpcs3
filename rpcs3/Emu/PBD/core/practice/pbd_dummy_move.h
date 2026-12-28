@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Emu/PBD/core/practice/pbd_practice_limits.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -41,7 +43,7 @@ namespace pbd::practice::dummy_move
 	{
 		source kind = source::off;
 		u32 slot = 0;
-		std::vector<u32> ids;
+		std::vector<u32> ids{};
 		bool operator==(const reaction&) const = default;
 	};
 	struct settings
@@ -107,7 +109,7 @@ namespace pbd::practice::dummy_move
 		if (value.kind == source::off)
 			return value.ids.empty() && value.slot == 0;
 		if (value.kind == source::recording)
-			return value.ids.empty() && value.slot < 8;
+			return value.ids.empty() && value.slot < slot_count;
 		if (value.kind != source::moves || value.slot || value.ids.empty() || value.ids.size() > 64)
 			return false;
 		auto ordered = value.ids;
@@ -182,10 +184,6 @@ namespace pbd::practice::dummy_move
 			open = hit = due = false;
 			seen = 0;
 		}
-		bool series_open() const
-		{
-			return open;
-		}
 		// The game reads the dummy able to act again from frame `earliest`. A reading from before the last contact belongs
 		// to the stun that contact ended, not to the one it started.
 		void recovered(u32 earliest)
@@ -194,7 +192,7 @@ namespace pbd::practice::dummy_move
 				actionable = earliest;
 		}
 		// Ends the recovery wait; a completed reaction starts the count again.
-		void advance(u32 counter, const gate&)
+		void advance(u32 counter)
 		{
 			if (open && (actionable ? counter >= *actionable : counter - last > series_gap_frames))
 				finish();
@@ -207,7 +205,7 @@ namespace pbd::practice::dummy_move
 			if (previous_contact == counter)
 				return false;
 			previous_contact = counter;
-			advance(counter, when);
+			advance(counter);
 			open = true;
 			last = counter;
 			actionable.reset();

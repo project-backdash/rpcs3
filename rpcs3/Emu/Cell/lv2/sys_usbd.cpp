@@ -7,6 +7,7 @@
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/IdManager.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/vfs_config.h"
 
 #include "Emu/Cell/PPUThread.h"
@@ -450,53 +451,56 @@ void usb_handler_thread::perform_scan()
 	libusb_free_device_list(list, 1);
 }
 
+// Host enumeration can wait on a device driver, and emulated USB devices need no host context, so the supported title opens
+// the host's devices only when its setting asks for them.
+static bool pbd_opens_host_usb()
+{
+	return g_cfg.io.usb_passthrough || !pbd::supported_title::running();
+}
+
 usb_handler_thread::usb_handler_thread()
 {
-	// Host enumeration can wait on a device driver. Emulated USB devices need no host context.
-	if (g_cfg.io.usb_passthrough)
-	{
 #if LIBUSB_API_VERSION >= 0x0100010A
-		libusb_init_option log_lv_opt{};
-		log_lv_opt.option = LIBUSB_OPTION_LOG_LEVEL;
-		log_lv_opt.value.ival = LIBUSB_LOG_LEVEL_WARNING;// You can also set the LIBUSB_DEBUG env variable instead
+	libusb_init_option log_lv_opt{};
+	log_lv_opt.option = LIBUSB_OPTION_LOG_LEVEL;
+	log_lv_opt.value.ival = LIBUSB_LOG_LEVEL_WARNING;// You can also set the LIBUSB_DEBUG env variable instead
 
-		libusb_init_option log_cb_opt{};
-		log_cb_opt.option = LIBUSB_OPTION_LOG_CB;
-		log_cb_opt.value.log_cbval = &log_cb;
+	libusb_init_option log_cb_opt{};
+	log_cb_opt.option = LIBUSB_OPTION_LOG_CB;
+	log_cb_opt.value.log_cbval = &log_cb;
 
-		std::vector<libusb_init_option> options = {
-			std::move(log_lv_opt),
-			std::move(log_cb_opt)
-		};
+	std::vector<libusb_init_option> options = {
+		std::move(log_lv_opt),
+		std::move(log_cb_opt)
+	};
 
-		if (int res = libusb_init_context(&ctx, options.data(), static_cast<int>(options.size())); res < 0)
+	if (int res = pbd_opens_host_usb() ? libusb_init_context(&ctx, options.data(), static_cast<int>(options.size())) : 0; res < 0)
 #else
-		if (int res = libusb_init(&ctx); res < 0)
+	if (int res = pbd_opens_host_usb() ? libusb_init(&ctx) : 0; res < 0)
 #endif
-		{
-			sys_usbd.error("Failed to initialize sys_usbd: %s", libusb_error_name(res));
-			return;
-		}
+	{
+		sys_usbd.error("Failed to initialize sys_usbd: %s", libusb_error_name(res));
+		return;
+	}
 
 #if SYS_USBD_HOTPLUG_SUPPORTED
-		if (libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG))
+	if (ctx && libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG))
+	{
+		if (int res = libusb_hotplug_register_callback(ctx, static_cast<libusb_hotplug_event>(LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED |
+			LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT), static_cast<libusb_hotplug_flag>(0), LIBUSB_HOTPLUG_MATCH_ANY, LIBUSB_HOTPLUG_MATCH_ANY,
+			LIBUSB_HOTPLUG_MATCH_ANY, static_cast<libusb_hotplug_callback_fn>(hotplug_callback), nullptr,
+			&callback_handle); res < 0)
 		{
-			if (int res = libusb_hotplug_register_callback(ctx, static_cast<libusb_hotplug_event>(LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED |
-				LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT), static_cast<libusb_hotplug_flag>(0), LIBUSB_HOTPLUG_MATCH_ANY, LIBUSB_HOTPLUG_MATCH_ANY,
-				LIBUSB_HOTPLUG_MATCH_ANY, static_cast<libusb_hotplug_callback_fn>(hotplug_callback), nullptr,
-				&callback_handle); res < 0)
-			{
-				sys_usbd.error("Failed to initialize sys_usbd hotplug: %s", libusb_error_name(res));
-			}
-			else
-			{
-				hotplug_supported = true;
-			}
+			sys_usbd.error("Failed to initialize sys_usbd hotplug: %s", libusb_error_name(res));
 		}
-#elif defined(_WIN32)
-		hotplug_supported = true;
-#endif
+		else
+		{
+			hotplug_supported = true;
+		}
 	}
+#elif defined(_WIN32)
+	hotplug_supported = true;
+#endif
 
 	for (u32 index = 0; index < MAX_SYS_USBD_TRANSFERS; index++)
 	{
@@ -666,7 +670,7 @@ void usb_handler_thread::operator()()
 	{
 		usb_hotplug_timeout = get_system_time() + 4'000'000ull;
 	}
-	while (thread_ctrl::state() != thread_state::aborting)
+	while ((ctx || !pbd_opens_host_usb()) && thread_ctrl::state() != thread_state::aborting)
 	{
 		const u64 now = get_system_time();
 		if (ctx && now > usb_hotplug_timeout)

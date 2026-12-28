@@ -36,7 +36,7 @@ PBD_TEST(PbdPracticeGuard, DummyActionListKeepsTheGameValuesAndAddsGuardAllChoic
 		check((choice.guard != guard::game) == !choice.help.empty(), "only the added choices explain themselves");
 	}
 	check(dummy_action_option(4, guard::game) == 4u && dummy_action_option(4, guard::after_first_hit) == 5u &&
-		dummy_action_option(4, guard::random) == 6u);
+		  dummy_action_option(4, guard::random) == 6u);
 	for (const auto choice : {guard::after_first_hit, guard::random})
 		check(dummy_action_option(1, choice) == 1u && dummy_action_option(10, choice) == 8u,
 			"a guard choice left from Guard All never renames another action");
@@ -155,7 +155,10 @@ PBD_TEST(PbdPracticeGuard, CounterHitRandomDrawsOnTheFirstFrameAndAfterEachConta
 PBD_TEST(PbdPracticeGuard, TheHostGeneratorGivesBothChoices)
 {
 	std::uint32_t rng = 0x9e3779b9u;
-	const auto draw = [&] { return pbd::practice::dummy_move::random(rng); };
+	const auto draw = [&]
+	{
+		return pbd::practice::dummy_move::random(rng);
+	};
 	guard_state state;
 	state.choose(guard::random);
 	counter_hit_draw counter;
@@ -165,8 +168,10 @@ PBD_TEST(PbdPracticeGuard, TheHostGeneratorGivesBothChoices)
 	{
 		state.frame(hit, draw);
 		counter.frame(hit, draw);
-		guarded += state.lifted() ? 0 : 1;
-		counters += counter.value == true ? 1 : 0;
+		if (!state.lifted())
+			++guarded;
+		if (counter.value == true)
+			++counters;
 	}
 	check(guarded > 400 && guarded < 600 && counters > 400 && counters < 600, "about half of each, from the host's own generator");
 }

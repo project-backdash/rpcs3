@@ -3,31 +3,21 @@
 // Practice settings between launches: profile.json and per-character recordings in the launcher's store. Values are
 // clamped on read, so an edited file selects only what the menu could.
 
-#include "Emu/PBD/core/util/pbd_json_reader.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/practice/pbd_practice_guard.h"
 #include "Emu/PBD/core/practice/pbd_practice_input_delay.h"
+#include "Emu/PBD/core/practice/pbd_practice_limits.h"
 #include "Emu/PBD/core/practice/pbd_practice_wakeup.h"
 #include "Emu/PBD/core/practice/pbd_practice_throw_escape.h"
-#include "Emu/PBD/core/practice/pbd_dummy_move_store.h"
+#include "Emu/PBD/core/practice/pbd_dummy_move.h"
 #include "Emu/PBD/core/practice/pbd_practice_presentation.h"
 
 #include <array>
-#include <charconv>
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <functional>
-#include <future>
 #include <map>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <utility>
 #include <vector>
 
 namespace pbd::practice_store
@@ -37,10 +27,26 @@ namespace pbd::practice_store
 
 	inline constexpr std::string_view profile_schema = "pbd-practice-profile-1";
 	inline constexpr std::string_view recordings_schema = "pbd-practice-recordings-1";
-	inline constexpr u32 slot_count = 8, max_take_words = 1800, max_slot_name_bytes = 32;
-	// The character table's rows and the game's base characters (costumes share one).
-	inline constexpr u32 max_character_row = 84, base_characters = 35;
-	inline constexpr u32 default_interval = 3, max_interval = 3;
+	using pbd::practice::max_take_words;
+	using pbd::practice::slot_count;
+	using supported_game::character_count;
+	using supported_game::max_character_row;
+	inline constexpr u32 max_slot_name_bytes = 32;
+	// Defense's Action Interval: its choices in menu order, which are also the saved numbers, and the frames between two
+	// actions. Shuffle draws a new length between its two ends for every gap.
+	struct action_interval
+	{
+		const char* name;
+		const char* help;
+		u32 shortest, longest;
+	};
+	inline constexpr std::array<action_interval, 4> action_intervals{{
+		{"Short", "Six frames between actions.", 6, 6},
+		{"Normal", "One second between actions.", 60, 60},
+		{"Slow", "Two seconds between actions.", 120, 120},
+		{"Shuffle", "A random gap of 0.5 to 2 seconds, so there is no rhythm to read.", 30, 120},
+	}};
+	inline constexpr u32 shuffle_interval = 3, default_interval = shuffle_interval, max_interval = static_cast<u32>(action_intervals.size() - 1);
 	// Node and string budgets for the reader: a slot's words are 4,800 base64 characters at most.
 	inline constexpr std::size_t max_nodes = 8192, max_string_bytes = 8192;
 
@@ -57,15 +63,8 @@ namespace pbd::practice_store
 	inline constexpr std::array<std::string_view, 6> restart_names{"centre", "left_wall", "right_wall", "foreground_wall",
 		"background_wall", "random"};
 
-	struct display
-	{
-		std::array<bool, 2> command_history{true, true};
-		bool attack_info = true, frame_data = true, control_hints = true, movement_streaks = true;
-		// Training Overlay: Hide keeps the choices above and shows none of them.
-		bool training_overlay = true;
-		bool operator==(const display&) const = default;
-	};
-	// Offense's own dummy rows. reaction is Action After a Hit or Block; a Moves reaction's moves are dummy_rows::reactions.
+	// Offense's own dummy rows, live and saved. reaction is Action After a Hit or Block; a Moves reaction's moves are
+	// dummy_rows::reactions.
 	struct offense_rows
 	{
 		pbd::practice::movement::preset movement = pbd::practice::movement::preset::none;
@@ -73,8 +72,12 @@ namespace pbd::practice_store
 		pbd::practice::contact_reaction reaction;
 		pbd::practice::contact_counted counted = pbd::practice::contact_counted::either;
 		u32 times = pbd::practice::min_reaction_times;
+		pbd::practice::wakeup_option wakeup = pbd::practice::wakeup_option::stand_up;
+		pbd::practice::throw_escape_option throw_escape = pbd::practice::throw_escape_option::none;
 		bool operator==(const offense_rows&) const = default;
 	};
+	// Defense's Movement Between Actions with its Wavedash Speed (crouch dashes a second), and how a wavedash or a dash loop
+	// flows into each action.
 	struct defense_rows
 	{
 		pbd::practice::movement::preset movement = pbd::practice::movement::preset::none;
@@ -87,8 +90,6 @@ namespace pbd::practice_store
 	{
 		offense_rows offense;
 		defense_rows defense;
-		pbd::practice::wakeup_option wakeup = pbd::practice::wakeup_option::stand_up;
-		pbd::practice::throw_escape_option throw_escape = pbd::practice::throw_escape_option::none;
 		practice::dummy_move::settings reactions;
 		bool operator==(const dummy_rows&) const = default;
 	};
@@ -108,7 +109,7 @@ namespace pbd::practice_store
 	struct profile
 	{
 		pbd::practice::training_mode mode = pbd::practice::training_mode::offense;
-		display view;
+		pbd::practice::display_settings displays;
 		restart_position restart = restart_position::centre;
 		// Restart Settings' Dummy Direction (Back) and Switch Positions, and Input Delay Frames (0 is Not Set).
 		bool dummy_back = false, switch_positions = false;
@@ -128,9 +129,9 @@ namespace pbd::practice_store
 	{
 		std::vector<u16> words;
 		u32 leading_neutral = 0, trailing_neutral = 0, stop_chord = 0;
-		bool trim = true, enabled = true;
+		bool trim = true;
 		std::string name;
-		u32 frequency = 1, interval = 1;
+		u32 frequency = 1;
 		std::vector<u32> moves;
 		bool operator==(const slot&) const = default;
 	};

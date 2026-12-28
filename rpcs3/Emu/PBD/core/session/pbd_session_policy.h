@@ -53,7 +53,7 @@ namespace pbd::session_policy
 			});
 	}
 
-	inline constexpr std::uint32_t gate_lag = 8, ring_size = 9, hold_index = 100, roll_begin = 110;
+	inline constexpr std::uint32_t gate_lag = 8, ring_size = 9, roll_begin = 110;
 	// Recipe overrides belong to diagnostic runs. A named direct recipe always uses its native value.
 	template <typename Char>
 	inline std::optional<std::uint32_t> recipe_number(bool direct, const Char* text, std::uint32_t native,
@@ -71,15 +71,18 @@ namespace pbd::session_policy
 	inline constexpr std::uint32_t reseed_hook = 0x15a88;
 	inline constexpr std::uint32_t stage_check_start = 0x52298, stage_check_end = 0xcb96c;
 	inline constexpr std::array<std::uint32_t, 2> stage_hooks{stage_check_start, stage_check_end};
-	// The first slot step runs in scene 12, the second in scene 8.
+	// The first slot step runs in supported_game::scene::pre_battle_load, the second in supported_game::scene::pre_vs_load.
 	inline constexpr std::uint32_t slot_step_start = 0x52288, slot_step_end = 0x52290;
 	inline constexpr std::uint32_t second_slot_step_start = 0x117c70, second_slot_step_end = 0x117c78;
 	inline constexpr std::array<std::uint32_t, 4> gate_hooks{slot_step_start, slot_step_end, second_slot_step_start, second_slot_step_end};
 
 	// Draws not repeated on re-executed frames while exact withholding hides them; the player and stage-camera gates
 	// still run draws whose effects a live frame can read.
-	inline constexpr std::uint32_t player_draw = 0x2649a8;
-	inline constexpr std::array<std::uint32_t, 4> replay_draw_skips{0x158d6c, 0x260d44, player_draw, 0x268778};
+	inline constexpr std::uint32_t player_draw = 0x2649a8, stage_camera_draw = 0x260d44;
+	inline constexpr std::array<std::uint32_t, 4> replay_draw_skips{0x158d6c, stage_camera_draw, player_draw, 0x268778};
+	// The effect emitters' draw, which a re-executed frame skips only when a run lists it; the effects gate then checks
+	// each skip.
+	inline constexpr std::uint32_t effects_draw = 0x9f8d0;
 	// Fight drawing that is not repeated on re-executed frames, only where leaving it out keeps simulation state and
 	// random draws unchanged. See docs/design/rollback-memory.md.
 	inline constexpr std::array<std::uint32_t, 10> replay_fight_skips{
@@ -90,7 +93,8 @@ namespace pbd::session_policy
 	// fight's.
 	constexpr bool fight_tick(std::uint32_t scene, std::uint32_t current, std::uint32_t pending) noexcept
 	{
-		return pbd::supported_game::battle_scene(scene) && current == 5 && pending == 5;
+		using pbd::supported_game::battle_phase::fight;
+		return pbd::supported_game::battle_scene(scene) && current == fight && pending == fight;
 	}
 
 	struct replay_presentation

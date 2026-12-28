@@ -2,7 +2,8 @@
 
 #include "Emu/PBD/core/rollback/pbd_update_script.h"
 #include "Emu/PBD/core/replay/pbd_replay_game_file.h"
-#include "Emu/PBD/core/match/pbd_spectator_channel_input.h"
+#include "Emu/PBD/core/match/pbd_set_commands.h"
+#include "Emu/PBD/core/match/pbd_spectator_local_channel.h"
 #include "Emu/PBD/core/util/pbd_env_parse.h"
 #include "Emu/PBD/core/peer/pbd_peer_message.h"
 #include "Emu/PBD/core/practice/pbd_practice_store.h"
@@ -119,7 +120,7 @@ PBD_TEST(PbdPortableRandom, PeerMutationsPreserveTheOutputWhenRefused)
 
 PBD_TEST(PbdPortableRandom, SetManifestAndCommandMutationsReturnBoundedResults)
 {
-	const pbd::set_channel::capabilities supported{"test-build", "test-compat", {12, 32}, {17}};
+	const pbd::set_channel::running_build supported{"test-build", "test-compat"};
 	const auto admitted = pbd::set_channel::parse_manifest(set_seed, supported);
 	check(admitted.value, "the mutation corpus starts with a valid manifest");
 	check(pbd::set_channel::parse_command(command_seed, *admitted.value, 1, 1).value,
@@ -190,7 +191,7 @@ PBD_TEST(PbdPortableRandom, SpectatorRoundAndPickMutationsValidateTheirRanges)
 	const std::string selected = R"({"stageId":17,"leftCharacterRow":12,"rightCharacterRow":32})";
 	for (unsigned i = 0; i < trials; ++i)
 	{
-		const auto parsed = pbd::json::detail::json_parser(mutate(i % 2 ? round : selected, random)).parse();
+		const auto parsed = pbd::json::json_parser(mutate(i % 2 ? round : selected, random)).parse();
 		if (parsed.value)
 		{
 			if (const auto accepted = read_native_round(*parsed.value))

@@ -54,6 +54,13 @@ namespace pbd::test
 		check(tested, "check failed", where);
 	}
 
+	// Two texts that must be the same bytes; a failure shows both.
+	inline void check_bytes(std::string_view actual, std::string_view expected, std::source_location where = std::source_location::current())
+	{
+		if (actual != expected)
+			fail(std::string("wrote ").append(actual).append(" but expected ").append(expected), where.file_name(), static_cast<int>(where.line()));
+	}
+
 	// Runs one test body: a failed check has already been recorded and ends it; any other exception fails it.
 	inline void run(void (*body)())
 	{
@@ -79,3 +86,16 @@ namespace pbd::test
 		::pbd::test::run(&suite##_##name##_body); \
 	}                                             \
 	void suite##_##name##_body()
+
+// A test that needs what the fixture pbd::test::`fixture` may see as a friend: its body is a member of the fixture, which
+// declares `template <typename Test> static void body();`.
+#define PBD_TEST_IN(fixture, suite, name)                                   \
+	struct suite##_##name##_id;                                             \
+	template <>                                                             \
+	void pbd::test::fixture::body<suite##_##name##_id>();                   \
+	TEST(suite, name)                                                       \
+	{                                                                       \
+		::pbd::test::run(&::pbd::test::fixture::body<suite##_##name##_id>); \
+	}                                                                       \
+	template <>                                                             \
+	void pbd::test::fixture::body<suite##_##name##_id>()

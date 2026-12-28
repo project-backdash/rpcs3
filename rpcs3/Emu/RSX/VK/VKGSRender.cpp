@@ -831,7 +831,9 @@ VKGSRender::~VKGSRender()
 	m_clip_readbacks.clear();
 	// Readback buffers free their memory through the device's allocator, which the swapchain destroys below with the device.
 	m_pbd_screen_slots.clear();
+#ifdef PBD_DIAGNOSTIC_BUILD
 	m_pbd_bp_slots.clear();
+#endif
 	m_pbd_photo_slots.clear();
 
 	// Globals. TODO: Refactor lifetime management
@@ -1651,7 +1653,7 @@ void VKGSRender::clear()
 
 void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 {
-	::pbd::stall_metrics::scope measure_flush("vulkan_flush_command_queue", 0, hard_sync, true, 200000);
+	pbd::stall_metrics::scope measure_flush("vulkan_flush_command_queue", 0, hard_sync, true, 200000);
 	close_and_submit_command_buffer();
 
 	if (hard_sync)
@@ -1891,7 +1893,7 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 
 bool VKGSRender::load_program()
 {
-	::pbd::stall_metrics::scope measure_program("vulkan_load_program", 0, 0, true, 200000);
+	pbd::stall_metrics::scope measure_program("vulkan_load_program", 0, 0, true, 200000);
 	const auto shadermode = g_cfg.video.shadermode.get();
 
 	// TODO: EXT_dynamic_state should get rid of this sillyness soon (kd)
@@ -2099,7 +2101,7 @@ bool VKGSRender::wait_for_program(const vk::shader_interpreter::variant_request&
 	std::string_view used = "no program (emulation stopped)";
 	bool interpreter = true;
 	{
-		::pbd::shader_build::scope build(::pbd::shader_build::renderer(), ::pbd::shader_build::kind::wait, request.options, request.state_hash, vp_id, fp_id);
+		pbd::shader_build::scope build(pbd::shader_build::renderer(), pbd::shader_build::kind::wait, request.options, request.state_hash, vp_id, fp_id);
 
 		while (!RSX(m_ctx)->is_stopped() && !Emu.IsStopped() && !m_device->is_lost())
 		{

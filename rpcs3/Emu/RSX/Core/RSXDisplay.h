@@ -4,6 +4,7 @@
 #include <util/logs.hpp>
 #include <deque>
 #include <unordered_map>
+#include "Emu/PBD/core/display/pbd_black_probe.h"
 #include "Emu/PBD/core/rollback/pbd_frame_tags.h"
 
 template <typename T>
@@ -86,24 +87,23 @@ namespace rsx
 		struct queued_buffer
 		{
 			u32 buffer;
-			::pbd::frame_presentation::frame_tag_queue::record pbd_token;
-			u32 pbd_bp_kind = 0, pbd_bp_marker = 0, pbd_bp_index = 0;
+			pbd::frame_presentation::frame_tag_queue::record pbd_token;
+			pbd::black_probe::tag pbd_probe;
 		};
 		std::deque<queued_buffer> buffer_queue;
-		::pbd::frame_presentation::frame_tag_queue::record pbd_token{};
+		pbd::frame_presentation::frame_tag_queue::record pbd_token{};
 		u64 pbd_context = ~u64{0};
 		u64 pbd_sequence = 0;
 		u32 pbd_boundary = ~u32{0};
 		bool pbd_live = false;
-		// Black-frame probe tag of the popped buffer: kind 0 none, 1 post-window live frame, 2 in flight at a restore, 3 baseline.
-		u32 pbd_bp_kind = 0, pbd_bp_marker = 0, pbd_bp_index = 0;
+		pbd::black_probe::tag pbd_probe; // of the popped buffer
 		u32 buffer;
 		bool skip_frame;
 		bool emu_flip;
 		bool in_progress;
 		frame_statistics_t stats;
 
-		inline void push(u32 _buffer, const ::pbd::frame_presentation::frame_tag_queue::record& token = {})
+		inline void push(u32 _buffer, const pbd::frame_presentation::frame_tag_queue::record& token = {})
 		{
 			buffer_queue.push_back({_buffer, token});
 		}
@@ -128,9 +128,7 @@ namespace rsx
 					pbd_sequence = pbd_token.sequence;
 					pbd_boundary = pbd_token.boundary;
 					pbd_live = pbd_token.live;
-					pbd_bp_kind = index.pbd_bp_kind;
-					pbd_bp_marker = index.pbd_bp_marker;
-					pbd_bp_index = index.pbd_bp_index;
+					pbd_probe = index.pbd_probe;
 					return true;
 				}
 			} while (!buffer_queue.empty());

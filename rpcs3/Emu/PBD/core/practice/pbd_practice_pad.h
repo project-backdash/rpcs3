@@ -1,9 +1,9 @@
 #pragma once
 
-#include <array>
+#include "Emu/PBD/core/util/pbd_json.h"
+
 #include <cstdint>
 #include <string>
-#include <string_view>
 
 namespace pbd::practice::pad
 {
@@ -15,24 +15,20 @@ namespace pbd::practice::pad
 	};
 	inline std::string trace(const sample& row)
 	{
-		constexpr std::array<std::string_view, 12> names{"boundary", "host", "pad", "pressed", "state", "menu",
-			"claimed", "other_claim", "ignore", "restart_ignore", "anchor", "in_match"};
-		const auto boolean = [](bool value)
-		{
-			return value ? "true" : "false";
-		};
-		const std::array<std::string, 12> values{std::to_string(row.boundary), std::to_string(row.host),
-			std::to_string(row.pad), std::to_string(row.pressed), std::to_string(row.state), boolean(row.menu),
-			boolean(row.claimed), boolean(row.other_claim), boolean(row.ignore), boolean(row.restart_ignore),
-			boolean(row.anchor), boolean(row.in_match)};
-		std::string out = "{\"type\":\"practice_pad\"";
-		for (std::size_t i = 0; i < names.size(); ++i)
-		{
-			out += ",\"";
-			out += names[i];
-			out += "\":";
-			out += values[i];
-		}
-		return out + "}\n";
+		return pbd::json::object_writer{}
+		    .string("type", "practice_pad")
+		    .integer("boundary", row.boundary)
+		    .integer("host", row.host)
+		    .integer("pad", row.pad)
+		    .integer("pressed", row.pressed)
+		    .integer("state", row.state)
+		    .boolean("menu", row.menu)
+		    .boolean("claimed", row.claimed)
+		    .boolean("other_claim", row.other_claim)
+		    .boolean("ignore", row.ignore)
+		    .boolean("restart_ignore", row.restart_ignore)
+		    .boolean("anchor", row.anchor)
+		    .boolean("in_match", row.in_match)
+		    .line();
 	}
 } // namespace pbd::practice::pad

@@ -58,6 +58,9 @@ namespace rsx
 			f32 em_size = 0.f;
 			std::string font_name;
 
+			// Guards the pages and their lookup: text is measured on other threads than the one that draws it. Recursive, because
+			// loading the first page measures a letter of it. A loaded page never changes or moves.
+			mutable std::recursive_mutex m_pages_mutex;
 			std::vector<std::pair<char32_t, std::unique_ptr<codepage>>> m_glyph_map;
 			// Pages no font file covers. They draw the fallback glyph rather than searching the font folders again every frame.
 			std::vector<char32_t> m_unavailable_pages;
@@ -122,6 +125,7 @@ namespace rsx
 			// Renderer info
 			size3u get_glyph_data_dimensions() const
 			{
+				std::lock_guard lock(m_pages_mutex);
 				return {codepage::bitmap_width, codepage::bitmap_height, ::size32(m_glyph_map) + 1};
 			}
 			const std::vector<u8>& get_glyph_data() const;

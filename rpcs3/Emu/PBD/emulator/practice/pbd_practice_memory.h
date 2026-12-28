@@ -4,6 +4,7 @@
 // thread only.
 
 #include "Emu/PBD/core/practice/pbd_practice_store.h"
+#include "pbd_practice_set_editor.h"
 #include "pbd_practice_sets.h"
 #include "Emu/PBD/emulator/game/pbd_game_lifecycle.h"
 #include "Emu/PBD/emulator/match/pbd_hidden_selection.h"
@@ -50,59 +51,21 @@ namespace pbd::practice_store
 
 	struct memory
 	{
-		explicit memory(writer::commit_function commit = commit_text)
+		explicit memory(writer::commit_function commit = save_text)
 			: files(std::move(commit))
 		{
 		}
 
-		void autosave(profile current, std::optional<recordings> current_slots, std::string when)
+		struct load_report
 		{
-			if (current.options)
-				current.options = restorable_options(*current.options);
-			// Each future describes the current cache value. Consume it before updating the cache so an older success
-			// cannot clear a newer change; failures stay dirty even after the active dummy changes.
-			if (profile_write.valid() && profile_write.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-				profile_dirty = !profile_write.get();
-			for (auto next = slot_writes.begin(); next != slot_writes.end();)
-			{
-				if (next->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-				{
-					++next;
-					continue;
-				}
-				if (next->second.get())
-					dirty_slots.erase(next->first);
-				next = slot_writes.erase(next);
-			}
-			if (current != saved)
-			{
-				saved = std::move(current);
-				profile_dirty = true;
-				profile_write = {};
-			}
-			if (current_slots)
-			{
-				const auto character = current_slots->character;
-				const auto found = library.find(character);
-				if (found == library.end() || found->second != *current_slots)
-				{
-					library[character] = std::move(*current_slots);
-					dirty_slots.insert(character);
-					slot_writes.erase(character);
-				}
-			}
-			if (profile_dirty && !profile_write.valid())
-				profile_write = files.submit(profile_path(root), [value = saved, when]
-					{
-						return serialize(value, when);
-					});
-			for (const auto character : dirty_slots)
-				if (!slot_writes.contains(character))
-					slot_writes[character] = files.submit(recordings_path(root, character), [value = library.at(character), when]
-						{
-							return serialize(value, when);
-						});
-		}
+			bool saved_profile = false;
+			std::vector<refused_file> refused;
+		};
+		// Reads the store at launch. A file that could be neither read nor moved aside is still at its path, so nothing is
+		// saved over it in this run.
+		load_report load(std::filesystem::path store, const aside_function& aside = set_aside);
+
+		void autosave(profile current, std::optional<recordings> current_slots, const std::string& when);
 
 		std::filesystem::path root;
 		writer files;
@@ -112,7 +75,7 @@ namespace pbd::practice_store
 		recording_sets sets;
 		std::map<u32, u32> set_position;
 		std::optional<std::pair<u32, u32>> load_set_requested;
-		std::optional<recording_name_editor> set_editor;
+		std::optional<pbd::practice::recording_name_editor> set_editor;
 		// The base character whose rows and slots are live, and the fight (session match) they were applied for.
 		std::optional<u32> dummy;
 		u32 applied_match = ~0u;
@@ -122,9 +85,31 @@ namespace pbd::practice_store
 		// restore waits for the native call).
 		std::optional<u32> restore;
 		u32 restore_from = 0;
-		bool restore_requested = false, restore_queued = false;
+		bool restore_requested = false, restore_queued = false, restore_accepted = false;
+		// The saved options could not be put back into this fight, so the game's own are not what the player chose. They are
+		// saved again once the player changes one: from then on they differ from `unchosen_options`.
+		bool restore_failed = false;
+		std::optional<std::array<u32, pbd::practice::game_option_count>> unchosen_options;
+		// Whether the game's options `now` are the player's choice.
+		bool chosen(const std::array<u32, pbd::practice::game_option_count>& now)
+		{
+			if (restore_failed && !unchosen_options)
+				unchosen_options = now;
+			if (unchosen_options && *unchosen_options != now)
+				options_chosen();
+			return !restore_failed;
+		}
+		void options_chosen()
+		{
+			restore_failed = false;
+			unchosen_options.reset();
+		}
 
 	private:
+		void note_finished_writes();
+		void take_changes(profile current, std::optional<recordings> current_slots);
+		void write_changes(const std::string& when);
+
 		bool profile_dirty = false;
 		std::future<bool> profile_write;
 		std::set<u32> dirty_slots;

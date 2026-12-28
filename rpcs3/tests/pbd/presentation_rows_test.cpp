@@ -14,7 +14,7 @@ using pbd::test::check;
 namespace
 {
 	using namespace pbd::presentation;
-	using namespace pbd::json::detail;
+	using namespace pbd::json;
 
 	// VkPresentModeKHR values, spelled out so the test needs no Vulkan header.
 	constexpr std::int32_t immediate = 0, mailbox = 1, fifo = 2;

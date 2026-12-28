@@ -1,5 +1,6 @@
 #include "pbd_test.h"
 
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/replay/pbd_replay_rewind.h"
 #include "Emu/PBD/core/replay/pbd_replay_checkpoint.h"
 
@@ -60,19 +61,14 @@ PBD_TEST(PbdReplayRewind, StepsAddUpFromThePendingTargetAndStayInTheMatch)
 	check(step_target(1000, -static_cast<s32>(step_frames), 5000) == 700); // a second press from the pending 1000
 	check(step_target(1000, static_cast<s32>(step_frames), 5000) == 1300);
 	check(step_target(1300, static_cast<s32>(step_frames), 5000) == 1600); // a second press from the pending 1300
-	check(budget_from_mib(0) == default_budget && budget_from_mib(256) == (256ull << 20) && budget_from_mib(10) == default_budget);
-	check(budget_from_mib(1u << 20) == default_budget);
 }
 
 PBD_TEST(PbdReplayRewind, ReconstructedRoundsKeepTheirRecordedTimeOnMonotoneBoundaries)
 {
-	check(recorded_frame(120, 100, 0, 20) == 0);
-	check(recorded_frame(150, 100, 0, 20) == 30);
-	check(recorded_frame(200, 200, 3600, 20) == 3580); // a jump ahead of the physical boundary
-	check(recorded_frame(9000, 9000, 100, 20) == 80);  // a jump back without rewinding the physical boundary
-	check(recorded_frame(9010, 9000, 100, 20) == 90);
-	check(recorded_frame(50, 100, 100, 20) == 0);
-	check(recorded_frame(50, ~0u, 100, 20) == 0);
+	check(recorded_frame(120, 100, 20) == 0);
+	check(recorded_frame(150, 100, 20) == 30);
+	check(recorded_frame(50, 100, 20) == 0, "before the recording's first input");
+	check(recorded_frame(50, ~0u, 20) == 0, "the recording has not begun");
 }
 
 PBD_TEST(PbdReplayRewind, BackStepsUseAnEarlierCheckpointWithoutFallingForward)
@@ -124,7 +120,7 @@ PBD_TEST(PbdReplayRewind, RepeatedPageImagesDoNotRequireDecodingEveryCheckpoint)
 
 PBD_TEST(PbdReplayRewind, HeldDirectionRepeats)
 {
-	constexpr u16 left = 0x8000, right = 0x2000;
+	using pbd::pad_bits::left, pbd::pad_bits::right;
 	repeat r;
 	check(r.poll(left, left, left | right, 1000) == left);
 	check(r.poll(left, 0, left | right, 1000 + repeat_delay_ms - 1) == 0);

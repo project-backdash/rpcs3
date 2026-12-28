@@ -1,7 +1,8 @@
 #pragma once
 
 #include "Emu/Cell/PPUInterpreter.h"
-#include "Emu/PBD/core/input/pbd_input_taps.h"
+#include "Emu/PBD/emulator/input/pbd_pad_words.h"
+#include "Emu/PBD/emulator/rollback/pbd_session_hooks.h"
 #include "Emu/PBD/core/game/pbd_code_digest.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/practice/pbd_throw_break.h"
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace pbd::session_runtime
 {
@@ -23,9 +25,9 @@ namespace pbd::session_runtime
 	struct practice_state;
 	struct spectator_state;
 	struct setup_inputs;
-	struct diagnostic_hooks;
 	struct record_writer;
-}
+	struct diagnostic_hooks;
+} // namespace pbd::session_runtime
 
 namespace pbd::practice
 {
@@ -41,56 +43,12 @@ namespace pbd::spectator_standby
 	struct policy;
 }
 
-// Session state upstream hot paths read with one load each: interpreter stores, the fault handler, syscalls and the
-// hooks.
-extern std::atomic<bool> g_pbd_tick_undo_enabled;
-// Reports a store that bypasses page protection (reservation stores and dcbz write through the sudo alias).
-void pbd_tick_undo_store(ppu_thread& ppu, u64 address, u32 bytes) noexcept;
-// Raised while pages are write-protected for capture, so the fault handler asks the session before the guest's handler.
-extern std::atomic<bool> g_pbd_fault_capture_active;
-// One bit per guest page that is armed; the fault handler tests it before it calls pbd_tick_write_fault.
-extern u64 g_pbd_fault_bits[16384];
-bool pbd_tick_write_fault(u32 addr) noexcept;                             // true: captured or already handled, retry the store
-void pbd_tick_pages_remapped(u32 addr, u32 size, bool writable) noexcept; // vm map / unmap / protect replaced host protection
-// Raised over the whole of every re-executed frame, from the restore to the entry of the closing live tick.
-extern std::atomic<bool> g_pbd_replay_frame;
-// Raised while an in-memory replay anchor is live; lifecycle syscalls are counted against it.
-extern std::atomic<bool> g_pbd_takeover_anchor_live;
-extern std::atomic<u64> g_pbd_takeover_lifecycle_syscalls;
-void pbd_takeover_note_syscall(u64 code) noexcept;
-// The timebase the savestate restored (sys_time.cpp); the battle clock anchors on it.
-extern u64 g_pbd_restored_timebase;
-extern bool g_pbd_restored_timebase_valid;
-// Raised only by a diagnostic build while the owner re-executes a corrected tick; the syscall path then times each call.
-extern std::atomic<bool> g_pbd_replay_timing;
-bool pbd_replay_syscall_timing() noexcept;
-void pbd_replay_syscall_time(u64 code, u64 ns) noexcept;
-// When the game and the host pad handlers last read each pad, in steady_clock nanoseconds.
-extern std::atomic<s64> g_pbd_pad_getdata_ns[2];
-extern std::atomic<s64> g_pbd_pad_poll_ns;
-// PBD_JIT_COPY16, read once: the unrolled copy loops (PPUTranslator.cpp), which the object names list.
-bool pbd_jit_copy16_enabled();
-
-u16 pbd_local_pad_word() noexcept; // Modules/pbd_pad_words.cpp: this PC's controller, for the replay controls
-// The same for one reader that reads it once per frame: a button tapped since that reader's previous read reads as held.
-u16 pbd_local_pad_word(pbd::input_taps::reader reader) noexcept;
-std::array<u16, 2> pbd_replay_pad_words() noexcept;   // Both real controllers, read under one pad lock.
-// Both controllers' D-pad with the left stick left out, for the HUD button, which never reads a stick.
-u16 pbd_replay_dpad_word() noexcept;
-std::optional<u16> pbd_local_pad_word_try() noexcept; // the same without waiting for the pad lock (the game window's GUI thread)
-// A watcher's own controllers as one canonical word (Input/pbd_pad_spectator.cpp); 0 outside spectating, without the
-// window focus, or with no pad.
-u16 pbd_spectator_pad_word() noexcept;
-// The same buttons with the left stick left out of the directions: the HUD button reads D-pad Up from it.
-u16 pbd_spectator_dpad_word() noexcept;
-
 namespace pbd
 {
 	namespace test
 	{
 		struct held_match_fixture;
-		struct peer_wait_fixture;
-		struct practice_moment_fixture;
+		struct session_fixture;
 	} // namespace test
 
 	namespace match_bind
@@ -106,16 +64,21 @@ namespace pbd
 	class rollback_session
 	{
 	public:
-		static constexpr std::array<u32, 4> pcs{pbd::supported_game::boundary_pc, 0x12f80, 0x12ec0, 0x12efc};
+		// The guest addresses the session hooks: the frame boundary, the load and the return of a port's input word, and
+		// the end of the tick. pcs holds them in callback slot order.
+		static constexpr u32 boundary_pc = pbd::supported_game::boundary_pc, input_load_pc = pbd::supported_game::input_load,
+							 input_return_pc = pbd::supported_game::input_return, tick_complete_pc = pbd::supported_game::tick_complete;
+		static constexpr std::array<u32, 4> pcs{boundary_pc, input_load_pc, input_return_pc, tick_complete_pc};
 		// The translator reads its own module. Live callbacks read the same span from guest memory.
 		template <typename Read>
 		static bool slot_word_matches(int slot, Read read) noexcept
 		{
 			using watch = code_digest::remembered_word<4>;
-			static thread_local constinit std::array<watch, pcs.size()> watches{{watch{code_digest::parse("63a2dd22650f12429a205f4d6894e7411620e428567b72e4f390db73b253bd30")},
-				watch{code_digest::parse("9b70119cdda22c5a6ab618ba455786472ac11679a3390cd38154a02485fd4c80")},
-				watch{code_digest::parse("bd3d19c4126fefb880132b337f95c5671a2b576b05bb27e6a0282823de051651")},
-				watch{code_digest::parse("e476110af8f1f8471b136c0f9080e40afa2f082f3188be4f1c9be0ba49bcbb5f")}}};
+			static thread_local constinit std::array<watch, pcs.size()> watches{
+				{watch{code_digest::parse("63a2dd22650f12429a205f4d6894e7411620e428567b72e4f390db73b253bd30")},
+					watch{code_digest::parse("9b70119cdda22c5a6ab618ba455786472ac11679a3390cd38154a02485fd4c80")},
+					watch{code_digest::parse("bd3d19c4126fefb880132b337f95c5671a2b576b05bb27e6a0282823de051651")},
+					watch{code_digest::parse("e476110af8f1f8471b136c0f9080e40afa2f082f3188be4f1c9be0ba49bcbb5f")}}};
 			if (slot < 0 || static_cast<usz>(slot) >= watches.size())
 				return false;
 			std::array<u32, 4> words{};
@@ -143,7 +106,8 @@ namespace pbd
 			return m_originals[slot].load();
 		}
 		void observe(ppu_thread& ppu, u32 pc) noexcept;
-		// Journal the owner's timebase reads of tick N and replay them when it re-executes.
+		// What the main thread's read of its clock at `pc` answers: the battle clock's time, or `live` without that clock. In a
+		// diagnostic build's round trip a repeated tick reads the values of its first run again.
 		u64 tick_timebase(ppu_thread& ppu, u32 pc, u64 live) noexcept;
 		// GPU duration consumed by the game's load monitor, in the same logical clock domain as CPU work.
 		u64 gpu_elapsed_time(ppu_thread& ppu, u64 measured) const noexcept;
@@ -166,9 +130,13 @@ namespace pbd
 		void finish(u32 reason) noexcept;
 
 	private:
+		// observe()'s two parts: the boundary itself, then an ended session holds the main thread here until the host shuts
+		// down, because it never returns to local play.
+		void run_boundary(ppu_thread& ppu, u32 pc) noexcept;
+		void park_after_end(ppu_thread& ppu) noexcept;
+
 		friend struct test::held_match_fixture;
-		friend struct test::peer_wait_fixture;
-		friend struct test::practice_moment_fixture;
+		friend struct test::session_fixture;
 		// A diagnostic build's syscall timing reaches the engine from the syscall path.
 		friend struct session_runtime::diagnostic_hooks;
 		// The run's state, made by configure() and kept until the session ends. Released in reverse: Practice (its store reset
@@ -182,6 +150,9 @@ namespace pbd
 		std::mutex m_setup_mutex;
 		bool m_stopping = false;
 		bool m_finalized = false;
+		// What the set-up found and wrote, for the records' header and the session's status files.
+		std::optional<bool> m_start_state_usable;
+		bool m_setup_validated = false, m_header_attempted = false, m_header_written = false;
 		void finalize() noexcept;
 		bool write_header() noexcept;
 		bool write_status(const char* state, const char* reason) noexcept;
@@ -198,6 +169,7 @@ namespace pbd
 		void validate_dispatch_modes(const std::array<ppu_intrp_func_t, 4>& originals, bool compiled);
 		void configure_local_modes();
 		void write_setup_headers();
+		void initialize_pacing();
 		void start_session_workers(const std::array<ppu_intrp_func_t, 4>& originals);
 		void abort_setup();
 		void finish_lobby_leave();
@@ -209,14 +181,15 @@ namespace pbd
 		void restore_session_presentation();
 		void configure_watch_channels();
 		void configure_spectator(const std::filesystem::path& root);
-		void prepare_undo_capture();
+		void prepare_undo_capture(long host_page_bytes);
 		void write_undo_policy();
-		bool parse_history_index(const char* name, u32& out, const char* message);
 		void configure_input_options();
-		void configure_tick_trace();
+		void configure_tick_session();
+		void configure_tick_trace(const pbd::env::native_char* path);
 		void configure_page_set();
-		void read_checkpoint_pages(const pbd::env::native_char* checkpoint_pages, bool public_capture);
-		void configure_capture_runs();
+		void configure_compiled_pages();
+		void configure_probe_pages(const pbd::env::native_char* path);
+		void start_checkpoint_pages(std::vector<u32> pages);
 		void configure_checkpoint_exclusions(bool public_capture);
 		void configure_undo_checks();
 		void configure_undo_denials();
@@ -225,9 +198,17 @@ namespace pbd
 		void configure_replay_modes();
 		void configure_session();
 		void configure_practice();
-		void configure_practice_rewind(const pbd::env::native_char* practice);
+		void configure_practice_fight(const pbd::env::native_char* practice);
 		void configure_practice_dummy(const pbd::env::native_char* dummy);
 		void configure_practice_memory();
-		void configure_peer(const match_bind::configuration* bound = nullptr);
 	};
 } // namespace pbd
+
+namespace pbd::session_runtime
+{
+	// The input slots the session hooks, by name and in slot order, and its history capacity, for every mode's code.
+	inline constexpr u32 boundary_pc = rollback_session::boundary_pc, input_load_pc = rollback_session::input_load_pc,
+						 input_return_pc = rollback_session::input_return_pc, tick_complete_pc = rollback_session::tick_complete_pc;
+	inline constexpr const std::array<u32, 4>& pcs = rollback_session::pcs;
+	inline constexpr u32 max_updates = rollback_session::max_updates;
+} // namespace pbd::session_runtime

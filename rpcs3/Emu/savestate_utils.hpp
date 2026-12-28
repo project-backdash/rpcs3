@@ -32,7 +32,8 @@ struct hle_locks_t
 	hle_locks_t();
 	const bool record_calls;
 	atomic_t<s64> lock_val{0};
-	// Copy the caller's own HLE name while it is stable; the save thread never reads live PPU fields.
+	// PBD: the calls that hold the lock, by thread. Each thread notes its own: the thread that saves must not read the name
+	// from a PPU thread that runs.
 	std::mutex calls_mutex;
 	std::map<std::thread::id, std::vector<std::string>> calls;
 	std::string open_calls();

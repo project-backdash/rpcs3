@@ -5,6 +5,9 @@
 #include "rpcs3qt/pbd_game_host.h"
 #include "rpcs3qt/pbd_settings_devices.h"
 #include "rpcs3qt/gs_frame.h"
+#include "Emu/PBD/core/display/pbd_settings_run.h"
+#include "Emu/PBD/core/display/pbd_settings_signals.h"
+#include "Emu/PBD/core/display/pbd_settings_view.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 
 #include "Utilities/File.h"
@@ -12,34 +15,29 @@
 #include "Emu/system_config.h"
 #include "Emu/localized_string.h"
 #include "Emu/PBD/core/practice/pbd_practice_presentation.h"
-#include "Emu/PBD/core/match/pbd_spectator_channel_model.h"
+#include "Emu/PBD/core/match/pbd_spectator_presentation.h"
 #include "Emu/PBD/core/practice/pbd_practice_mouse.h"
+#include "Emu/PBD/emulator/input/pbd_pad_words.h"
 #include "Emu/PBD/emulator/session/pbd_player_volume.h"
 #include "Emu/PBD/core/input/pbd_controller_settings.h"
 #include "Emu/PBD/core/display/pbd_watch_view.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
 
 #include <QEnterEvent>
 #include <QMouseEvent>
 #include <QWheelEvent>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
 LOG_CHANNEL(gui_log, "GUI");
-
-namespace rsx
-{
-	void set_native_ui_flip();
-}
-
-std::optional<u16> pbd_local_pad_word_try() noexcept; // Emu/Cell/Modules/pbd_pad_words.cpp
-u16 pbd_spectator_pad_word() noexcept;                // Input/pbd_pad_spectator.cpp
 
 namespace pbd::game_window
 {
@@ -62,16 +60,25 @@ namespace pbd::game_window
 		// Longer than the launcher's own 10 s close deadline (it polls for a navigate request every 250 ms): the launcher acts first.
 		constexpr u64 settings_leave_grace_ms = 15000;
 
-		u64 steady_ms()
+		// Written whole and renamed into place, so the launcher never reads half a file. The error when it could not be, taken
+		// before the temporary file is removed.
+		std::optional<fs::error> replace_file(const std::string& path, const std::string& text)
 		{
-			return static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+			fs::pending_file file(path);
+			if (file.file.write_checked(text.data(), text.size()) == text.size() && file.commit(true, true))
+				return std::nullopt;
+			return fs::g_tls_error;
 		}
 
-		// UTF-8, as fs:: and the log take paths (the narrow std::filesystem form is the system code page on Windows).
-		std::string settings_path_text(const std::filesystem::path& path)
+		// While the game presents nothing (a paused replay, a held boundary), a flip for the menu alone draws it.
+		bool game_presents_nothing(u64 now)
 		{
-			const auto utf8 = path.u8string();
-			return std::string(utf8.begin(), utf8.end());
+			return now - pbd::settings_menu::composed_ms().load(std::memory_order_relaxed) > 50;
+		}
+		void draw_change_now()
+		{
+			if (game_presents_nothing(steady_ms()))
+				rsx::set_native_ui_flip();
 		}
 	} // namespace
 
@@ -90,9 +97,10 @@ namespace pbd::game_window
 				tick();
 			});
 		m_timer.start(settings_idle_interval_ms);
-		gui_log.notice("PBD settings: the in-game Settings menu is available (%s); changes go to %s; Return to Launcher and Exit Game: %s", std::string(pbd::settings_menu::context()),
-			m_state.changes_file ? settings_path_text(*m_state.changes_file) : std::string("nowhere (no run folder)"),
-			m_state.navigate_file ? settings_path_text(*m_state.navigate_file) : std::string("not offered (no request file)"));
+		gui_log.notice("PBD settings: the in-game Settings menu is available (%s); changes go to %s; Return to Launcher and Exit Game: %s",
+			std::string(pbd::settings_menu::run_text(pbd::settings_menu::this_run())),
+			m_state.changes_file ? env::to_utf8(*m_state.changes_file) : std::string("nowhere (no run folder)"),
+			m_state.navigate_file ? env::to_utf8(*m_state.navigate_file) : std::string("not offered (no request file)"));
 #ifdef _WIN32
 		if (const auto launcher = pbd::settings_menu::launcher_process_id())
 			gui_log.notice("PBD settings: while in front, the game window lets the launcher (process %u) take the foreground", *launcher);
@@ -117,9 +125,24 @@ namespace pbd::game_window
 	{
 #ifdef _WIN32
 		// Keep the launcher's foreground grant valid after keyboard and mouse input.
-		if (const auto launcher = pbd::settings_menu::launcher_process_id(); launcher && m_frame.isActive() && pbd::settings_menu::context() != "Online set")
+		if (const auto launcher = pbd::settings_menu::launcher_process_id();
+			launcher && m_frame.isActive() && pbd::settings_menu::this_run() != pbd::settings_menu::run_kind::online_set)
 			AllowSetForegroundWindow(*launcher);
 #endif
+	}
+
+	bool settings_menu::fullscreen() const
+	{
+		const auto& host = *m_frame.m_game_host;
+		return host.configured() ? host.fullscreen() : m_frame.visibility() == QWindow::FullScreen;
+	}
+
+	// The pointer shows while the menu is open, also in fullscreen.
+	void settings_menu::show_pointer()
+	{
+		m_frame.m_mousehide_timer.stop();
+		m_frame.m_show_mouse.store(true);
+		m_frame.setCursor(Qt::ArrowCursor);
 	}
 
 	void settings_menu::stop_polling()
@@ -234,6 +257,62 @@ namespace pbd::game_window
 		++s.menu.revision;
 	}
 
+	// The replay and spectating HUD's view, once the player changed it (pbd_watch_view.h), is saved like any setting. A press
+	// with the menu never opened takes the session's values first, as the volume keys do.
+	void settings_menu::follow_hud_view()
+	{
+		namespace menu = pbd::settings_menu;
+		auto& s = m_state;
+		const auto revision = pbd::watch_view::revision();
+		if (revision == s.view_revision)
+			return;
+		s.view_revision = revision;
+		if (!pbd::watch_view::changed())
+			return;
+		if (!s.started)
+			take_values();
+		if (menu::note_watch_view(s.model, pbd::watch_view::name(pbd::watch_view::current())))
+			write_changes();
+	}
+
+	// The challenge list and the volume as the launcher set them since the last tick.
+	void settings_menu::follow_launcher()
+	{
+		namespace menu = pbd::settings_menu;
+		auto& s = m_state;
+		if (!s.started)
+			return;
+		const auto changed = [&]
+		{
+			++s.menu.revision;
+			write_changes();
+			publish();
+		};
+		if (menu::refresh_launcher_strip(s.model))
+			changed();
+		const auto audio = pbd::player_volume::read();
+		if (s.audio_revision == audio.revision)
+			return;
+		menu::launcher_audio(s.model, audio.volume, audio.muted, audio.revision);
+		s.audio_revision = audio.revision;
+		changed();
+	}
+
+	// True once nothing ended this run after Return to Launcher or Exit Game: the game closes as a click on its close button
+	// would.
+	bool settings_menu::close_unanswered_leave()
+	{
+		auto& s = m_state;
+		if (!s.menu.leaving || !s.leave_by_ms || s.shutdown_asked || steady_ms() < s.leave_by_ms)
+			return false;
+		s.shutdown_asked = true;
+		gui_log.warning("PBD menu: this run was not ended within %u s of the request; the game closes itself", settings_leave_grace_ms / 1000);
+		m_frame.m_game_host->shutdown();
+		Emu.GracefulShutdown(true, true);
+		m_frame.hide_on_close();
+		return true;
+	}
+
 	void settings_menu::tick()
 	{
 		namespace menu = pbd::settings_menu;
@@ -247,57 +326,27 @@ namespace pbd::game_window
 		}
 		if (suppress_for_broadcast())
 			return;
-		// The replay and spectating HUD's view, once the player changed it (pbd_watch_view.h), is saved like any setting. A
-		// press with the menu never opened takes the session's values first, as the volume keys do.
-		if (const auto revision = pbd::watch_view::revision(); revision != s.view_revision)
+		// The set of a held game ended under the open menu, which must not wait for the next set.
+		if (s.menu.open && !menu::offered())
 		{
-			s.view_revision = revision;
-			if (pbd::watch_view::changed())
-			{
-				if (!s.started)
-					take_values();
-				if (menu::note_watch_view(s.model, pbd::watch_view::name(pbd::watch_view::current())))
-					write_changes();
-			}
+			close();
+			stop_polling();
 		}
-		if (s.started)
-		{
-			if (menu::refresh_launcher_strip(s.model))
-			{
-				++s.menu.revision;
-				write_changes();
-				publish();
-			}
-			const auto audio = pbd::player_volume::read();
-			if (s.audio_revision != audio.revision)
-			{
-				menu::launcher_audio(s.model, audio.volume, audio.muted, audio.revision);
-				s.audio_revision = audio.revision;
-				++s.menu.revision;
-				write_changes();
-				publish();
-			}
-		}
+		follow_hud_view();
+		follow_launcher();
 		const auto held = pbd_menu_pad_word_try();
 		if (!s.menu.open)
 		{
 			poll_closed(held);
 			return;
 		}
-		if (s.menu.leaving && s.leave_by_ms && !s.shutdown_asked && steady_ms() >= s.leave_by_ms)
-		{
-			// Nothing ended this run after the request: the game closes as a click on its close button would.
-			s.shutdown_asked = true;
-			gui_log.warning("PBD menu: this run was not ended within %u s of the request; the game closes itself", settings_leave_grace_ms / 1000);
-			m_frame.m_game_host->shutdown();
-			Emu.GracefulShutdown(true, true);
-			m_frame.hide_on_close();
+		if (close_unanswered_leave())
 			return;
-		}
 #ifdef _WIN32
 		// Renew the foreground grant through the release of the input that chose Return to Launcher.
-		if (s.menu.leaving && s.leave_by_ms && s.menu.chosen() == menu::entry::launcher && m_frame.isActive())
-			AllowSetForegroundWindow(ASFW_ANY);
+		if (const auto launcher = menu::launcher_process_id();
+			launcher && s.menu.leaving && s.leave_by_ms && s.menu.chosen() == menu::entry::launcher && m_frame.isActive())
+			AllowSetForegroundWindow(*launcher);
 #endif
 		// The pad lock is busy (the pad thread is waiting on this thread); the next tick reads it.
 		if (!held)
@@ -308,8 +357,8 @@ namespace pbd::game_window
 		result(s.menu.poll(s.model, *held, now));
 		list_outputs();
 		publish();
-		// While the game presents nothing (a paused replay, a held boundary), UI-only flips draw the menu about 30 times a second.
-		if (s.menu.open && now - menu::composed_ms().load(std::memory_order_relaxed) > 50 && now - s.last_flip_ms >= 33)
+		// About 30 times a second.
+		if (s.menu.open && game_presents_nothing(now) && now - s.last_flip_ms >= 33)
 		{
 			s.last_flip_ms = now;
 			rsx::set_native_ui_flip();
@@ -345,7 +394,7 @@ namespace pbd::game_window
 		m.audio_revision = audio.revision;
 		s.audio_revision = audio.revision;
 		now.resolution = static_cast<u32>(g_cfg.video.resolution_scale_percent.get());
-		now.fullscreen = m_frame.m_game_host->configured() ? m_frame.m_game_host->fullscreen() : m_frame.visibility() == QWindow::FullScreen;
+		now.fullscreen = fullscreen();
 		now.vsync = g_cfg.video.vsync.get() != vsync_mode::off;
 		now.audio_output = g_cfg.audio.audio_device.to_string();
 		now.display = displays.current;
@@ -353,9 +402,8 @@ namespace pbd::game_window
 		if (input.available)
 			now.input = input.current;
 		m.controllers = input.devices;
-		// A held game bound to a set boots without the set's switches; the game's delay board says it plays one.
-		m.online = menu::context() == "Online set" || pbd::set_delay::load().available;
-		m.practice = menu::context() == "Practice";
+		m.online = menu::this_run() == menu::run_kind::online_set;
+		m.practice = menu::this_run() == menu::run_kind::practice;
 		m.borderless = g_cfg.video.vk.exclusive_fullscreen_mode.get() == vk_exclusive_fs_mode::disable;
 		if (!s.started)
 		{
@@ -406,7 +454,7 @@ namespace pbd::game_window
 			return;
 		namespace menu = pbd::settings_menu;
 		auto& s = m_state;
-		if (s.menu.open || Emu.IsStopped())
+		if (s.menu.open || Emu.IsStopped() || !menu::offered())
 			return;
 		// Practice's Settings row may have asked for this open moments before Esc did; a request left pending would reopen the
 		// menu as soon as it closes.
@@ -419,7 +467,7 @@ namespace pbd::game_window
 		// Audio enumeration can stall the window thread. List outputs only when the settings page first needs them.
 		s.outputs_listed = false;
 		if (m.audio_outputs.empty())
-			m.audio_outputs = {{std::string(menu::default_audio_output), "Windows default"}};
+			m.audio_outputs = {{std::string(menu::default_audio_output), std::string(menu::default_audio_label)}};
 		// The press that opened the menu (Cross on Practice's row) waits for its release; a busy pad lock counts as held. Esc opens
 		// on the top level where the launcher can be asked to end this run; Practice's Settings row opens the settings page.
 		// An online set where this seat's delay can change, or is locked, opens on its own top level: Input Delay, Return to
@@ -443,13 +491,9 @@ namespace pbd::game_window
 			menu::request_practice_pause();
 		s.releasing = false;
 		m_timer.setInterval(settings_open_interval_ms);
-		// The pointer shows while the menu is open, also in fullscreen.
-		m_frame.m_mousehide_timer.stop();
-		m_frame.m_show_mouse.store(true);
-		m_frame.setCursor(Qt::ArrowCursor);
+		show_pointer();
 		publish();
-		if (steady_ms() - menu::composed_ms().load(std::memory_order_relaxed) > 50)
-			rsx::set_native_ui_flip();
+		draw_change_now();
 		gui_log.notice("PBD settings: opened (%s)", from_escape ? "Esc" : "Practice menu");
 	}
 
@@ -531,7 +575,7 @@ namespace pbd::game_window
 			g_cfg.video.vsync.set(m.current.vsync ? vsync_mode::full : vsync_mode::off);
 			gui_log.notice("PBD settings: VSync %s", m.current.vsync ? "on" : "off");
 		}
-		if (m.current.fullscreen != (m_frame.m_game_host->configured() ? m_frame.m_game_host->fullscreen() : m_frame.visibility() == QWindow::FullScreen))
+		if (m.current.fullscreen != fullscreen())
 		{
 			m_frame.toggle_fullscreen();
 			gui_log.notice("PBD settings: %s", m.current.fullscreen ? "fullscreen" : "windowed");
@@ -557,8 +601,7 @@ namespace pbd::game_window
 		write_changes();
 		publish();
 		m_frame.handle_cursor(m_frame.visibility(), false, false, true);
-		if (steady_ms() - menu::composed_ms().load(std::memory_order_relaxed) > 50)
-			rsx::set_native_ui_flip();
+		draw_change_now();
 		gui_log.notice("PBD settings: closed");
 	}
 
@@ -578,15 +621,15 @@ namespace pbd::game_window
 			return;
 		}
 		// Written whole and renamed into place, so the launcher never reads half a request.
-		const std::string path = settings_path_text(*s.navigate_file);
+		const std::string path = env::to_utf8(*s.navigate_file);
 		fs::pending_file file(path);
-		const bool written = file.file && file.file.write(text.data(), text.size()) == text.size();
+		const bool written = file.file.write_checked(text.data(), text.size()) == text.size();
 #ifdef _WIN32
 		// Grant the launcher foreground access before publishing its request; it may react immediately.
-		if (written && chosen == menu::entry::launcher)
-			AllowSetForegroundWindow(ASFW_ANY);
+		if (const auto launcher = menu::launcher_process_id(); launcher && written && chosen == menu::entry::launcher)
+			AllowSetForegroundWindow(*launcher);
 #endif
-		if (!written || !file.commit())
+		if (!written || !file.commit(true, true))
 		{
 			gui_log.error("PBD menu: the request for %s could not be written to %s (%s)", target, path, fs::g_tls_error);
 			s.menu.cancel_leave("The launcher could not be asked. Try again, or close the game.");
@@ -596,7 +639,7 @@ namespace pbd::game_window
 		// The menu stays up saying so and holds the controller until the launcher ends this run.
 		s.leave_by_ms = steady_ms() + settings_leave_grace_ms;
 		publish();
-		gui_log.notice("PBD menu: %s chosen; the launcher was asked to end this %s (%s)", target, std::string(menu::context()), path);
+		gui_log.notice("PBD menu: %s chosen; the launcher was asked to end this %s (%s)", target, std::string(menu::run_text(menu::this_run())), path);
 	}
 
 	void settings_menu::publish()
@@ -606,7 +649,7 @@ namespace pbd::game_window
 		if (s.published == s.menu.revision)
 			return;
 		s.published = s.menu.revision;
-		pbd::settings_menu::publish(pbd::settings_menu::make_view(s.model, s.menu, pbd::settings_menu::context()));
+		pbd::settings_menu::publish(pbd::settings_menu::make_view(s.model, s.menu, pbd::settings_menu::this_run()));
 	}
 
 	// This run's launcher reads the latest state every quarter second. Keep it apart from the settings patch so an Esc
@@ -614,7 +657,7 @@ namespace pbd::game_window
 	void settings_menu::write_menu_state()
 	{
 		auto& s = m_state;
-		if (!s.changes_file || pbd::settings_menu::context() != "Practice")
+		if (!s.changes_file || pbd::settings_menu::this_run() != pbd::settings_menu::run_kind::practice)
 			return;
 		bool front = m_frame.isActive();
 #ifdef _WIN32
@@ -624,11 +667,14 @@ namespace pbd::game_window
 		const auto text = pbd::settings_menu::menu_state_json(s.menu.open, front);
 		if (text == s.menu_state_written)
 			return;
-		auto destination = *s.changes_file;
-		destination += ".menu-state";
-		fs::pending_file file(settings_path_text(destination));
-		if (!file.file || file.file.write(text.data(), text.size()) != text.size() || !file.commit())
+		const std::string path = env::to_utf8(*s.changes_file) + ".menu-state";
+		if (const auto error = replace_file(path, text))
+		{
+			// Tried again on the next tick.
+			if (!std::exchange(s.menu_state_failed, true))
+				gui_log.error("PBD settings: the menu's state could not be written to %s (%s)", path, *error);
 			return;
+		}
 		s.menu_state_written = text;
 	}
 
@@ -640,15 +686,14 @@ namespace pbd::game_window
 		const std::string text = pbd::settings_menu::changes_json(s.model);
 		if (text == s.written)
 			return;
-		// Written whole and renamed into place, so the launcher never reads half a file.
-		const std::string path = settings_path_text(*s.changes_file);
-		fs::pending_file file(path);
-		if (!file.file || file.file.write(text.data(), text.size()) != text.size() || !file.commit())
+		const std::string path = env::to_utf8(*s.changes_file);
+		if (const auto error = replace_file(path, text))
 		{
-			gui_log.error("PBD settings: the changes could not be written to %s (%s)", path, fs::g_tls_error);
+			gui_log.error("PBD settings: the changes could not be written to %s (%s)", path, *error);
 			return;
 		}
 		s.written = text;
+		pbd::settings_menu::note_changes_sent(s.model);
 		gui_log.notice("PBD settings: changes written: %s", text);
 	}
 
@@ -665,6 +710,24 @@ namespace pbd::game_window
 		if (!std::isfinite(x) || !std::isfinite(y))
 			return std::nullopt;
 		return std::pair{x * 1280.f / static_cast<float>(viewport.width()), y * 720.f / static_cast<float>(viewport.height())};
+	}
+
+	// The pointer moved over the open menu, or a button went down on it.
+	void settings_menu::point_in_menu(QEvent* ev)
+	{
+		auto& s = m_state;
+		const auto type = ev->type();
+		if (type == QEvent::MouseButtonRelease)
+			return;
+		const auto* mouse = type == QEvent::Enter ? nullptr : static_cast<QMouseEvent*>(ev);
+		if (hooks::clicks(*ev, Qt::RightButton))
+		{
+			// As Circle does.
+			result(s.menu.back(s.model));
+			return;
+		}
+		if (const auto point = canvas_point(mouse ? mouse->position() : static_cast<QEnterEvent*>(ev)->position()))
+			result(s.menu.pointer(s.model, point->first, point->second, hooks::clicks(*ev, Qt::LeftButton)));
 	}
 
 	bool settings_menu::pointer_event(QEvent* ev)
@@ -684,32 +747,16 @@ namespace pbd::game_window
 		const bool press = type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick;
 		if (type == QEvent::Enter || type == QEvent::MouseMove || press || type == QEvent::MouseButtonRelease)
 		{
-			m_frame.m_mousehide_timer.stop();
-			m_frame.m_show_mouse.store(true);
-			m_frame.setCursor(Qt::ArrowCursor);
+			show_pointer();
 			if (press)
 				menu::pointer_captured().store(true, std::memory_order_release);
-			const auto* mouse = type == QEvent::Enter ? nullptr : static_cast<QMouseEvent*>(ev);
 			if (s.menu.open)
 			{
-				if (type == QEvent::MouseButtonPress && mouse->button() == Qt::RightButton)
-				{
-					// A right click goes back as Circle does.
-					result(s.menu.back(s.model));
-				}
-				else if (type != QEvent::MouseButtonRelease)
-				{
-					// QWindow delivers the second press of a double click before its double-click notice: that notice only hovers,
-					// so two fast clicks change a setting twice, not three times.
-					const QPointF position = mouse ? mouse->position() : static_cast<QEnterEvent*>(ev)->position();
-					const bool click = type == QEvent::MouseButtonPress && mouse->button() == Qt::LeftButton;
-					if (const auto point = canvas_point(position))
-						result(s.menu.pointer(s.model, point->first, point->second, click));
-				}
+				point_in_menu(ev);
 				publish();
 			}
 			// A press made in the menu owns its release: neither the game nor a Practice menu under it sees the button go up.
-			if (type == QEvent::MouseButtonRelease && mouse->buttons() == Qt::NoButton)
+			if (type == QEvent::MouseButtonRelease && static_cast<QMouseEvent*>(ev)->buttons() == Qt::NoButton)
 			{
 				menu::pointer_captured().store(false, std::memory_order_release);
 				pbd::practice::mouse::captured_buttons().store(false, std::memory_order_release);

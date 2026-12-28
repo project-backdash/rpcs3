@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/game/pbd_game_profile.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/customs/pbd_custom_catalogue_format.h"
+#include "Emu/PBD/core/util/pbd_bytes.h"
 
 #include <array>
 #include <cstdint>
@@ -27,6 +28,9 @@ namespace pbd::custom_look
 	// VS gives each side its own copy of the whole save, from which the select confirm fills the records.
 	inline constexpr u32 save_image = pbd::supported_game::save_image, save_blocks_offset = 0x820;
 
+	// The rows character select can put on a fighter. The catalogue's last two are in no costume list.
+	inline constexpr u32 selectable_rows = 84;
+
 	struct look
 	{
 		u32 row = 0;
@@ -44,11 +48,7 @@ namespace pbd::custom_look
 		return save_image + save_blocks_offset + fighter * blocks_size;
 	}
 
-	inline const pbd::custom_catalogue::row* catalogue_row(u32 row) noexcept
-	{
-		const auto* table = pbd::custom_catalogue::current();
-		return table && row < table->size() ? &(*table)[row] : nullptr;
-	}
+	const pbd::custom_catalogue::row* catalogue_row(u32 row) noexcept;
 
 	// Each fighter's aura item (0 none). The aura's colour index (rand() % 28) rides in the high byte of its item id.
 	inline constexpr u32 aura_colours = 28;
@@ -66,126 +66,34 @@ namespace pbd::custom_look
 		return std::nullopt;
 	}
 
-	constexpr bool is_none(u16 item) noexcept
-	{
-		// The loader skips an id that is zero or negative as a signed half-word.
-		return item == 0 || item >= 0x8000;
-	}
-
 	// The look both PCs write, or nothing when the game could not show it; the defaults are valid on every row.
-	inline std::optional<look> normalise(const look& wanted) noexcept
-	{
-		const auto* row = catalogue_row(wanted.row);
-		// The last two archive entries are not in any selectable costume list.
-		if (!row || wanted.row >= 84)
-			return std::nullopt;
-		look out{wanted.row};
-		bool plain = true;
-		for (const u16 item : wanted.items)
-		{
-			if (is_none(item))
-				continue;
-			const auto part = part_of(*row, item);
-			if (!part || out.items[*part] != no_item)
-				return std::nullopt;
-			out.items[*part] = item;
-			plain = false;
-		}
-		for (u32 part = 0; part < colour_parts; ++part)
-		{
-			const s8 colour = wanted.colours[part];
-			if (colour == own_colour)
-				continue;
-			if (colour < 0 || colour >= row->colours[part])
-				return std::nullopt;
-			out.colours[part] = colour;
-			plain = false;
-		}
-		if (!plain && !row->dressable)
-			return std::nullopt;
-		return out;
-	}
+	std::optional<look> normalise(const look& wanted) noexcept;
 
 	// What a player shows for a wanted look: the look itself, or that row's defaults when the game could not show it.
-	inline look shown(const look& wanted) noexcept
-	{
-		return normalise(wanted).value_or(look{wanted.row});
-	}
+	look shown(const look& wanted) noexcept;
 
 	// The three costume blocks for a record: the saved owned lists and colour masks, every costume at its defaults,
 	// then `worn` on its row. A default look therefore also clears an earlier record's look.
-	inline std::array<u8, blocks_size> record_blocks(std::span<const u8, blocks_size> saved, const look& worn) noexcept
+	std::array<u8, blocks_size> record_blocks(std::span<const u8, blocks_size> saved, const look& worn) noexcept;
+
+	// Puts `worn` into a side's player record. `access(address, data, bytes, write)` copies the game's memory and returns
+	// whether it could. True when the record reads back as written.
+	template <typename Access>
+	bool write_record(Access&& access, u32 side, const look& worn)
 	{
-		std::array<u8, blocks_size> out{};
-		for (u32 i = 0; i < blocks_size; ++i)
-			out[i] = saved[i];
-		const auto safe = shown(worn);
-		const auto* row = catalogue_row(safe.row);
-		for (u32 costume = 0; costume < block_count; ++costume)
-		{
-			const bool chosen = row && row->costume == costume;
-			u8* block = out.data() + costume * block_size;
-			for (u32 slot = 0; slot < item_slots; ++slot)
-			{
-				const u16 item = chosen ? safe.items[slot] : no_item;
-				block[equipped_offset + slot * 2] = static_cast<u8>(item >> 8);
-				block[equipped_offset + slot * 2 + 1] = static_cast<u8>(item);
-			}
-			for (u32 part = 0; part < colour_parts; ++part)
-				block[colour_offset + part] = static_cast<u8>(chosen ? safe.colours[part] : own_colour);
-		}
-		return out;
+		const auto* row = catalogue_row(worn.row);
+		std::array<u8, blocks_size> saved{}, held{};
+		if (!row || !access(save_blocks_address(row->fighter), saved.data(), blocks_size, false))
+			return false;
+		auto blocks = record_blocks(saved, worn);
+		return access(record_address(side), blocks.data(), blocks_size, true) &&
+		       access(record_address(side), held.data(), blocks_size, false) && held == blocks;
 	}
 
 	// Read only the selected costume's equipped items and colours. Owned inventory never becomes part of a saved look.
-	inline std::optional<look> read_record(std::span<const u8, blocks_size> blocks, u32 selected) noexcept
-	{
-		const auto* row = catalogue_row(selected);
-		if (!row || selected >= 84 || !row->dressable || row->costume >= block_count)
-			return {};
-		const auto* block = blocks.data() + row->costume * block_size;
-		look out{selected};
-		for (u32 part = 0; part < item_slots; ++part)
-			out.items[part] = static_cast<u16>(u16{block[equipped_offset + part * 2]} << 8 | block[equipped_offset + part * 2 + 1]);
-		for (u32 part = 0; part < colour_parts; ++part)
-			out.colours[part] = static_cast<s8>(block[colour_offset + part]);
-		return normalise(out);
-	}
+	std::optional<look> read_record(std::span<const u8, blocks_size> blocks, u32 selected) noexcept;
 
 	// The shop's private card owns exactly its fighter's catalogue. Every list is rebuilt, so inventory from another fighter
 	// cannot be carried into the editor. The caller keeps these bytes out of the player's save and both side-save copies.
-	inline std::optional<std::array<u8, blocks_size>> shop_blocks(const look& wanted) noexcept
-	{
-		const auto normal = normalise(wanted);
-		const auto* table = pbd::custom_catalogue::current();
-		const auto* selected = catalogue_row(wanted.row);
-		if (!normal || !table || !selected || !selected->dressable)
-			return {};
-		std::array<u8, blocks_size> owned{};
-		for (const auto& row : *table)
-		{
-			if (row.fighter != selected->fighter || !row.dressable || row.costume >= block_count)
-				continue;
-			auto* block = owned.data() + row.costume * block_size;
-			u32 count = 0;
-			for (u16 item = 1; item < 128; ++item)
-				if (part_of(row, item))
-				{
-					if (count >= equipped_offset / 2)
-						return {};
-					block[count * 2] = static_cast<u8>(item >> 8);
-					block[count * 2 + 1] = static_cast<u8>(item);
-					++count;
-				}
-			for (u32 part = 0; part < colour_parts; ++part)
-			{
-				if (row.colours[part] > 32)
-					return {};
-				const u32 mask = row.colours[part] == 32 ? ~u32{0} : (u32{1} << row.colours[part]) - 1;
-				for (u32 byte = 0; byte < 4; ++byte)
-					block[0x48 + part * 4 + byte] = static_cast<u8>(mask >> (24 - byte * 8));
-			}
-		}
-		return record_blocks(owned, *normal);
-	}
+	std::optional<std::array<u8, blocks_size>> shop_blocks(const look& wanted) noexcept;
 } // namespace pbd::custom_look

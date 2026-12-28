@@ -1,10 +1,11 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/session/pbd_ordinary_metrics.h"
+#include "Emu/PBD/emulator/session/pbd_upstream_counters.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/Audio/audio_utils.h"
 #include "Emu/PBD/core/session/pbd_output_gain.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/timers.hpp"
 #include "Emu/Cell/lv2/sys_process.h"
@@ -27,10 +28,8 @@ extern atomic_t<recording_mode> g_recording_mode;
 
 extern void lv2_sleep(u64 timeout, ppu_thread* ppu = nullptr);
 
-// PBD: audio health counters, cumulative, read by the session input callback's
-// correction rows. underruns = host backend callbacks that got less than they asked for (what the listener hears as stutter/static);
-// time_advances = periods skipped because the game had not touched its port buffers in time; silence_blocks = periods enqueued as
-// silence for the same reason (the game's mix was late).
+// PBD: the records of a session say from these whether its sound stuttered, and whether the host or the game was late
+// (pbd_upstream_counters.h).
 std::atomic<u64> g_pbd_audio_callbacks{0}, g_pbd_audio_underruns{0}, g_pbd_audio_underrun_bytes{0};
 std::atomic<u64> g_pbd_audio_time_advances{0}, g_pbd_audio_silence_blocks{0};
 
@@ -704,7 +703,6 @@ void cell_audio_thread::reset_ports(s32 offset)
 
 		auto* buffer = get_buffer(port, offset);
 		memset(buffer, 0, port.block_size() * sizeof(float));
-		pbd::ordinary_metrics::producer("audio_block_cleared", port.addr.addr() + port.position(offset) * port.buf_size(), port.buf_size(), offset);
 
 		if (cfg.buffering_enabled && port.num_channels)
 		{
@@ -747,7 +745,6 @@ void cell_audio_thread::advance(u64 timestamp)
 		}
 
 		indices[port.server_index * 2] = port.cur_pos;
-		pbd::ordinary_metrics::producer("audio_index_written", port.index.addr(), 8, port.cur_pos);
 	}
 
 	if (cfg.buffering_enabled)
@@ -1378,7 +1375,6 @@ void cell_audio_thread::release_shared_memory(ppu_thread& ppu)
 template <AudioChannelCnt channels, AudioChannelCnt downmix>
 void cell_audio_thread::mix(float* out_buffer, s32 offset)
 {
-	pbd::stall_metrics::scope measure_mix("audio_mix");
 	std::lock_guard lock(mutex);
 
 	AUDIT(out_buffer != nullptr);
@@ -1386,8 +1382,9 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 	constexpr u32 out_channels = static_cast<u32>(channels);
 	constexpr u32 out_buffer_sz = out_channels * AUDIO_BUFFER_SAMPLES;
 
-	// The master volume is applied to the whole mix by the output gain below, which ramps its changes.
-	const float master_volume = 1.0f;
+	// PBD: in the supported title the output gain below applies the master volume to the whole mix, and ramps its changes.
+	const bool output_gain = pbd::supported_title::running();
+	const float master_volume = output_gain ? 1.0f : audio::get_volume();
 
 	// Reset out_buffer
 	std::memset(out_buffer, 0, out_buffer_sz * sizeof(float));
@@ -1523,7 +1520,8 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 		}
 	}
 
-	pbd::output_gain::output().apply(out_buffer, out_channels, AUDIO_BUFFER_SAMPLES, audio::get_volume());
+	if (output_gain)
+		pbd::output_gain::output().apply(out_buffer, out_channels, AUDIO_BUFFER_SAMPLES, audio::get_volume());
 }
 
 void cell_audio_thread::finish_port_volume_stepping()

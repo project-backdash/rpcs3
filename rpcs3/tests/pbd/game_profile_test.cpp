@@ -11,6 +11,8 @@ PBD_TEST(PbdGameProfile, CharacterRanksJoinTheRecordAgreementWithoutChangingFixe
 	const std::array<std::optional<record>, 2> displayed_records{record{4, 1}, record{}};
 	const std::array<std::optional<u32>, 2> ranks{19, 0};
 	check(profiles_word(displayed_records, {}) == records_word(displayed_records));
+	check(profiles_word(displayed_records, ranks) == 0x1d561f0bu && profiles_word(displayed_records, {std::nullopt, 0}) == 0x7cae615fu,
+		"both PCs compare this word, so its value never changes");
 	check(profiles_word(displayed_records, ranks) != records_word(displayed_records));
 	check(profiles_word(displayed_records, ranks) != profiles_word(displayed_records, {20, 0}));
 	check(profiles_word(displayed_records, ranks) != profiles_word(displayed_records, {0, 19}));
@@ -66,8 +68,7 @@ PBD_TEST(PbdGameProfile, ThePlatesShowForHumanPlayersOutsideTheArcadeModes)
 PBD_TEST(PbdGameProfile, ThePlayerDataNumbersAreWhereTheBarReadsThem)
 {
 	using namespace pbd::game_profile;
-	check(wins_address(0) == 0x106c9a3c && losses_address(0) == 0x106c9a40);
-	check(wins_address(1) == 0x106c9c30 && losses_address(1) == 0x106c9c34);
+	check(wins_address(0) == 0x106c9a3c && wins_address(1) == 0x106c9c30);
 	// Their 8 bytes end where the streak begins, before the rank, the bar's hide field and the name, so writing them never
 	// touches any of those.
 	check(losses_offset == wins_offset + 4 && losses_offset + 4 <= 0x110 && 0x110 < rank_offset && rank_offset < 0x11e && 0x11e < name_offset);
@@ -112,12 +113,14 @@ PBD_TEST(PbdGameProfile, ThePlayerDataNumbersHoldFromTheVsScreenToTheFightsEnd)
 PBD_TEST(PbdGameProfile, FriendPlatesUseTheSelectedCharacterAndAgreeOnBothNames)
 {
 	using namespace pbd::player_plates;
-	const auto parsed = parse(R"({"schema":"pbd-player-plates-1","left":{"name":"Own","ranks":[{"rows":[12,13],"rank":19}]},"right":{"name":"Peer","ranks":[]}})");
+	const auto parsed =
+		parse(R"({"schema":"pbd-player-plates-1","left":{"name":"Own","ranks":[{"rows":[12,13],"rank":19}]},"right":{"name":"Peer","ranks":[]}})");
 	check(parsed);
 	const auto shown = selected(*parsed, {13, 32});
 	check(shown.names == std::array<std::string, 2>{"Own", "Peer"});
 	check(shown.ranks == std::array<std::uint32_t, 2>{19, 0});
 	check(selected(*parsed, {32, 12}).ranks[0] == 0);
+	check(word({{"Left One", "r.2"}, {19, 40}}) == 0x52a71beau, "both PCs compare this word, so its value never changes");
 	auto other = shown;
 	other.names[1] = "Different";
 	check(word(shown) != word(other));

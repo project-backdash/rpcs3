@@ -1,10 +1,8 @@
 #include "stdafx.h"
 #include "Emu/System.h"
-#include "Emu/PBD/emulator/session/pbd_ordinary_metrics.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/PPUThread.h"
-#include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
-#include "Emu/PBD/core/rollback/pbd_owner_timeline.h"
+#include "Emu/PBD/emulator/rollback/pbd_session_hooks.h"
 #include "Emu/Cell/lv2/sys_mmapper.h"
 #include "Emu/Cell/lv2/sys_event.h"
 #include "Emu/Cell/lv2/sys_process.h"
@@ -1587,22 +1585,14 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 		}
 	} spu_protection{cpu};
 
-	// PBD write-fault capture: a page the update latch armed is captured and unprotected here, ahead of every other
-	// interpretation of the fault (RSX handler, guest page-fault path). Pages the latch did not arm fall through.
-	if (is_writing && !is_exec && g_pbd_fault_capture_active.load(std::memory_order_relaxed))
+	// PBD: the rollback session protects pages to learn of the first write to each. Such a page is saved and made writable
+	// again here, before anything else reads a meaning into the fault. Any other page goes on to RPCS3's own handling.
+	if (is_writing && !is_exec && g_pbd_fault_capture_active.load(std::memory_order_acquire))
 	{
 		const u32 p = addr >> 12;
-		if ((g_pbd_fault_bits[p >> 6] >> (p & 63)) & 1)
+		if (pbd_fault_page_armed(p) && pbd_tick_write_fault(addr))
 		{
-			// PBD owner timeline (diagnostic): kind 10 = owner write fault on an armed page entered the handler, 11 = left it.
-			const bool pbd_timeline = pbd::owner_timeline::enabled && cpu && cpu->id == pbd::owner_timeline::owner_id;
-			if (pbd_timeline) [[unlikely]]
-				pbd::owner_timeline::record(10, addr, 0);
-			const bool pbd_captured = pbd_tick_write_fault(addr);
-			if (pbd_timeline) [[unlikely]]
-				pbd::owner_timeline::record(11, addr, pbd_captured);
-			if (pbd_captured)
-				return true;
+			return true;
 		}
 	}
 
@@ -2771,6 +2761,7 @@ const bool s_exception_handler_set = []() -> bool
 		std::abort();
 	}
 
+	// PBD: on stderr, because the launcher reads answers from the standard output (--pbd-ppu-codegen).
 	std::fprintf(stderr, "Debugger: %d\n", +IsDebuggerPresent());
 	return true;
 }();
@@ -3111,7 +3102,6 @@ thread_state thread_ctrl::state()
 
 void thread_ctrl::wait_for(u64 usec, [[maybe_unused]] bool alert /* true */)
 {
-	pbd::ordinary_metrics::scope measure_wait(2, "thread_ctrl_wait_for", true, 10'000'000);
 	if (!usec)
 	{
 		return;

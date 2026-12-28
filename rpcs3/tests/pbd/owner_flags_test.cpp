@@ -18,7 +18,7 @@ namespace
 	static_assert(!pbd::owner_flags_allowed(cpu_flag::wait + cpu_flag::notify, true, true));
 } // namespace
 
-PBD_TEST(PbdOwnerFlags, StrictOutsideAllowedScope)
+PBD_TEST(PbdOwnerFlags, OutsideItsScopeNoFlagIsAllowed)
 {
 	for (const bool preemption : {false, true})
 	{
@@ -31,7 +31,7 @@ PBD_TEST(PbdOwnerFlags, StrictOutsideAllowedScope)
 	}
 }
 
-PBD_TEST(PbdOwnerFlags, DeferredCombinations)
+PBD_TEST(PbdOwnerFlags, ASuspendedOwnerNeedsAnAcknowledgedPreemption)
 {
 	for (u32 subset = 0; subset < (1u << deferred.size()); ++subset)
 	{
@@ -48,7 +48,7 @@ PBD_TEST(PbdOwnerFlags, DeferredCombinations)
 	}
 }
 
-PBD_TEST(PbdOwnerFlags, RefusedBitsDominate)
+PBD_TEST(PbdOwnerFlags, AnUnlistedFlagIsRefusedBesideAnyOther)
 {
 	auto allowed = empty;
 	for (const auto flag : deferred)

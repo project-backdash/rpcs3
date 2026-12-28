@@ -1,100 +1,88 @@
 # Round-start capsules
 
-The viewer implements round reconstruction through the stock round initializer, using recorded state without loading a savestate or executing earlier rounds. A recorded entry alone does not make a round available: admission, resources, owner checks and the resumed sync check must all succeed.
+A replay file can hold the state at the start of every round, taken just before the game's own round initializer runs. The viewer uses two
+values from it: `inputOffset`, where the round starts in the inputs, and `throwBreakLookahead`, the setting of the throw-break rule from there
+on. Choosing a round plays quickly up to its first frame. The rest is what a round could be started from without playing the ones before it; the
+emulator records and checks it, but starts no round from it. The recorder keeps writing it because the reader refuses the whole file when a
+capsule lacks a part that its schema names, and older versions read the same files. The entries are optional: a game without them plays from its
+start, and the viewer learns where a round starts when the game reaches it.
 
-## Current recording
+Source, below `rpcs3/Emu/PBD/`: `emulator/replay/pbd_live_replay.cpp` writes them, `core/replay/pbd_replay_game_file.cpp` reads them.
 
-The live recorder observes initializer arguments 4 (first round), 6 (later-round cleanup) and 5 (later-round ready). `pbd_live_replay::capture_round` records the native ordinal, game frame counter, input offset, source segment, spawn selector, score/result pairs, generator context and the typed actor carry available immediately before each initializer. A later-round entry pairs its cleanup and ready observations in that order.
+## When a capsule is taken
 
-When ready carry is available, and cleanup carry is available for a later round, the recorder emits `pbd-round-start-capsule-draft-2`. Otherwise it retains coordinate-only `pbd-round-start-capsule-draft-1`. Both schemas remain `qualified: false`. Unreadable coordinates omit the entry while ordinary game recording continues; missing carry never becomes an invented complete point.
+| `initializer` | The game is about to | Used as |
+| --- | --- | --- |
+| 4 | Start round 1 | `ready` of round 1 |
+| 6 | Clear away the last round | `cleanup` of a later round |
+| 5 | Start a later round | `ready` of a later round |
 
-## Draft-2 recording
+The recorder leaves a round out, and records the game on, when:
 
-The enclosing per-game file and its game-start capsule retain their formats. Draft-2 uses the same `round`, `anchor`, `cleanup`, `ready` and `qualified: false` members as draft-1. Each point adds `carryOver` through the production game-carry codec, with the same named fields, widths, ranges and typed reference representations as game-start carry. Guest pointers, native resource objects and savestates are not persisted.
+- a value of its position or its generators cannot be read (when only `carryOver` cannot, the round stays, as `-draft-1`),
+- the [throw-break rule](game-start-capsule.md) still tracks a press it moved, or
+- the line would be longer than 65,536 bytes. A stage with many background characters can do this, because each point carries them.
 
-Carry and generators are recorded on the same owner thread before each native initializer. First-round kind 4 has no cleanup point. Later rounds require kind 6 followed by kind 5 at distinct, ordered input offsets. Both points use the same native ordinal and source game. The next game's journal cannot inherit an unfinished point.
+## The entry
 
-Selection, game rules, session seed and build identities remain in the parent game-start capsule. A round entry belongs to that file and game. Per-frame sync facts remain the authority for the reconstructed result. The initializer's saved frame counter is distinct from the first resumed input's recorded key-read counter: after the stock initializer returns, reconstruction restores the latter from the sync fact at `inputOffset`, rather than substituting the pre-initializer value.
+Entries stand in `roundCapsules` of the [game file](game-start-capsule.md), at most 32, in the order of the rounds.
 
-The recorder bounds the whole journal row, including the round entry and newline, to 65,536 bytes. The completed-file reader has no separate 64 KiB round-entry gate; its file/node/string bounds apply. The file admits at most 32 rounds and 100,000 inputs within 16 MiB. The replay parser has a separate bounded node allowance for one input segment per frame plus the game and round capsules; it does not inherit the smaller set-channel allowance.
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `schema` | `pbd-round-start-capsule-draft-2` or `-draft-1` | 2: both points have `carryOver`. 1: positions only. |
+| `anchor` | `before-native-round-initializer` | |
+| `round` | 1 to 32 | Grows from entry to entry |
+| `cleanup` | null or a point | Null for round 1, a point for every other round |
+| `ready` | a point | |
+| `throwBreakLookahead` | optional, only in draft 2 | Setting of the throw-break rule |
+| `qualified` | false | Fixed |
 
-`round` is 1–32, strictly increasing, with strictly increasing ready input offsets.
-`anchor` is `before-native-round-initializer` and `qualified` is required false. Every point names
-`initializer`, `nativeOrdinal` (round minus one, at most 31), `frameCounter`, `inputOffset`,
-`sourceSegment`, `spawnSelector`, `generatorContext` and `scoreResult`. Its input offset must exist
-and its segment must equal that input's segment. Each side's score/result pair has a score below
-`roundsToWin` and result -1, 0, 1 or 2. Round 1 requires ready kind 4 and null cleanup; later rounds
-require cleanup kind 6 before ready kind 5. Draft-2 requires decodable `carryOver`, including history,
-flow, records and every `carried_fields` member, at both required points. Generator content is validated
-when the emulator constructs its restore points; the file parser itself requires a generator object.
+A point:
+
+| Field | Limits | Meaning |
+| --- | --- | --- |
+| `initializer` | 4, 5 or 6, as above | |
+| `nativeOrdinal` | `round` minus 1 | The game's own number of the round |
+| `frameCounter` | 32 bits | The game's frame counter before the initializer |
+| `inputOffset` | An existing frame | Position in the inputs. `cleanup` comes before `ready`, and `ready` after that of the round before. |
+| `sourceSegment` | That of the input at `inputOffset` | |
+| `spawnSelector` | not checked, may be missing | The game's value for where the fighters stand. It is recorded only; playback does not use it. |
+| `scoreResult` | Two pairs | Rounds won, 0 to `roundsToWin` minus 1, and the last result, -1 to 2 |
+| `generatorContext` | an object | The random numbers, as in the game-start capsule |
+| `carryOver` | draft 2 | What the fighters and the stage keep between rounds, as in the game-start capsule, with every field present |
+
+Reading refuses the file with `replay_round_capsule`, `replay_first_round_cleanup`, `replay_round_cleanup_order`, `replay_round_order`,
+`replay_round_position`, `replay_round_score`, `replay_round_carry_over`, `replay_round_throw_break` or `throw_break_rule_retired`. The contents
+of `generatorContext` are not checked. Playback writes neither them nor `carryOver` into the game: it takes only a round's place in the inputs,
+its number and its throw-break rule.
+
+Draft 1 stays readable.
 
 ## Background characters
 
-Game-start carry and round points can include `backgroundCharacters` with schema `pbd-background-characters-1`.
-The count and table-ordered entries contain each character's kind, eight raw controller words in ascending offset
-order, and its raw quiet word.
-Capture reads the current stage's pointer table at the existing pre-initializer carry point, after resource loading;
-a changed-stage Rematch therefore records the new stage's constructed objects. No guest pointer is serialized.
+`carryOver.backgroundCharacters` (`pbd-background-characters-1`) holds the people behind the fight:
 
-Replay and spectator direct starts restore the block beside the camera and effect controller. Round restoration uses
-the same data at its authenticated owner boundary. Apply resolves the local table and validates the full count and
-every kind before writing anything, refusing with `native_match_background_count` or `native_match_background_kind`
-for mismatches. Unreadable objects and failed write readbacks also refuse with named reasons. The scalar reader bounds
-populations to the table's 126 slots. Absent blocks in old files cause no background reads or writes and add no required carry field.
+| Field | Limits | Meaning |
+| --- | --- | --- |
+| `count` | 0 to 126 | As many as the stage's own table has |
+| `characters[].kind` | 32 bits | Which character |
+| `characters[].words` | 8 numbers of 32 bits | State of its controller, by ascending offset |
+| `characters[].quiet` | 32 bits | |
 
-Capture reads only. Apply writes exactly those nine words per character and reads them back; it executes no guest code,
-draws no random number, and writes no generator, saved position, pointer or other state. Subsequent stock decisions can
-consume different draws when corrected background state differs from a fresh boot: matching the original game's future
-RNG sequence and sync hashes still requires the recorded sync checks during execution.
+They are needed because what these characters do uses up random numbers. Before anything is written, the count and every kind must match the
+stage that is loaded: `native_match_background_count`, `native_match_background_kind`. Then the nine numbers of each are written and read back.
+A file without the block leaves the characters as they are.
 
-## Reading older files
+## Projection distance
 
-The readers accept draft-1 coordinates and require complete typed carry in draft-2 points. A coordinate-only point cannot independently reconstruct a round: a request without its retained values returns `native_round_retained_values_not_recorded`. Unknown round schemas and malformed draft-2 entries refuse file admission. A valid game with absent round entries can still play from its game start; playback can capture missing complete points in memory, without replacing an original point.
+`carryOver.stageProjection` (`pbd-stage-projection-1`) has one number, `distanceF32Bits`: the bits of a positive, finite 32-bit float. It is the
+camera's distance to the projection plane of the frame before. The game still uses it for one frame, to decide which background characters move,
+and these use up random numbers.
 
-The recorded emulator hash is provenance rather than an equality gate for native game-start or round-request admission. Another emulator build may attempt exact playback only with complete per-frame sync facts and, for game 2+, the required carried start. Any sync or terminal-score difference refuses playback. The **game executable** identity is a separate binding and must match the supported game program.
+A file from before this field may have it hidden in `stageCamera`: when its two matrices agree, the distance is computed from them in the same
+order as the game does it. The recorded value goes first. Without either, the game keeps what it has.
 
-A round request adds requirements beyond game-start admission: the active runtime generation and game, an available recorded slot, complete ready/cleanup carry and generators, and a recorded entry counter at the saved input offset. Stale, repeated or competing requests are rejected. Scheduler/owner checks, resource and spawn-selector availability, generator style readback and the style-copying fighter's rebinding can leave a round unavailable even when its game plays normally. A reconstruction failure after guest mutation refuses playback instead of continuing from a partial restore.
+## Tests
 
-## Reconstruction order
-
-1. Bind the request to the current runtime generation, file identity, game and recorded round. Refuse missing points before mutating the game.
-2. At the existing owner boundary, verify stock initializer bodies, scheduler state and resource ownership. Rebind the recorded round's styles, including the style-copying fighter's, through the stock resource path.
-3. Resolve every typed carry reference against those owned resources. Validate the complete ready point and, for later rounds, the complete cleanup point before applying either.
-4. For a later round, restore cleanup carry, scores/results, spawn selector and generators, then call kind 6. Restore ready carry and the remaining ready values, then call kind 5. For round 1, restore its ready point and call kind 4.
-5. Read back the native score and re-anchor the source input offset after the stock initializer returns. Physical host boundaries stay monotone. Validate the first resumed boundary against its recorded sync fact before executing recorded or controlled input.
-6. Publish `reconstructed` only after that resumed sync check succeeds. A missing or different sync fact refuses playback before Take Control executes a frame.
-
-Recording supplies owner observations; the versioned readers reuse the carry codec, and direct playback performs resource validation and stock calls. Formats and round availability govern reconstruction.
-
-## Execution limits
-
-Codec/parser tests cover first-round and cleanup/ready pairs, retained fields, bounds, older coordinate-only entries and strict admission.
-
-A reconstructed round must pass its recorded first-boundary sync check before reconstruction is acknowledged
-or controlled input executes.
-Validation must include recorded-set jumps 1 -> 3 -> 1 with every resumed sync field compared, including
-inactive-region hashes and gate holds, plus a round with the style-copying fighter.
-
-
-## Projection history
-
-The optional `carryOver.stageProjection` field has schema `pbd-stage-projection-1` and one
-`distanceF32Bits` unsigned word containing the exact positive finite float bits. It carries the
-previous projection distance, a word outside the existing `stageCamera` block. The game builds its view
-frusta from that distance before it replaces it with the current one. Restoring only the camera
-therefore changes which background controllers advance and draw random values.
-
-The recorder captures this word at the existing carry boundary. The replay restores and reads
-back the one word before the stock match initializer, and at recorded round resume points.
-The pointer to the word and the code that reads and writes it must match the supported executable.
-Stock continues its own frustum calculations, random calls and clock updates.
-
-At a later game's start, an older `stageCamera` can supply the prior projection when its two
-saved matrices agree. Their quotient identifies the integral viewport width for each possible
-stock scale. Playback uses the stock tangent and forward division to verify that width, then
-evaluates the prior distance with the same multiplication order as the game. Only a
-consistent distance can be recovered this way. The game supplies the tangent without advancing
-the match or consuming random values.
-
-The recorded scalar takes precedence. A first game and a round without recorded projection
-continue with their existing state. The file format and camera schema are unchanged.
+`rpcs3/tests/pbd/`: `replay_game_file_test.cpp`, `replay_load_test.cpp`, `replay_difference_test.cpp`, `replay_background_test.cpp` and
+`replay_projection_test.cpp`.

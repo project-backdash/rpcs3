@@ -1,6 +1,6 @@
 #pragma once
 
-// The hardware video encoder of util/pbd_clips.cpp on the recorder's graphics card, and its input frames.
+// The hardware video encoder of pbd_clip_video_encoder.h on the recorder's graphics card, and its input frames.
 #ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
@@ -20,42 +20,52 @@
 
 namespace pbd::clips
 {
+	template <class Buffer, class Copy>
+	HRESULT copy_video_packet(Buffer& buffer, const Copy& copy)
+	{
+		BYTE* source = nullptr;
+		DWORD size = 0;
+		const HRESULT result = buffer.Lock(&source, nullptr, &size);
+		if (FAILED(result))
+			return result;
+		struct unlock
+		{
+			Buffer& buffer;
+			~unlock()
+			{
+				buffer.Unlock();
+			}
+		} lock{buffer};
+		copy(source, size);
+		return S_OK;
+	}
+
+	// A format change invalidates the output buffer requirements. Each read asks the encoder for them again.
+	template <class Encoder, class Read>
+	HRESULT read_video_frame(Encoder& encoder, const Read& read)
+	{
+		// A driver that keeps rejecting its own format must not prevent recorder shutdown.
+		constexpr unsigned max_changes = 8;
+		for (unsigned changes = 0;; ++changes)
+		{
+			HRESULT result = read();
+			if (result != MF_E_TRANSFORM_STREAM_CHANGE || changes == max_changes)
+				return result;
+			Microsoft::WRL::ComPtr<IMFMediaType> type;
+			result = encoder.GetOutputAvailableType(0, 0, &type);
+			if (FAILED(result))
+				return result;
+			result = encoder.SetOutputType(0, type.Get(), 0);
+			if (FAILED(result))
+				return result;
+		}
+	}
+
 	// Hardware H.264 encoders in Media Foundation's order, through `list` and `count` as MFTEnumEx returns them; the caller
 	// releases each and frees the array. An encoder fed textures must sit on the card that made them, so only the encoders of
 	// `device`'s card are listed (`on_card`). Every hardware encoder is listed when the card names none, or when Windows has no
 	// MFTEnum2.
-	inline HRESULT h264_encoders(ID3D11Device* device, IMFActivate*** list, UINT32* count, bool& on_card)
-	{
-		*list = nullptr;
-		*count = 0;
-		on_card = false;
-		const MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
-		constexpr UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-		// Looked up at run time: the headers declare MFTEnum2 and MFT_ENUM_ADAPTER_LUID only for Windows 10 1607 and later.
-		using enum_for_card = HRESULT(STDAPICALLTYPE*)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO*, const MFT_REGISTER_TYPE_INFO*,
-			IMFAttributes*, IMFActivate***, UINT32*);
-		static constexpr GUID adapter_luid{0x1d39518c, 0xe220, 0x4da8, {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1}};
-		const HMODULE platform = GetModuleHandleW(L"mfplat.dll");
-		const auto for_card = platform ? reinterpret_cast<enum_for_card>(GetProcAddress(platform, "MFTEnum2")) : nullptr;
-		Microsoft::WRL::ComPtr<IDXGIDevice> graphics;
-		Microsoft::WRL::ComPtr<IDXGIAdapter> card;
-		Microsoft::WRL::ComPtr<IMFAttributes> attributes;
-		DXGI_ADAPTER_DESC desc{};
-		if (for_card && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&graphics))) && SUCCEEDED(graphics->GetAdapter(&card)) &&
-			SUCCEEDED(card->GetDesc(&desc)) && SUCCEEDED(MFCreateAttributes(&attributes, 1)) &&
-			SUCCEEDED(attributes->SetBlob(adapter_luid, reinterpret_cast<const UINT8*>(&desc.AdapterLuid), sizeof(desc.AdapterLuid))) &&
-			SUCCEEDED(for_card(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &output, attributes.Get(), list, count)))
-		{
-			if (*count)
-			{
-				on_card = true;
-				return S_OK;
-			}
-			CoTaskMemFree(*list);
-			*list = nullptr;
-		}
-		return MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &output, list, count);
-	}
+	HRESULT h264_encoders(ID3D11Device* device, IMFActivate*** list, UINT32* count, bool& on_card);
 
 	// NV12 frames from a fixed pool. A frame goes back to the pool when the encoder releases it, so recording creates no
 	// graphics memory per frame. Direct3D 11 destroys a released texture only once its device is flushed, and an encoder
@@ -85,46 +95,7 @@ namespace pbd::clips
 		}
 
 		// `manager` holds `device`; `type` is the encoder's NV12 input type.
-		HRESULT open(IMFDXGIDeviceManager* manager, ID3D11Device* device, IMFMediaType* type)
-		{
-			close();
-			UINT32 width = 0;
-			HRESULT result = MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &m_height);
-			ptr<IMFAttributes> textures;
-			if (SUCCEEDED(result))
-				result = MFCreateAttributes(&textures, 2);
-			if (SUCCEEDED(result))
-				result = textures->SetUINT32(MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET);
-			if (SUCCEEDED(result))
-				result = textures->SetUINT32(MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT);
-			if (SUCCEEDED(result))
-				result = MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&m_pool));
-			if (SUCCEEDED(result))
-				result = m_pool->SetDirectXManager(manager);
-			if (SUCCEEDED(result))
-				result = m_pool->InitializeSampleAllocatorEx(4, most, textures.Get(), type);
-			D3D11_TEXTURE2D_DESC upload{};
-			upload.Width = width;
-			upload.Height = m_height;
-			upload.MipLevels = 1;
-			upload.ArraySize = 1;
-			upload.Format = DXGI_FORMAT_NV12;
-			upload.SampleDesc.Count = 1;
-			upload.Usage = D3D11_USAGE_STAGING;
-			upload.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-			for (auto& texture : m_uploads)
-			{
-				if (SUCCEEDED(result))
-					result = device->CreateTexture2D(&upload, nullptr, &texture);
-			}
-			if (FAILED(result))
-			{
-				close();
-				return result;
-			}
-			device->GetImmediateContext(&m_context);
-			return S_OK;
-		}
+		HRESULT open(IMFDXGIDeviceManager* manager, ID3D11Device* device, IMFMediaType* type);
 
 		// Fills a free frame through write(luma, chroma, pitch), which writes `height` rows of luma and then height / 2
 		// rows of interleaved chroma, each row `pitch` bytes after the last, and returns whether it did. It must not
@@ -179,16 +150,7 @@ namespace pbd::clips
 		}
 
 		// Samples the encoder still holds are freed when it releases them.
-		void close()
-		{
-			if (m_pool)
-				m_pool->UninitializeSampleAllocator();
-			m_pool.Reset();
-			m_context.Reset();
-			for (auto& texture : m_uploads)
-				texture.Reset();
-			m_upload = 0;
-		}
+		void close();
 	};
 } // namespace pbd::clips
 #endif

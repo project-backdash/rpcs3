@@ -1,6 +1,11 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 #include "Emu/PBD/core/practice/pbd_practice_lesson.h"
 #include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
+#include "Emu/PBD/core/practice/pbd_practice_store.h"
+#include "Emu/PBD/core/util/pbd_json.h"
+
+#include <cstdint>
+#include <vector>
 
 PBD_TEST(PbdPracticeLesson, RefusesChangedFightersStageAndNonPracticeBeforeInput)
 {
@@ -54,7 +59,8 @@ PBD_TEST(PbdPracticeLesson, PlaybackConsumesOnlyDeliveredAdvancingFrames)
 			play.observe(true);
 		}
 		check(!play.active());
-		play.stop(); check(play.position == 0 && !play.pending);
+		play.stop();
+		check(play.position == 0 && !play.pending);
 	}
 }
 
@@ -62,11 +68,16 @@ PBD_TEST(PbdPracticeLesson, ChannelRefusesBadSetupAndMenuWords)
 {
 	using namespace pbd::practice::lesson;
 	using pbd::test::check;
-	const std::string prefix = R"({"schema":"pbd-practice-lesson-command-1","id":"one","generation":"1-1-0","kind":"play","port":1,"setup":{"characters":[9,0],"stage":37,"side":"right","stance":"crouching","hitCondition":"counter"},"words":)";
-	const auto document = [&](const std::vector<std::uint16_t>& words) { return prefix + pbd::json::quoted(pbd::practice_store::encode_words(words)) + "}"; };
+	const std::string prefix =
+		R"({"schema":"pbd-practice-lesson-command-1","id":"one","generation":"1-1-0","kind":"play","port":1,"setup":{"characters":[9,0],"stage":37,"side":"right","stance":"crouching","hitCondition":"counter"},"words":)";
+	const auto document = [&](const std::vector<std::uint16_t>& words)
+	{
+		return prefix + pbd::json::quoted(pbd::practice_store::encode_words(words)) + "}";
+	};
 	const auto valid = parse(document({1, 2, 4, 8, 0x2010}));
 	check(valid.value && valid.value->port == 1 && valid.value->words.size() == 5);
-	for (const auto word : {0x0100, 0x0800, 0x0900, 0x0910}) check(parse(document({static_cast<std::uint16_t>(word)})).error == "invalid_recording");
+	for (const auto word : {0x0100, 0x0800, 0x0900, 0x0910})
+		check(parse(document({static_cast<std::uint16_t>(word)})).error == "invalid_recording");
 	check(parse(document({0, 0})).error == "empty_recording");
 	check(!parse(prefix + "\"AQ\"}").value, "odd byte recording refuses");
 	check(!parse(prefix + "\"AAAA=\"}").value, "padded recording refuses");
@@ -80,7 +91,9 @@ PBD_TEST(PbdPracticeLesson, RejectedReplacementRetainsActiveCompletion)
 	using namespace pbd::practice::lesson;
 	using pbd::test::check;
 	channel state;
-	state.ack = "first"; state.outcome = "playing"; state.play.words = {0x2000};
+	state.ack = "first";
+	state.outcome = "playing";
+	state.play.words = {0x2000};
 	state.refuse("second", "lesson_busy");
 	check(state.ack == "first" && state.outcome == "playing" && state.play.active());
 	check(state.rejected == "second" && state.rejection == "lesson_busy");
@@ -125,9 +138,10 @@ PBD_TEST(PbdPracticeLesson, PlayerCaptureKeepsAdvancingFramesAndCanonicalFacing)
 	capture.observe(true, 0x2910, pbd::practice::movement::screen_side::left);
 	check(capture.words == std::vector<std::uint16_t>{0x2000, 0, 0x2010}, "preserve interior neutral and canonical facing; strip menu controls");
 	const auto serialized = capture_document(capture, "end", "run");
-	const auto document = pbd::json::detail::json_parser(serialized).parse();
+	const auto document = pbd::json::json_parser(serialized).parse();
 	check(document.value && document.value->find("words")->text == pbd::practice_store::encode_words(capture.words));
-	for (unsigned frame = 3; frame < 1801; ++frame) capture.observe(true, 0, pbd::practice::movement::screen_side::left);
+	for (unsigned frame = 3; frame < 1801; ++frame)
+		capture.observe(true, 0, pbd::practice::movement::screen_side::left);
 	check(capture.words.size() == 1800 && capture.limit_reached && !capture.active);
 	capture.begin(setup);
 	capture.observe(true, 0x2000, {});
@@ -139,22 +153,10 @@ PBD_TEST(PbdPracticeLesson, FailedCaptureWriteRetainsTheTakeForRetry)
 	using namespace pbd::practice;
 	using namespace pbd::practice::lesson;
 	using pbd::test::check;
-	struct directory
-	{
-		std::filesystem::path root = std::filesystem::temp_directory_path() / "pbd-lesson-capture-retry";
-		directory()
-		{
-			std::filesystem::remove_all(root);
-			std::filesystem::create_directories(root / "capture.json");
-		}
-		~directory()
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(root, ec);
-		}
-	} files;
+	const pbd::test::temporary_directory files;
+	std::filesystem::create_directory(files.path / "capture.json");
 	channel state;
-	state.root = files.root;
+	state.root = files.path;
 	state.generation = "1-1-0";
 	state.capture.begin({{9, 0}, 28});
 	state.capture.observe(true, 0x2000, movement::screen_side::left);
@@ -163,17 +165,17 @@ PBD_TEST(PbdPracticeLesson, FailedCaptureWriteRetainsTheTakeForRetry)
 	const auto words = state.capture.words;
 	state.end_capture("first");
 	check(state.ack == "first" && state.outcome == "capture_unavailable" && !state.capture.active && state.capture.started && state.capture.valid);
-	check(state.capture.words == words && std::filesystem::is_directory(files.root / "capture.json"));
-	check(std::filesystem::remove(files.root / "capture.json"));
+	check(state.capture.words == words && std::filesystem::is_directory(files.path / "capture.json"));
+	check(std::filesystem::remove(files.path / "capture.json"));
 	state.end_capture("retry");
 	check(state.ack == "retry" && state.outcome == "complete" && !state.capture.started && state.capture.words == words);
-	const auto text = pbd::json::detail::read_text(files.root / "capture.json");
+	const auto text = pbd::json::read_text(files.path / "capture.json");
 	check(text.value);
-	const auto saved = pbd::json::detail::json_parser(*text.value).parse();
-	check(saved.value && pbd::json::detail::is(saved.value->find("schema"), "pbd-practice-lesson-capture-1") &&
-		  pbd::json::detail::is(saved.value->find("requestId"), "retry") && pbd::json::detail::is(saved.value->find("generation"), state.generation));
+	const auto saved = pbd::json::json_parser(*text.value).parse();
+	check(saved.value && pbd::json::is(saved.value->find("schema"), "pbd-practice-lesson-capture-1") &&
+		  pbd::json::is(saved.value->find("requestId"), "retry") && pbd::json::is(saved.value->find("generation"), state.generation));
 	check(pbd::practice_store::decode_words(saved.value->find("words")->text) == words);
-	check(!std::filesystem::exists(files.root / "capture.json.tmp"));
+	check(!std::filesystem::exists(files.path / "capture.json.tmp"));
 }
 
 PBD_TEST(PbdPracticeLesson, PlayerCaptureRefusesChangedSetupButSurvivesPause)
@@ -189,16 +191,24 @@ PBD_TEST(PbdPracticeLesson, PlayerCaptureRefusesChangedSetupButSurvivesPause)
 		lesson_game observed{setup, 10, true, true};
 		capture.check_setup(observed);
 		check(capture.valid && capture.active, "pause retains the same situation");
-		if (change == 0) observed.setup.characters[0] = 7;
-		if (change == 1) observed.setup.stage = 29;
-		if (change == 2) observed.setup.side = lesson_side::left;
-		if (change == 3) observed.setup.stance = lesson_stance::crouching;
-		if (change == 4) observed.setup.hit_condition = lesson_hit_condition::counter;
-		if (change == 5) observed.mode = 2;
-		if (change == 6) observed.in_match = false;
+		if (change == 0)
+			observed.setup.characters[0] = 7;
+		if (change == 1)
+			observed.setup.stage = 29;
+		if (change == 2)
+			observed.setup.side = lesson_side::left;
+		if (change == 3)
+			observed.setup.stance = lesson_stance::crouching;
+		if (change == 4)
+			observed.setup.hit_condition = lesson_hit_condition::counter;
+		if (change == 5)
+			observed.mode = 2;
+		if (change == 6)
+			observed.in_match = false;
 		if (change == 7)
 		{
-			capture.active = false; capture.limit_reached = true;
+			capture.active = false;
+			capture.limit_reached = true;
 			observed.setup.characters[1] = 7;
 		}
 		capture.check_setup(observed);
@@ -241,18 +251,8 @@ PBD_TEST(PbdPracticeLesson, ReadsTheCurrentCommandAtTheEligibleBoundary)
 	using namespace pbd::practice::lesson;
 	using namespace std::chrono;
 	const auto start = steady_clock::now();
-	const auto root = std::filesystem::temp_directory_path() /
-		("pbd-lesson-poll-" + std::to_string(start.time_since_epoch().count()));
-	check(std::filesystem::create_directory(root));
-	struct cleanup
-	{
-		std::filesystem::path path;
-		~cleanup()
-		{
-			std::error_code error;
-			std::filesystem::remove_all(path, error);
-		}
-	} files{root};
+	const pbd::test::temporary_directory directory;
+	const auto& root = directory.path;
 	channel observer;
 	observer.root = root;
 	std::vector<std::string> received;

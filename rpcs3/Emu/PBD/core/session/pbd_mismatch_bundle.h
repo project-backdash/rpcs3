@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pbd_transition_witness.h"
+#include "pbd_mismatch_transition.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -55,7 +55,7 @@ namespace pbd::mismatch_bundle
 			const auto index = static_cast<std::uint32_t>(t);
 			if (!piece(&index, 4) || !piece(slot.r0.data(), slot.r0.size()) ||
 				!piece(slot.r1.data(), slot.r1.size()) || !piece(slot.r2.data(), slot.r2.size()) ||
-				!piece(&slot.witness, sizeof(slot.witness)))
+				!piece(&slot.transition, sizeof(slot.transition)))
 				return out;
 			++out.ticks;
 		}

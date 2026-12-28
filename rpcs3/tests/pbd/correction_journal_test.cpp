@@ -109,15 +109,16 @@ namespace
 	{
 		return "{\"type\":\"corrected_update\",\"index\":" + std::to_string(index) +
 		       ",\"elapsed_ns\":812345,\"completed\":true,\"failure\":null,\"raw\":[0,16],\"before_counter\":4,\"after_counter\":5,"
-		       "\"syscall_total_ns\":1200,\"syscall_count\":3,\"syscalls\":[[\"sys_event_queue_receive\",1,900]],"
-		       "\"ports\":[{\"port\":0,\"injected\":true,\"posted\":true,\"injected_r3\":0,\"raw\":0,\"effective\":0,\"held\":0,\"rising\":0,\"stored_held\":0,\"stored_rising\":0},"
-		       "{\"port\":1,\"injected\":true,\"posted\":true,\"injected_r3\":16,\"raw\":16,\"effective\":16,\"held\":16,\"rising\":16,\"stored_held\":16,\"stored_rising\":16}]}\n";
+		       "\"ports\":[{\"port\":0,\"injected\":true,\"posted\":true,\"injected_r3\":0,\"raw\":0,\"effective\":0,\"held\":0,\"rising\":0,\"stored_held\":0,"
+		       "\"stored_rising\":0},"
+		       "{\"port\":1,\"injected\":true,\"posted\":true,\"injected_r3\":16,\"raw\":16,\"effective\":16,\"held\":16,\"rising\":16,\"stored_held\":16,"
+		       "\"stored_rising\":16}]}\n";
 	}
-	const std::string restore = "{\"type\":\"correction\",\"correct_at\":130,\"depth\":3,\"predict_raw\":0,\"restored\":true,\"reason\":null,\"undo_pages\":[[268435456,1,2,127]]}\n";
-	const std::string window_end = "{\"type\":\"correction_clock\",\"first_index\":127,\"journal\":[2,2,2],\"replayed\":[2,2,2],\"mismatches\":0,\"clock_error\":false}\n"
-								   "{\"type\":\"correction_end\",\"boundary\":130,\"clock_mismatches\":0,\"clock_error\":false,\"correction_wall_ns\":3120000}\n";
+	const std::string restore =
+		"{\"type\":\"correction\",\"correct_at\":130,\"depth\":3,\"predict_raw\":0,\"restored\":true,\"reason\":null,\"undo_pages\":[[268435456,1,2,127]]}\n";
+	const std::string window_end = "{\"type\":\"correction_end\",\"boundary\":130,\"correction_wall_ns\":3120000}\n";
 	const std::string arm = "{\"type\":\"fault_arm\",\"armed\":12,\"by_mb\":[[268435456,12]]}\n";
-	const std::string policy = "{\"type\":\"undo_policy\",\"admit_rsx_io\":false,\"admit_library\":true,\"deny_spans\":0,\"static_pages\":40}\n";
+	const std::string policy = "{\"type\":\"undo_policy\",\"admit_rsx_io\":false,\"deny_spans\":0,\"static_pages\":40}\n";
 	const std::string timing = "{\"type\":\"host_timing\",\"through\":600,\"end\":false,\"live_ticks\":600}\n";
 
 	template <typename Sink>
@@ -153,12 +154,145 @@ PBD_TEST(PbdCorrectionJournal, AcceptedRowsAreByteIdenticalAndTheSummaryComesLas
 	const auto tail = lines(text.substr(expected.size()));
 	check(tail.size() == 1 && summary(tail[0]) && text.ends_with("}\n"), "the file does not end with exactly one summary row");
 	const auto& end = tail[0];
-	check(field(end, "rows_written") == 10 && field(end, "bytes_written") == expected.size());
+	check(field(end, "rows_written") == 9 && field(end, "bytes_written") == expected.size());
 	check(field(end, "rows_dropped") == 0 && field(end, "bytes_dropped") == 0 && field(end, "rows_unwritten") == 0);
 	check(field(end, "queue_capacity_bytes") == 4096 && field(end, "queue_high_water_bytes") >= corrected(128).size() &&
 		  field(end, "queue_high_water_bytes") <= 4096);
 	check(end.find("\"write_failed\":false}") != std::string::npos);
 	check(end.find("\"owner_enqueue_max_ns\":") != std::string::npos && end.find("\"worker_write_max_ns\":") != std::string::npos);
+}
+
+PBD_TEST(PbdCorrectionJournal, RestoresAndReplayWindowsKeepTheirValuesUntilTheWriterReadsThem)
+{
+	disk output;
+	pbd::correction_journal::sink<file, 4096> journal;
+	check(journal.open(&output));
+	check(put(journal, kind::undo_policy, policy));
+	{
+		pbd::correction_journal::restore_record snapshot{};
+		snapshot.at = 49;
+		snapshot.depth = 2;
+		snapshot.applied = 2;
+		snapshot.cid = 6;
+		snapshot.marker = -1;
+		std::string reason = "lock \"held\"";
+		std::array<std::array<std::uint32_t, 3>, 2> busy{{{19, 0, 3}, {9, 0xffffffffu, 1}}};
+		std::array<std::array<std::uint32_t, 4>, 2> undo{{{4096, 1, 2, 47}, {8192, 3, 4, 48}}};
+		std::array<std::array<std::uint32_t, 2>, 1> foreign{{{16384, 48}}};
+		check(journal.write(snapshot, {reason.c_str(), nullptr, busy, "[5,9]", undo, foreign}));
+		undo.fill({});
+		foreign.fill({});
+		reason.clear();
+		busy.fill({});
+	}
+	pbd::correction_journal::window_record window{};
+	window.boundary = 49;
+	window.wall_ns = 5'900'000'001;
+	window.hooks[1] = {123, 456, 2};
+	window.hooks[7] = {234, 567, 3};
+	window.cid = 6;
+	window.marker = -1;
+	window.hit_after_us = -1;
+	window.endpoint_changes = 2;
+	check(journal.write(window));
+	window = {};
+	check(journal.write(pbd::correction_journal::remap_record{48, 4294963200u, 8192, 1, true}));
+	check(put(journal, kind::host_timing, timing));
+	journal.start();
+	journal.close();
+
+	const std::string expected = policy +
+	                             R"({"type":"correction","correct_at":49,"depth":2,"predict_raw":0,"restored":false,)"
+	                             R"("reason":"lock \"held\"","locks_free":false,"locks_wait_ns":0,)"
+	                             R"("locks_busy":[[19,0,3],[9,4294967295,1]],"locks_forced":false,"suspend_ns":0,"suspend_skipped":null,)"
+	                             R"("restored_bytes":0,"readback_ok":false,"readback_differing_bytes":0,)"
+	                             R"("readback_differing_excluded_bytes":0,"readback_spans":[[5,9]],"restore_ns":0,)"
+	                             R"("rewind_ns":0,"readback_ns":0,"rearm_ns":0,"readback_checked":false,)"
+	                             R"("exclusion_file_ranges":0,"undo_pages_applied":2,"undo_pages_available":0,)"
+	                             R"("undo_duplicates_omitted":0,"undo_excluded_bytes":0,)"
+	                             R"("undo_saves_total":0,)"
+	                             R"("undo_overflows":0,"undo_pages":[[4096,1,2,47],[8192,3,4,48]],)"
+	                             R"("published_before":0,)"
+	                             R"("fault_captures":0,"fault_foreign":0,"fault_foreign_pages":0,"fault_shared":0,"fault_armed_pages":0,)"
+	                             R"("fault_capture_ns":0,"fault_arm_ns":0,"fault_arm_calls":0,"fault_remaps":0,"remapped_in_window":false,)"
+	                             R"("undo_foreign_pages":[[16384,48]],"cid":6,"marker":-1,"rsx_ended":0,"rsx_skipped":0,)"
+	                             R"("rsx_parked":0,"rsx_get":0,"rsx_put":0})"
+	                             "\n"
+	                             R"({"type":"correction_end","boundary":49,)"
+	                             R"("correction_wall_ns":5900000001,"replay_vblank":false,"virtual_vblanks_granted":0,)"
+	                             R"("virtual_vblanks_posted":0,"virtual_vblanks_pending":0,)"
+	                             R"("replay_skip_draws":false,"frames_skipped_total":0,"withhold_exact":false,)"
+	                             R"("withhold_flagged_total":0,"withhold_estimated":0,"window_hook_ns":0,)"
+	                             R"("window_hook_by_pc":[[123,456,2],[234,567,3]],"flip_absorbed":0,"flip_redelivered":0,)"
+	                             R"("flip_dropped":0,"flip_resets":0,"audio_underruns_begin":0,"audio_underruns":0,)"
+	                             R"("audio_advances_begin":0,"audio_advances":0,"audio_silence_begin":0,"audio_silence":0,)"
+	                             R"("cid":6,"marker":-1,"marker_hit":false,"marker_lag_frames":0,"marker_hit_replayed":0,)"
+	                             R"("marker_hit_after_us":-1,"rsx_ended_end":0,"rsx_skipped_end":0,"rsx_parked_end":0,)"
+	                             R"("handshake_waits":0,"handshake_passed":0,"withheld_at_risk_total":0,)"
+	                             R"("expired_withheld_total":0,"peer_dropped_foreign":0,)"
+	                             R"("peer_endpoint_changes":2})"
+	                             "\n"
+	                             R"({"type":"fault_remap","tick":48,"addr":4294963200,"size":8192,"writable":true,"armed":1})"
+	                             "\n" +
+	                             timing;
+	const auto text = output.contents();
+	check(text.starts_with(expected), "the writer changed a correction record");
+	const auto tail = lines(text.substr(expected.size()));
+	check(tail.size() == 1 && summary(tail.front()));
+	check(field(tail.front(), "rows_written") == 5);
+	check(field(tail.front(), "bytes_written") == expected.size());
+}
+
+PBD_TEST(PbdCorrectionJournal, ProtectedPagesAreCountedByMebibyte)
+{
+	const std::array<std::uint32_t, 4> pages{0x10000, 0x10001, 0x100ff, 0x10100};
+	check(pbd::correction_journal::arm_line(pages) == "{\"type\":\"fault_arm\",\"armed\":4,\"by_mb\":[[268435456,3],[269484032,1]]}\n");
+}
+
+PBD_TEST(PbdCorrectionJournal, AFullQueueDropsTheWindowRowAndTheWholePageList)
+{
+	using namespace pbd::correction_journal;
+	disk output;
+	constexpr auto capacity = sizeof(header) + sizeof(window_record);
+	sink<file, capacity> journal;
+	check(journal.open(&output));
+	window_record window{};
+	check(journal.write(window));
+	check(!journal.write(window));
+	std::array<std::array<std::uint32_t, 4>, 128> pages{};
+	check(!journal.write(restore_record{}, {nullptr, nullptr, {}, {}, pages, {}}));
+	journal.start();
+	journal.close();
+
+	const auto result = lines(output.contents());
+	check(result.size() == 2 && summary(result.back()));
+	const auto& end = result.back();
+	check(field(end, "rows_written") == 1 && field(end, "rows_dropped") == 2);
+	check(field(end, "dropped_correction_end") == 1 && field(end, "dropped_correction") == 1);
+	check(field(end, "queue_high_water_bytes") == capacity);
+	const auto bytes = sizeof(window) + sizeof(restore_record) + sizeof(restore_lengths) + sizeof(pages);
+	check(field(end, "bytes_dropped") == bytes);
+}
+
+PBD_TEST(PbdCorrectionJournal, NumbersAndTextCanCrossTheEndOfTheQueueAtAnyByte)
+{
+	using namespace pbd::correction_journal;
+	record_buffer<31> buffer;
+	const std::uint64_t number = 0xfedcba9876543210ULL;
+	const std::string text = "two pages";
+	for (std::size_t at = 0; at < 31; ++at)
+	{
+		const header item{encoding::restore, static_cast<std::uint32_t>(sizeof(number) + text.size())};
+		buffer.copy(at, bytes_of(item));
+		buffer.copy(at + sizeof(item), bytes_of(number));
+		buffer.copy(at + sizeof(item) + sizeof(number), text);
+		const auto received = buffer.view(at, sizeof(item)).read<header>();
+		check(received.form == item.form && received.length == item.length);
+		auto row = buffer.view(at + sizeof(item), received.length);
+		check(row.read<std::uint64_t>() == number);
+		check(row.text(text.size()) == text);
+		check(row.first.empty() && row.second.empty());
+	}
 }
 
 PBD_TEST(PbdCorrectionJournal, SummaryRowStatesEveryTotal)
@@ -177,12 +311,13 @@ PBD_TEST(PbdCorrectionJournal, SummaryRowStatesEveryTotal)
 	t.slow_writes = {7, 3, 2, 1, 1};
 	t.write_failed = true;
 	const auto row = pbd::correction_journal::summary_row(t);
-	check(row ==
-		  "{\"type\":\"correction_journal_end\",\"rows_written\":1200,\"bytes_written\":345678,\"rows_dropped\":6,\"bytes_dropped\":2048,"
-		  "\"dropped_predicted_update\":3,\"dropped_corrected_update\":1,\"dropped_correction\":0,\"dropped_correction_end\":2,\"dropped_fault\":0,"
-		  "\"dropped_host_timing\":0,\"dropped_undo_policy\":0,"
-		  "\"rows_unwritten\":4,\"queue_capacity_bytes\":4194304,\"queue_high_water_bytes\":65536,\"owner_enqueue_max_ns\":950,\"worker_write_max_ns\":812000000,"
-		  "\"worker_writes_over_ms\":{\"1\":7,\"5\":3,\"16.7\":2,\"50\":1,\"100\":1},\"write_failed\":true}\n");
+	check(
+		row ==
+		"{\"type\":\"correction_journal_end\",\"rows_written\":1200,\"bytes_written\":345678,\"rows_dropped\":6,\"bytes_dropped\":2048,"
+		"\"dropped_predicted_update\":3,\"dropped_corrected_update\":1,\"dropped_correction\":0,\"dropped_correction_end\":2,\"dropped_fault\":0,"
+		"\"dropped_host_timing\":0,\"dropped_undo_policy\":0,"
+		"\"rows_unwritten\":4,\"queue_capacity_bytes\":4194304,\"queue_high_water_bytes\":65536,\"owner_enqueue_max_ns\":950,\"worker_write_max_ns\":812000000,"
+		"\"worker_writes_over_ms\":{\"1\":7,\"5\":3,\"16.7\":2,\"50\":1,\"100\":1},\"write_failed\":true}\n");
 	// Tools pick rows by a quoted type name, such as any line containing "correction_end": none may match this row.
 	for (const char* name : pbd::correction_journal::kind_names)
 		check(row.find("\"" + std::string(name) + "\"") == std::string::npos, std::string("the summary quotes the row type ") + name);
@@ -191,7 +326,9 @@ PBD_TEST(PbdCorrectionJournal, SummaryRowStatesEveryTotal)
 PBD_TEST(PbdCorrectionJournal, OwnerNeverWaitsForAStalledDiskAndDropsWholeRowsWithCountsWhenFull)
 {
 	disk output;
-	pbd::correction_journal::sink<file, 1024> journal;
+	// Policy, three predicted rows and a corrected one leave less room than the short correction_end needs.
+	constexpr std::size_t capacity = 960;
+	pbd::correction_journal::sink<file, capacity> journal;
 	check(journal.open(&output));
 	output.stall = true;
 	journal.start();
@@ -245,7 +382,7 @@ PBD_TEST(PbdCorrectionJournal, OwnerNeverWaitsForAStalledDiskAndDropsWholeRowsWi
 		dropped_bytes += entry.row.size();
 	}
 	check(accepted > 0 && dropped[static_cast<std::size_t>(kind::predicted_update)] > 0 && dropped[static_cast<std::size_t>(kind::correction)] == 4 &&
-			  dropped[static_cast<std::size_t>(kind::correction_end)] == 2,
+			  dropped[static_cast<std::size_t>(kind::correction_end)] == 1,
 		"the test did not fill the queue as intended");
 	const auto text = output.contents();
 	check(text.starts_with(expected), "accepted rows were reordered, cut or mixed with dropped ones");
@@ -257,7 +394,7 @@ PBD_TEST(PbdCorrectionJournal, OwnerNeverWaitsForAStalledDiskAndDropsWholeRowsWi
 	for (std::size_t k = 0; k < pbd::correction_journal::kind_count; ++k)
 		check(field(end, std::string("dropped_") + pbd::correction_journal::kind_names[k]) == dropped[k],
 			std::string("wrong drop count for ") + pbd::correction_journal::kind_names[k]);
-	check(field(end, "queue_high_water_bytes") <= 1024 && field(end, "queue_high_water_bytes") > 1024 - corrected(0).size());
+	check(field(end, "queue_high_water_bytes") <= capacity && field(end, "queue_high_water_bytes") > capacity - corrected(0).size());
 	check(field(end, "worker_write_max_ns") > 0);
 }
 
@@ -373,8 +510,8 @@ PBD_TEST(PbdCorrectionJournal, FailedWriteDropsLaterRowsAndTheSummaryStartsItsOw
 	const auto all = lines(output.contents());
 	check(all.size() == 3 && all[0] + "\n" != predicted(1) && summary(all[1]) && summary(all[2]) && output.contents().ends_with("}\n"));
 	check(field(all[1], "rows_dropped") == 0 && field(all[2], "rows_written") == 0 && field(all[2], "rows_unwritten") == 1 &&
-		  field(all[2], "rows_dropped") == 3);
-	check(field(all[2], "dropped_corrected_update") == 1 && field(all[2], "dropped_correction_end") == 2);
+		  field(all[2], "rows_dropped") == 2);
+	check(field(all[2], "dropped_corrected_update") == 1 && field(all[2], "dropped_correction_end") == 1);
 	check(all[2].find("\"write_failed\":true}") != std::string::npos);
 
 	disk throwing;
@@ -399,8 +536,7 @@ PBD_TEST(PbdCorrectionJournal, RealFileIsCreatedExclusivelyAndKeepsEveryByte)
 		}
 	} temporary{std::filesystem::temp_directory_path() / std::filesystem::path(u8"pbd-tick-correction-é-")};
 	temporary.path += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".jsonl";
-	const auto utf8 = temporary.path.u8string();
-	const std::string name(utf8.begin(), utf8.end());
+	const auto name = pbd::env::to_utf8(temporary.path);
 	const std::string rows = predicted(1) + restore + corrected(1) + window_end;
 	{
 		pbd::correction_journal::sink<> journal;
@@ -418,5 +554,5 @@ PBD_TEST(PbdCorrectionJournal, RealFileIsCreatedExclusivelyAndKeepsEveryByte)
 	const std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 	check(text.starts_with(rows), "the real file lost or changed queued bytes");
 	const auto tail = lines(text.substr(rows.size()));
-	check(tail.size() == 1 && summary(tail[0]) && field(tail[0], "rows_written") == 5 && field(tail[0], "queue_capacity_bytes") == 1024 * 1024);
+	check(tail.size() == 1 && summary(tail[0]) && field(tail[0], "rows_written") == 4 && field(tail[0], "queue_capacity_bytes") == 1024 * 1024);
 }

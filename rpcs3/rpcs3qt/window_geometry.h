@@ -45,4 +45,13 @@ namespace gui::utils
 			static_cast<int>(std::clamp(y, std::int64_t{screen.y}, std::int64_t{screen.y} + screen.height - height)),
 			width, height};
 	}
+
+	// `outer` moved and shrunk so that a window with its frame fits the screen. The frame takes `border_width` and
+	// `border_height` of it; only the picture inside gives way, and it keeps its shape.
+	inline window_geometry framed_window_geometry(window_geometry screen, window_geometry outer, int border_width, int border_height)
+	{
+		const auto picture = centered_window_geometry({0, 0, screen.width - border_width, screen.height - border_height}, {},
+			outer.width - border_width, outer.height - border_height);
+		return centered_window_geometry(screen, outer, picture.width + border_width, picture.height + border_height);
+	}
 } // namespace gui::utils

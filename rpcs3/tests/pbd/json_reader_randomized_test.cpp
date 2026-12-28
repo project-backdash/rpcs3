@@ -10,9 +10,9 @@
 
 namespace
 {
+	using pbd::json::json_parser;
 	using pbd::json::json_value;
-	using pbd::json::detail::json_parser;
-	using pbd::json::detail::serialize;
+	using pbd::json::serialize;
 	using pbd::test::check;
 	constexpr unsigned seed = 0x5eed1234;
 	constexpr std::array<std::string_view, 6> documents{
@@ -130,7 +130,7 @@ namespace
 	}
 } // namespace
 
-PBD_TEST(PbdJsonReaderRandomized, GoldenDocuments)
+PBD_TEST(PbdJsonReaderRandomized, FixtureDocumentsReadBackByteForByte)
 {
 	for (const auto text : documents)
 	{
@@ -140,7 +140,7 @@ PBD_TEST(PbdJsonReaderRandomized, GoldenDocuments)
 	}
 }
 
-PBD_TEST(PbdJsonReaderRandomized, DocumentMutations)
+PBD_TEST(PbdJsonReaderRandomized, MutatedDocumentsNeverBreakTheReader)
 {
 	std::mt19937 random(seed);
 	for (unsigned iteration = 0; iteration < 4096; iteration++)
@@ -151,7 +151,7 @@ PBD_TEST(PbdJsonReaderRandomized, DocumentMutations)
 	}
 }
 
-PBD_TEST(PbdJsonReaderRandomized, ArbitraryBytes)
+PBD_TEST(PbdJsonReaderRandomized, ArbitraryBytesNeverBreakTheReader)
 {
 	std::mt19937 random(seed);
 	for (unsigned iteration = 0; iteration < 2048; iteration++)
@@ -169,7 +169,7 @@ PBD_TEST(PbdJsonReaderRandomized, ArbitraryBytes)
 	}
 }
 
-PBD_TEST(PbdJsonReaderRandomized, GeneratedTrees)
+PBD_TEST(PbdJsonReaderRandomized, GeneratedTreesReadBackAsWritten)
 {
 	std::mt19937 random(seed);
 	for (unsigned iteration = 0; iteration < 1024; iteration++)
@@ -181,6 +181,47 @@ PBD_TEST(PbdJsonReaderRandomized, GeneratedTrees)
 		pbd::test::check(parsed.value.has_value(), "generated bounded trees parse");
 		pbd::test::check(same_value(original, *parsed.value), "all scalar and container values round-trip");
 	}
+}
+
+// The set channel writes an event on the game's thread and must know that the launcher's reader takes it without reading
+// it itself.
+PBD_TEST(PbdJsonReaderRandomized, AWriterKnowsWhatTheReaderTakes)
+{
+	const auto agrees = [](const json_value& value, std::size_t budget, std::size_t strings)
+	{
+		auto nodes = budget;
+		const bool expected = pbd::json::reads_back(value, nodes, strings);
+		check(json_parser(serialize(value), budget, pbd::json::max_file_bytes, strings).parse().value.has_value() == expected);
+		return expected;
+	};
+	std::mt19937 random(seed);
+	for (unsigned iteration = 0; iteration < 1024; iteration++)
+	{
+		SCOPED_TRACE(iteration);
+		agrees(generated_value(random, 4), random() % 33, random() % 33);
+	}
+	const auto wide = [](std::size_t fields)
+	{
+		auto value = json_value::object();
+		for (std::size_t i = 0; i < fields; ++i)
+			value.fields.emplace_back(std::to_string(i), json_value{});
+		return value;
+	};
+	const auto deep = [](std::size_t levels)
+	{
+		json_value value;
+		for (; levels; --levels)
+			value = json_value::array({value});
+		return value;
+	};
+	constexpr auto nodes = pbd::json::max_json_nodes;
+	check(agrees(wide(pbd::json::max_object_fields), nodes, 4096) && !agrees(wide(pbd::json::max_object_fields + 1), nodes, 4096));
+	check(agrees(deep(pbd::json::max_json_depth), nodes, 4096) && !agrees(deep(pbd::json::max_json_depth + 1), nodes, 4096));
+	check(agrees(json_value::string("\"1234"), nodes, 5) && !agrees(json_value::string("\"1234"), nodes, 4));
+	check(!agrees(json_value::string("\xff"), nodes, 4096), "bytes that are not UTF-8");
+	check(!agrees(json_value::object({{"\xff", json_value{}}}), nodes, 4096), "a name that is not UTF-8");
+	check(!agrees(json_value::object({{std::string(4097, 'a'), json_value{}}}), nodes, 65536), "a name longer than any budget");
+	check(!agrees(json_value::object({{"same", json_value{}}, {"other", json_value{}}, {"same", json_value{}}}), nodes, 4096));
 }
 
 PBD_TEST(PbdJsonReaderRandomized, TornTrailingAndDuplicateRecords)
@@ -203,7 +244,7 @@ PBD_TEST(PbdJsonReaderRandomized, TornTrailingAndDuplicateRecords)
 	pbd::test::check(json_parser(R"({"field":0,"\u0066ield":1})").parse().error == "duplicate_key");
 }
 
-PBD_TEST(PbdJsonReaderRandomized, UnicodeAndIntegerEdges)
+PBD_TEST(PbdJsonReaderRandomized, InvalidUnicodeAndIntegersOutOfRangeAreRefused)
 {
 	for (const std::string_view text : {R"("\ud800")", R"("\udfff")", R"("\ud800\u0061")", "\"\xff\"", "\"\xc0\x80\""})
 		pbd::test::check(!json_parser(text).parse().value, "invalid Unicode never becomes a string");
@@ -214,11 +255,11 @@ PBD_TEST(PbdJsonReaderRandomized, UnicodeAndIntegerEdges)
 		const auto parsed = json_parser(text).parse();
 		pbd::test::check(parsed.value.has_value(), "the grammar preserves valid number text");
 		std::uint64_t number = 0;
-		pbd::test::check(!pbd::json::detail::number(&*parsed.value, 0, pbd::json::max_safe_integer, number));
+		pbd::test::check(!pbd::json::number(&*parsed.value, 0, pbd::json::max_safe_integer, number));
 	}
 }
 
-PBD_TEST(PbdJsonReaderRandomized, Budgets)
+PBD_TEST(PbdJsonReaderRandomized, ADocumentPastItsBudgetIsRefused)
 {
 	for (const auto text : documents)
 	{

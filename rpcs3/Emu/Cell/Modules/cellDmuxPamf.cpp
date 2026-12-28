@@ -7,6 +7,7 @@
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "sysPrxForUser.h"
 #include "util/asm.hpp"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 
 #include "cellDmuxPamf.h"
 #include <ranges>
@@ -325,7 +326,9 @@ u32 dmux_pamf_base::video_stream<avc>::parse_stream(std::span<const u8> stream)
 					if (!avc && code == M2V_SEQUENCE_END)
 					{
 						cellDmuxPamf.warning("M2V sequence end code in cache");
-						const auto window = pack_window(stream);
+						// LLE always goes on by four bytes, even past the end of the stream. PBD: so does the supported title, within
+						// the pack; any other title stops at the end of the stream, as in upstream.
+						const auto window = pbd::supported_title::running() ? pack_window(stream) : stream;
 						stream_it = window.first(std::min(sizeof(u32), window.size())).end();
 					}
 
@@ -710,12 +713,13 @@ bool dmux_pamf_base::process_next_pack()
 			// While LLE is actually searching the entire section for a pack start code or program end code,
 			// it doesn't set its current reading position to the address where it found the code, so it would bug out if there isn't one at the start of the section
 
+			// PBD: in the supported title the section is searched as LLE does. Any other title looks at its start only, as in upstream.
 			const auto code = [&]
 			{
 				for (usz offset = 0; offset <= pack.size() - sizeof(u32); ++offset)
 				{
 					const auto found = read_from_ptr<be_t<u32>>(pack, offset);
-					if (found == PACK_START || found == PROG_END)
+					if (found == PACK_START || found == PROG_END || !pbd::supported_title::running())
 						return found;
 				}
 				return be_t<u32>{};

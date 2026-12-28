@@ -1,6 +1,7 @@
 #include "pbd_test.h"
 
 #include "Emu/PBD/core/input/pbd_controller_takeover.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 
 #include <string>
 #include <vector>
@@ -19,7 +20,7 @@ namespace
 	}
 } // namespace
 
-PBD_TEST(PbdControllerTakeover, TakeoverChecks)
+PBD_TEST(PbdControllerTakeover, APressHeldWhilePlayerOneIsQuietTakesPlayerOneOver)
 {
 	detector d;
 	// Watching starts with both pads released and Player 1 quiet.
@@ -28,6 +29,14 @@ PBD_TEST(PbdControllerTakeover, TakeoverChecks)
 	check(!d.observe(416, false, pads(true, false)), "still too short");
 	const auto chosen = d.observe(448, false, pads(true, false));
 	check(chosen && *chosen == xinput_0, "a press held 40 ms while Player 1 is quiet takes Player 1 over");
+}
+
+PBD_TEST(PbdControllerTakeover, TheNextTakeoverNeedsEveryPadReleasedAndTheCooldownOver)
+{
+	detector d;
+	d.observe(0, false, pads(false, false));
+	d.observe(400, false, pads(true, false));
+	check(d.observe(448, false, pads(true, false)) == xinput_0);
 
 	// After a takeover every pad must be released again, and nothing switches within the cooldown.
 	check(!d.observe(500, false, pads(true, true)), "pads held through the takeover do not count");
@@ -38,7 +47,7 @@ PBD_TEST(PbdControllerTakeover, TakeoverChecks)
 	check(next && *next == ds4_2, "a press that began inside the cooldown counts once it is over");
 }
 
-PBD_TEST(PbdControllerTakeover, QuietChecks)
+PBD_TEST(PbdControllerTakeover, APressDuringPlayerOnesPlayNeverTakesOver)
 {
 	detector d;
 	d.observe(0, false, pads(false, false));
@@ -50,7 +59,10 @@ PBD_TEST(PbdControllerTakeover, QuietChecks)
 	// Player 1 was active at 1000: a press 300 ms after that may count.
 	check(!d.observe(2200, false, pads(true, false)), "a new press");
 	check(d.observe(2250, false, pads(true, false)) == xinput_0, "it counts once Player 1 has been quiet long enough");
+}
 
+PBD_TEST(PbdControllerTakeover, PlayerOnesOwnPadListedTwiceNeverTakesOver)
+{
 	// Player 1's own pad listed a second time: its press shows there a moment before Player 1 reports it.
 	detector twin;
 	const std::vector<reading> released{{sdl_twin, false}}, pressed{{sdl_twin, true}};
@@ -61,7 +73,7 @@ PBD_TEST(PbdControllerTakeover, QuietChecks)
 	check(!twin.observe(1500, false, pressed), "nor once Player 1 goes quiet with the press still held");
 }
 
-PBD_TEST(PbdControllerTakeover, StartChecks)
+PBD_TEST(PbdControllerTakeover, APadHeldAtTheStartCountsOnlyAfterItsRelease)
 {
 	detector d;
 	// A pad held when watching starts, or one stuck down, never takes over until it has been seen released.
@@ -70,14 +82,20 @@ PBD_TEST(PbdControllerTakeover, StartChecks)
 	check(!d.observe(1000, false, pads(false, false)), "released");
 	check(!d.observe(1400, false, pads(true, false)), "pressed again");
 	check(d.observe(1450, false, pads(true, false)) == xinput_0, "now it counts");
+}
 
+PBD_TEST(PbdControllerTakeover, APadThatComesBackMustBeSeenReleasedFirst)
+{
 	// A pad that leaves the list is forgotten: listed again, it must be seen released first.
 	detector e;
 	e.observe(0, false, pads(false, false));
 	e.observe(100, false, {{ds4_2, false}});
 	check(!e.observe(500, false, pads(true, false)), "listed again with a button down");
 	check(!e.observe(600, false, pads(true, false)), "not seen released since it came back");
+}
 
+PBD_TEST(PbdControllerTakeover, PlayerOneCountsAsActiveAtTheFirstPoll)
+{
 	// Player 1 counts as active at the first poll, so a press then needs quiet_ms more.
 	detector f;
 	check(!f.observe(0, false, {{xinput_0, false}}), "first poll");
@@ -85,7 +103,7 @@ PBD_TEST(PbdControllerTakeover, StartChecks)
 	check(!f.observe(200, false, {{xinput_0, true}}), "the press began within quiet_ms of the first poll");
 }
 
-PBD_TEST(PbdControllerTakeover, ReleaseChecks)
+PBD_TEST(PbdControllerTakeover, TheTakeoverPressStaysOutOfTheGameUntilItsRelease)
 {
 	// The takeover press (Cross at character select) stays out of the game until the new Player 1 releases it.
 	release_hold hold;
@@ -95,24 +113,38 @@ PBD_TEST(PbdControllerTakeover, ReleaseChecks)
 		"the held takeover press stays out for as long as it is held");
 	check(!hold.observe(1516, false) && !hold.active(), "released, the pad plays");
 	check(!hold.observe(1532, true), "the next press is the player's own");
+}
 
+PBD_TEST(PbdControllerTakeover, APadNotReadYetStaysHeld)
+{
+	release_hold hold;
 	// The new pad's handler may not have reported the press yet after the rebind: an empty first poll still holds.
 	hold.start(2000);
 	check(hold.observe(2000, false) && hold.observe(2016, false), "a pad not read yet stays held");
 	check(hold.observe(2048, true) && hold.observe(2200, true), "its press, once reported, stays out");
 	check(!hold.observe(2216, false), "and its release ends the hold");
+}
 
+PBD_TEST(PbdControllerTakeover, APadThatNeverShowsThePressPlaysAfterTheFirstPoll)
+{
+	release_hold hold;
 	// A press released before the pad was first read: nothing shows, and the hold ends after first_poll_ms.
 	hold.start(3000);
 	check(hold.observe(3000 + first_poll_ms - 1, false), "held until first_poll_ms");
 	check(!hold.observe(3000 + first_poll_ms, false) && !hold.active(), "a pad that never showed the press plays after first_poll_ms");
+}
 
+PBD_TEST(PbdControllerTakeover, EveryTakeoverHoldsItsOwnPress)
+{
+	release_hold hold;
+	hold.start(1000);
+	check(hold.observe(1000, true) && !hold.observe(1016, false));
 	// A new takeover starts the hold afresh.
 	hold.start(4000);
 	check(hold.active() && hold.observe(4000, true), "every takeover holds its own press");
 }
 
-PBD_TEST(PbdControllerTakeover, NoticeChecks)
+PBD_TEST(PbdControllerTakeover, ANoticeNamesThePadOnceAndShowsForItsTime)
 {
 	std::uint64_t seen = 0;
 	check(!take_new(seen), "no notice before a takeover");
@@ -120,5 +152,5 @@ PBD_TEST(PbdControllerTakeover, NoticeChecks)
 	const auto text = take_new(seen);
 	check(text && text->find(xinput_0.device) != std::string::npos, "the notice names the pad");
 	check(!take_new(seen), "each notice is taken once");
-	check(current().until_ms > steady_ms() && current().until_ms <= steady_ms() + notice_ms, "it shows for notice_ms");
+	check(current().until_ms > pbd::steady_ms() && current().until_ms <= pbd::steady_ms() + notice_ms, "it shows for notice_ms");
 }

@@ -8,17 +8,10 @@
 namespace pbd
 {
 	// The input script runtime sets this when its sequence anchors to the fight; the pad reads check it on the PPU threads.
-	struct fight_tape_mode
-	{
-		std::atomic<bool> anchored{false};
-	};
-	namespace detail
-	{
-		inline fight_tape_mode fight_tape;
-	}
 	inline std::atomic<bool>& input_script_fight_mode() noexcept
 	{
-		return detail::fight_tape.anchored;
+		static std::atomic<bool> anchored{false};
+		return anchored;
 	}
 
 	class fight_tape_clock
@@ -32,7 +25,7 @@ namespace pbd
 		{
 			// The recorder omits the match initializer's input: inputOffset N names input boundary match_start + N + 1.
 			// Its round snapshot is taken after this update's input, so frame zero is the next applied input boundary.
-			if (pbd::supported_game::battle_scene(scene) && pending == 4 && ordinal == 0)
+			if (pbd::supported_game::battle_scene(scene) && pending == pbd::supported_game::battle_phase::round_call && ordinal == 0)
 			{
 				auto expected = unset;
 				m_anchor.compare_exchange_strong(expected, static_cast<std::uint64_t>(boundary) + 1, std::memory_order_acq_rel);

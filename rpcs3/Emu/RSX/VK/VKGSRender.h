@@ -15,9 +15,10 @@
 #include "VKFormats.h"
 #include "VKOverlays.h"
 #include "VKProgramBuffer.h"
+#include "pbd_frame_readback.h"
 #include "util/pbd_frame_copy.h"
-#include "Emu/PBD/core/display/pbd_screen_check.h"
 #include "Emu/PBD/core/display/pbd_swapchain_rebuild.h"
+#include "Emu/PBD/emulator/display/pbd_present_pacing.h"
 #include "VKFramebuffer.h"
 #include "VKShaderInterpreter.h"
 #include "VKQueryPool.h"
@@ -237,6 +238,7 @@ private:
 
 	void flush_command_queue(bool hard_sync = false, bool do_not_switch = false);
 	void queue_swap_request();
+	void pbd_queue_unshown_frame();
 	void frame_context_cleanup(vk::frame_context_t *ctx);
 	void advance_queued_frames();
 	void present(vk::frame_context_t *ctx);
@@ -244,42 +246,24 @@ private:
 
 	vk::viewable_image* get_present_source(vk::present_surface_info* info, const rsx::avconf& avconfig);
 
-	// Black-frame probe (PBD_BLACK_PROBE=<abs path .jsonl>, record only): a sparse 32x18 grid of the presented
-	// source is copied into a small host-visible buffer per frame context and read when that context's swap command buffer has
-	// completed (frame_context_cleanup), so the probe never stalls the renderer it is diagnosing.
-	struct pbd_black_probe_slot
-	{
-		std::unique_ptr<vk::buffer> buf;
-		bool pending = false;
-		u32 kind = 0, marker = 0, index = 0, w = 0, h = 0, fmt = 0, src = 0, samples = 0;
-		u64 flip = 0, t_ns = 0;
-	};
-	std::vector<pbd_black_probe_slot> m_pbd_bp_slots;
-	u32 m_pbd_present_src = 0; // 1 surface store, 2 texture cache, 3 upload from guest memory; +10 = force-cast copy
+	// What the PBD layer reads back from presented frames (pbd_frame_readback.h). The pbd_* and clips_* functions are in
+	// pbd_present.cpp.
+	// Where the image came from, for the black-frame probe: 1 surface store, 2 texture cache, 3 upload from guest memory; +10 =
+	// force-cast copy.
+	u32 m_pbd_present_src = 0;
+#ifdef PBD_DIAGNOSTIC_BUILD
+	pbd::frame_slots<pbd::black_probe_slot> m_pbd_bp_slots;
 	void pbd_black_probe_record(const rsx::display_flip_info_t& info, vk::viewable_image* image, u32 w, u32 h, u64 flip);
 	void pbd_black_probe_resolve(vk::frame_context_t* ctx);
-	struct pbd_photo_slot
-	{
-		std::unique_ptr<vk::buffer> buffer;
-		u64 ticket = 0, generation = 0, flip = 0;
-		u32 width = 0, height = 0;
-		bool bgra = false;
-	};
-	std::vector<pbd_photo_slot> m_pbd_photo_slots;
+#endif
+	pbd::frame_slots<pbd::photo_slot> m_pbd_photo_slots;
 	void pbd_photo_record(vk::image* image, u32 width, u32 height, u64 ticket, u64 generation, u64 flip);
 	void pbd_photo_resolve(vk::frame_context_t* ctx);
-	// On-screen check (Emu/PBD/core/display/pbd_screen_check.h): when the game host asks, the check's 16 points of the image about to
-	// be presented, overlays included, are copied into a small host-visible buffer and answered once the frame has
-	// completed.
-	struct pbd_screen_check_slot
-	{
-		std::unique_ptr<vk::buffer> buf;
-		bool pending = false, bgra = false;
-		pbd::screen_check::frame_colours colours;
-	};
-	std::vector<pbd_screen_check_slot> m_pbd_screen_slots;
+	pbd::frame_slots<pbd::screen_check_slot> m_pbd_screen_slots;
 	void pbd_screen_check_record(VkImage target, VkImageLayout& layout, const VkImageSubresourceRange& range);
 	void pbd_screen_check_resolve(vk::frame_context_t* ctx);
+	void pbd_read_back(vk::frame_context_t* ctx); // everything recorded with this frame, which has completed
+	void pbd_drop_readbacks();                    // before the frame contexts are destroyed
 	// A surface the driver reported lost is created again for the same window before the next swapchain.
 	bool m_pbd_surface_lost = false;
 	// Rebuilds that only a suboptimal report asks for, for an unchanged window, are bounded (Emu/PBD/core/display/pbd_swapchain_rebuild.h).
@@ -292,19 +276,14 @@ private:
 	void pbd_suboptimal();
 	void pbd_log_status(const char* call, VkResult status);
 	void pbd_log_window(std::string_view made_for);
+	// Counts a rebuild for the bounds above and returns its reasons for the new swapchain's log line.
+	std::string pbd_note_rebuild(const sizeu& previous, uptr monitor);
 	bool pbd_rebuild_swapchain();
-	struct clip_readback
-	{
-		std::unique_ptr<vk::buffer> pixels;
-		const void* mapped = nullptr;
-		std::shared_ptr<std::atomic<bool>> copying = std::make_shared<std::atomic<bool>>(false);
-		const vk::frame_context_t* frame = nullptr; // The frame context whose completion makes the copy readable.
-		u32 width = 0, height = 0;
-		bool pending = false, bgra = false;
-		u64 time_us = 0;
-		~clip_readback() { if (mapped && pixels) pixels->unmap(); }
-	};
-	std::vector<std::unique_ptr<clip_readback>> m_clip_readbacks;
+	pbd::present_pacing::cadence m_pbd_present_rhythm;
+	pbd::present_pacing::stats m_pbd_present_stats;
+	void pbd_hold_present();
+	void pbd_note_presented(const rsx::display_flip_info_t& info, const vk::image* image, u64 flip, u32 width, u32 height, u32 pitch);
+	std::vector<std::unique_ptr<pbd::clip_readback>> m_clip_readbacks;
 	pbd::clips::frame_copy m_clip_copies;
 	bool clips_record(vk::image* image, u32 width, u32 height, u32 left = 0);
 	void clips_resolve(vk::frame_context_t* ctx);

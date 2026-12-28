@@ -30,9 +30,7 @@ namespace
 			std::numeric_limits<std::int32_t>::min(), 1};
 		m.segment = {1, 2, 3, 4, 5, 6, largest, 0x8000ffff, largest, 0x7fffffff, largest};
 		m.gate = {7, 8, largest};
-		m.digests = {9, 10, 11, 12, 1, {}, 13, largest};
-		for (std::size_t k = 0; k < m.digests.map.size(); k++)
-			m.digests.map[k] = static_cast<std::uint8_t>(0x80 + k);
+		m.digests = {9, 10, 11, 12, 13, largest};
 		return m;
 	}
 
@@ -78,9 +76,9 @@ PBD_TEST(PbdPeerConformance, BothRolesRoundTripEveryWindowSizeAndExtremeFields)
 
 PBD_TEST(PbdPeerConformance, EmptyInputsAndExtremeEndFieldsHaveGoldenBytes)
 {
-	const std::array<std::uint8_t, 204> empty{
+	const std::array<std::uint8_t, 168> empty{
 		0x50, 0x42, 0x44, 0x2d, 0x50, 0x45, 0x45, 0x52,
-		0x0c, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
+		0x0e, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
 	const auto written = encode({});
 	check(std::equal(empty.begin(), empty.end(), written.begin(), written.end()));
 	message::input_message actual;
@@ -110,6 +108,30 @@ PBD_TEST(PbdPeerConformance, EveryInputWindowRejectsAllTruncationsAndTrailingByt
 	}
 }
 
+PBD_TEST(PbdPeerConformance, AButtonWordOrCustomSlotNoSenderWritesIsRefused)
+{
+	auto expected = sample(1, 2);
+	auto wire = encode(expected);
+	for (auto offset : {54u, 63u}) // the upper half of either entry's button word
+	{
+		auto bad = wire;
+		bad[offset] = 1;
+		refuse_input(bad, expected);
+	}
+	const auto with_slots = [&](std::uint32_t slot, std::uint32_t previous)
+	{
+		expected.segment.look_slot = slot;
+		expected.segment.prev_look_slot = previous;
+		std::array<std::uint8_t, message::max_input_bytes> out;
+		return bytes(out.begin(), out.begin() + message::encode_input(expected, out));
+	};
+	wire = with_slots(message::max_look_slot, 1);
+	message::input_message actual;
+	check(message::read_input(wire, 0, largest, actual) == message::input_check::valid && actual == expected);
+	refuse_input(with_slots(message::max_look_slot + 1, 1), expected);
+	refuse_input(with_slots(0, largest), expected);
+}
+
 PBD_TEST(PbdPeerConformance, EncodingRefusesShortBuffersAndExcessCountsWithoutWriting)
 {
 	// The encoder takes a buffer of exactly max_input_bytes, so a shorter or unsized one does not compile.
@@ -129,50 +151,54 @@ PBD_TEST(PbdPeerConformance, EncodingRefusesShortBuffersAndExcessCountsWithoutWr
 	}
 }
 
-PBD_TEST(PbdPeerConformance, BothInputMagicsEnforceVersionCountRoleAndSession)
+PBD_TEST(PbdPeerConformance, MoreInputsThanAMessageHoldsAreRefusedAlsoWhenTheLengthFits)
 {
-	const auto expected = sample(1, 1);
-	for (const auto& magic : {message::input_magic, message::old_input_magic})
+	// The opponent signs its own packets, so the count can be too high in one whose length agrees with it.
+	const auto full = sample(1, message::max_inputs);
+	auto wire = encode(full);
+	const bytes entry(wire.begin() + message::input_head::entries, wire.begin() + message::input_head::entries + message::entry_bytes);
+	for (std::uint32_t count = message::max_inputs + 1; count <= message::max_inputs + 20; count++)
 	{
-		auto wire = encode(expected);
-		std::copy(magic.begin(), magic.end(), wire.begin());
-		message::input_message actual;
-		check(message::read_input(wire, 0, largest, actual) == message::input_check::valid);
-		check(actual == expected);
-		check(message::check_input(wire, 1, largest) == message::input_check::bad_message);
-		check(message::check_input(wire, 0, 0) == message::input_check::other_session);
-		for (auto offset : {8u, 12u, 44u})
-		{
-			auto bad = wire;
-			bad[offset] = 0xff;
-			refuse_input(bad, expected);
-		}
+		wire.insert(wire.begin() + message::input_head::entries, entry.begin(), entry.end());
+		wire[message::input_head::count] = static_cast<std::uint8_t>(count);
+		refuse_input(wire, full);
 	}
 }
 
-PBD_TEST(PbdPeerConformance, BothEndMagicsRefuseEveryTruncationVersionRoleAndSession)
+PBD_TEST(PbdPeerConformance, AnInputMessageEnforcesMagicVersionCountRoleAndSession)
+{
+	const auto expected = sample(1, 1);
+	const auto wire = encode(expected);
+	check(message::check_input(wire, 0, largest) == message::input_check::valid);
+	check(message::check_input(wire, 1, largest) == message::input_check::bad_message);
+	check(message::check_input(wire, 0, 0) == message::input_check::other_session);
+	for (auto offset : {0u, 8u, 12u, 44u})
+	{
+		auto bad = wire;
+		bad[offset] = 0xff;
+		refuse_input(bad, expected);
+	}
+}
+
+PBD_TEST(PbdPeerConformance, AnEndMessageRefusesEveryTruncationVersionRoleAndSession)
 {
 	for (auto role : {0u, 1u})
 	{
 		const message::end_message expected{role, largest, largest, largest};
-		for (const auto& magic : {message::end_magic, message::old_end_magic})
+		const auto wire = message::encode_end(expected);
+		check(message::read_end(wire, role ^ 1, largest) == expected);
+		for (std::size_t size = 0; size < wire.size(); size++)
+			check(!message::read_end(std::span(wire).first(size), role ^ 1, largest));
+		check(!message::read_end(wire, role, largest));
+		check(!message::read_end(wire, role ^ 1, 0));
+		for (auto format : {0u, 2u, 0xffu})
 		{
-			auto wire = message::encode_end(expected);
-			std::copy(magic.begin(), magic.end(), wire.begin());
-			check(message::read_end(wire, role ^ 1, largest) == expected);
-			for (std::size_t size = 0; size < wire.size(); size++)
-				check(!message::read_end(std::span(wire).first(size), role ^ 1, largest));
-			check(!message::read_end(wire, role, largest));
-			check(!message::read_end(wire, role ^ 1, 0));
-			for (auto format : {0u, 2u, 0xffu})
-			{
-				auto bad = wire;
-				bad[8] = static_cast<std::uint8_t>(format);
-				check(!message::read_end(bad, role ^ 1, largest));
-			}
-			bytes oversized(wire.begin(), wire.end());
-			oversized.push_back(0);
-			check(!message::read_end(oversized, role ^ 1, largest));
+			auto bad = wire;
+			bad[8] = static_cast<std::uint8_t>(format);
+			check(!message::read_end(bad, role ^ 1, largest));
 		}
+		bytes oversized(wire.begin(), wire.end());
+		oversized.push_back(0);
+		check(!message::read_end(oversized, role ^ 1, largest));
 	}
 }

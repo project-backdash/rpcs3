@@ -4,27 +4,24 @@
 #if defined(_WINDOWS_) || defined(_WINSOCK2API_)
 #error Diagnostic core headers must not expose Windows declarations
 #endif
+#include "pbd_test.h"
+#include "pbd_test_directory.h"
+#include "test_switches.h"
+
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#ifdef PBD_DIAGNOSTIC_STANDALONE
-#include <iostream>
-static void check(bool value)
-{
-	if (!value)
-		throw std::runtime_error("check failed");
-}
-#define DIAGNOSTIC_TEST(name) void name()
-#else
-#include "pbd_test.h"
 using pbd::test::check;
-#define DIAGNOSTIC_TEST(name) PBD_TEST(PbdDiagnosticFile, name)
-#endif
 
 namespace
 {
@@ -136,7 +133,7 @@ namespace
 	}
 } // namespace
 
-DIAGNOSTIC_TEST(FailedWriteDoesNotChangeConfirmedHashes)
+PBD_TEST(PbdDiagnosticFile, FailedWriteDoesNotChangeConfirmedHashes)
 {
 	reset();
 	pbd::diagnostics::bounded_file<disk> baseline;
@@ -158,7 +155,7 @@ DIAGNOSTIC_TEST(FailedWriteDoesNotChangeConfirmedHashes)
 	}
 }
 
-DIAGNOSTIC_TEST(CapKeepsStartAndNewestTailWithoutChangingHashes)
+PBD_TEST(PbdDiagnosticFile, CapKeepsStartAndNewestTailWithoutChangingHashes)
 {
 	reset();
 	auto limits = std::make_shared<pbd::diagnostics::budget>(std::array<std::uint64_t, 5>{4096, 4096, 4096, 4096, 4096}, false);
@@ -180,7 +177,7 @@ DIAGNOSTIC_TEST(CapKeepsStartAndNewestTailWithoutChangingHashes)
 	check(confirmed(baseline) == expected);
 }
 
-DIAGNOSTIC_TEST(SharedCapStopsOnlyOutputAndKeepsConfirmedHashes)
+PBD_TEST(PbdDiagnosticFile, SharedCapStopsOnlyOutputAndKeepsConfirmedHashes)
 {
 	reset();
 	pbd::diagnostics::bounded_file<disk> baseline;
@@ -198,7 +195,7 @@ DIAGNOSTIC_TEST(SharedCapStopsOnlyOutputAndKeepsConfirmedHashes)
 	check(disk::calls == calls);
 }
 
-DIAGNOSTIC_TEST(SharedBudgetCountsOtherFilesReopensAndMarkers)
+PBD_TEST(PbdDiagnosticFile, SharedBudgetCountsOtherFilesReopensAndMarkers)
 {
 	reset();
 	auto limits = std::make_shared<pbd::diagnostics::budget>(std::array<std::uint64_t, 5>{1024, 1024, 1024, 1024, 1024}, false);
@@ -217,7 +214,7 @@ DIAGNOSTIC_TEST(SharedBudgetCountsOtherFilesReopensAndMarkers)
 	check(total() <= 1024);
 }
 
-DIAGNOSTIC_TEST(DisposableCapCannotStarveTheHealthSnapshot)
+PBD_TEST(PbdDiagnosticFile, DisposableCapCannotStarveTheHealthSnapshot)
 {
 	reset();
 	auto limits = std::make_shared<pbd::diagnostics::budget>(std::array<std::uint64_t, 5>{8192, 8192, 8192, 8192, 8192});
@@ -237,7 +234,7 @@ DIAGNOSTIC_TEST(DisposableCapCannotStarveTheHealthSnapshot)
 	check(total() <= 8192);
 }
 
-DIAGNOSTIC_TEST(TracesCannotStarveTheMismatchBundle)
+PBD_TEST(PbdDiagnosticFile, TracesCannotStarveTheMismatchBundle)
 {
 	reset();
 	auto limits = std::make_shared<pbd::diagnostics::budget>();
@@ -250,7 +247,7 @@ DIAGNOSTIC_TEST(TracesCannotStarveTheMismatchBundle)
 	check(!bundle.stopped());
 }
 
-DIAGNOSTIC_TEST(PeerTransportKeepsItsNewestRowsAfterTheSharedAllowanceIsSpent)
+PBD_TEST(PbdDiagnosticFile, PeerTransportKeepsItsNewestRowsAfterTheSharedAllowanceIsSpent)
 {
 	reset();
 	auto limits = std::make_shared<pbd::diagnostics::budget>();
@@ -266,7 +263,7 @@ DIAGNOSTIC_TEST(PeerTransportKeepsItsNewestRowsAfterTheSharedAllowanceIsSpent)
 		  disk::files["late/peer-transport.jsonl.tail.1"].find(newest) != std::string::npos);
 }
 
-DIAGNOSTIC_TEST(PeerTransportCannotSpendTheSharedAllowance)
+PBD_TEST(PbdDiagnosticFile, PeerTransportCannotSpendTheSharedAllowance)
 {
 	reset();
 	const auto idle = shared_room(std::make_shared<pbd::diagnostics::budget>(), "idle");
@@ -280,7 +277,29 @@ DIAGNOSTIC_TEST(PeerTransportCannotSpendTheSharedAllowance)
 	check(shared_room(limits, "busy") == idle);
 }
 
-DIAGNOSTIC_TEST(FreezeRecordsOutliveTheSharedAllowance)
+PBD_TEST(PbdDiagnosticFile, LaterStallsKeepTheFirstRecordOfThisRun)
+{
+	const pbd::test::temporary_directory folder;
+	const auto& root = folder.path;
+	const auto path = root / "freeze-probe.txt";
+	{
+		std::ofstream previous(path);
+		previous << "old run\n";
+		check(previous.good());
+	}
+	{
+		pbd::diagnostics::file log;
+		check(pbd::diagnostics::write_freeze(log, root, "first\n"));
+		check(pbd::diagnostics::write_freeze(log, root, "second\n"));
+	}
+	{
+		std::ifstream input(path, std::ios::binary);
+		const std::string text(std::istreambuf_iterator<char>{input}, {});
+		check(text == "first\nsecond\n");
+	}
+}
+
+PBD_TEST(PbdDiagnosticFile, FreezeRecordsOutliveTheSharedAllowance)
 {
 	reset();
 	auto limits = std::make_shared<pbd::diagnostics::budget>();
@@ -307,13 +326,13 @@ DIAGNOSTIC_TEST(FreezeRecordsOutliveTheSharedAllowance)
 		  disk::files["stalls/freeze-probe.txt.tail.1"].find(newest) != std::string::npos);
 }
 
-DIAGNOSTIC_TEST(RealFilesRetainCompleteTextRowsAndOverwriteSnapshot)
+PBD_TEST(PbdDiagnosticFile, RealFilesRetainCompleteTextRowsAndOverwriteSnapshot)
 {
-	const auto root = std::filesystem::temp_directory_path() / ("pbd-diagnostic-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-	std::filesystem::create_directory(root);
+	const pbd::test::temporary_directory folder;
+	const auto& root = folder.path;
 	{
 		pbd::diagnostics::file file;
-		const auto path = (root / "tick-boundary.jsonl").string();
+		const auto path = pbd::env::to_utf8(root / "tick-boundary.jsonl");
 		check(file.open(path, false, {}, 512));
 		for (int i = 0; i < 200; ++i)
 		{
@@ -331,7 +350,7 @@ DIAGNOSTIC_TEST(RealFilesRetainCompleteTextRowsAndOverwriteSnapshot)
 				check(line.front() == '{' && line.back() == '}');
 		}
 		pbd::diagnostics::file snapshot;
-		check(snapshot.open((root / "session-health.snapshot").string()));
+		check(snapshot.open(pbd::env::to_utf8(root / "session-health.snapshot")));
 		const std::string page(4096, 'a');
 		for (int i = 0; i < 2000; ++i)
 		{
@@ -339,49 +358,42 @@ DIAGNOSTIC_TEST(RealFilesRetainCompleteTextRowsAndOverwriteSnapshot)
 			check(snapshot.write(page.data(), page.size()) == page.size());
 		}
 	}
-	std::filesystem::remove_all(root);
 }
 
-DIAGNOSTIC_TEST(ReplacingAFileDoesNotAttachPreviousRetainedTails)
+PBD_TEST(PbdDiagnosticFile, ReplacingAFileDoesNotAttachPreviousRetainedTails)
 {
-	const auto root = std::filesystem::temp_directory_path() / ("pbd-diagnostic-replace-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-	std::filesystem::create_directory(root);
-	const auto path = (root / "RPCS3.log").string();
+	const pbd::test::temporary_directory folder;
+	const auto& root = folder.path;
+	const auto path = pbd::env::to_utf8(root / "RPCS3.log");
 	pbd::diagnostics::file output;
 	check(output.open(path, false, {}, 512));
 	const std::string row = "previous game diagnostic row\n";
 	for (int i = 0; i < 100; ++i)
 		check(output.write(row.data(), row.size()) == row.size());
 	output.close();
-	check(std::filesystem::exists(path + ".stopped"));
+	check(std::filesystem::exists(root / "RPCS3.log.stopped"));
 	check(output.open(path, true, {}, 512));
 	check(output.write("new game\n", 9) == 9);
 	output.close();
-	check(!std::filesystem::exists(path + ".tail.0"));
-	check(!std::filesystem::exists(path + ".tail.1"));
-	check(!std::filesystem::exists(path + ".stopped"));
-	std::filesystem::remove_all(root);
+	check(!std::filesystem::exists(root / "RPCS3.log.tail.0"));
+	check(!std::filesystem::exists(root / "RPCS3.log.tail.1"));
+	check(!std::filesystem::exists(root / "RPCS3.log.stopped"));
 }
 
-DIAGNOSTIC_TEST(RealDiagnosticFaultIsExplicitAndLeavesHashesUnchanged)
+PBD_TEST(PbdDiagnosticFile, RealDiagnosticFaultIsExplicitAndLeavesHashesUnchanged)
 {
-	const auto root = std::filesystem::temp_directory_path() / ("pbd-diagnostic-fault-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-	std::filesystem::create_directory(root);
-	const auto set = [](const char* name, const char* value)
-	{
-		pbd::env::set_utf8(name, value);
-	};
-	set("PBD_DIAGNOSTIC_TEST_FAIL_FILE", "update-inputs.jsonl");
-	set("PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES", "24");
-	set("PBD_DIAGNOSTIC_TEST_MODE", "");
+	const pbd::test::temporary_directory folder;
+	const auto& root = folder.path;
+	pbd::test::test_switches switches{{"PBD_DIAGNOSTIC_TEST_FAIL_FILE", "update-inputs.jsonl"},
+		{"PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES", "24"}, {"PBD_DIAGNOSTIC_TEST_MODE", std::nullopt}};
 	pbd::diagnostics::file baseline;
-	check(baseline.open((root / "update-inputs.jsonl").string()));
+	check(baseline.open(pbd::env::to_utf8(root / "update-inputs.jsonl")));
 	const auto expected = confirmed(baseline);
 	check(!baseline.stopped());
 	baseline.close();
-	set("PBD_DIAGNOSTIC_TEST_MODE", "1");
+	switches.set("PBD_DIAGNOSTIC_TEST_MODE", "1");
 	pbd::diagnostics::file fault;
-	check(fault.open((root / "update-inputs.jsonl").string(), true));
+	check(fault.open(pbd::env::to_utf8(root / "update-inputs.jsonl"), true));
 	check(confirmed(fault) == expected);
 #ifdef PBD_DIAGNOSTIC_BUILD
 	check(fault.stopped());
@@ -396,28 +408,25 @@ DIAGNOSTIC_TEST(RealDiagnosticFaultIsExplicitAndLeavesHashesUnchanged)
 	fault.close();
 #endif
 	pbd::diagnostics::file other;
-	check(other.open((root / "peer-transport.jsonl").string()));
+	check(other.open(pbd::env::to_utf8(root / "peer-transport.jsonl")));
 	check(confirmed(other) == expected);
 	check(!other.stopped());
 	other.close();
-	set("PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES", "24bad");
+	switches.set("PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES", "24bad");
 	pbd::diagnostics::file invalid;
-	check(invalid.open((root / "update-inputs.jsonl").string(), true));
+	check(invalid.open(pbd::env::to_utf8(root / "update-inputs.jsonl"), true));
 	check(confirmed(invalid) == expected);
 	check(!invalid.stopped());
 	invalid.close();
-	for (const auto* name : {"PBD_DIAGNOSTIC_TEST_MODE", "PBD_DIAGNOSTIC_TEST_FAIL_FILE", "PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES"})
-		set(name, "");
-	std::filesystem::remove_all(root);
 }
 
-DIAGNOSTIC_TEST(MismatchBundleChecksEveryWriteAndFlush)
+PBD_TEST(PbdDiagnosticFile, MismatchBundleChecksEveryWriteAndFlush)
 {
 	struct region
 	{
 		unsigned tag;
 		std::array<unsigned char, 1> r0, r1, r2;
-		pbd::mismatch_bundle::transition witness{};
+		pbd::mismatch_bundle::transition transition{};
 	};
 	std::array<region, 2> slots{{{1, {1}, {2}, {3}}, {2, {4}, {5}, {6}}}};
 	// A delayed decoder leaves one resource on state 4. The other three are ready.
@@ -433,7 +442,7 @@ DIAGNOSTIC_TEST(MismatchBundleChecksEveryWriteAndFlush)
 	word(0x100965dc, 2);
 	word(0x100965fc, 3);
 	word(0x100965e0, 3);
-	for (unsigned id : {15, 16, 21, 22})
+	for (unsigned id : {15u, 16u, 21u, 22u})
 	{
 		const unsigned ptr = 0x20000000 + id * 0x100;
 		word(0x106c7b0c + 8 * id, ptr);
@@ -450,7 +459,7 @@ DIAGNOSTIC_TEST(MismatchBundleChecksEveryWriteAndFlush)
 		return true;
 	};
 	std::array<unsigned char, 0x11a0> actors{};
-	auto& observed = slots[1].witness;
+	auto& observed = slots[1].transition;
 	observed.capture(read, actors);
 	observed.posted = 0x100000002ull;
 	observed.polls.reader(0x8001000a);
@@ -461,10 +470,10 @@ DIAGNOSTIC_TEST(MismatchBundleChecksEveryWriteAndFlush)
 	// On ring reuse a stale serial and an invalid group cannot inherit readiness.
 	word(0x106c7b10 + 8 * 15, 0);
 	word(0x100965dc, 0xffffffff);
-	slots[0].witness = observed;
-	slots[0].witness.capture(read, actors);
-	check(!slots[0].witness.polls.reader_count && !slots[0].witness.polls.decoder_count);
-	check(slots[0].witness.ready == 8 && slots[0].witness.posted == 0);
+	slots[0].transition = observed;
+	slots[0].transition.capture(read, actors);
+	check(!slots[0].transition.polls.reader_count && !slots[0].transition.polls.decoder_count);
+	check(slots[0].transition.ready == 8 && slots[0].transition.posted == 0);
 	struct sink
 	{
 		bool opened = true, flushed = true;
@@ -518,23 +527,3 @@ DIAGNOSTIC_TEST(MismatchBundleChecksEveryWriteAndFlush)
 	flush_failed.flushed = false;
 	check(pbd::mismatch_bundle::write(flush_failed, 1, region_at).state == pbd::mismatch_bundle::status::partial);
 }
-
-#ifdef PBD_DIAGNOSTIC_STANDALONE
-int main()
-{
-	MismatchBundleChecksEveryWriteAndFlush();
-	FailedWriteDoesNotChangeConfirmedHashes();
-	CapKeepsStartAndNewestTailWithoutChangingHashes();
-	SharedCapStopsOnlyOutputAndKeepsConfirmedHashes();
-	SharedBudgetCountsOtherFilesReopensAndMarkers();
-	DisposableCapCannotStarveTheHealthSnapshot();
-	TracesCannotStarveTheMismatchBundle();
-	PeerTransportKeepsItsNewestRowsAfterTheSharedAllowanceIsSpent();
-	PeerTransportCannotSpendTheSharedAllowance();
-	FreezeRecordsOutliveTheSharedAllowance();
-	RealFilesRetainCompleteTextRowsAndOverwriteSnapshot();
-	RealDiagnosticFaultIsExplicitAndLeavesHashesUnchanged();
-	ReplacingAFileDoesNotAttachPreviousRetainedTails();
-	std::cout << "12 passed, 0 failed\n";
-}
-#endif

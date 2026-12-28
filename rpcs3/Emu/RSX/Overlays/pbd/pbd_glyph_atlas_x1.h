@@ -1,8 +1,8 @@
 #pragma once
 
-#include "pbd_glyph_atlas_types.h"
+#include "pbd_glyph_atlas.h"
 
-namespace pbd_glyphs
+namespace pbd::glyphs
 {
 	inline constexpr uv uvs_x1[sprite_count] = {
 		{0.0039062f, 0.0086207f, 0.0742188f, 0.1637931f},
@@ -215,4 +215,4 @@ inline constexpr std::uint8_t png_x1[31808] = {
 	52,111,90,64,57,240,209,140,147,102,11,15,193,194,34,50,168,28,184,84,74,165,84,74,165,84,74,165,84,74,165,84,74,165,84,74,165,84,74,165,24,242,255,0,16,134,200,137,197,193,157,20,0,0,0,0,73,69,78,68,174,66,96,130,
 };
 	// clang-format on
-} // namespace pbd_glyphs
+} // namespace pbd::glyphs

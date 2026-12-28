@@ -2,6 +2,7 @@
 
 #include "util/types.hpp"
 
+#include <string>
 #include <string_view>
 
 // A read-only recorder of one row per confirmed tick in online games: both fighters and the match facts.
@@ -15,6 +16,16 @@
 // PBD_MOVE_TRACE_SESSION, with the same rows. The recorder reads guest memory and never writes it.
 namespace pbd::move_observer
 {
+	// What a session's rows file holds: beside it, <file>.result.json says so to the reader.
+	struct trace_result
+	{
+		u64 records = 0;
+		u32 confirmed = 0; // Every tick below it is in the file.
+		bool failed = false, closed = false;
+	};
+	// Puts the result into place whole, so a reader of the file before it never sees half of this one.
+	bool write_result(const std::string& path, const trace_result& result);
+
 	extern bool g_armed;
 
 	inline bool armed() noexcept

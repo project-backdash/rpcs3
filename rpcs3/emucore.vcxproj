@@ -13,6 +13,8 @@
   <PropertyGroup Label="Globals">
     <ProjectGuid>{C4A10229-4712-4BD2-B63E-50D93C67A038}</ProjectGuid>
     <RootNamespace>emucore</RootNamespace>
+    <!-- The build event records the source tree, which also changes when no file of this project does. -->
+    <DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>
   </PropertyGroup>
   <Import Project="$(SolutionDir)\buildfiles\msvc\common_default.props" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -49,7 +51,7 @@
       <AdditionalModuleDependencies Condition="'$(Configuration)|$(Platform)'=='Release|x64'">%(AdditionalModuleDependencies)</AdditionalModuleDependencies>
     </ClCompile>
     <PreBuildEvent>
-      <Command>cmake "-DSOURCE_ROOT=$(SolutionDir)." "-DOUTPUT_HEADER=$(SolutionDir)rpcs3\pbd-build-family.h" -P "$(SolutionDir)tools\pbd_build_family.cmake"
+      <Command>cmake "-DSOURCE_ROOT=$(SolutionDir)." "-DOUTPUT_HEADER=$(SolutionDir)rpcs3\pbd-build-family.h" "-DRELEASE_BUILD=$(PbdReleaseBuild)" -P "$(SolutionDir)tools\pbd_build_family.cmake"
 if errorlevel 1 exit /b %errorlevel%
 cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
       <Message>Updating git-version.h</Message>
@@ -131,7 +133,10 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     <ClCompile Include="Emu\RSX\Common\texture_cache_types.cpp" />
     <ClCompile Include="Emu\RSX\Core\RSXContext.cpp" />
     <ClCompile Include="Emu\RSX\Core\RSXCoreRenderer.cpp" />
-    <ClCompile Include="Emu\RSX\Core\RSXDisplayEngine.cpp" />
+    <ClCompile Include="Emu\RSX\Core\RSXDisplayEngine.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\Core\RSXDisplayOutput.cpp" />
     <ClCompile Include="Emu\RSX\Core\RSXPowerMgmt.cpp" />
     <ClCompile Include="Emu\RSX\Core\RSXRenderBackend.cpp" />
@@ -139,6 +144,8 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
       <AdditionalIncludeDirectories>
         $(SolutionDir)3rdparty\glslang\glslang\Public;$(SolutionDir)3rdparty\GPUOpen\VulkanMemoryAllocator\include;%(AdditionalIncludeDirectories)
       </AdditionalIncludeDirectories>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="Emu\RSX\Core\RSXDisplay.cpp" />
     <ClCompile Include="Emu\RSX\Core\RSXDrawCommands.cpp" />
@@ -241,7 +248,15 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="util\video_provider.cpp" />
-    <ClCompile Include="util\pbd_clips.cpp" />
+    <ClCompile Include="Emu\PBD\platform\display\pbd_clip_saver.cpp" />
+    <ClCompile Include="Emu\PBD\platform\display\pbd_clip_sound.cpp" />
+    <ClCompile Include="Emu\PBD\platform\display\pbd_clip_writer.cpp" />
+    <ClCompile Include="Emu\PBD\platform\display\pbd_clips.cpp" />
+    <ClCompile Include="Emu\PBD\platform\display\pbd_presentation_journal.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_audio_session_identity.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_clip_frames.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_clip_video_encoder.cpp" />
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_raw_keyboard.cpp" />
     <ClCompile Include="util\media_utils.cpp" />
     <ClCompile Include="util\yaml.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -264,9 +279,11 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     </ClCompile>
     <ClCompile Include="util\logs.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="..\Utilities\File.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="..\Utilities\LUrlParser.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -361,7 +378,10 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     <ClCompile Include="Emu\Cell\Modules\cellAdec.cpp" />
     <ClCompile Include="Emu\Cell\Modules\cellAtrac.cpp" />
     <ClCompile Include="Emu\Cell\Modules\cellAtracMulti.cpp" />
-    <ClCompile Include="Emu\Cell\Modules\cellAtracXdec.cpp" />
+    <ClCompile Include="Emu\Cell\Modules\cellAtracXdec.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\Cell\Modules\cellAudio.cpp" />
     <ClCompile Include="Emu\Cell\Modules\cellAudioOut.cpp" />
     <ClCompile Include="Emu\Cell\Modules\cellAuthDialog.cpp" />
@@ -408,14 +428,8 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
-    <ClCompile Include="Emu\Cell\Modules\pbd_pad_read.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\Cell\Modules\pbd_pad_words.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
+    <ClCompile Include="Emu\Cell\Modules\pbd_pad_read.cpp" />
+    <ClCompile Include="Emu\Cell\Modules\pbd_pad_words.cpp" />
     <ClCompile Include="Emu\Cell\Modules\cellPamf.cpp" />
     <ClCompile Include="Emu\Cell\Modules\cellPesmUtility.cpp" />
     <ClCompile Include="Emu\Cell\Modules\cellPhotoDecode.cpp" />
@@ -552,16 +566,33 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     <ClCompile Include="Emu\RSX\Overlays\overlay_message.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_message_dialog.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_osk.cpp" />
-    <ClCompile Include="Emu\RSX\Overlays\overlay_perf_metrics.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\overlay_perf_metrics.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\Overlays\overlay_gauge_button.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_overlays.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_glyph_atlas.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_lettering.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_status_overlay.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_replay_overlay.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_menu_overlay.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_notice_drawing.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_overlay_canvas.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_overlay_drawing.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_challenger_drawing.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_lobby_panel_drawing.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_practice_menu_drawing.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_practice_overlay.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_clip_overlay.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_clip_drawing.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_score_strip_drawing.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_spectator_overlay.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_lobby_set_overlay.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_costume_drawing.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_settings_overlay.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_button_layout_drawing.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_versus_drawing.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_progress_bar.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_save_dialog.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\overlay_trophy_notification.cpp" />
@@ -598,402 +629,204 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     </ClCompile>
     <ClCompile Include="Emu\Audio\AudioDumper.cpp" />
     <ClCompile Include="Emu\Cell\MFC.cpp" />
-    <ClCompile Include="Emu\Cell\PPUThread.cpp" />
+    <ClCompile Include="Emu\Cell\PPUThread.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\game\pbd_ppu_object_name.cpp" />
-    <ClCompile Include="Emu\PBD\platform\pbd_owner_timeline.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_configuration.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_dispatch.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_move_observer.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_gates.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_random.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_report.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_voice.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_fn_hook.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_builder.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_rows.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_setup.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_capture.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_boundary_completion.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_boundary_dispatch.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_correction_execution.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_correction_memory.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_dummy_contact_observation.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_dummy_native_route.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\session\pbd_exit_gate.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\input\pbd_input_selection.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_lobby_start.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_timing.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_boundary_commands.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_frame_observation.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_lesson_boundary.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_navigation.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_move_observation.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_opening.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\customs\pbd_custom_catalogue_native.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\customs\pbd_custom_editor.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\customs\pbd_custom_photo.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_option_commands.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_pad_actions.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_restart.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_control_boundary.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_viewer_commands.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_segment_barrier.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_checkpoint.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_entry.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_input.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_state.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_checkpoint_setup.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_practice_setup.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_configure.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_configure_link.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_diagnostic_session.cpp" Condition="'$(PbdDiagnosticBuild)' == 'true'">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_correction.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_lobby.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_session_profiles.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_spectator_session.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_match.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_session.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_control_steps.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_dummy.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_choices.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_pad.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_publish.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_replay.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_rows.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_run.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_run_steps.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_takeover.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_rewind.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_tick.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_tick_record.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\session\pbd_sound_options.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\session\pbd_boot_dispatch.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\session\pbd_boot_request.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\replay\pbd_live_replay.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\replay\pbd_direct_replay_configuration.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\replay\pbd_direct_replay_input.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\replay\pbd_direct_replay_rounds.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_direct_match.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_fighter_side.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_collision.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_frame_events.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_placement.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_reset.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_native.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_native.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_paint.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_position.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_sets.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_commands.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_rematch_native.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_character_rule_native.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_stage_rule_native.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\customs\pbd_fight_money_native.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_pick_transition.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_rank_screens.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_hidden_selection.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\match\pbd_versus_native.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_guest_call.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_host_metrics.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_configuration.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_dispatch.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_experiments.cpp"
+               Condition="'$(PbdDiagnosticBuild)' == 'true'" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_game.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_move_observer.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_gates.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_random.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_report.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_setup_save.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_function_hook_voice.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_hle_slots.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_fn_hook.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_builder.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_rows.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_setup.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_options.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_record_writer.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_capture.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_write_capture.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_boundary_completion.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_boundary_dispatch.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_confirmed_rows.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_row_records.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_correction_execution.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_correction_memory.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_dummy_contact_observation.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_dummy_native_route.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_exit_gate.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_agreement_wait.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_match_summary_file.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_end_codes.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_host_entropy.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_freeze_records.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_freeze_readers.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_segment_barrier.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_start_sync.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\input\pbd_first_run_report.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\input\pbd_input_selection.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\input\pbd_local_input.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\display\pbd_overlay_controls.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\input\pbd_pad_synth.cpp"
+               Condition="'$(PbdDiagnosticBuild)' == 'true'" />
+    <ClCompile Include="Emu\PBD\emulator\input\pbd_scripted_pad.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\input\pbd_input_live.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_lobby_start.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_boundary_steps.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_timing.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_state_comparison.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_boundary_commands.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_frame_observation.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_lesson_boundary.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_navigation.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_move_observation.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_opening.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_start.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\customs\pbd_custom_catalogue_native.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\customs\pbd_custom_editor.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\customs\pbd_custom_photo.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\customs\pbd_practice_costume.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\customs\pbd_worn_picture.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_defense_settings.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_offense_settings.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_settings.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_pad_actions.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_restart.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_control_boundary.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_viewer_commands.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_checkpoint.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_entry.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_match_observation.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_input.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_throw_break_steps.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_state.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_checkpoint_capture.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_checkpoint_memory.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_checkpoint_restore.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_checkpoint_setup.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_practice_setup.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_memory_wait.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_wait_modal.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_configure.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_held_game.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_launcher_files.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_diagnostic_session.cpp"
+               Condition="'$(PbdDiagnosticBuild)' == 'true'" />
+    <ClCompile Include="Emu\PBD\emulator\display\pbd_exact_frame_capture.cpp"
+               Condition="'$(PbdDiagnosticBuild)' == 'true'" />
+    <ClCompile Include="Emu\PBD\emulator\display\pbd_present_identity.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\display\pbd_present_pacing.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\display\pbd_frame_presentation.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_script.cpp"
+               Condition="'$(PbdDiagnosticBuild)' == 'true'" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_correction.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_phase_input.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_lobby_session.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_lobby_command_steps.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_session_profiles.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_spectator_session.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_spectator_standby.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_spectator_boundary_steps.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_configuration.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_input_readiness.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_poll.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_receiver.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_session.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_match.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_slots.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_sides.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_input_capture.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_saved_settings.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_control_steps.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_panel.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_dummy.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_dummy_journal.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_dummy_cycle.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_dummy_move_runtime.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_choices.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_pad.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_pause.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_publish.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_session_controls.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_rows.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_run.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_session_takeover.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_takeover_restore_steps.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_session_rewind.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_tick.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_tick_record.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_tick_history.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_correction_state.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_battle_clock.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_sound_options.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_boot_dispatch.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_boot_records.cpp"
+               Condition="'$(PbdDiagnosticBuild)' == 'true'" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_boot_request.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_live_replay.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_direct_match_carry.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_direct_match_configuration.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_file_source.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_direct_match_input.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_direct_match_state.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_direct_match.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_fighter_side.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_collision.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_frame_events.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_placement.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_reset.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_native.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_native.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_paint.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_position.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_set_editor.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_set_menu.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_sets.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_commands.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_rematch_native.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_character_rule_native.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_stage_rule_native.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\customs\pbd_fight_money_native.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\customs\pbd_costume_select.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\customs\pbd_costume_panel.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_rank_screens.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_hidden_selection.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_versus_native.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_versus.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_versus_model.cpp" />
     <ClCompile Include="Emu\Cell\RawSPUThread.cpp" />
     <ClCompile Include="Emu\Cell\SPUCommonRecompiler.cpp" />
     <ClCompile Include="Emu\Cell\SPULLVMRecompiler.cpp" />
     <ClCompile Include="Emu\Cell\SPUThread.cpp" />
     <ClCompile Include="Emu\CPU\CPUThread.cpp" />
-    <ClCompile Include="Emu\PBD\platform\pbd_diagnostic_file.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\session\pbd_ordinary_metrics.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\pbd_diagnostic_file.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_ordinary_metrics.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_stall_metrics.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_player_volume.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_samples.cpp" />
     <ClCompile Include="Emu\VFS.cpp" />
     <ClCompile Include="Emu\RSX\RSXTexture.cpp" />
-    <ClCompile Include="Emu\RSX\RSXThread.cpp" />
+    <ClCompile Include="Emu\RSX\RSXThread.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\pbd_rsx_thread.cpp" />
     <ClCompile Include="Emu\Memory\vm.cpp" />
-    <ClCompile Include="Emu\System.cpp" />
+    <ClCompile Include="Emu\System.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\GDB.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ExceptionHandling>Sync</ExceptionHandling>
@@ -1234,8 +1067,8 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     <ClInclude Include="Emu\RSX\Overlays\overlay_osk.h" />
     <ClInclude Include="Emu\RSX\Overlays\overlay_osk_panel.h" />
     <ClInclude Include="Emu\RSX\Overlays\overlay_perf_metrics.h" />
-    <ClInclude Include="Emu\RSX\Overlays\pbd\overlay_pbd_draw.h" />
-    <ClInclude Include="Emu\RSX\Overlays\pbd\overlay_pbd_button_layout.h" />
+    <ClInclude Include="Emu\RSX\Overlays\pbd\pbd_overlay_drawing.h" />
+    <ClInclude Include="Emu\RSX\Overlays\pbd\pbd_button_layout_drawing.h" />
     <ClInclude Include="Emu\RSX\Overlays\pbd\pbd_glyph_atlas.h" />
     <ClInclude Include="Emu\RSX\Overlays\pbd\pbd_overlays.h" />
     <ClInclude Include="Emu\RSX\Overlays\overlay_save_dialog.h" />
@@ -1486,15 +1319,45 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     <ClInclude Include="Emu\Cell\SPURecompiler.h" />
     <ClInclude Include="Emu\Cell\SPUThread.h" />
     <ClInclude Include="Emu\PBD\emulator\rollback\pbd_boundary.h" />
-    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_rollback_session_common.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_confirmed_rows.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_tick_call.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_tick_recorder.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_match_observation.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_correction_steps.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_row_records.h" />
     <ClInclude Include="Emu\PBD\emulator\rollback\pbd_rollback_engine.h" />
     <ClInclude Include="Emu\PBD\emulator\rollback\pbd_diagnostic_session.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_callback_presence.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_checkpoint_ring.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_correction_state.h" />
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_tick_history.h" />
+    <ClInclude Include="Emu\PBD\emulator\peer\pbd_input_readiness.h" />
     <ClInclude Include="Emu\PBD\emulator\peer\pbd_peer_match.h" />
+    <ClInclude Include="Emu\PBD\emulator\peer\pbd_peer_session.h" />
+    <ClInclude Include="Emu\PBD\emulator\peer\pbd_state_comparison.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_agreement_wait.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_memory_wait.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_session_wait_modal.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_segment_agreement.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_session_state.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_emulation_stop.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_end_codes.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_host_entropy.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_json_words.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_session_log.h" />
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_setup_checks.h" />
     <ClInclude Include="Emu\PBD\emulator\match\pbd_spectator_state.h" />
     <ClInclude Include="Emu\PBD\emulator\replay\pbd_replay_playback.h" />
+    <ClInclude Include="Emu\PBD\emulator\match\pbd_lobby_session.h" />
+    <ClInclude Include="Emu\PBD\emulator\match\pbd_spectator_session.h" />
+    <ClInclude Include="Emu\PBD\emulator\replay\pbd_replay_session.h" />
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_state.h" />
+    <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_input_capture.h" />
+    <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_dummy_state.h" />
+    <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_dummy_journal.h" />
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_steps.h" />
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_control_steps.h" />
+    <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_panel.h" />
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_dummy_move_state.h" />
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_callback_owner.h" />
     <ClInclude Include="Emu\Cell\timers.hpp" />
@@ -1644,27 +1507,169 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
   <ItemGroup>
-    <ClCompile Include="Emu\PBD\emulator\game\pbd_anchor_dump.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\game\pbd_anchor_dump.cpp" />
     <ClInclude Include="Emu\PBD\emulator\game\pbd_anchor_dump.h" />
-    <ClCompile Include="Emu\PBD\platform\pbd_peer_key_pipe.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\pbd_file_host.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\pbd_environment.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\pbd_host.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
+    <ClCompile Include="Emu\PBD\core\display\pbd_settings_controller.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_settings_launcher.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_settings_model.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_settings_view.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_paired_game_start.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_player_seats.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_spectator_channel_controls.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_spectator_local_channel.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_spectator_manifest.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_match_settings.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_match_bind.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_corner_chat.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_set_manifest.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_set_notices.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_set_records.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_set_commands.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_set_event_payload.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_set_channel.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_lobby_set_driver.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_notice_art.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_rank_stakes.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_search_badge.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_select_band.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_select_timer.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_spectator_packet.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_spectator_presentation.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_spectator_reports.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_spectator_ui.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_vs_cards.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_rematch_json.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_player_plates.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_spectator_mouse.cpp" />
+    <ClCompile Include="Emu\PBD\core\match\pbd_rematch.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_game_overlay.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_game_overlay_parser.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_live_stats.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_held_presentation.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_game_host_screen_policy.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_clip_button.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_clip_hud.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_shader_build.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_live_stats_publisher.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_game_host_policy.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_game_overlay_model.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_watch_view.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_clip_buffer.cpp" />
+    <ClCompile Include="Emu\PBD\core\display\pbd_settings_signals.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_match_return.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_environment_snapshot.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_atrac_failure.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_match_summary.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_session_wait.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_diagnostic_budget.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_fight_timing.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_session_health.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_freeze_probe.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_stop_request.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_setup_capture_record.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_emulator_identity.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_output_gain.cpp" />
+    <ClCompile Include="Emu\PBD\core\session\pbd_freeze_external.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_dummy_move_channel.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_move_notation.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_wakeup.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_movement_transitions.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_move_list.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_button_map.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_movement_presets.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_punish.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_precision.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_streak.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_random.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_floor.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_walls.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_wall_classification.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_frame_calculator.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_whiff.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_lesson_channel.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_store.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_store_codec.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_menu_model.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_movement_observation.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_throw_break_moves.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_throw_break_rule.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_touchpad.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_throw_break_record.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_mouse.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_menu.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_presentation.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_frame_model.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_dummy_move_input.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_dummy_move_store.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_chords.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_takes.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_movement_recovery.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_stage.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_throw_break.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_startup.cpp" />
+    <ClCompile Include="Emu\PBD\core\practice\pbd_practice_game_pause.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_carry_codec.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_game_file.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_actor_records.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_match_recording.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_viewer_controller.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_viewer_menu.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_journal.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_viewer_presentation.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_rewind.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_notices.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_checkpoint.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_replay_set.cpp" />
+    <ClCompile Include="Emu\PBD\core\replay\pbd_page_journal.cpp" />
+    <ClCompile Include="Emu\PBD\core\util\pbd_json_reader.cpp" />
+    <ClCompile Include="Emu\PBD\core\util\pbd_json.cpp" />
+    <ClCompile Include="Emu\PBD\core\util\pbd_exception_text.cpp" />
+    <ClCompile Include="Emu\PBD\core\util\pbd_host_info.cpp" />
+    <ClCompile Include="Emu\PBD\core\util\pbd_numbered_files.cpp" />
+    <ClCompile Include="Emu\PBD\core\util\pbd_small_file.cpp" />
+    <ClCompile Include="Emu\PBD\core\util\pbd_host_timing.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_peer_recovery.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_confirmed_hash.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_transport_rows.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_peer_message.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_peer_auth.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_peer_auth_state.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_peer_endpoint.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_set_delay.cpp" />
+    <ClCompile Include="Emu\PBD\core\peer\pbd_peer_diagnostics.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_controller_display.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_controller_mapper.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_input_command_parser.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_input_script.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_input_script_format.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_controller_settings.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_controller_takeover.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_button_layout.cpp" />
+    <ClCompile Include="Emu\PBD\core\input\pbd_input_taps.cpp" />
+    <ClCompile Include="Emu\PBD\core\customs\pbd_custom_look.cpp" />
+    <ClCompile Include="Emu\PBD\core\customs\pbd_custom_wire.cpp" />
+    <ClCompile Include="Emu\PBD\core\customs\pbd_custom_files.cpp" />
+    <ClCompile Include="Emu\PBD\core\customs\pbd_custom_catalogue_format.cpp" />
+    <ClCompile Include="Emu\PBD\core\customs\pbd_catalogue_builder.cpp" />
+    <ClCompile Include="Emu\PBD\core\rollback\pbd_frame_tags.cpp" />
+    <ClCompile Include="Emu\PBD\core\rollback\pbd_correction_journal.cpp" />
+    <ClCompile Include="Emu\PBD\core\rollback\pbd_correction_records.cpp" />
+    <ClCompile Include="Emu\PBD\core\rollback\pbd_skip_guard.cpp" />
+    <ClCompile Include="Emu\PBD\core\rollback\pbd_update_script.cpp" />
+    <ClCompile Include="Emu\PBD\core\rollback\pbd_checkpoint_write_plan.cpp" />
+    <ClCompile Include="Emu\PBD\core\game\pbd_memory_dump.cpp" />
+    <ClCompile Include="Emu\PBD\core\game\pbd_game_profile.cpp" />
+    <ClCompile Include="Emu\PBD\core\game\pbd_function_hook_config.cpp" />
+    <ClCompile Include="Emu\PBD\core\stats\pbd_tick_rows.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_peer_key_pipe.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_peer_socket_setup.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_peer_local_route.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_file_host.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_environment.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_host.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_process_watch.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_window_contract.cpp" />
+    <ClCompile Include="Emu\PBD\platform\pbd_socket.cpp" />
     <ClInclude Include="Emu\PBD\core\util\pbd_host.h" />
     <ClInclude Include="Emu\PBD\core\util\pbd_host_timing.h" />
     <ClInclude Include="Emu\PBD\core\game\pbd_memory_dump.h" />
@@ -1685,19 +1690,19 @@ cmd.exe /c "$(SolutionDir)\Utilities\git-version-gen.cmd"</Command>
     <ClInclude Include="Emu\PBD\core\replay\pbd_replay_difference.h" />
     <ClInclude Include="Emu\PBD\core\replay\pbd_replay_rewind.h" />
     <ClInclude Include="Emu\PBD\core\replay\pbd_replay_switches.h" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_capsule_start.cpp" />
     <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_game_carry.cpp" />
     <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_hit_contacts.cpp" />
     <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_reaction.cpp" />
     <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_reaction_result.cpp" />
     <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_resource_cursor.cpp" />
     <ClInclude Include="Emu\PBD\core\replay\pbd_replay_resource_reference.h" />
-    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_restore.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_restore.cpp" />
     <ClInclude Include="Emu\PBD\emulator\replay\pbd_replay_restore.h" />
     <ClInclude Include="Emu\PBD\core\replay\pbd_replay_result_reference.h" />
     <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_retained_terms.cpp" />
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_standby.cpp" />
     <ClInclude Include="Emu\PBD\core\session\pbd_stage_sync.h" />
   </ItemGroup>
+  <Import Project="Emu\PBD\pbd_compile.props" />
 </Project>

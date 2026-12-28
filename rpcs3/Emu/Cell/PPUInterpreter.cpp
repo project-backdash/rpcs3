@@ -9,14 +9,7 @@
 #include "Emu/Cell/PPUAnalyser.h"
 #include "Emu/Cell/timers.hpp"
 #include "Emu/IdManager.h"
-
-u64 pbd_tick_timebase(ppu_thread&, u32, u64) noexcept;
-// Write-fault capture misses stores that bypass page protection, so interpreter stores report their span while it is armed.
-extern std::atomic<bool> g_pbd_tick_undo_enabled;
-void pbd_tick_undo_store(ppu_thread&, u64, u32) noexcept;
-#define PBD_UNDO(addr, size)                                                  \
-	if (g_pbd_tick_undo_enabled.load(std::memory_order_relaxed)) [[unlikely]] \
-		pbd_tick_undo_store(ppu, addr, size);
+#include "Emu/PBD/emulator/rollback/pbd_session_hooks.h"
 
 #include <bit>
 #include <cmath>
@@ -52,31 +45,11 @@ void ppubreak(ppu_thread& ppu)
 #define PPU_WRITE_32(addr, value) vm::write32(addr, value, &ppu);
 #define PPU_WRITE_64(addr, value) vm::write64(addr, value, &ppu);
 #else
-#define PPU_WRITE(type, addr, value)  \
-	{                                 \
-		PBD_UNDO(addr, sizeof(type))  \
-		vm::write<type>(addr, value); \
-	}
-#define PPU_WRITE_8(addr, value) \
-	{                            \
-		PBD_UNDO(addr, 1)        \
-		vm::write8(addr, value); \
-	}
-#define PPU_WRITE_16(addr, value) \
-	{                             \
-		PBD_UNDO(addr, 2)         \
-		vm::write16(addr, value); \
-	}
-#define PPU_WRITE_32(addr, value) \
-	{                             \
-		PBD_UNDO(addr, 4)         \
-		vm::write32(addr, value); \
-	}
-#define PPU_WRITE_64(addr, value) \
-	{                             \
-		PBD_UNDO(addr, 8)         \
-		vm::write64(addr, value); \
-	}
+#define PPU_WRITE(type, addr, value) vm::write<type>(addr, value);
+#define PPU_WRITE_8(addr, value) vm::write8(addr, value);
+#define PPU_WRITE_16(addr, value) vm::write16(addr, value);
+#define PPU_WRITE_32(addr, value) vm::write32(addr, value);
+#define PPU_WRITE_64(addr, value) vm::write64(addr, value);
 #endif
 
 extern bool is_debugger_present();
@@ -4482,7 +4455,6 @@ auto STWCX()
 
 	static const auto exec = [](ppu_thread& ppu, ppu_opcode_t op) {
 	const u64 addr = op.ra ? ppu.gpr[op.ra] + ppu.gpr[op.rb] : ppu.gpr[op.rb];
-	PBD_UNDO(vm::cast(addr), 4)
 	ppu_cr_set(ppu, 0, false, false, ppu_stwcx(ppu, vm::cast(addr), static_cast<u32>(ppu.gpr[op.rs])), ppu.xer.so);
 	};
 	RETURN_(ppu, op);
@@ -4603,7 +4575,6 @@ auto STDCX()
 
 	static const auto exec = [](ppu_thread& ppu, ppu_opcode_t op) {
 	const u64 addr = op.ra ? ppu.gpr[op.ra] + ppu.gpr[op.rb] : ppu.gpr[op.rb];
-	PBD_UNDO(vm::cast(addr), 8)
 	ppu_cr_set(ppu, 0, false, false, ppu_stdcx(ppu, vm::cast(addr), ppu.gpr[op.rs]), ppu.xer.so);
 	};
 	RETURN_(ppu, op);
@@ -4915,10 +4886,11 @@ auto MFTB()
 	static const auto exec = [](ppu_thread& ppu, ppu_opcode_t op, u32 pc) {
 	const u32 n = (op.spr >> 5) | ((op.spr & 0x1f) << 5);
 
+	// PBD: a session answers the clock, so that both players and a frame that runs again read the same time.
 	switch (n)
 	{
 	case 0x10C: ppu.gpr[op.rd] = pbd_tick_timebase(ppu, pc, get_timebased_time()); break;
-	case 0x10D: ppu.gpr[op.rd] = get_timebased_time() >> 32; break;
+	case 0x10D: ppu.gpr[op.rd] = pbd_tick_timebase(ppu, pc, get_timebased_time()) >> 32; break;
 	default: fmt::throw_exception("MFTB 0x%x", n);
 	}
 
@@ -5404,9 +5376,6 @@ auto STVLX()
 	{
 		const u64 addr = op.ra ? a + b : b;
 		const u32 tail = u32(addr & 15);
-		if (g_pbd_tick_undo_enabled.load(std::memory_order_relaxed)) [[unlikely]]
-			if (const auto current = get_current_cpu_thread<ppu_thread>())
-				pbd_tick_undo_store(*current, vm::cast(addr), 16 - tail);
 		u8* ptr = vm::_ptr<u8>(addr);
 		for (u32 j = 0; j < 16 - tail; j++)
 			ptr[j] = s.u8r[j];
@@ -5490,9 +5459,6 @@ auto STVRX()
 	{
 		const u64 addr = op.ra ? a + b : b;
 		const u32 tail = u32(addr & 15);
-		if (g_pbd_tick_undo_enabled.load(std::memory_order_relaxed) && tail) [[unlikely]]
-			if (const auto current = get_current_cpu_thread<ppu_thread>())
-				pbd_tick_undo_store(*current, vm::cast(addr - 16 + 16 - tail), tail);
 		u8* ptr = vm::_ptr<u8>(addr - 16);
 		for (u32 i = 15; i > 15 - tail; i--)
 			ptr[i] = s.u8r[i];
@@ -5813,10 +5779,14 @@ auto DCBZ()
 	static const auto exec = [](ppu_thread& ppu, ppu_opcode_t op) {
 	const u64 addr = op.ra ? ppu.gpr[op.ra] + ppu.gpr[op.rb] : ppu.gpr[op.rb];
 	const u32 addr0 = vm::cast(addr) & ~127;
-	PBD_UNDO(addr0, 128)
 
 	if (g_cfg.core.accurate_cache_line_stores)
 	{
+		// PBD: rollback saves a page when the page protection stops the first write to it. This store goes round the
+		// protection, so it is reported.
+		if (g_pbd_tick_undo_enabled.load(std::memory_order_relaxed))
+			pbd_tick_undo_store(ppu, addr0, 128);
+
 		alignas(64) static constexpr u8 zero_buf[128]{};
 		do_cell_atomic_128_store(addr0, zero_buf);
 		return;

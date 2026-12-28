@@ -4,7 +4,13 @@
 
 namespace pbd::shader_precompile_close
 {
-	enum class phase { idle, compiling, closing, abandoned };
+	enum class phase
+	{
+		idle,
+		compiling,
+		closing,
+		abandoned
+	};
 
 	// The renderer's shader preload begins and finishes; the window's close asks it to stop; pipeline compiler workers read it.
 	struct precompile
@@ -47,4 +53,4 @@ namespace pbd::shader_precompile_close
 	{
 		return detail::shaders.state.load() == phase::abandoned;
 	}
-}
+} // namespace pbd::shader_precompile_close

@@ -3,10 +3,8 @@
 // Replay rewind: which in-memory checkpoints a watched replay keeps, restores and evicts. Each holds the static pages
 // and an undo journal; removing one folds its journal into the one before, so every kept checkpoint still restores.
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_set>
@@ -23,18 +21,17 @@ namespace pbd::replay_rewind
 	// Rewind and fast forward move five seconds per press; a held press repeats.
 	inline constexpr u32 step_frames = 300;
 	inline constexpr u32 repeat_delay_ms = 400, repeat_interval_ms = 200;
-	// Physical boundaries keep increasing across a round reconstruction; the displayed frame follows the recorded input.
-	constexpr u32 recorded_frame(u32 boundary, u32 anchor, u32 input_base, u32 first_battle_input) noexcept
+	// The frame of the recorded fight that a boundary plays. The recording's first input runs at `anchor`; ~0u is before that.
+	constexpr u32 recorded_frame(u32 boundary, u32 anchor, u32 first_battle_input) noexcept
 	{
 		if (anchor == ~0u || boundary < anchor)
 			return 0;
-		const u64 input = static_cast<u64>(input_base) + boundary - anchor;
-		return input > first_battle_input ? static_cast<u32>(std::min<u64>(input - first_battle_input, UINT32_MAX)) : 0;
+		const u32 input = boundary - anchor;
+		return input > first_battle_input ? input - first_battle_input : 0;
 	}
 	// About 4 MiB per checkpoint (2.4 MiB static pages plus a second of first writes): 512 MiB keeps two minutes at full
 	// density before the list starts to thin out.
-	inline constexpr u64 default_budget = 512ull << 20;
-	inline constexpr u64 min_budget_mib = 64, max_budget_mib = 4096;
+	inline constexpr u64 memory_budget = 512ull << 20;
 
 	struct point
 	{
@@ -47,13 +44,7 @@ namespace pbd::replay_rewind
 	struct journal_coverage
 	{
 		std::unordered_set<u32> seen;
-		bool include(std::span<const u32> pages)
-		{
-			bool needed = false;
-			for (const u32 page : pages)
-				needed = seen.insert(page).second || needed;
-			return needed;
-		}
+		bool include(std::span<const u32> pages);
 	};
 
 	// Whether boundary `index` takes a checkpoint: only on fight boundaries while the recording plays both sides, since
@@ -72,57 +63,14 @@ namespace pbd::replay_rewind
 
 	// The checkpoint a seek to `frame` of `match` restores: the newest one at or before that frame; for a frame before the
 	// first checkpoint of the match, the first one (the earliest moment that can still be shown).
-	inline std::optional<std::size_t> restore_choice(std::span<const point> points, u32 match, u32 frame, bool exact = false) noexcept
-	{
-		std::optional<std::size_t> best, first;
-		for (std::size_t i = 0; i < points.size(); ++i)
-		{
-			if (points[i].match != match)
-				continue;
-			if (!first)
-				first = i;
-			if (points[i].frame <= frame)
-				best = i;
-		}
-		return best ? best : exact ? std::nullopt :
-		                             first;
-	}
+	std::optional<std::size_t> restore_choice(std::span<const point> points, u32 match, u32 frame, bool exact = false) noexcept;
 
 	// The pinned checkpoint at the start of `round` of `match`, if it is still held.
-	inline std::optional<std::size_t> round_choice(std::span<const point> points, u32 match, u32 round) noexcept
-	{
-		for (std::size_t i = 0; i < points.size(); ++i)
-			if (points[i].match == match && points[i].round == round && points[i].pinned)
-				return i;
-		return std::nullopt;
-	}
+	std::optional<std::size_t> round_choice(std::span<const point> points, u32 match, u32 round) noexcept;
 
 	// The checkpoint to remove while over budget: never the first or newest, unpinned ones with the closest neighbours
 	// first.
-	inline std::optional<std::size_t> eviction_choice(std::span<const point> points, u64 total, u64 budget) noexcept
-	{
-		if (total <= budget || points.size() < 3)
-			return std::nullopt;
-		for (const bool pinned : {false, true})
-		{
-			std::optional<std::size_t> best;
-			u32 best_span = std::numeric_limits<u32>::max();
-			for (std::size_t i = 1; i + 1 < points.size(); ++i)
-			{
-				if (points[i].pinned != pinned)
-					continue;
-				const u32 span = points[i + 1].index - points[i - 1].index;
-				if (span < best_span)
-				{
-					best_span = span;
-					best = i;
-				}
-			}
-			if (best)
-				return best;
-		}
-		return std::nullopt;
-	}
+	std::optional<std::size_t> eviction_choice(std::span<const point> points, u64 total, u64 budget) noexcept;
 
 	// A seek step of `delta` frames from `base` (the pending target while a seek is still running, so repeated presses add
 	// up and the newest target wins), clamped to the match: never before its first frame, never past `last`.
@@ -134,41 +82,13 @@ namespace pbd::replay_rewind
 		return static_cast<u64>(target) >= last ? last : static_cast<u32>(target);
 	}
 
-	// PBD_REPLAY_REWIND_MIB: the checkpoint memory budget in MiB; absent, zero or out of range keeps the default.
-	constexpr u64 budget_from_mib(u64 mib) noexcept
-	{
-		return mib >= min_budget_mib && mib <= max_budget_mib ? mib << 20 : default_budget;
-	}
-
 	// Hold-to-repeat for rewind and fast forward; a second button or release stops it.
 	struct repeat
 	{
 		u16 button = 0;
 		u64 next_ms = 0;
 
-		u16 poll(u16 held, u16 pressed, u16 buttons, u64 now_ms) noexcept
-		{
-			const u32 fresh = pressed & buttons;
-			if (fresh)
-			{
-				button = static_cast<u16>(fresh & (~fresh + 1u));
-				next_ms = now_ms ? now_ms + repeat_delay_ms : 0;
-				return button;
-			}
-			if (!button || (held & buttons) != button)
-			{
-				button = 0;
-				return 0;
-			}
-			if (!now_ms || !next_ms || now_ms < next_ms)
-				return 0;
-			next_ms = now_ms + repeat_interval_ms;
-			return button;
-		}
-		void clear() noexcept
-		{
-			button = 0;
-			next_ms = 0;
-		}
+		u16 poll(u16 held, u16 pressed, u16 buttons, u64 now_ms) noexcept;
+		void clear() noexcept;
 	};
 } // namespace pbd::replay_rewind

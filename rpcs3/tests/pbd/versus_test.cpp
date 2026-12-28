@@ -2,6 +2,7 @@
 
 #include "Emu/PBD/emulator/match/pbd_versus.h"
 #include "Emu/PBD/core/match/pbd_versus_input.h"
+#include "Emu/PBD/core/match/pbd_stage_rule.h"
 #include "Emu/PBD/emulator/match/pbd_versus_costumes.h"
 #include "select_tables_fixture.h"
 
@@ -17,8 +18,8 @@ namespace
 	hs::observation at_cursor(u32 cursor)
 	{
 		hs::observation o;
-		o.scene = select_scene;
-		o.subscene = select_subscene;
+		o.scene = pbd::supported_game::scene::character_select;
+		o.subscene = pbd::supported_game::scene::nothing_pending;
 		o.mode = 4;
 		o.grid_mode = 1;
 		o.state = choosing;
@@ -32,8 +33,8 @@ namespace
 	{
 		frame f;
 		f.versus = true;
-		f.scene = select_scene;
-		f.subscene = select_subscene;
+		f.scene = pbd::supported_game::scene::character_select;
+		f.subscene = pbd::supported_game::scene::nothing_pending;
 		f.players = {at_cursor(14), at_cursor(22)};
 		f.devices = {"pad-a", "pad-b"};
 		f.names = {"Stick A", "Pad B"};
@@ -49,7 +50,7 @@ namespace
 
 } // namespace
 
-PBD_TEST(PbdVersus, ControllerSetup)
+PBD_TEST(PbdVersus, ControllerSetupTradesButtonsAndKeepsEveryAttack)
 {
 	using pbd::versus::select;
 	auto start_layout = default_layout();
@@ -97,7 +98,7 @@ PBD_TEST(PbdVersus, ControllerSetup)
 	open_setup(s, "Stick A", start_layout, 0);
 	check(step(s, start) == setup_effect::closed, "START leaves from anywhere");
 }
-PBD_TEST(PbdVersus, NextGameMenu)
+PBD_TEST(PbdVersus, OnlyTheLoserChoosesTheNextGame)
 {
 	menu m{true, 0, {cross, 0}};
 	check(!step(m, {cross, 0}) && m.open, "a Cross held when the menu opens does not choose");
@@ -115,7 +116,7 @@ PBD_TEST(PbdVersus, NextGameMenu)
 	step(wrap, {up, 0});
 	check(wrap.focus == next_count - 1, "Up from Rematch wraps to Exit to Launcher");
 }
-PBD_TEST(PbdVersus, Stages)
+PBD_TEST(PbdVersus, ADrawnStageIsLoadableAndNeverTheLastOne)
 {
 	for (u32 random = 0; random < 100; ++random)
 	{
@@ -123,7 +124,7 @@ PBD_TEST(PbdVersus, Stages)
 		check(draw_stage(random, 0x12) != 0x12);
 	}
 }
-PBD_TEST(PbdVersus, Director)
+PBD_TEST(PbdVersus, ALocalMatchRunsFromTheSelectToTheNextGame)
 {
 	using pbd::versus::select;
 	director d;
@@ -162,12 +163,12 @@ PBD_TEST(PbdVersus, Director)
 	check(pbd::stage_rule::loadable(out.direct_start->stage));
 	check(out.words == std::array<std::optional<u16>, 2>{u16{0}, u16{0}});
 	check(!d.step(f).direct_start);
-	f.scene = load_scene;
+	f.scene = pbd::supported_game::scene::round_load;
 	d.step(f);
 
 	// A game, then the select it returns to: the menu, and Rematch plays the same fighters and stage again.
 	f = select_frame();
-	f.scene = game_scene;
+	f.scene = pbd::supported_game::scene::round_play;
 	f.players[0].applied_verified = true;
 	f.players[0].applied_left = 12;
 	f.players[0].applied_right = 31;
@@ -190,15 +191,15 @@ PBD_TEST(PbdVersus, Director)
 	check(out.direct_start == std::optional<pbd::rematch::selection>{{{12, 31}, 0x12}});
 	check(out.words[0] == u16{0} && out.words[1] == u16{0});
 	check(!d.step(f).direct_start);
-	f.scene = load_scene;
+	f.scene = pbd::supported_game::scene::round_load;
 	out = d.step(f);
 	check(out.words[0] == u16{0});
 
-	f.scene = game_scene;
+	f.scene = pbd::supported_game::scene::round_play;
 	out = d.step(f);
 	check(!out.words[0], "the game is the players' own");
 	check(out.hidden[0] == select && out.hidden[1] == select, "START skips the intros, replays and win poses");
-	f.phase = fight_phase;
+	f.phase = pbd::supported_game::battle_phase::fight;
 	out = d.step(f);
 	check(out.hidden[0] == (start | select) && out.hidden[1] == (start | select), "a fight cannot be paused or quit by the game");
 	f.words[1] = start | select;
@@ -232,7 +233,7 @@ PBD_TEST(PbdVersus, RematchShortcutsRequestDirectLoads)
 	{
 		director d;
 		auto f = select_frame();
-		f.scene = game_scene;
+		f.scene = pbd::supported_game::scene::round_play;
 		f.players[0].applied_verified = true;
 		f.players[0].applied_left = 12;
 		f.players[0].applied_right = 31;
@@ -294,7 +295,7 @@ PBD_TEST(PbdVersus, FinishedGameGivesOnlyTheLoserTheMenu)
 	{
 		director d;
 		auto f = select_frame();
-		f.scene = game_scene;
+		f.scene = pbd::supported_game::scene::round_play;
 		d.step(f);
 		f = select_frame();
 		f.wins[1 - loser] = 1;
@@ -320,7 +321,7 @@ PBD_TEST(PbdVersus, NewPlayersReturnsToSelectAndReleasesBothSeats)
 {
 	director d;
 	auto f = select_frame();
-	f.scene = game_scene;
+	f.scene = pbd::supported_game::scene::round_play;
 	d.step(f);
 	f = select_frame();
 	f.wins = {0, 1};
@@ -351,7 +352,7 @@ PBD_TEST(PbdVersus, CostumeRowCannotConfirmWhenAnAfterGameChoiceCloses)
 		{
 			director d;
 			auto f = select_frame();
-			f.scene = game_scene;
+			f.scene = pbd::supported_game::scene::round_play;
 			d.step(f);
 			f = select_frame();
 			f.wins[1 - loser] = 1;

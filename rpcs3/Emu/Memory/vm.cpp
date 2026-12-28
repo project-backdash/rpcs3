@@ -1,6 +1,5 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/session/pbd_ordinary_metrics.h"
-#include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
+#include "Emu/PBD/emulator/rollback/pbd_session_hooks.h"
 #include "vm_locking.h"
 #include "vm_ptr.h"
 #include "vm_reservation.h"
@@ -802,7 +801,6 @@ namespace vm
 			}
 		}
 
-		pbd::ordinary_metrics::producer("vm_mapping_pre_map", addr, size, flags);
 		// Notify rsx that range has become valid
 		// Note: This must be done *before* memory gets mapped while holding the vm lock, otherwise
 		//       the RSX might try to invalidate memory that got unmapped and remapped
@@ -870,7 +868,9 @@ namespace vm
 			}
 		}
 
-		pbd_tick_pages_remapped(addr, size, !is_noop && (flags & page_writable) != 0); // PBD write-fault capture
+		// PBD: new page protection replaces the one the rollback session sets to catch the first write to a page, so the
+		// session is told wherever this file changes it.
+		pbd_tick_pages_remapped(addr, size, !is_noop && (flags & page_writable) != 0);
 
 		range_lock->release(0);
 	}
@@ -886,7 +886,6 @@ namespace vm
 			fmt::throw_exception("Invalid arguments (addr=0x%x, size=0x%x)", addr, size);
 		}
 
-		pbd::ordinary_metrics::producer("vm_page_protect_attempt", addr, size, (u64{flags_set} << 8) | flags_clear);
 		const u8 flags_both = flags_set & flags_clear;
 
 		flags_test  |= page_allocated;
@@ -961,7 +960,7 @@ namespace vm
 					{
 						const auto protection = start_value & page_writable ? utils::protection::rw : (start_value & page_readable ? utils::protection::ro : utils::protection::no);
 						utils::memory_protect(g_base_addr + start * 4096, page_size, protection);
-						pbd_tick_pages_remapped(start * 4096, page_size, (start_value & page_writable) != 0); // PBD write-fault capture
+						pbd_tick_pages_remapped(start * 4096, page_size, (start_value & page_writable) != 0);
 					}
 
 					range_lock->release(0);
@@ -1039,7 +1038,6 @@ namespace vm
 			g_pages[i].release(0);
 		}
 
-		pbd::ordinary_metrics::producer("vm_pre_unmap_pages_cleared", addr, size, 0);
 		// Notify rsx to invalidate range
 		// Note: This must be done *before* memory gets unmapped while holding the vm lock, otherwise
 		//       the RSX might try to call VirtualProtect on memory that is already unmapped
@@ -1055,7 +1053,7 @@ namespace vm
 		ppu_remove_hle_instructions(addr, size);
 
 		// Actually unmap memory
-		pbd_tick_pages_remapped(addr, size, false); // PBD write-fault capture: the pages leave the armed set
+		pbd_tick_pages_remapped(addr, size, false);
 
 		if (is_block_termination && (!shm || is_noop))
 		{
@@ -2281,7 +2279,6 @@ namespace vm
 
 	static bool try_access_locked(u32 begin, void* ptr, u32 size, bool is_write, bool stream)
 	{
-		pbd::stall_metrics::scope measure_lock("vm_range_lock_wait", size, begin, stream, 1'000'000, pbd::stall_metrics::sampling::elapsed);
 		auto* range_lock = alloc_range_lock(); // Released at the end of function
 
 		auto mem_lock = &*std::prev(std::end(vm::g_range_lock_set));
@@ -2348,8 +2345,6 @@ namespace vm
 			busy_wait(200);
 		}
 
-		measure_lock.finish();
-		pbd::stall_metrics::scope measure_copy("vm_page_copy", size, begin, stream, 1'000'000, pbd::stall_metrics::sampling::elapsed);
 		const bool result = try_access_internal(begin, ptr, size, is_write, stream);
 		free_range_lock(range_lock);
 		return result;

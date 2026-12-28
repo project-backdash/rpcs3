@@ -629,7 +629,8 @@ extern u16 serial_breathe_and_tag(utils::serial& ar, std::string_view name, bool
 	return ::stx::serial_breathe_and_tag(ar, name, tag_bit);
 }
 
-// First-run setup needs guard provenance. Ordinary games keep the original counter-only admission path.
+// PBD: the first-run setup notes which calls hold the lock, so that a savestate it cannot take names the call in its way. Any
+// other run only counts them, as upstream does.
 hle_locks_t::hle_locks_t()
 	: record_calls(pbd::setup_capture::verification_requested())
 {

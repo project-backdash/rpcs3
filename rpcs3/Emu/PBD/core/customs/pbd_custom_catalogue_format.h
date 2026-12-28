@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/game/pbd_code_digest.h"
+#include "Emu/PBD/core/game/pbd_game_addresses.h"
 
 #include <array>
 #include <atomic>
@@ -17,7 +18,7 @@ namespace pbd::custom_catalogue
 	inline constexpr std::size_t row_count = 86, header_size = 12, row_size = 67, pair_size = 4;
 	inline constexpr std::size_t file_size = header_size + row_count * row_size;
 	inline constexpr std::size_t pairs_size = row_count * pair_size;
-	inline constexpr std::uint32_t pairs_address = 0x4403c0, pairs_stride = 0x24;
+	inline constexpr std::uint32_t pairs_address = game_address::character_rows, pairs_stride = game_address::character_row_stride;
 	inline constexpr auto file_digest = code_digest::parse("95d7a16ebef4cee0c1f1e94cc3fa527cd0f942b631b1afc177805ea5e94439fa");
 	inline constexpr auto pairs_digest = code_digest::parse("34b821422881d895dca1f3a01313ccb10758bb0eb6b9e17582254d2a72c3e1d5");
 
@@ -60,52 +61,10 @@ namespace pbd::custom_catalogue
 		detail::installed.table_pointer.compare_exchange_strong(empty, &value, std::memory_order_release, std::memory_order_relaxed);
 	}
 
-	template <typename Word>
-	constexpr Word read_word(const std::uint8_t* bytes) noexcept
-	{
-		Word value = 0;
-		for (std::size_t i = 0; i < sizeof(Word); ++i)
-			value = static_cast<Word>((value << 8) | bytes[i]);
-		return value;
-	}
-
 	constexpr bool loader_dresses(std::uint16_t fighter, std::uint16_t costume) noexcept
 	{
 		return costume < 2 || (costume == 2 && (fighter == 7 || fighter == 24));
 	}
 
-	inline std::optional<table> parse(std::span<const std::uint8_t> file, std::span<const std::uint8_t> pairs) noexcept
-	{
-		if (file.size() != file_size || pairs.size() != pairs_size || read_word<std::uint32_t>(file.data() + magic.size()) != row_count)
-			return {};
-		for (std::size_t i = 0; i < magic.size(); ++i)
-			if (file[i] != magic[i])
-				return {};
-		table result{};
-		const auto* cursor = file.data() + header_size;
-		for (std::size_t i = 0; i < row_count; ++i)
-		{
-			auto& entry = result[i];
-			const auto* pair = pairs.data() + i * pair_size;
-			entry.fighter = read_word<std::uint16_t>(pair);
-			const auto costume = read_word<std::uint16_t>(pair + 2);
-			if (entry.fighter >= 35 || costume >= 5)
-				return {};
-			entry.costume = static_cast<std::uint8_t>(costume);
-			for (auto& part : entry.items)
-				for (auto& word : part)
-				{
-					word = read_word<std::uint64_t>(cursor);
-					cursor += sizeof(word);
-				}
-			for (auto& count : entry.colours)
-			{
-				count = *cursor++;
-				if (count > 32)
-					return {};
-			}
-			entry.dressable = i < row_count - 1 && loader_dresses(entry.fighter, costume) && entry.colours[0] && entry.colours[1] && entry.colours[2];
-		}
-		return result;
-	}
+	std::optional<table> parse(std::span<const std::uint8_t> file, std::span<const std::uint8_t> pairs) noexcept;
 } // namespace pbd::custom_catalogue

@@ -1,262 +1,19 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/practice/pbd_practice_store.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_memory.h"
-#include "Emu/PBD/core/practice/pbd_dummy_move_channel.h"
-#include "Emu/PBD/core/practice/pbd_dummy_move_input.h"
 #include "practice_store_model.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <future>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <utility>
 
 using pbd::test::check;
-
-PBD_TEST(PbdPractice, MoveReactionChoices)
-{
-	using namespace pbd::practice::dummy_move;
-	const auto lookup = [](u32 id) -> std::optional<variant_info>
-	{
-		if (id == 7)
-			return variant_info{1, 1};
-		if (id == 12)
-			return variant_info{2, 2};
-		return {};
-	};
-	scheduler player;
-	settings configured;
-	const auto unchanged = player.rng;
-	check(!player.applied_contact(100, contact::guard, configured, lookup) && player.rng == unchanged,
-		"Off consumes no random values and has no pending move");
-	configured.after_guard = {source::moves, 0, {7, 12}};
-	bool first = false, second = false;
-	for (u32 frame = 101; frame < 201; ++frame)
-	{
-		check(player.applied_contact(frame, contact::guard, configured, lookup), "each new block chooses a move");
-		const auto selected = *player.pending;
-		check(selected.id == 7 || selected.id == 12, "selection stays within the selected rows");
-		check(selected.variant == (selected.id == 12 ? 1u : 0u), "native categories two and four use variant one");
-		first |= selected.id == 7;
-		second |= selected.id == 12;
-		const auto state = player.rng;
-		check(!player.applied_contact(frame, contact::guard, configured, lookup) && player.rng == state,
-			"repeated callbacks for the same contact do not choose twice");
-	}
-	check(first && second, "both selected moves occur in repeated reactions");
-	configured.after_hit = {source::recording, 3};
-	check(player.applied_contact(201, contact::hit, configured, lookup) && player.pending->slot == 3,
-		"after being hit independently uses its recorded slot");
-	configured.after_guard.ids.push_back(20);
-	const auto state = player.rng;
-	check(!player.applied_contact(300, contact::guard, configured, lookup) && player.rng == state,
-		"a stale character selection is refused before random selection");
-}
-
-PBD_TEST(PbdPractice, MoveReactionCountAndAfter)
-{
-	using namespace pbd::practice::dummy_move;
-	using pbd::practice::contact_counted;
-	const auto lookup = [](u32 id) -> std::optional<variant_info>
-	{
-		return id == 7 ? std::optional<variant_info>{variant_info{1, 1}} : std::nullopt;
-	};
-	const reaction move{source::moves, 0, {7}};
-	const settings configured{move, move};
-	// One contact that the dummy recovers from at `earliest`; whether the reaction was armed for it.
-	scheduler player;
-	const auto contact_at = [&](u32 counter, contact kind, const gate& when, u32 earliest)
-	{
-		const bool armed = player.applied_contact(counter, kind, configured, lookup, when);
-		player.recovered(earliest);
-		player.advance(earliest, when);
-		check(!player.series_open(), "the series ends once the dummy can act again");
-		return armed;
-	};
-
-	const gate two_hits{contact_counted::hits, 2};
-	check(!contact_at(100, contact::guard, two_hits, 112) && player.seen == 0, "a block does not count toward Hits");
-	check(!contact_at(200, contact::hit, two_hits, 215) && player.seen == 1, "the first hit of two does not react");
-	check(contact_at(300, contact::hit, two_hits, 315) && player.seen == 0, "the second hit reacts and the count starts again");
-	check(!contact_at(400, contact::hit, two_hits, 415) && player.seen == 1, "so the next hit is the first of two again");
-
-	player.reset();
-	const gate three_blocks{contact_counted::blocks, 3};
-	check(!contact_at(100, contact::guard, three_blocks, 112) && !contact_at(200, contact::guard, three_blocks, 212) && player.seen == 2,
-		"two blocks of three");
-	check(!contact_at(300, contact::hit, three_blocks, 320) && player.seen == 2, "a hit between them does not count toward Blocks");
-	check(contact_at(400, contact::guard, three_blocks, 412) && player.seen == 0, "the third block reacts");
-
-	// Every impact inside a string counts; an excluded contact cannot cancel a response already due.
-	player.reset();
-	const gate one_hit{contact_counted::hits, 1};
-	check(!player.applied_contact(100, contact::guard, configured, lookup, one_hit), "a blocked first hit is not a counted hit");
-	player.recovered(112);
-	check(player.applied_contact(108, contact::hit, configured, lookup, one_hit) && player.pending,
-		"the first hit counts even while still recovering from the block");
-	player.reset();
-	const gate one_block{contact_counted::blocks, 1};
-	check(player.applied_contact(100, contact::guard, configured, lookup, one_block), "a block arms a Blocks reaction");
-	check(player.applied_contact(108, contact::hit, configured, lookup, one_block) && player.pending,
-		"a hit later in the same string keeps the counted block's reaction due");
-	player.reset();
-	const gate two_either{contact_counted::either, 2};
-	check(!player.applied_contact(100, contact::guard, configured, lookup, two_either) &&
-			  player.applied_contact(110, contact::guard, configured, lookup, two_either),
-		"the second block of a string reaches After 2");
-	player.advance(110 + series_gap_frames + 1, two_either);
-	check(!player.series_open() && player.seen == 0, "recovery after a due response starts the count again");
-	check(!player.applied_contact(400, contact::guard, configured, lookup, two_either), "the next block is the first of two again");
-	check(player.applied_contact(410, contact::hit, configured, lookup, two_either), "a hit can supply the second counted contact");
-
-	player.reset();
-	player.applied_contact(100, contact::guard, configured, lookup, two_either);
-	player.recovered(90);
-	player.advance(105, two_either);
-	check(player.series_open(), "a recovery read before the contact belongs to the stun it ended");
-	player.reset();
-	check(!player.series_open() && player.seen == 0 && !player.pending, "Restart clears a partial count and its recovery wait");
-	check(!player.applied_contact(100, contact::guard, configured, lookup, two_either), "the same frame after Restart is the first new contact");
-	check(player.applied_contact(110, contact::guard, configured, lookup, two_either), "the new second contact arms a response");
-	player.reset();
-	check(!player.pending && player.seen == 0, "Restart also clears an already armed response");
-	check(gate{} == gate{contact_counted::either, 1}, "the defaults react after every contact");
-}
-
-PBD_TEST(PbdPractice, AppliedContactsCountAcrossStrings)
-{
-	using namespace pbd::practice::dummy_move;
-	contact_batch contacts;
-	contacts.applied(100, true);
-	contacts.applied(100, true);
-	check(contacts.take() == std::array<u32, 2>{0, 1}, "a repeated block callback is counted once");
-	contacts.applied(100, true);
-	check(contacts.take() == std::array<u32, 2>{}, "a repeated boundary cannot count that block again");
-	contacts.applied(108, true);
-	contacts.applied(116, false);
-	check(contacts.take() == std::array<u32, 2>{1, 1}, "later hits and blocks of the same string count separately");
-	check(contacts.take() == std::array<u32, 2>{}, "contacts are consumed once per boundary");
-	contacts = {};
-	contacts.applied(100, true);
-	check(contacts.take()[1] == 1, "a restart can reuse the old frame counter");
-
-	using namespace pbd::practice;
-	reaction_counter counter;
-	counter.applied(false, contact_counted::blocks, 2);
-	check(counter.seen == 1 && !counter.ready(), "one block waits for the second");
-	counter.applied(true, contact_counted::blocks, 2);
-	check(counter.seen == 1 && !counter.due, "a hit between the blocks is excluded");
-	counter.applied(false, contact_counted::blocks, 2);
-	check(counter.due && counter.seen == 2, "the second block of the string makes the reaction due");
-	counter.applied(true, contact_counted::blocks, 2);
-	check(counter.due && counter.seen == 2, "another hit cannot clear a due reaction");
-	check(counter.ready() && !counter.due && counter.seen == 0, "the recovery frame consumes it and resets the count");
-	check(!counter.ready(), "recovery never repeats the reaction");
-}
-
-PBD_TEST(PbdPractice, ContactRecoveryReading)
-{
-	using namespace pbd::practice::dummy_move;
-	contact_batch contacts;
-	contacts.terminal(90, 1, 20);
-	check(!contacts.earliest && !contacts.free_next(90), "a reading before any contact says nothing");
-	contacts.applied(100, true);
-	contacts.terminal(100, 1, 30);
-	check(!contacts.earliest, "a reading on the contact's own frame belongs to the move the contact interrupted");
-	// The block reaction runs from cursor 1 on frame 101; its standing end command's window opens on cursor 19, frame 119.
-	for (u32 frame = 101; frame < 118; ++frame)
-	{
-		contacts.terminal(frame, frame - 100, 19);
-		check(contacts.earliest == 119u && !contacts.free_next(frame), "block stun");
-	}
-	contacts.terminal(118, 18, 19);
-	check(contacts.free_next(118), "the word chosen after frame 118 plays on frame 119, the first one the dummy can act on");
-	check(!contacts.free_next(119), "a reading the frame that ran last did not renew says nothing");
-	contacts.terminal(125, 25, 19);
-	check(contacts.earliest == 125u && contacts.free_next(125), "inside the window the dummy can act on every frame");
-	check(contacts.take() == std::array<u32, 2>{0, 1} && contacts.free_next(125), "taking the contacts keeps the reading");
-	contacts.applied(126, false);
-	check(!contacts.earliest && !contacts.free_next(125), "the next contact clears it");
-	contacts = {};
-	contacts.terminal(127, 1, 2);
-	check(!contacts.earliest, "a Restart clears the contact the reading needs");
-}
-
-PBD_TEST(PbdPractice, MoveReactionInputs)
-{
-	using namespace pbd::practice::dummy_move;
-	pbd::move_list::command command;
-	command.samples = {{0, 0x0100, 0}, {0x2000, 0x0201, 0}, {0x2010, 0x0301, 0}, {0, 0x1000, 0}};
-	const auto words = command_words(command);
-	check(words && words->size() == 21 && (*words)[0] == 0x2000 && (*words)[2] == 0x2010,
-		"the stock duration bytes expand exactly and demonstration leading neutral is removed");
-	input_player player;
-	check(player.arm(*words, 1), "a validated command can target the dummy port");
-	player.recovery(100, 10, 20);
-	player.boundary(100, true, true);
-	check(!player.input(1), "the motion waits until the stock recovery buffer can receive it");
-	player.boundary(102, true, true);
-	check(player.input(1) == 0x2000 && !player.input(0), "directional setup leaves the live player's port alone");
-	player.boundary(103, true, true);
-	check(player.input(1) == 0x2000, "a two-frame direction stays held for two advancing frames");
-	player.boundary(104, true, true);
-	check(player.input(1) == 0x2010, "the attack follows its native directional setup");
-	player.boundary(105, true, true);
-	check(player.input(1) == 0x2010 && player.position == 2, "the first attack stays buffered until the game accepts it");
-	player.boundary(106, false, false);
-	check(player.input(1) == 0 && player.position == 2, "pause blanks input and consumes no command frame");
-	player.boundary(106, false, true);
-	check(player.input(1) == 0x2010, "resume keeps the buffered input");
-	player.accepted = true;
-	player.boundary(107, true, true);
-	check(player.position == 3 && player.input(1) == 0x2010, "accepted playback advances at native update cadence");
-	player.stop();
-	check(!player.input(1), "completion releases the dummy input route");
-	command.samples[0][1] = 0x0102;
-	check(!command_words(command), "unknown native sample flags are refused");
-	command.samples[0] = {0x0800, 0x0100, 0};
-	check(!command_words(command), "a game menu input can never become a dummy command");
-}
-
-PBD_TEST(PbdPractice, MoveReactionChannel)
-{
-	using namespace pbd::practice::dummy_move;
-	const picker_catalog catalog{"test-9-26", 9, 26, {{7, "Example move", "1,2", true, 1}}};
-	channel link;
-	const settings selected{{source::moves, 0, {7}}, {source::off}};
-	check(link.apply({"first", catalog.generation, 9, selected}, catalog) && link.reactions == selected,
-		"a native acknowledgement applies exactly the current character's selection");
-	check(!link.apply({"stale", "older-generation", 9, {}}, catalog) && link.error == "fighters_changed" &&
-			  link.reactions == selected,
-		"a stale selection never changes the current reactions");
-	check(!link.apply({"wrong-character", catalog.generation, 13, {}}, catalog) && link.reactions == selected,
-		"the character is checked independently of the generation");
-	auto unavailable = selected;
-	unavailable.after_guard.ids.push_back(8);
-	check(!link.apply({"missing", catalog.generation, 9, unavailable}, catalog) && link.error == "move_unavailable" &&
-			  link.reactions == selected,
-		"an unavailable selected move refuses the entire setting");
-	const auto status = pbd::json::detail::json_parser(link.status(catalog)).parse();
-	check(status.value && status.value->find("moves")->items.size() == 1 && status.value->find("ack")->text == "missing",
-		"the status carries the current catalog and the matching native acknowledgement");
-	channel second;
-	check(!second.reactions.enabled() && second.apply({"first", catalog.generation, 9, {}}, catalog),
-		"the next Practice session accepts its own first request");
-	check(!second.reactions.enabled() && link.reactions == selected, "a second picker cannot clear another player's moves");
-}
-
-PBD_TEST(PbdPractice, MoveReactionPersistence)
-{
-	using namespace pbd::practice_store;
-	using namespace pbd::practice::dummy_move;
-	profile saved;
-	saved.dummies[9].reactions = {{source::moves, 0, {7, 12}}, {source::recording, 4}};
-	saved.dummies[13].reactions = {{source::off}, {source::moves, 0, {21}}};
-	const auto decoded = parse_profile(serialize(saved, "test"));
-	check(decoded.value && decoded.value->dummies == saved.dummies, "reaction settings survive per-character profile reload");
-	check(!read_settings(nullptr), "an older profile has no reaction settings");
-	const auto invalid = pbd::json::detail::json_parser(
-		R"({"afterGuard":{"source":"moves","ids":[7,7]},"afterHit":{"source":"off"}})")
-	                         .parse();
-	check(invalid.value && !read_settings(&*invalid.value), "duplicate selected rows are refused");
-}
 
 namespace
 {
@@ -274,10 +31,10 @@ namespace
 	{
 		profile value;
 		value.mode = pbd::practice::training_mode::defense;
-		value.view.command_history = {false, true};
-		value.view.frame_data = false;
-		value.view.movement_streaks = false;
-		value.view.training_overlay = false;
+		value.displays.p1_history = false;
+		value.displays.frame_data = false;
+		value.displays.movement_streaks = false;
+		value.displays.training_overlay = false;
 		value.restart = restart_position::right_wall;
 		value.options = game_options{10, 1, 0, 2, 1};
 		auto& wavedash_dummy = value.dummies[13];
@@ -293,37 +50,20 @@ namespace
 		check(at != std::string::npos, "fixture text");
 		return text.replace(at, from.size(), to);
 	}
-	// A fresh directory under the system's temporary one, removed again by the destructor.
-	struct scratch
+	std::size_t count(const std::filesystem::path& root, std::string_view prefix)
 	{
-		std::filesystem::path root;
-		scratch()
-		{
-			const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-			root = std::filesystem::temp_directory_path() / ("pbd-practice-store-test-" + std::to_string(stamp));
-			check(std::filesystem::create_directory(root));
-		}
-		~scratch()
-		{
-			std::error_code ec;
-			if (root.filename().string().starts_with("pbd-practice-store-test-"))
-				std::filesystem::remove_all(root, ec);
-		}
-		std::size_t count(std::string_view prefix) const
-		{
-			std::size_t found = 0;
-			for (const auto& entry : std::filesystem::recursive_directory_iterator(root))
-				found += entry.path().filename().string().starts_with(prefix) ? 1 : 0;
-			return found;
-		}
-	};
+		std::size_t found = 0;
+		for (const auto& entry : std::filesystem::recursive_directory_iterator(root))
+			found += entry.path().filename().string().starts_with(prefix) ? 1 : 0;
+		return found;
+	}
 } // namespace
 
-PBD_TEST(PbdPracticeStore, WordsEncoding)
+PBD_TEST(PbdPracticeStore, RecordedWordsReadBackAsWritten)
 {
 	const std::vector<u16> words{0x0000, 0x4000, 0xc0ff, 0x1234, 0xffff};
 	const auto text = encode_words(words);
-	check(text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == std::string::npos);
+	check(text == "AAAAQP_ANBL__w", "low byte first, as every stored recording holds them");
 	check(decode_words(text) == words && decode_words("") == std::vector<u16>{} && encode_words({}).empty());
 	for (std::size_t size = 0; size < 7; ++size)
 	{
@@ -337,12 +77,12 @@ PBD_TEST(PbdPracticeStore, WordsEncoding)
 	check(decode_words("AAA") == std::vector<u16>{0});
 }
 
-PBD_TEST(PbdPracticeStore, ProfileRoundTrip)
+PBD_TEST(PbdPracticeStore, AProfileReadsBackAsWritten)
 {
 	const auto value = full_profile();
 	const auto text = serialize(value, "2026-01-01T00:00:00.000Z");
-	const auto document = pbd::json::detail::json_parser(text).parse();
-	check(document.value && pbd::json::detail::is(document.value->find("schema"), "pbd-practice-profile-1") && text.back() == '\n');
+	const auto document = pbd::json::json_parser(text).parse();
+	check(document.value && pbd::json::is(document.value->find("schema"), "pbd-practice-profile-1") && text.back() == '\n');
 	const auto parsed = parse_profile(text);
 	check(parsed.value && *parsed.value == value);
 	// A fresh profile has no game options, and reads back the same.
@@ -363,18 +103,18 @@ PBD_TEST(PbdPracticeStore, WakeupChoiceBelongsToEachDummy)
 	for (u32 option = 0; option < wakeup_option_count; ++option)
 	{
 		profile value;
-		value.dummies[0].wakeup = static_cast<wakeup_option>(option);
-		value.dummies[13].wakeup = wakeup_option::stay_down;
+		value.dummies[0].offense.wakeup = static_cast<wakeup_option>(option);
+		value.dummies[13].offense.wakeup = wakeup_option::stay_down;
 		const auto parsed = parse_profile(serialize(value, "x"));
 		check(parsed.value && *parsed.value == value, "wake-up belongs to the dummy character across launches");
 	}
 	const auto older = parse_profile(R"({"schema":"pbd-practice-profile-1","dummies":{"0":{"offense":{}}}})");
-	check(older.value && older.value->dummies.at(0).wakeup == wakeup_option::stand_up, "older settings default to Stand Up");
+	check(older.value && older.value->dummies.at(0).offense.wakeup == wakeup_option::stand_up, "older settings default to Stand Up");
 	for (const auto invalid : {"-1", "15", "999999", "null", "true", "\"3\""})
 	{
 		const auto text = std::string(R"({"schema":"pbd-practice-profile-1","dummies":{"0":{"wakeup":)") + invalid + "}}}";
 		const auto parsed = parse_profile(text);
-		check(parsed.value && parsed.value->dummies.at(0).wakeup == wakeup_option::stand_up, "invalid wake-up values use Stand Up");
+		check(parsed.value && parsed.value->dummies.at(0).offense.wakeup == wakeup_option::stand_up, "invalid wake-up values use Stand Up");
 	}
 }
 
@@ -411,32 +151,32 @@ PBD_TEST(PbdPracticeStore, ThrowEscapeBelongsToEachDummy)
 	for (u32 option = 0; option < throw_escape_option_count; ++option)
 	{
 		profile value;
-		value.dummies[0].throw_escape = static_cast<throw_escape_option>(option);
-		value.dummies[13].throw_escape = throw_escape_option::random;
+		value.dummies[0].offense.throw_escape = static_cast<throw_escape_option>(option);
+		value.dummies[13].offense.throw_escape = throw_escape_option::random;
 		const auto parsed = parse_profile(serialize(value, "x"));
 		check(parsed.value && *parsed.value == value, "Throw Escape belongs to the dummy character across launches");
 	}
 	const auto older = parse_profile(R"({"schema":"pbd-practice-profile-1","dummies":{"0":{"wakeup":2}}})");
-	check(older.value && older.value->dummies.at(0).throw_escape == throw_escape_option::none &&
-			  older.value->dummies.at(0).wakeup == wakeup_option::back_roll,
+	check(older.value && older.value->dummies.at(0).offense.throw_escape == throw_escape_option::none &&
+			  older.value->dummies.at(0).offense.wakeup == wakeup_option::back_roll,
 		"older settings default to None and keep their Wake-up");
 	for (const auto invalid : {"-1", "3", "999999", "null", "true", "\"1\""})
 	{
 		const auto text = std::string(R"({"schema":"pbd-practice-profile-1","dummies":{"0":{"throwEscape":)") + invalid + "}}}";
 		const auto parsed = parse_profile(text);
-		check(parsed.value && parsed.value->dummies.at(0).throw_escape == throw_escape_option::none, "invalid values use None");
+		check(parsed.value && parsed.value->dummies.at(0).offense.throw_escape == throw_escape_option::none, "invalid values use None");
 	}
 }
 
-PBD_TEST(PbdPracticeStore, OlderProfileKeepsSettings)
+PBD_TEST(PbdPracticeStore, ABrokenLastPickKeepsTheOtherSettings)
 {
-	scratch dir;
+	const pbd::test::temporary_directory dir;
 	auto expected = full_profile();
 	const auto text = changed(serialize(expected, "x"), "\"trainingMode\":",
 		"\"lastPick\":{\"playerRow\":37,\"dummyRow\":69,\"stage\":17},\"trainingMode\":");
 	expected.pick = last_pick{37, 69, 17};
-	check(commit_text(profile_path(dir.root), text));
-	const auto loaded = load_profile(dir.root);
+	check(commit_text(profile_path(dir.path), text));
+	const auto loaded = load_profile(dir.path);
 	check(loaded.state == load_state::loaded && loaded.value == expected);
 	check(parse_profile(serialize(loaded.value, "x")).value == expected);
 	for (const auto& invalid : {R"({"playerRow":85,"dummyRow":69,"stage":17})", R"({"playerRow":37,"dummyRow":-1,"stage":17})",
@@ -452,14 +192,14 @@ PBD_TEST(PbdPracticeStore, ProfileWithoutTrainingOverlayShowsIt)
 {
 	// A profile saved before Training Overlay existed shows the overlay and keeps each display's own choice.
 	auto expected = full_profile();
-	const auto text = changed(serialize(expected, "x"), ",\"trainingOverlay\":false", "");
-	expected.view.training_overlay = true;
+	const auto text = changed(serialize(expected, "x"), "\"trainingOverlay\":false,", "");
+	expected.displays.training_overlay = true;
 	const auto parsed = parse_profile(text);
 	check(parsed.value && *parsed.value == expected);
-	check(parsed.value && !parsed.value->view.command_history[0] && !parsed.value->view.frame_data && !parsed.value->view.movement_streaks);
+	check(parsed.value && !parsed.value->displays.p1_history && !parsed.value->displays.frame_data && !parsed.value->displays.movement_streaks);
 }
 
-PBD_TEST(PbdPracticeStore, ProfileClamping)
+PBD_TEST(PbdPracticeStore, AProfileValueOutOfRangeBecomesAnAllowedOne)
 {
 	const auto text = serialize(full_profile(), "x");
 	const auto read = [](const std::string& value)
@@ -487,10 +227,10 @@ PBD_TEST(PbdPracticeStore, ProfileClamping)
 	check(!read(changed(text, "\"hitAnalysis\":1", "\"hitHistory\":1")).options);
 	check(read(changed(text, "\"right_wall\"", "\"remembered\"")).restart == restart_position::centre);
 	check(read(changed(text, "\"defense\",\"display\"", "\"cpu\",\"display\"")).mode == pbd::practice::training_mode::offense);
-	check(read(changed(text, "\"p1History\":false", "\"p1History\":0")).view.command_history[0]);
+	check(read(changed(text, "\"p1History\":false", "\"p1History\":0")).displays.p1_history);
 	// Dummy keys are base characters in decimal.
 	for (const auto key : {"35", "abc", "013", "-1", ""})
-		check(!read(changed(text, "\"13\":", std::string("\"") + key + "\":")).dummies.contains(13));
+		check(!read(changed(text, "\"13\":", std::string("\"") + key + "\":")).dummies.contains(13), key);
 	check(read(changed(text, "\"13\":", "\"34\":")).dummies.contains(34));
 	check(read(changed(text, "\"13\":{", "\"12\":7,\"13\":{")).dummies.size() == 2);
 	// Unreadable documents and other schemas are refused.
@@ -503,9 +243,9 @@ PBD_TEST(PbdPracticeStore, LiveOptionsStaySafeAcrossSelections)
 {
 	const game_options initial{10, 1, 0, 0, 1};
 	const game_options expected{10, 1, 0, 1, 1};
-	scratch dir;
+	const pbd::test::temporary_directory dir;
 	memory store;
-	store.root = dir.root;
+	store.root = dir.path;
 	profile settings;
 	settings.options = initial;
 	for (int selection = 0; selection < 2; ++selection)
@@ -519,7 +259,7 @@ PBD_TEST(PbdPracticeStore, LiveOptionsStaySafeAcrossSelections)
 	check(store.saved.options == settings.options, "valid options and all other settings remain unchanged");
 }
 
-PBD_TEST(PbdPracticeStore, RecordingsRoundTrip)
+PBD_TEST(PbdPracticeStore, RecordingsReadBackAsWritten)
 {
 	auto value = empty_recordings(13);
 	value.interval = 1;
@@ -534,7 +274,6 @@ PBD_TEST(PbdPracticeStore, RecordingsRoundTrip)
 		out.frequency = i + 1;
 		out.name = "Take " + std::to_string(i + 1);
 	}
-	value.slots[3].enabled = false;
 	value.slots[5].trim = false;
 	const auto text = serialize(value, "2026-01-01T00:00:00.000Z");
 	const auto parsed = parse_recordings(text, 13);
@@ -549,7 +288,22 @@ PBD_TEST(PbdPracticeStore, RecordingsRoundTrip)
 	check(large.size() < 41000 && parse_recordings(large, 0).value == full);
 }
 
-PBD_TEST(PbdPracticeStore, RecordingsClamping)
+// Older versions also wrote an enabled flag and an interval for each slot.
+PBD_TEST(PbdPracticeStore, RecordingsOfOlderVersionsLoad)
+{
+	auto value = empty_recordings(13);
+	value.interval = 0;
+	value.slots[0].words = {0x8000, 0x8040};
+	value.slots[0].trim = false;
+	value.slots[0].frequency = 4;
+	auto text = changed(serialize(value, "x"), "\"trim\":false,", "\"trim\":false,\"enabled\":false,");
+	text = changed(text, "\"frequency\":4", "\"frequency\":4,\"interval\":2");
+	const auto parsed = parse_recordings(text, 13);
+	check(parsed.value && *parsed.value == value, "the take, its trim and its frequency survive the two old fields");
+	check(serialize(*parsed.value, "x") == serialize(value, "x"), "the next save leaves the old fields out");
+}
+
+PBD_TEST(PbdPracticeStore, ARecordingsBrokenValuesAreCutToFit)
 {
 	auto value = empty_recordings(5);
 	value.slots[0].words.assign(10, 0x4000);
@@ -569,9 +323,8 @@ PBD_TEST(PbdPracticeStore, RecordingsClamping)
 	const auto fitted = read(changed(longer_chord, "\"trailingNeutral\":3", "\"trailingNeutral\":9"));
 	check(fitted.slots[0].stop_chord == 8 && fitted.slots[0].leading_neutral == 2 && fitted.slots[0].trailing_neutral == 0);
 	check(read(changed(text, "\"stopChord\":4", "\"stopChord\":40")).slots[0].stop_chord == 10);
-	check(read(changed(text, "\"frequency\":1,", "\"frequency\":12,")).slots[0].frequency == 10);
+	check(read(changed(text, "\"frequency\":1}", "\"frequency\":12}")).slots[0].frequency == 10);
 	check(read(changed(text, "\"interval\":3", "\"interval\":9")).interval == 3);
-	check(read(changed(text, "\"interval\":1}", "\"interval\":7}")).slots[0].interval == 3);
 	// Words that do not decode leave the slot empty; a longer take is cut at the recording limit.
 	const auto bad = read(changed(text, "\"words\":\"", "\"words\":\"*"));
 	check(bad.slots[0].words.empty() && bad.slots[0].stop_chord == 0 && bad.slots[0].leading_neutral == 0);
@@ -625,7 +378,8 @@ PBD_TEST(PbdPracticeStore, OlderActionAfterAHitOrBlockKeepsItsChoice)
 		"a crouch after contacts becomes the Crouch input");
 	check(offense(R"("movement":4,"afterContact":1)").reaction == contact_reaction{after_contact::movement, 0, reaction_input::backdash},
 		"a backdash after contacts becomes the Backdash input");
-	check(offense(R"("movement":1,"afterContact":1)").reaction == contact_reaction{} && offense(R"("movement":1,"afterContact":1)").movement == preset::wavedash,
+	check(
+		offense(R"("movement":1,"afterContact":1)").reaction == contact_reaction{} && offense(R"("movement":1,"afterContact":1)").movement == preset::wavedash,
 		"a technique has no input to become, so the row is None and the technique plays on its own");
 	check(offense(R"("afterContact":1,"reactionKind":0)").reaction == contact_reaction{}, "the new fields win over the old one");
 	// The new fields round-trip.
@@ -636,7 +390,7 @@ PBD_TEST(PbdPracticeStore, OlderActionAfterAHitOrBlockKeepsItsChoice)
 	check(parse_profile(serialize(value, "x")).value == value, "every kind of reaction survives a reload");
 }
 
-PBD_TEST(PbdPracticeStore, SlotMovesFromTheMoveList)
+PBD_TEST(PbdPracticeStore, ASlotKeepsItsMovesBesideItsRecording)
 {
 	auto value = empty_recordings(7);
 	value.slots[1].moves = {12, 40};
@@ -645,7 +399,7 @@ PBD_TEST(PbdPracticeStore, SlotMovesFromTheMoveList)
 	const auto text = serialize(value, "x");
 	const auto parsed = parse_recordings(text, 7);
 	check(parsed.value && *parsed.value == value, "a slot's moves and the recording kept beside them survive a reload");
-	const auto document = pbd::json::detail::json_parser(text).parse();
+	const auto document = pbd::json::json_parser(text).parse();
 	check(document.value);
 	const auto* slots = document.value->find("slots");
 	check(slots && slots->kind == pbd::json::json_kind::array && slots->items.size() == value.slots.size());
@@ -661,53 +415,91 @@ PBD_TEST(PbdPracticeStore, SlotMovesFromTheMoveList)
 	drop_empty_reaction(rows, value);
 	check(rows.reaction == pbd::practice::contact_reaction{after_contact::action, 1}, "a slot with moves is not empty");
 }
+
 PBD_TEST(PbdPracticeStore, FilesAreSetAsideWhenUnreadable)
 {
-	scratch dir;
-	check(load_profile(dir.root).state == load_state::absent && load_recordings(dir.root, 3).state == load_state::absent);
-	check(commit_text(profile_path(dir.root), serialize(full_profile(), "x")));
-	check(commit_text(recordings_path(dir.root, 3), serialize(empty_recordings(3), "x")));
-	check(std::filesystem::exists(dir.root / "recordings" / "3" / "autosave.json") && dir.count("profile.json.tmp") == 0);
-	const auto profile_read = load_profile(dir.root);
+	const pbd::test::temporary_directory dir;
+	check(load_profile(dir.path).state == load_state::absent && load_recordings(dir.path, 3).state == load_state::absent);
+	check(commit_text(profile_path(dir.path), serialize(full_profile(), "x")));
+	check(commit_text(recordings_path(dir.path, 3), serialize(empty_recordings(3), "x")));
+	check(std::filesystem::exists(dir.path / "recordings" / "3" / "autosave.json") && count(dir.path, "profile.json.tmp") == 0);
+	const auto profile_read = load_profile(dir.path);
 	check(profile_read.state == load_state::loaded && profile_read.value == full_profile());
-	check(load_recordings(dir.root, 3).state == load_state::loaded);
+	check(load_recordings(dir.path, 3).state == load_state::loaded);
 	// Another character's file, a broken file and an oversized one are renamed aside, and Practice starts fresh.
-	check(commit_text(recordings_path(dir.root, 4), serialize(empty_recordings(3), "x")));
-	const auto other = load_recordings(dir.root, 4);
+	check(commit_text(recordings_path(dir.path, 4), serialize(empty_recordings(3), "x")));
+	const auto other = load_recordings(dir.path, 4);
 	check(other.state == load_state::set_aside && other.error == "bad_character" && other.value == empty_recordings(4));
-	check(!std::filesystem::exists(recordings_path(dir.root, 4)) && dir.count("autosave.unreadable-") == 1);
-	check(commit_text(profile_path(dir.root), "{\"schema\":"));
-	const auto broken = load_profile(dir.root);
-	check(broken.state == load_state::set_aside && broken.value == profile{} && dir.count("profile.unreadable-") == 1);
-	check(commit_text(profile_path(dir.root), std::string(pbd::json::max_file_bytes + 1, ' ')));
-	check(load_profile(dir.root).error == "file_too_large" && dir.count("profile.unreadable-") == 2);
-	check(load_profile(dir.root).state == load_state::absent);
+	check(!std::filesystem::exists(recordings_path(dir.path, 4)) && count(dir.path, "autosave.unreadable-") == 1);
+	check(commit_text(profile_path(dir.path), "{\"schema\":"));
+	const auto broken = load_profile(dir.path);
+	check(broken.state == load_state::set_aside && broken.value == profile{} && count(dir.path, "profile.unreadable-") == 1);
+	check(commit_text(profile_path(dir.path), std::string(pbd::json::max_file_bytes + 1, ' ')));
+	check(load_profile(dir.path).error == "file_too_large" && count(dir.path, "profile.unreadable-") == 2);
+	check(load_profile(dir.path).state == load_state::absent);
+}
+
+// A damaged file that cannot be moved aside keeps what it holds, however often Practice saves in this run.
+PBD_TEST(PbdPracticeStore, FilesThatCannotBeMovedAsideAreNotWrittenOver)
+{
+	const pbd::test::temporary_directory dir;
+	const auto root = dir.path / "store";
+	const std::string damaged = "{\"schema\":";
+	const std::array files{profile_path(root), recordings_path(root, 3), set_path(dir.path, 3, 1)};
+	for (const auto& file : files)
+		check(commit_text(file, damaged));
+	memory store;
+	const auto report = store.load(root, [](const std::filesystem::path&)
+		{
+			return false;
+		});
+	check(!report.saved_profile && report.refused.size() == files.size());
+	for (std::size_t i = 0; i < files.size(); ++i)
+		check(report.refused[i].file == files[i] && !report.refused[i].set_aside);
+
+	auto take = empty_recordings(3);
+	for (const u16 word : std::array<u16, 2>{0x4000, 0x8000})
+	{
+		take.slots[0].words = {word};
+		store.autosave(full_profile(), take, "x");
+		store.files.wait_idle();
+	}
+	check(store.sets.submit(store.files, dir.path, 1, {take, {}}, "2000-01-02T03:04:05Z"));
+	const auto set = store.sets.poll();
+	check(set.size() == 1 && !set[0].saved, "saving a set over the damaged one reports that it failed");
+	for (const auto& file : files)
+		check(pbd::json::read_text(file).value == damaged, "the damaged file is as it was");
+	check(store.library.at(3) == take, "the new take is still there while Practice runs");
+
+	store.autosave(full_profile(), empty_recordings(12), "x");
+	store.files.wait_idle();
+	check(load_recordings(root, 12).state == load_state::loaded, "another dummy's recordings are saved");
 }
 
 PBD_TEST(PbdPracticeStore, AutosaveRetriesFailedSettingsAndThePreviousDummy)
 {
-	scratch dir;
+	const pbd::test::temporary_directory dir;
 	std::map<std::filesystem::path, unsigned> attempts;
 	memory store([&](const std::filesystem::path& file, const std::string& text)
 		{
 			return ++attempts[file] > 1 && commit_text(file, text);
 		});
-	store.root = dir.root;
+	store.root = dir.path;
 	store.library[12] = empty_recordings(12);
 	const auto settings = full_profile();
 	auto take = empty_recordings(3);
 	take.slots[0].words = {0, 0x4000, 0x4040, 0};
 	store.autosave(settings, take, "x");
 	store.files.wait_idle();
-	check(load_profile(dir.root).state == load_state::absent && load_recordings(dir.root, 3).state == load_state::absent,
+	check(load_profile(dir.path).state == load_state::absent && load_recordings(dir.path, 3).state == load_state::absent,
 		"the first commits fail");
 	check(store.saved == settings && store.library.at(3) == take, "failed writes retain the live settings and take");
 	store.autosave(settings, store.library.at(12), "y");
 	store.files.wait_idle();
-	check(attempts.at(profile_path(dir.root)) == 2 && attempts.at(recordings_path(dir.root, 3)) == 2,
+	check(attempts.at(profile_path(dir.path)) == 2 && attempts.at(recordings_path(dir.path, 3)) == 2,
 		"unchanged settings and the previous dummy retry on the next save check");
-	const auto reopened = load_profile(dir.root);
-	const auto recordings = load_recordings(dir.root, 3);
+	const auto reopened = load_profile(dir.path);
+	const auto recordings = load_recordings(dir.path, 3);
 	check(reopened.state == load_state::loaded && reopened.value == settings &&
 			  recordings.state == load_state::loaded && recordings.value == take,
 		"reopening restores both successful retries");
@@ -760,32 +552,61 @@ PBD_TEST(PbdPracticeStore, WriterKeepsTheLatestText)
 	check(committed.size() == 3 && committed[0] == "first");
 	check(std::count(committed.begin(), committed.end(), "fourth") == 1 && std::count(committed.begin(), committed.end(), "second") == 0);
 	// The real commit, and the writer's destructor finishing what is pending.
-	scratch dir;
+	const pbd::test::temporary_directory dir;
 	{
 		writer files;
-		files.submit(profile_path(dir.root), []
+		files.submit(profile_path(dir.path), []
 			{
 				return serialize(full_profile(), "x");
 			});
 	}
-	check(load_profile(dir.root).value == full_profile());
+	check(load_profile(dir.path).value == full_profile());
 }
 
 // Every dummy's saved slots are read at the start.
-PBD_TEST(PbdPracticeStore, Library)
+PBD_TEST(PbdPracticeStore, EveryDummysRecordingsAreReadAtTheStart)
 {
-	scratch dir;
-	check(commit_text(recordings_path(dir.root, 3), serialize(empty_recordings(3), "x")));
+	const pbd::test::temporary_directory dir;
+	check(commit_text(recordings_path(dir.path, 3), serialize(empty_recordings(3), "x")));
 	auto twelve = empty_recordings(12);
 	twelve.slots[1].words = {0x4000, 0x4000};
-	check(commit_text(recordings_path(dir.root, 12), serialize(twelve, "x")));
-	check(commit_text(recordings_path(dir.root, 7), serialize(empty_recordings(8), "x")));
-	std::filesystem::create_directories(dir.root / "recordings" / "abc");
-	std::filesystem::create_directories(dir.root / "recordings" / "035");
-	const auto found = load_library(dir.root);
+	check(commit_text(recordings_path(dir.path, 12), serialize(twelve, "x")));
+	check(commit_text(recordings_path(dir.path, 7), serialize(empty_recordings(8), "x")));
+	std::filesystem::create_directories(dir.path / "recordings" / "abc");
+	std::filesystem::create_directories(dir.path / "recordings" / "035");
+	std::filesystem::create_directories(dir.path / "recordings" / u8"練習");
+	const auto found = load_library(dir.path);
 	check(found.dummies.size() == 2 && found.dummies.at(12) == twelve && found.dummies.at(3) == empty_recordings(3));
-	check(found.set_aside.size() == 1 && found.set_aside[0] == "7: bad_character");
-	check(load_library(dir.root / "missing").dummies.empty());
+	check(found.refused.size() == 1 && found.refused[0].name == "recordings/7/autosave.json" &&
+		  found.refused[0].error == "bad_character" && found.refused[0].set_aside);
+	check(load_library(dir.path / "missing").dummies.empty());
+}
+
+PBD_TEST(PbdPracticeStore, RecordingsAreFoundWhenTheirFolderCannotBeListed)
+{
+	const pbd::test::temporary_directory dir;
+	auto saved = empty_recordings(3);
+	saved.slots[0].words = {0x4000};
+	check(commit_text(recordings_path(dir.path, 3), serialize(saved, "x")));
+	// The folder refuses a listing, while the files inside it can still be opened by name.
+	const auto folder = dir.path / "recordings";
+#if defined(_WIN32)
+	const auto icacls = [&](const std::string& change)
+	{
+		return std::system(("icacls \"" + folder.string() + "\" " + change + " >nul").c_str()) == 0;
+	};
+	check(icacls("/deny *S-1-1-0:(RD)"));
+#else
+	using std::filesystem::perms;
+	std::filesystem::permissions(folder, perms::owner_read, std::filesystem::perm_options::remove);
+#endif
+	const auto found = load_library(dir.path);
+#if defined(_WIN32)
+	check(icacls("/remove:d *S-1-1-0"));
+#else
+	std::filesystem::permissions(folder, perms::owner_read, std::filesystem::perm_options::add);
+#endif
+	check(found.dummies.contains(3) && found.dummies.at(3) == saved);
 }
 
 namespace
@@ -793,13 +614,13 @@ namespace
 	using pbd::json::json_value;
 	json_value json_input(std::string_view source)
 	{
-		auto parsed = pbd::json::detail::json_parser(source).parse();
+		auto parsed = pbd::json::json_parser(source).parse();
 		check(parsed.value);
 		return std::move(*parsed.value);
 	}
 	profile profile_field(std::string field, json_value value)
 	{
-		auto parsed = parse_profile(pbd::json::detail::serialize(
+		auto parsed = parse_profile(pbd::json::serialize(
 			json_value::object({{"schema", json_value::string(std::string(profile_schema))}, {std::move(field), std::move(value)}})));
 		check(parsed.value, parsed.error);
 		return std::move(*parsed.value);
@@ -816,15 +637,15 @@ namespace
 		}
 		object.fields.emplace_back(std::move(name), std::move(value));
 	}
-	std::array<bool, 7> display_flags(const display& value)
+	std::array<bool, 7> display_flags(const pbd::practice::display_settings& value)
 	{
-		return {value.command_history[0], value.command_history[1], value.attack_info,
+		return {value.p1_history, value.p2_history, value.attack_info,
 			value.frame_data, value.control_hints, value.movement_streaks, value.training_overlay};
 	}
 	recordings recording_fields(json_value playback, json_value slots)
 	{
 		auto parsed = parse_recordings(
-			pbd::json::detail::serialize(json_value::object({{"schema", json_value::string(std::string(recordings_schema))},
+			pbd::json::serialize(json_value::object({{"schema", json_value::string(std::string(recordings_schema))},
 				{"character", detail::code(13)}, {"playback", std::move(playback)}, {"slots", std::move(slots)}})),
 			13);
 		check(parsed.value, parsed.error);
@@ -844,17 +665,17 @@ PBD_TEST(PbdPracticeStore, EveryDisplayFlagAcceptsOnlyBooleans)
 	constexpr std::array names{"p1History", "p2History", "attackInfo", "frameData", "controlHints", "movementStreaks", "trainingOverlay"};
 	for (std::size_t i = 0; i < names.size(); ++i)
 	{
-		const auto disabled = display_flags(profile_field("display", json_value::object({{names[i], json_value::boolean(false)}})).view);
+		const auto disabled = display_flags(profile_field("display", json_value::object({{names[i], json_value::boolean(false)}})).displays);
 		for (std::size_t bit = 0; bit < disabled.size(); ++bit)
 			check(disabled[bit] == (bit != i));
 		for (const auto invalid : {"null", "0", "1", "\"false\"", "[]", "{}"})
 		{
 			const auto read = profile_field("display", json_value::object({{names[i], json_input(invalid)}}));
-			check(read.view == display{});
+			check(read.displays == pbd::practice::display_settings{});
 		}
 	}
 	for (const auto invalid : {"null", "0", "false", "[]", "\"display\""})
-		check(profile_field("display", json_input(invalid)).view == display{});
+		check(profile_field("display", json_input(invalid)).displays == pbd::practice::display_settings{}, invalid);
 }
 
 PBD_TEST(PbdPracticeStore, EveryDummyRowClampsOrDefaultsInvalidValues)
@@ -925,7 +746,7 @@ PBD_TEST(PbdPracticeStore, EveryDummyRowClampsOrDefaultsInvalidValues)
 		check(read(detail::code(rule.high + 1)) == rule.high);
 		check(read(json_input("9007199254740991")) == rule.high);
 		for (const auto invalid : {"-1", "null", "false", "[]", "{}", "\"3\"", "1.5", "1e3", "9007199254740992"})
-			check(read(json_input(invalid)) == rule.fallback);
+			check(read(json_input(invalid)) == rule.fallback, invalid);
 	}
 }
 
@@ -961,36 +782,29 @@ PBD_TEST(PbdPracticeStore, AllGameOptionsNeedNumbersAndStayInMenuRanges)
 
 PBD_TEST(PbdPracticeStore, SlotFlagsCountsNamesAndPlaybackStaySafe)
 {
-	for (const auto name : {"trim", "enabled"})
-	{
-		const auto off = slot_field(name, json_value::boolean(false));
-		check(std::string_view(name) == "trim" ? !off.trim && off.enabled : off.trim && !off.enabled);
-		for (const auto invalid : {"null", "0", "1", "\"false\"", "[]", "{}"})
-		{
-			const auto read = slot_field(name, json_input(invalid));
-			check(read.trim && read.enabled);
-		}
-	}
-	for (const auto name : {"leadingNeutral", "trailingNeutral", "stopChord", "frequency", "interval"})
+	check(!slot_field("trim", json_value::boolean(false)).trim);
+	for (const auto invalid : {"null", "0", "1", "\"false\"", "[]", "{}"})
+		check(slot_field("trim", json_input(invalid)).trim, invalid);
+	for (const auto name : {"leadingNeutral", "trailingNeutral", "stopChord", "frequency"})
 	{
 		for (const auto invalid : {"null", "-1", "false", "[]", "{}", "\"3\"", "1.5", "1e3", "9007199254740992"})
 		{
 			const auto read = slot_field(name, json_input(invalid));
 			check(read.leading_neutral == 0 && read.trailing_neutral == 0 && read.stop_chord == 0);
-			check(read.frequency == 1 && read.interval == 1);
+			check(read.frequency == 1);
 		}
 		const auto high = slot_field(name, json_input("9007199254740991"));
 		check(high.stop_chord + high.leading_neutral + high.trailing_neutral <= high.words.size());
-		check(high.frequency <= 10 && high.interval <= 3);
+		check(high.frequency <= 10);
 	}
 	for (const auto invalid : {"null", "0", "false", "[]", "{}", "\"\"", "\"bad\\nname\"", "\"bad\\u007fname\""})
-		check(slot_field("name", json_input(invalid)).name == "Slot 1");
+		check(slot_field("name", json_input(invalid)).name == "Slot 1", invalid);
 	check(slot_field("name", json_value::string(std::string(33, 'a'))).name == "Slot 1");
 	check(slot_field("name", json_value::string(std::string(32, 'a'))).name == std::string(32, 'a'));
 	for (const auto invalid : {"null", "0", "false", "[]", "{}", "\"A\"", "\"AA\"", "\"AAB\"", "\"AAA=\""})
-		check(slot_field("words", json_input(invalid)).words.empty());
+		check(slot_field("words", json_input(invalid)).words.empty(), invalid);
 	for (const auto invalid : {"null", "-1", "false", "[]", "{}", "\"3\"", "1.5", "1e3", "9007199254740992"})
-		check(recording_fields(json_value::object({{"interval", json_input(invalid)}}), json_value::array()).interval == default_interval);
+		check(recording_fields(json_value::object({{"interval", json_input(invalid)}}), json_value::array()).interval == default_interval, invalid);
 	check(recording_fields(json_value::object({{"interval", json_input("9007199254740991")}}), json_value::array()).interval == 3);
 }
 
@@ -1021,4 +835,34 @@ PBD_TEST(PbdPracticeStore, DocumentBudgetsDuplicateKeysAndUtf8AreEnforced)
 	refused(changed(profile, "\"times\":3", "\"times\":3,\"times\":1"), false);
 	refused(R"({"schema":"pbd-practice-profile-1","trainingMode":"defense","training\u004dode":"offense"})", false);
 	refused(changed(recording, "\"frequency\":1", "\"frequency\":1,\"frequency\":2"), true);
+}
+
+PBD_TEST(PbdPracticeStore, RestartSettingsAndInputDelayAreRemembered)
+{
+	using namespace pbd::practice_store;
+	profile value;
+	value.dummy_back = true;
+	value.switch_positions = true;
+	value.input_delay = 4;
+	const auto text = serialize(value, "x");
+	const auto parsed = parse_profile(text);
+	check(parsed.value && *parsed.value == value, "they come back next launch");
+	const auto older = parse_profile(R"({"schema":"pbd-practice-profile-1","restartPosition":"left_wall"})");
+	check(older.value && !older.value->dummy_back && !older.value->switch_positions && older.value->input_delay == 0 &&
+			  older.value->restart == restart_position::left_wall,
+		"a profile from before them keeps Front, Don't Switch Position and Not Set");
+	const auto field = [](std::string_view name, std::string_view json)
+	{
+		const auto read = parse_profile(R"({"schema":"pbd-practice-profile-1",")" + std::string(name) + "\":" + std::string(json) + "}");
+		check(read.value.has_value(), "the profile reads");
+		return *read.value;
+	};
+	for (const auto invalid : {"\"BACK\"", "\"left\"", "1", "true", "null"})
+		check(!field("dummyDirection", invalid).dummy_back, "only \"back\" turns the dummy");
+	for (const auto invalid : {"1", "\"true\"", "null", "[]"})
+		check(!field("switchPositions", invalid).switch_positions, "only true switches positions");
+	check(field("inputDelay", "6").input_delay == 6 && field("inputDelay", "99").input_delay == pbd::practice::max_input_delay,
+		"a delay above the menu's last choice is its last choice");
+	for (const auto invalid : {"-1", "\"3\"", "null", "2.5"})
+		check(field("inputDelay", invalid).input_delay == 0, "anything but a whole number of frames is Not Set");
 }

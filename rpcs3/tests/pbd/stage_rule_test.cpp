@@ -6,7 +6,7 @@
 
 using pbd::test::check;
 
-PBD_TEST(PbdStageRule, LoadableStages)
+PBD_TEST(PbdStageRule, OnlyStagesTheGameHasAreLoadable)
 {
 	using namespace pbd::stage_rule;
 	for (std::uint32_t id = 0; id <= 0x0d; ++id)
@@ -27,19 +27,17 @@ PBD_TEST(PbdStageRule, LoadableStages)
 	check(named == 34 && pbd::stage_names::names.size() == 34, "thirty-four stages");
 }
 
-PBD_TEST(PbdStageRule, StageByte)
+PBD_TEST(PbdStageRule, OnlyTheStageListBitOfTheSaveIsSet)
 {
 	using namespace pbd::stage_rule;
 	// The byte is offset 0x4a of the save image, inside what the session start digest covers.
 	check(stage_list_byte == pbd::setup_digest::save_image + 0x4a, "save offset 0x4a");
 	check(stage_list_byte < pbd::setup_digest::save_image + pbd::setup_digest::save_size, "inside the save image");
-	check(stage_list_pointer == 0x106848c0 && stage_list_setting == 0x106848c0 && save_object_slot == 0x46ee04,
-		"the stock references");
 	using pbd::setup_digest::creation;
 	for (const auto& span : {creation[0], creation[1], pbd::setup_digest::sound})
 		check(0x4a < span.begin || 0x4a >= span.end, "the digest does not skip the byte");
 
-	const observation good{true, save_object, stage_list_byte, stage_list_byte, 0x00};
+	const observation good{true, pbd::game_address::save_object, stage_list_byte, 0x00};
 	check(stage_list_value(good) == std::optional<std::uint8_t>{std::uint8_t{0x10}}, "sets the stage-list bit");
 	auto other_bits = good;
 	other_bits.value = 0x22;
@@ -55,16 +53,37 @@ PBD_TEST(PbdStageRule, StageByte)
 		check(next && *next == (value | 0x10), "only bit 0x10 is set");
 	}
 
+	std::uint32_t writes = 0;
+	const auto read_only = []
+	{
+		return false;
+	};
+	const auto write = [&](std::uint8_t)
+	{
+		++writes;
+	};
+	check(open_stages(done, read_only, write) && !writes, "a byte that has the bit is neither written nor refused");
+	check(!open_stages(good, read_only, write) && !writes, "a byte that lacks it must be writable");
+	check(open_stages(
+			  good,
+			  []
+			  {
+				  return true;
+			  },
+			  write) &&
+			  writes == 1,
+		"the bit is written");
+
 	auto another = good;
 	another.pinned = false;
 	check(!stage_list_value(another), "with another executable the rule stays off");
 	auto moved = good;
-	moved.save_slot = save_object + 0x10;
+	moved.save_slot = pbd::game_address::save_object + 0x10;
 	check(!stage_list_value(moved), "a different save object is refused");
 	auto elsewhere = good;
 	elsewhere.pointer = stage_list_byte + 1;
-	check(!stage_list_value(elsewhere), "a reader pointing elsewhere is refused");
-	auto setting = good;
-	setting.setting = 0;
-	check(!stage_list_value(setting), "a setting pointing elsewhere is refused");
+	check(!stage_list_value(elsewhere), "a pointer to another byte is refused");
+	auto unset = good;
+	unset.pointer = 0;
+	check(!stage_list_value(unset), "an unset pointer is refused");
 }

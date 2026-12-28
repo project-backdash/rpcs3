@@ -373,7 +373,7 @@ PBD_TEST(PbdOverlayText, KeptTextIsCompiledAgainOnceItsCharactersAreDrawn)
 PBD_TEST(PbdOverlayText, TheScriptsPackedBeforeTheFirstFrameHavePages)
 {
 	std::set<char32_t> preloaded;
-	for (const char32_t c : rsx::overlays::pbd::preloaded_pages)
+	for (const char32_t c : rsx::overlays::pbd_ui::preloaded_pages)
 		preloaded.insert(c >> 8);
 	for (char32_t page = 0; page <= 0x10ff; ++page)
 		check(font::is_page(page) == preloaded.contains(page));

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "Emu/PBD/core/rollback/pbd_correction_records.h"
 #include "Emu/PBD/core/session/pbd_diagnostic_file.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -8,18 +10,16 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <thread>
 
-// tick-correction.jsonl: the owner thread copies rows into a fixed ring and only a worker writes the disk, so a stalled
-// write never holds a boundary. A row that does not fit is dropped whole and counted.
+// The game copies each record into a fixed queue. The writer formats restores and replay windows,
+// so the cost of printing the page lists stays off the game thread.
 namespace pbd::correction_journal
 {
 	// The row kinds that drops are counted by.
@@ -43,7 +43,6 @@ namespace pbd::correction_journal
 
 	// Worker write times above these are counted: 1 ms, 5 ms, one 60 Hz frame, 50 ms and 100 ms.
 	inline constexpr std::array<std::uint64_t, 5> slow_write_ns{1'000'000, 5'000'000, 16'700'000, 50'000'000, 100'000'000};
-	inline constexpr std::array<const char*, 5> slow_write_names{"1", "5", "16.7", "50", "100"};
 
 	// The session end asks for the summary and waits this long for it before reporting the end.
 	inline constexpr std::chrono::milliseconds end_wait{100};
@@ -66,38 +65,9 @@ namespace pbd::correction_journal
 
 	// The closing row, formatted in place without allocating; drop counts use flat keys so no row type name appears
 	// quoted in it.
-	inline std::size_t format_summary_row(const totals& t, std::span<char, summary_row_capacity> out) noexcept
-	{
-		const auto n = [](std::uint64_t value)
-		{
-			return static_cast<unsigned long long>(value);
-		};
-		char* const text = out.data();
-		const std::size_t capacity = out.size();
-		int at = std::snprintf(text, capacity,
-			"{\"type\":\"correction_journal_end\",\"rows_written\":%llu,\"bytes_written\":%llu,\"rows_dropped\":%llu,\"bytes_dropped\":%llu",
-			n(t.rows_written), n(t.bytes_written), n(t.rows_dropped), n(t.bytes_dropped));
-		for (std::size_t k = 0; k < kind_count; ++k)
-			at += std::snprintf(text + at, capacity - static_cast<std::size_t>(at), ",\"dropped_%s\":%llu", kind_names[k], n(t.dropped_by_kind[k]));
-		at += std::snprintf(text + at, capacity - static_cast<std::size_t>(at),
-			",\"rows_unwritten\":%llu,\"queue_capacity_bytes\":%llu,\"queue_high_water_bytes\":%llu,\"owner_enqueue_max_ns\":%llu,\"worker_write_max_ns\":%llu,\"worker_writes_over_ms\":{",
-			n(t.rows_unwritten), n(t.capacity), n(t.high_water), n(t.enqueue_max_ns), n(t.write_max_ns));
-		for (std::size_t i = 0; i < slow_write_ns.size(); ++i)
-			at += std::snprintf(text + at, capacity - static_cast<std::size_t>(at), "%s\"%s\":%llu", i ? "," : "", slow_write_names[i], n(t.slow_writes[i]));
-		at += std::snprintf(text + at, capacity - static_cast<std::size_t>(at), "},\"write_failed\":%s}\n", t.write_failed ? "true" : "false");
-		return static_cast<std::size_t>(at);
-	}
-
-	inline std::string summary_row(const totals& t)
-	{
-		std::array<char, summary_row_capacity> text;
-		return std::string(text.data(), format_summary_row(t, text));
-	}
-
-	inline std::uint64_t count_rows(const char* bytes, std::size_t size) noexcept
-	{
-		return static_cast<std::uint64_t>(std::count(bytes, bytes + size, '\n'));
-	}
+	std::size_t format_summary_row(const totals& t, std::span<char, summary_row_capacity> out) noexcept;
+	std::string summary_row(const totals& t);
+	std::uint64_t count_rows(const char* bytes, std::size_t size) noexcept;
 
 	using os_file = pbd::diagnostics::file;
 
@@ -114,8 +84,7 @@ namespace pbd::correction_journal
 		struct shared
 		{
 			File output;
-			// Zeroed when the sink opens, so the owner's copies never take a first-touch page fault.
-			std::array<char, Capacity> bytes{};
+			record_buffer<Capacity> buffer;
 			alignas(64) std::atomic<std::uint64_t> written{0};
 			alignas(64) std::atomic<std::uint64_t> read{0};
 			// Producer counters. With one producer a load and a store replace a locked add.
@@ -170,27 +139,59 @@ namespace pbd::correction_journal
 			return done;
 		}
 
+		static void write_text(shared& s, std::string_view text) noexcept
+		{
+			if (text.empty())
+				return;
+			const auto done = s.failed.load(std::memory_order_relaxed) ? 0 : put(s, text.data(), text.size());
+			s.bytes_written += done;
+			s.rows_written += count_rows(text.data(), done);
+			if (done != text.size())
+			{
+				s.rows_unwritten += count_rows(text.data() + done, text.size() - done);
+				s.failed.store(true, std::memory_order_relaxed);
+			}
+		}
+
+		static void write_record(shared& s, encoding form, record_view bytes) noexcept
+		{
+			if (form == encoding::text)
+			{
+				write_text(s, bytes.first);
+				write_text(s, bytes.second);
+				return;
+			}
+			if (!s.failed.load(std::memory_order_relaxed))
+			{
+				try
+				{
+					if (form == encoding::window)
+						write_text(s, window_line(bytes.read<window_record>()));
+					else if (form == encoding::remap)
+						write_text(s, remap_line(bytes.read<remap_record>()));
+					else
+						write_text(s, restore_line(bytes));
+					return;
+				}
+				catch (...)
+				{
+					// A failed allocation has the same gap in the journal as a failed write.
+					s.failed.store(true, std::memory_order_relaxed);
+				}
+			}
+			s.rows_unwritten++;
+		}
+
 		static void drain(shared& s) noexcept
 		{
 			const auto stop = s.written.load(std::memory_order_acquire);
 			auto next = s.read.load(std::memory_order_relaxed);
 			while (next < stop && !s.aborting.load(std::memory_order_acquire))
 			{
-				const auto offset = static_cast<std::size_t>(next % Capacity);
-				const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(stop - next, Capacity - offset));
-				const char* bytes = s.bytes.data() + offset;
-				std::size_t done = 0;
-				if (!s.failed.load(std::memory_order_relaxed))
-				{
-					done = put(s, bytes, size);
-					s.rows_written += count_rows(bytes, done);
-					s.bytes_written += done;
-					if (done != size)
-						s.failed.store(true, std::memory_order_relaxed);
-				}
-				// After a failed write the queued rows are released unwritten, so the owner keeps dropping instead of filling.
-				s.rows_unwritten += count_rows(bytes + done, size - done);
-				next += size;
+				const auto item = s.buffer.view(next, sizeof(header)).template read<header>();
+				next += sizeof(header);
+				write_record(s, item.form, s.buffer.view(next, item.length));
+				next += item.length;
 				s.read.store(next, std::memory_order_release);
 			}
 		}
@@ -268,6 +269,52 @@ namespace pbd::correction_journal
 			state->wake.notify_one();
 		}
 
+		// Owner thread: copies one record and returns. It never waits, allocates or enters the OS; false = dropped and counted.
+		// Only the final release store exposes the record, so the writer never sees part of a page list.
+		bool enqueue(kind type, encoding form, std::initializer_list<std::string_view> parts) noexcept
+		{
+			if (!accepting.load(std::memory_order_relaxed))
+				return false;
+			shared& s = *state;
+			const auto begin = clock::now();
+			std::size_t size = 0;
+			for (auto part : parts)
+				size += part.size();
+			const auto next = s.written.load(std::memory_order_relaxed);
+			const auto queued = next - s.read.load(std::memory_order_acquire);
+			const auto space = Capacity - queued;
+			const bool accepted = !s.failed.load(std::memory_order_relaxed) &&
+			                      space >= sizeof(header) && size <= space - sizeof(header);
+			if (accepted)
+			{
+				const header item{form, static_cast<std::uint32_t>(size)};
+				s.buffer.copy(next, bytes_of(item));
+				auto end = next + sizeof(item);
+				for (auto part : parts)
+				{
+					s.buffer.copy(end, part);
+					end += part.size();
+				}
+				s.written.store(end, std::memory_order_release);
+				raise(s.high_water, queued + end - next);
+			}
+			else
+			{
+				auto rows = std::uint64_t{1};
+				if (form == encoding::text)
+				{
+					const auto line = *parts.begin();
+					rows = std::max(rows, count_rows(line.data(), line.size()));
+				}
+				add(s.dropped_by_kind[static_cast<std::size_t>(type)], rows);
+				add(s.bytes_dropped, size);
+			}
+			s.offered.store(s.offered.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+			const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - begin);
+			raise(s.enqueue_max_ns, static_cast<std::uint64_t>(elapsed.count()));
+			return accepted;
+		}
+
 	public:
 		sink() = default;
 		sink(const sink&) = delete;
@@ -307,34 +354,32 @@ namespace pbd::correction_journal
 			return accepting.load(std::memory_order_acquire);
 		}
 
-		// Owner thread: copies the row and returns. It never waits, allocates or enters the OS; false = dropped and counted.
 		bool write(kind type, const void* data, std::size_t size) noexcept
 		{
-			if (!accepting.load(std::memory_order_relaxed) || !size)
-				return false;
-			shared& s = *state;
-			const auto begin = clock::now();
-			const auto next = s.written.load(std::memory_order_relaxed);
-			const auto queued = next - s.read.load(std::memory_order_acquire);
-			const bool accepted = !s.failed.load(std::memory_order_relaxed) && size <= Capacity - queued;
-			if (accepted)
-			{
-				const auto offset = static_cast<std::size_t>(next % Capacity);
-				const auto first = std::min(size, Capacity - offset);
-				std::memcpy(s.bytes.data() + offset, data, first);
-				if (size > first)
-					std::memcpy(s.bytes.data(), static_cast<const char*>(data) + first, size - first);
-				s.written.store(next + size, std::memory_order_release);
-				raise(s.high_water, queued + size);
-			}
-			else
-			{
-				add(s.dropped_by_kind[static_cast<std::size_t>(type)], std::max<std::uint64_t>(1, count_rows(static_cast<const char*>(data), size)));
-				add(s.bytes_dropped, size);
-			}
-			s.offered.store(s.offered.load(std::memory_order_relaxed) + 1, std::memory_order_release);
-			raise(s.enqueue_max_ns, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - begin).count()));
-			return accepted;
+			return size && enqueue(type, encoding::text, {{static_cast<const char*>(data), size}});
+		}
+
+		bool write(const window_record& row) noexcept
+		{
+			return enqueue(kind::correction_end, encoding::window, {bytes_of(row)});
+		}
+
+		bool write(const remap_record& row) noexcept
+		{
+			return enqueue(kind::fault, encoding::remap, {bytes_of(row)});
+		}
+
+		bool write(const restore_record& row, const restore_details& detail) noexcept
+		{
+			const std::string_view reason = detail.reason ? detail.reason : "";
+			const std::string_view suspend = detail.suspend_skipped ? detail.suspend_skipped : "";
+			const restore_lengths size{
+				detail.reason != nullptr, detail.suspend_skipped != nullptr,
+				reason.size(), suspend.size(), detail.busy.size(), detail.spans.size(),
+				detail.undo.size(), detail.foreign.size()};
+			return enqueue(kind::correction, encoding::restore,
+				{bytes_of(row), bytes_of(size), reason, suspend, row_bytes(detail.busy), detail.spans,
+					row_bytes(detail.undo), row_bytes(detail.foreign)});
 		}
 
 		// Asks for the summary row and waits up to `limit` until it covers every row offered so far. The end of a session

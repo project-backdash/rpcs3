@@ -5,6 +5,7 @@
 #include "Emu/IdManager.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
 #include "Emu/PBD/core/session/pbd_output_gain.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/emulator/session/pbd_player_volume.h"
 #include <cmath>
 
@@ -12,7 +13,11 @@ namespace audio
 {
 	f32 get_volume()
 	{
-		return g_fxo->get<audio_fxo>().audio_muted ? 0.0f : pbd::output_gain::level(pbd::player_volume::output());
+		if (g_fxo->get<audio_fxo>().audio_muted)
+			return 0.0f;
+
+		// PBD: the supported title's volume follows a curve and the mutes of its session. Every other game keeps the plain level.
+		return pbd::supported_title::running() ? pbd::output_gain::level(pbd::player_volume::output()) : g_cfg.audio.volume / 100.0f;
 	}
 
 	void toggle_mute()

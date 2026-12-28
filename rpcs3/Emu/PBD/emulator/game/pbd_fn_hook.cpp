@@ -6,21 +6,26 @@
 #include "Emu/PBD/core/session/pbd_setup_capture.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/util/pbd_json.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/display/pbd_display_shape.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
+#include "Emu/PBD/core/game/pbd_function_hook_config.h"
+#include "Emu/PBD/core/session/pbd_session_policy.h"
+#include "Emu/PBD/emulator/session/pbd_boot_request.h"
+#include "Emu/system_config.h"
 
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 
 namespace pbd::fn_hook
 {
 	namespace random_core = pbd::supported_game::random_core;
+	namespace policy = pbd::session_policy;
+	namespace boot = pbd::boot_request;
 
 	using namespace detail;
-
-	bool keyed_draws_enabled() noexcept
-	{
-		return random_runtime().keyed_draws;
-	}
 
 	bool validate_configuration(const std::vector<std::pair<u32, u32>>& code_ranges)
 	{
@@ -33,21 +38,24 @@ namespace pbd::fn_hook
 				errors.push_back(fmt::format("%s requires emitted probe 0x%x", feature, address));
 		};
 		check_code_addresses(c, code_ranges, errors);
-		const auto random = random_runtime().requirements();
+		const auto& random = random_runtime();
 		const auto path = [](std::string_view name)
 		{
 			return pbd::configuration::current().path(name);
 		};
 		if (random.match_seed_set || !stage_sync_seed_missing(false, env_text, path))
-			require("PBD_MATCH_SEED", 0x15a88);
+			require("PBD_MATCH_SEED", policy::reseed_hook);
 		if (!path("PBD_BOOT_WITNESS").empty() || !env_text("PBD_BOOT_TARGET").empty())
-			for (u32 address : {0x12d74u, 0x56258u, 0x56f20u, 0x1e9e8u, 0xafc64u, 0x5b0f0u, 0x5b0f8u, 0x159f0u, 0x15a9cu, 0x15ac4u,
-					 random_core::c_library, random_core::c_library_exit, random_core::passed_state, random_core::passed_state_exit, random_core::twister, random_core::twister_exit, 0xcb96cu, 0x52298u})
+			for (u32 address : {pbd::supported_game::boundary_pc, boot::title_screen_entry, boot::mode_request_routine, boot::preference_routine,
+					 boot::select_screen_point, boot::select_wait_returns[0], boot::select_wait_returns[1], pbd::replay_memory::match_initialize,
+					 boot::match_initialize_points[0], boot::match_initialize_points[1], random_core::c_library, random_core::c_library_exit,
+					 random_core::passed_state, random_core::passed_state_exit, random_core::twister, random_core::twister_exit,
+					 policy::stage_check_end, policy::stage_check_start})
 				require("PBD_BOOT_WITNESS", address);
 		if (random.stage_sync)
 		{
-			require("PBD_SESSION_STAGE_SYNC", 0x52298);
-			require("PBD_SESSION_STAGE_SYNC", 0xcb96c);
+			require("PBD_SESSION_STAGE_SYNC", policy::stage_check_start);
+			require("PBD_SESSION_STAGE_SYNC", policy::stage_check_end);
 			if (stage_sync_seed_missing(random.match_seed_set, env_text, path))
 				errors.emplace_back("PBD_SESSION_STAGE_SYNC requires nonzero PBD_MATCH_SEED");
 		}
@@ -56,40 +64,19 @@ namespace pbd::fn_hook
 		if (env_text("PBD_SESSION_EXIT_GATE") == "1")
 		{
 			std::string missing;
-			for (u32 address : {0x52288u, 0x52290u, 0x117c70u, 0x117c78u})
+			const auto& gate = policy::gate_hooks;
+			for (u32 address : gate)
 				if (!c.sites().has_probe_at(address))
 					missing += fmt::format("%s0x%x", missing.empty() ? "" : ", ", address);
 			if (!missing.empty())
-				errors.push_back(fmt::format("PBD_SESSION_EXIT_GATE=1 needs the loading-screen gate probes 0x52288, 0x52290, 0x117c70 and "
-											 "0x117c78 in PBD_FN_PROBES; missing: %s. Add them, or set PBD_SESSION_EXIT_GATE=0.",
-					missing));
+				errors.push_back(fmt::format("PBD_SESSION_EXIT_GATE=1 needs the loading-screen gate probes 0x%x, 0x%x, 0x%x and "
+											 "0x%x in PBD_FN_PROBES; missing: %s. Add them, or set PBD_SESSION_EXIT_GATE=0.",
+					gate[0], gate[1], gate[2], gate[3], missing));
 		}
-		if (random.draw_diagnostics || random.keyed_draws)
-			for (u32 address : {random_core::c_library, random_core::passed_state, random_core::twister, 0x121de4u, 0xe85c8u, 0xe8674u,
-					 0x66b14u, 0x66b38u, 0x66bbcu, 0x66c40u, 0x66cd4u, 0x162204u})
-				require("Draw census/keyed draws", address);
-		if (c.blocking_loads)
-		{
-			require("Blocking loads", 0x9a884);
-			require("Blocking loads", 0x1ebe1c);
-		}
-		if (c.early_flush_live || flush_replayed_frames())
-			require("Early flush", 0x34b9d8);
-		for (const auto& [entry, leave] : random.fence)
-		{
-			require("RNG fence", entry);
-			require("RNG fence exit", leave);
-		}
-		for (const auto& [entry, slot] : c.tasks.sites())
-			require("Task dispatch", entry);
-		for (u32 address : random.rng_audit)
-			require("RNG audit", address);
-		if (random.rng_repair)
-			require("RNG restore exit", random.rng_exit);
-#ifdef PBD_DIAGNOSTIC_BUILD
-		if (voice_runtime().fatal_timeout && g_cfg.core.ppu_decoder != ppu_decoder_type::llvm)
-			errors.emplace_back("PBD_VOICE_FATAL_TIMEOUT supports only the LLVM PPU decoder");
-#endif
+		if (c.early_flush_live)
+			require("Early flush", game_code::flip_tail);
+		for (const auto& [experiment, address] : hook_experiments::required_probes())
+			require(experiment, address);
 		errors.insert(errors.end(), configuration_errors.begin() + initial_errors, configuration_errors.end());
 		for (const auto& error : errors)
 			pbd_fn_log.error("Probe configuration rejected: %s", error);
@@ -116,8 +103,8 @@ namespace pbd::fn_hook
 			const auto directory = pbd::configuration::current().path("PBD_ORDINARY_OUTPUT");
 			if (!directory.empty())
 			{
-				const auto path = (directory / "boot-refusal.json").u8string();
-				if (pbd::diagnostic_output out(std::string(path.begin(), path.end()), fs::rewrite); out)
+				const auto path = pbd::env::to_utf8(directory / "boot-refusal.json");
+				if (pbd::diagnostic_output out(path, fs::rewrite); out)
 				{
 					const auto text = pbd::json::object_writer{}.integer("schema", 1).string("reason", reason).integer("exit_code", code).line();
 					out.write(text.data(), text.size());
@@ -135,37 +122,6 @@ namespace pbd::fn_hook
 		std::_Exit(code);
 	}
 
-	void check_hle_slot_digest(u64 digest)
-	{
-		if (const char* expect = pbd::configuration::current().find("PBD_HLE_ORDER_EXPECT"); expect && *expect)
-		{
-			if (std::strtoull(expect, nullptr, 16) != digest)
-			{
-				ppu_log.fatal("PBD checkpoint incompatible: HLE slot digest %016x, checkpoint expects %s", digest, expect);
-				if (const auto dir = pbd::configuration::current().utf8_path("PBD_ORDINARY_OUTPUT"); !dir.empty())
-				{
-					const std::string text = pbd::json::object_writer{}
-					                             .integer("schema", 1)
-					                             .string("reason", "checkpoint_incompatible")
-					                             .integer("exit_code", 79)
-					                             .string("build_digest", fmt::format("%016x", digest))
-					                             .string("expected", expect)
-					                             .line();
-					if (fs::file out(dir + "/boot-refusal.json", fs::rewrite); out)
-					{
-						out.write(text.data(), text.size());
-						out.sync();
-					}
-				}
-				std::fputs("PBD: checkpoint incompatible with this build (exit 79); see native log\n", stderr);
-				std::fflush(stderr);
-				logs::listener::sync_all();
-				std::_Exit(79);
-			}
-			ppu_log.notice("PBD checkpoint compatible: HLE slot digest matches");
-		}
-	}
-
 	bool requested() noexcept
 	{
 		return cfg().configured().requested();
@@ -180,13 +136,14 @@ namespace pbd::fn_hook
 		// Test input starts neutral while the options handshake prepublishes its bootstrap ticks.
 		if (tick == 0)
 			return 0;
-		if (role != 1 || !vm::check_addr(pbd::supported_game::scene_address, vm::page_readable, 4) || vm::read32(pbd::supported_game::scene_address) != 3u)
+		if (role != 1 || !vm::check_addr(pbd::supported_game::scene_address, vm::page_readable, 4) ||
+			vm::read32(pbd::supported_game::scene_address) != pbd::supported_game::scene::character_select)
 			return raw;
 		const u32 player = c.select_players + 0x78 * role;
 		if (!c.select_work || !c.select_players || !vm::check_addr(player, vm::page_readable, 0x78) ||
 			!vm::check_addr(c.select_work, vm::page_readable, 0x1b0) || vm::read8(player + 0x20) != 13)
 			return raw;
-		// State 13 dispatches to 0xb13a4, the stage choice input handler. Mode 1 is roulette,
+		// State 13 dispatches to the stage choice input handler. Mode 1 is roulette,
 		// mode 0 the new stages, mode 2 the old stages. Only published local button words change.
 		const u32 work = c.select_work, mode = vm::read32(work + 0x104), cursor = vm::read32(work + 0xfc);
 		const u32 count = vm::read32(work + 0x110);
@@ -203,19 +160,20 @@ namespace pbd::fn_hook
 					wanted = i;
 		if (cursor != c.steer_last_cursor || mode != c.steer_last_mode)
 		{
-			pbd_fn_log.warning("Stage steering tick %u: target 0x%x work 0x%x mode %u cursor %u wanted %u count %u", tick, c.steer_stage, work, mode, cursor, wanted, count);
+			pbd_fn_log.warning(
+				"Stage steering tick %u: target 0x%x work 0x%x mode %u cursor %u wanted %u count %u", tick, c.steer_stage, work, mode, cursor, wanted, count);
 			c.steer_last_cursor = cursor;
 			c.steer_last_mode = mode;
 		}
 		if (wanted == ~0u || tick % 24 >= 6)
 			return 0; // fail closed; six-tick press, eighteen-tick release
 		if (mode != 0)
-			return 0x1000; // Up from roulette -> new list; repeats from old -> roulette -> new
+			return pad_bits::up; // From roulette -> new list; repeats from old -> roulette -> new
 		if (cursor >= count)
 			return 0;
 		if (cursor == wanted)
-			return 0x40; // Cross
-		return 0x2000;   // Right, wrapping through the stock list
+			return pad_bits::cross;
+		return pad_bits::right; // Wraps through the stock list
 	}
 #endif
 
@@ -225,7 +183,7 @@ namespace pbd::fn_hook
 		// object's name lists one, whatever the configured lists hold; the loader checks those lists for that title alone.
 		bool armed_for_loaded_title() noexcept
 		{
-			return Emu.GetTitleID() == pbd::supported_game::title_id;
+			return pbd::supported_title::running();
 		}
 	} // namespace
 
@@ -272,19 +230,11 @@ namespace pbd::fn_hook
 
 	void note_boundary(u32 tick, bool replay) noexcept
 	{
-		// A fence never spans a tick boundary: one still open here lost its exit probe. Drop it (the guest keeps the advance)
-		// and count it, rather than writing a stale state back later.
-		if (auto& random = random_runtime(); random.fence_depth)
-		{
-			random.fence_depth = 0;
-			random.fence_faults++;
-		}
 		current_tick.store(tick, std::memory_order_relaxed);
 		current_pass.store(replay ? 1u : 0u, std::memory_order_relaxed);
 		if (pbd::move_observer::armed())
 			pbd::move_observer::begin_tick(tick);
-		if (auto& c = cfg(); c.skip_guard_record)
-			c.guard_history.boundary(tick, replay);
+		hook_experiments::begin_boundary(tick, replay);
 	}
 
 	namespace
@@ -312,12 +262,65 @@ namespace pbd::fn_hook
 			return +vm::read32(address);
 		}
 
+		template <std::size_t N>
+		bool read_floats(u32 address, std::array<f32, N>& values) noexcept
+		{
+			if (!vm::check_addr(address, vm::page_readable, N * 4))
+				return false;
+			for (u32 i = 0; i < N; i++)
+				values[i] = std::bit_cast<f32>(+vm::read32(address + i * 4));
+			return true;
+		}
+
+		// Moves the library's copy of a fight's view to the place of the view's own camera. The camera words are the fight's
+		// only in its scenes.
+		void stand_nearer(const pbd::display_shape::standard_view& view) noexcept
+		{
+			namespace shape = pbd::display_shape;
+			const auto scene = guest_word(pbd::supported_game::scene_address);
+			const auto frame = guest_word(pbd::supported_game::frame_counter);
+			const auto cut_frames = guest_word(shape::camera_cut_frames);
+			const auto shot = guest_word(shape::camera_shot);
+			shape::fight_camera camera{};
+			std::array<f32, 1> least{};
+			std::array<f32, 16> copy{};
+			if (!scene || !pbd::supported_game::battle_scene(*scene) || !frame || !cut_frames || !shot || !read_floats(shape::fight_eye, camera.eye) ||
+				!read_floats(shape::fight_look, camera.look) || !read_floats(shape::camera_left_fighter, camera.left) ||
+				!read_floats(shape::camera_right_fighter, camera.right) || !read_floats(shape::camera_least_distance, least) ||
+				!read_floats(shape::view_copy, copy) || !vm::check_addr(shape::view_depth, vm::page_writable, 4))
+				return;
+			camera.least_distance = least[0];
+			camera.cut_frames = *cut_frames;
+			camera.shot = *shot;
+			camera.frame = *frame;
+			static thread_local shape::camera_step step;
+			if (const auto depth = shape::nearer_depth({copy[2], copy[6], copy[10], copy[14]}, camera, step.at(view, camera)))
+				vm::write32(shape::view_depth, std::bit_cast<u32>(*depth));
+		}
+
+		// Puts the HUD elements a view places itself at its places, for the layout code that reads them after this.
+		void place_hud(std::span<const pbd::display_shape::hud_group> hud) noexcept
+		{
+			namespace shape = pbd::display_shape;
+			if (hud.empty() || !vm::check_addr(shape::hud_places, vm::page_writable, shape::hud_place_rows * shape::hud_place_bytes))
+				return;
+			for (const auto& group : hud)
+				for (u32 row = group.first; row <= group.last; row += group.step)
+					for (u32 i = 0; i < group.place.size(); i++)
+					{
+						const u32 address = shape::hud_places + row * shape::hud_place_bytes + i * 4, value = std::bit_cast<u32>(group.place[i]);
+						if (vm::read32(address) != value)
+							vm::write32(address, value);
+					}
+		}
+
 		// The display-shape sites only substitute a value; they never stop or skip the guest. Returns whether `address`
 		// is one of them.
 		bool display_shape_event(ppu_thread& ppu, u32 address) noexcept
 		{
 			namespace shape = pbd::display_shape;
-			static std::atomic<u8> camera_state{0}, hud_state{0}, projection_state{0};
+			static std::atomic<u8> camera_state{0}, places_state{0}, hud_state{0}, view_state{0}, projection_state{0};
+			const shape::standard_view& view = shape::values_of(shape::requested_view());
 			if (address == shape::camera_first_flag || address == shape::camera_second_flag)
 			{
 				if (!display_code_matches(camera_state, shape::camera_code, address))
@@ -328,6 +331,8 @@ namespace pbd::fn_hook
 				const u8 wanted = shape::layout_flag_value(shape::requested());
 				if (display && vm::check_addr(display + shape::layout_flag, vm::page_writable, 1) && vm::read8(display + shape::layout_flag) != wanted)
 					vm::write8(display + shape::layout_flag, wanted);
+				if (shape::requested() == shape::shape::standard && display_code_matches(places_state, shape::hud_places_code, shape::hud_places))
+					place_hud(view.hud);
 				return true;
 			}
 			if (address == shape::hud_x_scale_site)
@@ -342,6 +347,12 @@ namespace pbd::fn_hook
 					ppu.fpr[10] = shape::hud_x_scale(*width);
 				return true;
 			}
+			if (address == shape::view_loaded)
+			{
+				if (display_code_matches(view_state, shape::view_code, address) && static_cast<u32>(ppu.gpr[29]) == shape::fight_eye)
+					stand_nearer(view);
+				return true;
+			}
 			if (address == shape::projection_copied)
 			{
 				if (!display_code_matches(projection_state, shape::projection_code, address))
@@ -349,10 +360,15 @@ namespace pbd::fn_hook
 				const u32 context = static_cast<u32>(ppu.gpr[31]);
 				const auto x = guest_word(context + shape::projection_x_scale);
 				const auto y = guest_word(context + shape::projection_y_scale);
-				if (!x || !y || !vm::check_addr(context + shape::projection_y_scale, vm::page_writable, 4))
+				const auto angle = guest_word(shape::camera_angle), widening = guest_word(shape::camera_widening);
+				if (!x || !y || !angle || !widening || !vm::check_addr(context + shape::projection_copy, vm::page_writable, 0x40))
 					return true;
-				if (const auto standard = shape::standard_y_scale(std::bit_cast<f32>(*x), std::bit_cast<f32>(*y)))
-					vm::write32(context + shape::projection_y_scale, std::bit_cast<u32>(*standard));
+				const shape::camera_lens lens{std::bit_cast<f32>(*angle), std::bit_cast<f32>(*widening)};
+				if (const auto standard = shape::standard_scales(view, lens, std::bit_cast<f32>(*x), std::bit_cast<f32>(*y)))
+				{
+					vm::write32(context + shape::projection_x_scale, std::bit_cast<u32>(standard->x));
+					vm::write32(context + shape::projection_y_scale, std::bit_cast<u32>(standard->y));
+				}
 				return true;
 			}
 			return false;

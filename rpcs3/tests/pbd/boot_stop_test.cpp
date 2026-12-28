@@ -1,13 +1,12 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
+#include "test_switches.h"
 #include "Emu/System.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/session/pbd_stop_request.h"
 
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <system_error>
 
 #ifdef _WIN32
 namespace
@@ -16,15 +15,13 @@ namespace
 	// the flag itself exists only once request() writes it.
 	struct launcher_stop
 	{
-		std::filesystem::path root = std::filesystem::temp_directory_path() /
-		                             ("pbd-boot-stop-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-		std::filesystem::path flag = root / L"STOP-中文.flag";
-		std::filesystem::path old = pbd::env::path("PBD_STOP_FILE");
+		const pbd::test::temporary_directory directory;
+		const std::filesystem::path flag = directory.path / L"STOP-中文.flag";
+		pbd::test::test_switches switches;
 
 		launcher_stop()
 		{
-			std::filesystem::create_directory(root);
-			pbd::test::check(pbd::env::set_wide("PBD_STOP_FILE", flag.c_str()));
+			switches.set("PBD_STOP_FILE", pbd::env::to_utf8(flag));
 		}
 		~launcher_stop()
 		{
@@ -33,9 +30,6 @@ namespace
 				const pbd::stop_request::boot_scope next{true};
 			}
 			pbd::stop_request::hand_over();
-			pbd::env::set_wide("PBD_STOP_FILE", old.c_str());
-			std::error_code error;
-			std::filesystem::remove_all(root, error);
 		}
 		launcher_stop(const launcher_stop&) = delete;
 		launcher_stop& operator=(const launcher_stop&) = delete;
@@ -65,34 +59,18 @@ PBD_TEST(PbdBootStop, StopDuringSavestateLoadEndsTheLoadCleanly)
 PBD_TEST(PbdBootStop, StopBeforeBootDoesNotReadTarget)
 {
 	Emulator emulator;
-	const auto root = std::filesystem::temp_directory_path() /
-	                  ("pbd-boot-stop-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-	std::filesystem::create_directory(root);
-	const auto flag = root / L"STOP-\u4e2d\u6587.flag";
-	std::ofstream(flag) << "stop\n";
-	const auto old = pbd::env::path("PBD_STOP_FILE");
-	struct cleanup
-	{
-		std::filesystem::path root, old;
-		~cleanup()
-		{
-			pbd::env::set_wide("PBD_STOP_FILE", old.c_str());
-			std::filesystem::remove_all(root);
-		}
-	} restore{root, old};
-	pbd::test::check(pbd::env::set_wide("PBD_STOP_FILE", flag.c_str()));
-	std::filesystem::remove(flag);
+	const launcher_stop stop;
 	pbd::test::check(!pbd::stop_request::requested());
-	std::ofstream(flag) << "stop\n";
+	stop.request();
 	pbd::test::check(pbd::stop_request::requested(), "the same boot observes STOP created after its first poll");
 	pbd::test::check(emulator.IsStopped(true));
 	{
 		// A pending owner operation may restrict boot. An already cancelled request must touch neither it nor the target.
 		const auto guard = emulator.MakeEmulationStateGuard();
-		const auto result = emulator.BootGame((root / "never-read.SAVESTAT.zst").string(), "", true);
+		const auto result = emulator.BootGame((stop.directory.path / "never-read.SAVESTAT.zst").string(), "", true);
 		pbd::test::check(result == game_boot_result::no_errors, "STOP before boot is a clean cancellation, not a boot error");
 	}
-	pbd::test::check(emulator.BootGame((root / "never-read.SAVESTAT.zst").string(), "", true) == game_boot_result::no_errors);
+	pbd::test::check(emulator.BootGame((stop.directory.path / "never-read.SAVESTAT.zst").string(), "", true) == game_boot_result::no_errors);
 	pbd::test::check(emulator.IsStopped(true));
 }
 

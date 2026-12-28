@@ -5,6 +5,7 @@
 
 #include "Emu/Cell/ErrorCodes.h"
 #include "Emu/Cell/PPUThread.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 
 #include "util/asm.hpp"
 
@@ -134,9 +135,9 @@ error_code _sys_lwmutex_destroy(ppu_thread& ppu, u32 lwmutex_id)
 
 error_code _sys_lwmutex_lock(ppu_thread& ppu, u32 lwmutex_id, u64 timeout)
 {
-	// IDs outside this object type cannot resolve. Reject them before setting
-	// scheduler wait state; the existing missing-resource result is unchanged.
-	if (lwmutex_id >> 24 != lv2_lwmutex::id_base >> 24)
+	// PBD: an ID of another object type is never found, so the answer is the same as below. The supported title gets it here,
+	// before the thread marks itself as waiting.
+	if (lwmutex_id >> 24 != lv2_lwmutex::id_base >> 24 && pbd::supported_title::running())
 	{
 		return {CELL_ESRCH, "Invalid ID"};
 	}

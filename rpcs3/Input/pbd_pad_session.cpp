@@ -11,9 +11,9 @@
 #include "Emu/Io/pad_config.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 
 #include <algorithm>
-#include <chrono>
 #include <string_view>
 #include <utility>
 
@@ -147,7 +147,7 @@ void pad_thread::note_game_read(const Pad& pad)
 
 void pad_thread::pbd_update_controllers()
 {
-	// PROJECT BACKDASH: a new Player 1's held press stays out of the game, and PBD's controllers update their ports
+	// PBD: a new Player 1's held press stays out of the game, and PBD's controllers update their ports
 	// (Input/pbd_pad_takeover.h, Input/pbd_controller_ports.h).
 	if (m_pbd_takeover)
 	{
@@ -160,7 +160,7 @@ void pad_thread::pbd_update_controllers()
 
 void pad_thread::pbd_create_controllers()
 {
-	// PROJECT BACKDASH: its controllers, controller takeover and a watcher's controllers (Input/pbd_*.h).
+	// PBD: its controllers, controller takeover and a watcher's controllers (Input/pbd_*.h).
 	m_pbd_ports = pbd::pads::controller_ports::create();
 	m_pbd_takeover = pbd::pads::takeover_watch::create(m_pbd_ports != nullptr);
 	m_pbd_spectator = pbd::pads::spectator_watch::create();
@@ -185,13 +185,13 @@ void pad_thread::pbd_note_controller_poll()
 {
 #ifdef PBD_DIAGNOSTIC_BUILD
 	// When this PC's controllers were last polled, for the input-age measurement.
-	g_pbd_pad_poll_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+	g_pbd_pad_poll_ns.store(pbd::steady_ns(), std::memory_order_relaxed);
 #endif
 }
 
 pbd::pads::controller_ports::ports pad_thread::pbd_configure_ports(const std::function<bool(u32)>& is_virtual)
 {
-	// PROJECT BACKDASH: this PC's PBD controllers take their ports, and a pad that took Player 1 over stands in for the
+	// PBD: this PC's PBD controllers take their ports, and a pad that took Player 1 over stands in for the
 	// configured one (Input/pbd_controller_ports.h, Input/pbd_pad_takeover.h).
 	pbd::pads::controller_ports::ports pbd_ports;
 	if (m_pbd_ports)
@@ -208,7 +208,8 @@ void pad_thread::pbd_refresh_connection(u32 port, Pad& pad, pbd::pads::device_id
 	// PBD controller takeover: every port the game had stays connected through it, so the game never sees Player 1
 	// unplugged (the new handler marks the port connected again on its first poll).
 	const bool takeover_applying = m_pbd_takeover && m_pbd_takeover->applying();
-	if (m_pads_connected[port] && !takeover_applying && (previous.class_type != pad.m_class_type || previous.vendor_id != pad.m_vendor_id || previous.product_id != pad.m_product_id))
+	if (m_pads_connected[port] && !takeover_applying &&
+		(previous.class_type != pad.m_class_type || previous.vendor_id != pad.m_vendor_id || previous.product_id != pad.m_product_id))
 	{
 		pad.m_disconnection_timer = get_system_time() + 30'000ull;
 	}

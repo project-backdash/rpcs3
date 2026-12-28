@@ -6,6 +6,7 @@
 #include "PPUTranslator.h"
 #include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
 #include "Emu/PBD/core/display/pbd_display_shape.h"
@@ -306,166 +307,12 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 
 			const u32 op = *ensure(m_info.get_ptr<u32>(::narrow<u32>(m_addr + base)));
 
+			// PBD: what the fork adds in front of an instruction of the game. A firmware library gets none of it.
 			if (!m_reloc)
 			{
-				const int slot = InputSlotAt(static_cast<u32>(m_addr));
-				if (slot >= 0 && pbd::rollback_session::slot_word_matches(slot, [&](u32 offset, u32& value)
-									 {
-										 const auto word = m_info.get_ptr<u32>(static_cast<u32>(m_addr + base) + offset);
-										 if (!word)
-											 return false;
-										 value = *word;
-										 return true;
-									 }))
-				{
-					// r0-r2 travel as LLVM arguments; ordinary FlushRegisters need not
-					// store them. Materialize them explicitly for the native checks.
-					for (u32 reg = 0; reg < 3; reg++)
-						RegStore(GetGpr(reg), m_gpr[reg]);
-					// Every cached vector register is stored too, so the restore inside the callback is followed by a true
-					// reload. A change to this sequence needs a new input tag (pbd_ppu_object_name.h run_tags).
-					for (u32 reg = 0; reg < 32; reg++)
-						if (m_vr[reg])
-							RegStore(GetVr(reg, VrType::vi32), m_vr[reg]);
-					RegStore(m_ir->getInt32(static_cast<u32>(m_addr)), m_cia);
-					FlushRegisters();
-					Call(GetType<void>(), pbd::ppu_import::update_latch, m_thread, m_ir->getInt32(static_cast<u32>(m_addr)));
-					// In particular, discard the old r3 SSA value after input injection.
-					// Reload every cached register, including any prefetched LR.
-					std::fill(std::begin(m_locals), std::end(m_locals), nullptr);
-				}
-			}
-
-			// PBD: probes and replay skips at configured guest addresses, including the default voice-health and pick-transition probes.
-			// PBD JIT COPY16 (OFF unless PBD_JIT_COPY16=1): a fast path for two hot 16-byte copy loops
-			// (pbd::ppu_object_name::copy16_loops), which otherwise cost one tail call + state check per byte, because every
-			// loop branch target is its own recompiled function. When the loop count is 16 at the loop head, the loop body is unrolled 16
-			// times through this translator's own decoder (same loads and stores in the same order, same memory helpers and
-			// instrumentation, same final registers), the count is set to 0 and control continues after the loop. Any other
-			// count runs the loop as usual. The seven loop words are checked by digest (pbd::code_digest) before the fast path
-			// is emitted.
-			if (!m_reloc && pbd_jit_copy16_enabled())
-			{
-				const u32 here = static_cast<u32>(m_addr + base);
-				// The object namer reads the same loop table: an object holding a loop head is named as holding the fast path.
-				const u32 exit_addr = pbd::ppu_object_name::copy16_end(here);
-				static constexpr auto loop_c80 = pbd::code_digest::parse("a478793d3ee6ecb86fb5900e133ce65020eeb2c19aed684913161dc2ce087fb0");
-				static constexpr auto loop_b4c = pbd::code_digest::parse("d21fba2fd538b067c956550e60696cc4ae6c61d9d885793d77b8b5f038028606");
-				const auto& expected = here == 0x355c80 ? loop_c80 : loop_b4c;
-				std::array<u32, 7> loop{};
-				std::array<u8, 4 * loop.size()> bytes{};
-				bool match = exit_addr != 0;
-				for (u32 i = 0; match && i < loop.size(); ++i)
-				{
-					// A relocation or probe needs the normal instruction path.
-					const u32 at = here + i * 4;
-					const auto word = m_info.get_ptr<u32>(at);
-					if (!word || m_relocs.count(at) || HookAt(at))
-					{
-						match = false;
-						break;
-					}
-					loop[i] = static_cast<u32>(*word);
-					pbd::code_digest::put_big_endian(bytes.data() + 4 * i, loop[i]);
-				}
-				if (match && pbd::code_digest::matches(bytes, expected))
-				{
-					m_hook_hits.push_back({here, pbd::ppu_object_name::hit_kind::copy_loop});
-					FlushRegisters();
-					decltype(m_locals) saved_locals;
-					decltype(m_globals) saved_globals;
-					std::copy(std::begin(m_locals), std::end(m_locals), saved_locals);
-					std::copy(std::begin(m_globals), std::end(m_globals), saved_globals);
-					const auto fast = BasicBlock::Create(m_context, "pbd_copy16", m_function);
-					const auto slow = BasicBlock::Create(m_context, "pbd_copy16_loop", m_function);
-					m_ir->CreateCondBr(m_ir->CreateICmpEQ(RegLoad(m_ctr), m_ir->getInt64(16)), fast, slow);
-					m_ir->SetInsertPoint(fast);
-					const u64 saved_addr = m_addr;
-					for (u32 iteration = 0; iteration < 16; iteration++)
-					{
-						for (u32 i = 0; i < 6; i++)
-						{
-							m_addr = here + i * 4 - base;
-							m_rel = nullptr;
-							m_may_be_mmio = true;
-							(this->*(s_ppu_decoder.decode(loop[i])))({loop[i]});
-						}
-					}
-					RegStore(m_ir->getInt64(0), m_ctr);
-					m_addr = saved_addr;
-					FlushRegisters();
-					CallFunction(exit_addr);
-					std::copy(std::begin(saved_locals), std::end(saved_locals), m_locals);
-					std::copy(std::begin(saved_globals), std::end(saved_globals), m_globals);
-					m_ir->SetInsertPoint(slow);
-					m_rel = nullptr;
-					m_may_be_mmio = true;
-				}
-			}
-
-			if (!m_reloc)
-			{
-				const u32 here = static_cast<u32>(m_addr);
-				const bool skippable = SkippableAt(here);
-				if (skippable || ObserveAt(here))
-				{
-					// r0-r2 travel as LLVM arguments (see the session input callback above): materialize them so the callback
-					// sees a complete register file when it records an identity register. Unlike the session callback this one
-					// retains cached locals afterwards, except the logical GPU sample's r3 result below;
-					// clearing m_gpr[0..2] would make later GetGpr() emit loads in a block that does not dominate the
-					// tail calls the translator creates for the function's branch targets (LLVM: "Instruction does not
-					// dominate all uses", the whole module then fails to load).
-					for (u32 reg = 0; reg < 3; reg++)
-						RegStore(GetGpr(reg), m_gpr[reg]);
-					RegStore(m_ir->getInt32(here), m_cia);
-					// The return address must be materialized in THIS block for the same reason.
-					const auto link = skippable ? RegLoad(m_lr) : nullptr;
-					FlushRegisters();
-					const auto answer = Call(GetType<u32>(), pbd::ppu_import::function_probe, m_thread, m_ir->getInt32(here));
-					if (here == pbd::supported_game::gpu_load_probe)
-					{
-						// This sample replaces r3. Materialize its reload here, before the fatal/continue split,
-						// so every later use is dominated by it. Keep the r0-r2 LLVM arguments intact.
-						m_gpr[3] = nullptr;
-						RegLoad(m_gpr[3]);
-					}
-					// The display-shape sites replace one register (pbd_display_shape.h); it is reloaded the same way.
-					switch (pbd::display_shape::replaced_register(here))
-					{
-					case pbd::display_shape::replaced::gpr0:
-						m_gpr[0] = nullptr;
-						RegLoad(m_gpr[0]);
-						break;
-					case pbd::display_shape::replaced::fpr10:
-						m_fpr[10] = nullptr;
-						RegLoad(m_fpr[10]);
-						break;
-					case pbd::display_shape::replaced::none:
-						break;
-					}
-					const auto fatal_block = BasicBlock::Create(m_context, "pbd_fn_fatal", m_function);
-					const auto answer_block = BasicBlock::Create(m_context, "pbd_fn_answer", m_function);
-					m_ir->CreateCondBr(m_ir->CreateICmpEQ(answer, m_ir->getInt32(static_cast<u32>(pbd::fn_hook::hook_action::fatal))),
-						fatal_block, answer_block);
-					m_ir->SetInsertPoint(fatal_block);
-					// The host callback has set cpu_flag::exit. Reuse the established check/tail-return shape and make even
-					// an unexpected cleared state terminal; this path never decodes the guest instruction or follows guest LR.
-					TestAborted();
-					m_ir->CreateRetVoid();
-					m_ir->SetInsertPoint(answer_block);
-					if (skippable)
-					{
-						// When the callback answers skip, the routine is not run: control goes back to its caller with the
-						// registers as they are.
-						const auto skip_block = BasicBlock::Create(m_context, "pbd_fn_skip", m_function);
-						const auto keep_block = BasicBlock::Create(m_context, "pbd_fn_keep", m_function);
-						m_ir->CreateCondBr(m_ir->CreateICmpEQ(answer, m_ir->getInt32(static_cast<u32>(pbd::fn_hook::hook_action::skip))),
-							skip_block, keep_block);
-						m_ir->SetInsertPoint(skip_block);
-						CallFunction(0, link);
-						m_ir->SetInsertPoint(keep_block);
-					}
-				}
+				EmitSessionCall();
+				EmitCopyLoop();
+				EmitFunctionProbe();
 			}
 
 			(this->*(s_ppu_decoder.decode(op)))({op});
@@ -2557,6 +2404,157 @@ bool PPUTranslator::HookAt(u32 at)
 	return InputSlotAt(at) >= 0 || ObserveAt(at) || SkippableAt(at);
 }
 
+void PPUTranslator::EmitSessionCall()
+{
+	const u32 here = static_cast<u32>(m_addr);
+	const auto read_word = [&](u32 offset, u32& value)
+	{
+		const auto word = m_info.get_ptr<u32>(here + offset);
+		if (!word)
+			return false;
+		value = *word;
+		return true;
+	};
+
+	const int slot = InputSlotAt(here);
+	if (slot < 0 || !pbd::rollback_session::slot_word_matches(slot, read_word))
+		return;
+
+	// The session reads and replaces the thread's registers, so they are stored first. r0 to r2 are arguments of the compiled
+	// function, which FlushRegisters does not store. Every vector register in use is stored too. A change to this sequence
+	// needs a new input tag (pbd_ppu_object_name.h run_tags).
+	for (u32 reg = 0; reg < 3; reg++)
+		RegStore(GetGpr(reg), m_gpr[reg]);
+	for (u32 reg = 0; reg < 32; reg++)
+		if (m_vr[reg])
+			RegStore(GetVr(reg, VrType::vi32), m_vr[reg]);
+	RegStore(m_ir->getInt32(here), m_cia);
+	FlushRegisters();
+	Call(GetType<void>(), pbd::ppu_import::update_latch, m_thread, m_ir->getInt32(here));
+
+	// From here on every register is loaded again, also the LR loaded early for BLR and the r3 that may hold a new input.
+	std::fill(std::begin(m_locals), std::end(m_locals), nullptr);
+}
+
+void PPUTranslator::EmitCopyLoop()
+{
+	const u32 here = static_cast<u32>(m_addr);
+	// The object namer reads the same loop table: an object holding a loop head is named as holding the fast path.
+	const auto copy_loop = pbd_jit_copy16_enabled() ? pbd::ppu_object_name::copy16_loop_at(here) : nullptr;
+	if (!copy_loop)
+		return;
+
+	std::array<u32, 7> loop{};
+	std::array<u8, 4 * loop.size()> bytes{};
+	for (u32 i = 0; i < loop.size(); ++i)
+	{
+		// A relocation or probe needs the normal instruction path.
+		const u32 at = here + i * 4;
+		const auto word = m_info.get_ptr<u32>(at);
+		if (!word || m_relocs.count(at) || HookAt(at))
+			return;
+		loop[i] = static_cast<u32>(*word);
+		pbd::bytes::put_be32(bytes.data() + 4 * i, loop[i]);
+	}
+	if (!pbd::code_digest::matches(bytes, copy_loop->code))
+		return;
+
+	m_hook_hits.push_back({here, pbd::ppu_object_name::hit_kind::copy_loop});
+	FlushRegisters();
+	decltype(m_locals) saved_locals;
+	decltype(m_globals) saved_globals;
+	std::copy(std::begin(m_locals), std::end(m_locals), saved_locals);
+	std::copy(std::begin(m_globals), std::end(m_globals), saved_globals);
+	const auto fast = BasicBlock::Create(m_context, "pbd_copy16", m_function);
+	const auto slow = BasicBlock::Create(m_context, "pbd_copy16_loop", m_function);
+	m_ir->CreateCondBr(m_ir->CreateICmpEQ(RegLoad(m_ctr), m_ir->getInt64(16)), fast, slow);
+	m_ir->SetInsertPoint(fast);
+	const u64 saved_addr = m_addr;
+	for (u32 iteration = 0; iteration < 16; iteration++)
+	{
+		for (u32 i = 0; i < 6; i++)
+		{
+			m_addr = here + i * 4;
+			m_rel = nullptr;
+			m_may_be_mmio = true;
+			(this->*(s_ppu_decoder.decode(loop[i])))({loop[i]});
+		}
+	}
+	RegStore(m_ir->getInt64(0), m_ctr);
+	m_addr = saved_addr;
+	FlushRegisters();
+	CallFunction(copy_loop->end);
+	std::copy(std::begin(saved_locals), std::end(saved_locals), m_locals);
+	std::copy(std::begin(saved_globals), std::end(saved_globals), m_globals);
+	m_ir->SetInsertPoint(slow);
+	m_rel = nullptr;
+	m_may_be_mmio = true;
+}
+
+void PPUTranslator::EmitFunctionProbe()
+{
+	const u32 here = static_cast<u32>(m_addr);
+	const bool skippable = SkippableAt(here);
+	if (!skippable && !ObserveAt(here))
+		return;
+
+	// The callback finds the registers stored, as in EmitSessionCall. Here the values already loaded are kept: the code goes on
+	// in a new block below, and what is first loaded there does not reach the tail calls the translator makes for the
+	// function's branch targets (LLVM: "Instruction does not dominate all uses", and the module does not load). For the same
+	// reason LR and a register the callback replaces are loaded in this block.
+	for (u32 reg = 0; reg < 3; reg++)
+		RegStore(GetGpr(reg), m_gpr[reg]);
+	RegStore(m_ir->getInt32(here), m_cia);
+	const auto link = skippable ? RegLoad(m_lr) : nullptr;
+	FlushRegisters();
+	const auto answer = Call(GetType<u32>(), pbd::ppu_import::function_probe, m_thread, m_ir->getInt32(here));
+	if (here == pbd::supported_game::gpu_load_probe)
+	{
+		// The callback replaces the GPU time the game has measured (rollback_session::gpu_elapsed_time).
+		m_gpr[3] = nullptr;
+		RegLoad(m_gpr[3]);
+	}
+	// The sites that shape the picture replace one register each (pbd_display_shape.h).
+	switch (pbd::display_shape::replaced_register(here))
+	{
+	case pbd::display_shape::replaced::gpr0:
+		m_gpr[0] = nullptr;
+		RegLoad(m_gpr[0]);
+		break;
+	case pbd::display_shape::replaced::fpr10:
+		m_fpr[10] = nullptr;
+		RegLoad(m_fpr[10]);
+		break;
+	case pbd::display_shape::replaced::none:
+		break;
+	}
+
+	const auto fatal_block = BasicBlock::Create(m_context, "pbd_fn_fatal", m_function);
+	const auto answer_block = BasicBlock::Create(m_context, "pbd_fn_answer", m_function);
+	m_ir->CreateCondBr(m_ir->CreateICmpEQ(answer, m_ir->getInt32(static_cast<u32>(pbd::fn_hook::hook_action::fatal))),
+		fatal_block, answer_block);
+
+	// The callback has told the thread to stop, which TestAborted does. The return after it makes sure that the game's code
+	// does not go on in any case.
+	m_ir->SetInsertPoint(fatal_block);
+	TestAborted();
+	m_ir->CreateRetVoid();
+
+	m_ir->SetInsertPoint(answer_block);
+	if (skippable)
+	{
+		// When the callback answers skip, the routine is not run: control goes back to its caller with the registers as they
+		// are.
+		const auto skip_block = BasicBlock::Create(m_context, "pbd_fn_skip", m_function);
+		const auto keep_block = BasicBlock::Create(m_context, "pbd_fn_keep", m_function);
+		m_ir->CreateCondBr(m_ir->CreateICmpEQ(answer, m_ir->getInt32(static_cast<u32>(pbd::fn_hook::hook_action::skip))),
+			skip_block, keep_block);
+		m_ir->SetInsertPoint(skip_block);
+		CallFunction(0, link);
+		m_ir->SetInsertPoint(keep_block);
+	}
+}
+
 void PPUTranslator::B(ppu_opcode_t op)
 {
 	const s32 bt24 = op.bt24; // Workaround for VS 16.5
@@ -3646,15 +3644,27 @@ void PPUTranslator::LVXL(ppu_opcode_t op)
 
 void PPUTranslator::MFTB(ppu_opcode_t op)
 {
+	// PBD: in the supported title the session answers the clock (ppu_pbd_get_tb). It reads the session's state, so that call is
+	// not marked pure. Compiled firmware is shared between titles and always asks; another title's own code reads the clock as
+	// upstream does.
+	const auto read_timebase = [&]() -> Value*
+	{
+		if (m_reloc || pbd::supported_title::running())
+		{
+			return Call(GetType<u64>(), pbd::ppu_import::read_timebase, m_thread, m_ir->getInt32(static_cast<u32>(m_addr)));
+		}
+
+		return Call(GetType<u64>(), m_pure_attr, "__get_tb");
+	};
+
 	Value* result;
 	switch (const u32 n = (op.spr >> 5) | ((op.spr & 0x1f) << 5))
 	{
 	case 0x10C: // MFTB
-		// The thread-aware timebase policy helper (reads session state: no pure/readonly attributes).
-		result = Call(GetType<u64>(), pbd::ppu_import::read_timebase, m_thread, m_ir->getInt32(static_cast<u32>(m_addr)));
+		result = read_timebase();
 		break;
 	case 0x10D: // MFTBU
-		result = m_ir->CreateLShr(Call(GetType<u64>(), m_pure_attr, "__get_tb"), 32);
+		result = m_ir->CreateLShr(read_timebase(), 32);
 		break;
 	default:
 		result = Call(GetType<u64>(), fmt::format("__mftb_%u", n));

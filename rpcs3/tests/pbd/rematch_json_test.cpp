@@ -6,10 +6,10 @@
 using pbd::test::check;
 
 using namespace pbd::rematch;
-using value = pbd::set_channel::json_value;
+using value = pbd::json::json_value;
 static value parse(std::string_view text)
 {
-	auto parsed = pbd::set_channel::detail::json_parser(text).parse();
+	auto parsed = pbd::json::json_parser(text).parse();
 	check(parsed.value.has_value());
 	return std::move(*parsed.value);
 }
@@ -18,20 +18,26 @@ static value& field(value& root, std::string_view name)
 	for (auto& [key, item] : root.fields)
 		if (key == name)
 			return item;
-	::pbd::test::fail("no field " + std::string(name), __FILE__, __LINE__);
+	pbd::test::fail("no field " + std::string(name), __FILE__, __LINE__);
 }
 
-PBD_TEST(PbdRematchJson, Checks)
+static const sealed_state previous{1, 5700, 0, {{12, 32}, 17}, {3, 2, {100, 100}}};
+static const load requested{.previous_game = 1, .next_game = 2, .end_frame = 5700, .epoch = 1, .selected = previous.selected, .rules = previous.rules};
+
+PBD_TEST(PbdRematchJson, AStateAndALoadReadBackAsWritten)
 {
-	const sealed_state previous{1, 5700, 0, {{12, 32}, 17}, {3, 2, {100, 100}}};
-	const load requested{1, 2, 5700, 1, previous.selected, previous.rules, false};
-	const auto encoded = load_json<value>(requested);
-	const auto state = state_json<value>(previous);
+	const auto encoded = load_json(requested);
+	const auto state = state_json(previous);
 	check(read_load(&encoded) == requested);
 	check(read_state(&state) == previous);
-	auto decoded = parse(pbd::set_channel::detail::serialize(encoded));
+	auto decoded = parse(pbd::json::serialize(encoded));
 	check(read_load(&decoded) == requested);
 	check(read_load(&decoded) && validate(*read_load(&decoded), previous, false) == error::none);
+}
+
+PBD_TEST(PbdRematchJson, WrongNumbersAndUnknownFieldsAreRefused)
+{
+	const auto encoded = load_json(requested);
 	for (const auto* key : {"epoch", "endFrame", "previousGame", "nextGame"})
 	{
 		auto changed = encoded;
@@ -65,19 +71,24 @@ PBD_TEST(PbdRematchJson, Checks)
 	changed = encoded;
 	field(changed, "schema") = value::string("pbd-rematch-state-1");
 	check(!read_load(&changed));
-	check(!read_load<value>(nullptr));
-	// A load without a repick keeps its exact earlier form; the repick is the loser's side by name, at most once.
+	check(!read_load(nullptr));
+}
+
+// A load without a repick keeps its exact earlier form; the repick is the loser's side by name, at most once.
+PBD_TEST(PbdRematchJson, ARepickNamesTheLosersSideOnce)
+{
+	const auto encoded = load_json(requested);
 	check(!encoded.find("repick"));
 	for (u32 side = 0; side < 2; ++side)
 	{
 		auto repick = requested;
 		repick.repick = side;
-		const auto written = load_json<value>(repick);
-		check(pbd::set_channel::detail::is(written.find("repick"), side ? "right" : "left"));
+		const auto written = load_json(repick);
+		check(pbd::json::is(written.find("repick"), side ? "right" : "left"));
 		check(read_load(&written) == repick);
-		auto reparsed = parse(pbd::set_channel::detail::serialize(written));
+		auto reparsed = parse(pbd::json::serialize(written));
 		check(read_load(&reparsed) == repick && validate(*read_load(&reparsed), previous, false) == error::none);
-		changed = written;
+		auto changed = written;
 		changed.fields.emplace_back("repick", value::string(side ? "right" : "left"));
 		check(!read_load(&changed));
 		changed = written;
@@ -86,12 +97,12 @@ PBD_TEST(PbdRematchJson, Checks)
 	}
 	for (const auto& bad : {value::string("Left"), value::string(""), value::string("both"), value::number(1), value::boolean(true), value{}})
 	{
-		changed = encoded;
+		auto changed = encoded;
 		changed.fields.emplace_back("repick", bad);
 		check(!read_load(&changed));
 	}
 	// The optional key never stands in for a required one.
-	changed = encoded;
+	auto changed = encoded;
 	changed.fields.erase(changed.fields.end() - 1);
 	changed.fields.emplace_back("repick", value::string("left"));
 	check(!read_load(&changed));

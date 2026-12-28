@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_code_digest.h"
 
 #include <array>
@@ -11,9 +12,12 @@ namespace pbd::supported_game
 {
 	// Title id in PARAM.SFO; probe sites and the memory layout arm only for it (PPUModule.cpp).
 	inline constexpr char title_id[] = "NPUB30009";
-	// The emulator's hash of the supported executable (Emu.GetExecutableHash()). Features that check it arm only for this
-	// executable; the probe sites and the memory layout check title_id alone.
+	// The emulator's hash of the supported executable (Emu.GetExecutableHash()). Features that ask for it
+	// (pbd_supported_executable.h) arm only for this executable; the probe sites and the memory layout check title_id alone.
 	inline constexpr char executable_hash[] = "PPU-3b68a1ecc7531d1ae170fb00e2db03d17bffcd44";
+	// The SHA-256 of the same executable's file. Every recording names it (gameExecutableSha256), so it never changes.
+	inline constexpr char executable_sha256[] =
+		"b56e25e9210ed3c4fc19f3dfae686b7246aef386cdd4f88c80e0b89141ff887d";
 
 	// The emulator gives the first PPU thread, the game's main thread, the first id of the PPU range.
 	inline constexpr std::uint32_t main_ppu_id = 0x01000000;
@@ -27,27 +31,82 @@ namespace pbd::supported_game
 	inline constexpr std::uint32_t boundary_pc = 0x12d74;
 	// The return address the main thread holds when it reaches boundary_pc on its per-frame pass.
 	inline constexpr std::uint32_t boundary_lr = 0x10d60;
+	// After the boundary the frame loads and returns each port's input word, input_load then input_return, once per port,
+	// and reaches tick_complete after both.
+	inline constexpr std::uint32_t input_load = 0x12f80, input_return = 0x12ec0, tick_complete = 0x12efc;
+	// The battle update, the unit a tick counts, and the return address of its per-frame call.
+	inline constexpr std::uint32_t battle_update = 0x15458, battle_update_return = 0x50bac;
+	// Where the game reads the timebase as a frame starts.
+	inline constexpr std::uint32_t frame_start_clock = 0x36c4b8;
+	// The semaphore system calls in which the archive reader and the decoder wait for their next work.
+	inline constexpr std::uint32_t reader_semaphore_wait = 0x9ab4c, decoder_semaphore_wait = 0x1ebaf4;
 
-	// The game mode, the first word of the game's state context (4 in VS, 10 in Practice).
+	// The game mode, the first word of the game's state context.
 	inline constexpr std::uint32_t game_mode_address = 0x1008ebac;
-	inline constexpr std::uint32_t practice_mode = 10;
+	inline constexpr std::uint32_t versus_mode = 4, practice_mode = 10;
 	// The game's save (SYS-DATA) as the game loaded it, from offset 0.
 	inline constexpr std::uint32_t save_image = 0x10684960;
 	// Each side's player record, the player card (pbd_game_profile.h and pbd_fight_money.h read its fields).
 	inline constexpr std::uint32_t player_records = 0x106c9934, player_record_stride = 0x1f4;
-	// The scene and subscene words, which the game updates as it moves between screens (scene 3 with subscene 44 is
-	// the character select).
+	// The scene and subscene words, which the game updates as it moves between screens. The subscene word holds the
+	// scene the game moves to next, or scene::nothing_pending.
 	inline constexpr std::uint32_t scene_address = 0x1008f070;
 	inline constexpr std::uint32_t subscene_address = 0x1008f074;
-	// The battle's two scenes: 16 loads a round, 17 plays it.
-	constexpr bool battle_scene(std::uint32_t scene) noexcept
+	// The values of the two scene words that PBD acts on. A VS game runs from the character select through select_exit
+	// and the loads around the VS screen to the battle's round_load and round_play.
+	namespace scene
 	{
-		return scene == 16 || scene == 17;
+		// The cleared scene word. The title screen and main menus stay at it, and the VS loop passes it for one boundary
+		// between two screens.
+		inline constexpr std::uint32_t none = 0;
+		// A mode's initialization, which moves on to resource_load; a rematch's loader runs in it.
+		inline constexpr std::uint32_t mode_init = 1;
+		// Loads the chosen fighters' resources and produces their styles.
+		inline constexpr std::uint32_t resource_load = 2;
+		inline constexpr std::uint32_t character_select = 3;
+		// The first scene after a confirmed character select.
+		inline constexpr std::uint32_t select_exit = 4;
+		// The loads before and after the VS screen. The exit gate holds the last readiness test of pre_vs_load and
+		// of pre_battle_load, and the match initializer runs in pre_battle_load with round_load pending.
+		inline constexpr std::uint32_t pre_vs_load = 8;
+		inline constexpr std::uint32_t vs_screen = 10;
+		inline constexpr std::uint32_t post_vs_load = 11;
+		inline constexpr std::uint32_t pre_battle_load = 12;
+		// The highest id of the scenes between select_exit and the battle.
+		inline constexpr std::uint32_t last_before_battle = 14;
+		// The battle's two scenes: round_load loads a round, round_play plays it.
+		inline constexpr std::uint32_t round_load = 16;
+		inline constexpr std::uint32_t round_play = 17;
+		// The subscene word's value while no scene is pending.
+		inline constexpr std::uint32_t nothing_pending = 44;
+	} // namespace scene
+	constexpr bool battle_scene(std::uint32_t id) noexcept
+	{
+		return id == scene::round_load || id == scene::round_play;
 	}
+	// The values of the battle's two phase words, game_address::current_phase and pending_phase.
+	namespace battle_phase
+	{
+		// The phases before the round call: the round's preparation and the character intros, the left fighter's first.
+		inline constexpr std::uint32_t left_intro = 1, right_intro = 2, last_before_round_call = 3;
+		inline constexpr std::uint32_t round_call = 4, fight = 5;
+		inline constexpr std::uint32_t first_knockout = 6, middle_knockout = 7, last_knockout = 8;
+		// The stock round replay and the round's result.
+		inline constexpr std::uint32_t first_result = 9, second_result = 10, third_result = 11, last_result = 12;
+		// Pending in Practice throughout, already while it loads.
+		inline constexpr std::uint32_t practice_fight = 17;
+		// Pending from the result handlers until the next round's load, or until a decided match leaves the battle.
+		inline constexpr std::uint32_t round_exit = 37;
+	} // namespace battle_phase
 	// The game's frame counter, which the match initializer reads just before it seeds the random generator.
 	inline constexpr std::uint32_t frame_counter = 0x1008f07c;
 	// The stage the match loads.
 	inline constexpr std::uint32_t stage_address = 0x1008f088;
+	// The game's characters; costumes share one.
+	inline constexpr std::uint32_t character_count = 35;
+	// The character table has 85 rows, and the stock stage lists hold ids up to 0x25.
+	inline constexpr std::uint32_t character_row_count = 85, max_character_row = character_row_count - 1;
+	inline constexpr std::uint32_t max_stage_id = 0x25;
 	namespace random_tls
 	{
 		// The C library's random generator keeps its seed, initialization flag, last value and 32-word table in the
@@ -55,7 +114,11 @@ namespace pbd::supported_game
 		inline constexpr std::uint32_t seed_before_r13 = 0x7000;
 		inline constexpr std::uint32_t flag_after_r13 = 0x9094;
 		inline constexpr std::uint32_t words_after_r13 = 0x9098;
-		inline constexpr std::uint32_t tail_bytes = 0x8c;
+		// The last value and the table; from the flag to the table's end; and the same with the next word, which is not the
+		// generator's.
+		inline constexpr std::uint32_t words_bytes = 0x84, state_bytes = 0x88, tail_bytes = 0x8c;
+		// A copy without the padding behind the flag: the seed word, the flag, the last value and the table.
+		inline constexpr std::uint32_t packed_bytes = 4 + 1 + words_bytes;
 	} // namespace random_tls
 	// The game's three random generators, by the entry of each core routine and its exit: the C library's (its state in
 	// random_tls), one whose state its caller passes in r3, and the Mersenne Twister.
@@ -91,12 +154,26 @@ namespace pbd::supported_game
 
 namespace pbd::replay_memory
 {
-
-	inline constexpr const auto& title_id = supported_game::title_id;
-	inline constexpr const auto& executable_hash = supported_game::executable_hash;
 	inline constexpr std::uint32_t main_thread = supported_game::main_ppu_id;
 	inline constexpr std::uint32_t toc = supported_game::toc;
 	inline constexpr std::uint32_t match_initialize = 0x159f0;
+	// What match_initialize sets up, the kind its caller passes in r3. A replay file's "initializer" fields hold them too.
+	namespace match_kind
+	{
+		inline constexpr std::uint32_t versus_game = 2, arcade_game = 8;
+		// The first round of a game, each later one, and before a later one the clean-up of the round that ended, which
+		// leaves the round ordinal as it is.
+		inline constexpr std::uint32_t first_round = 4, later_round = 5, round_cleanup = 6;
+		constexpr bool of_a_round(std::uint64_t kind) noexcept
+		{
+			return kind == first_round || kind == later_round || kind == round_cleanup;
+		}
+	} // namespace match_kind
+	// The return addresses of the stock calls that start a VS game with it.
+	inline constexpr std::array<std::uint32_t, 3> match_start_callers{0x414fc, 0x44f60, 0x51e70};
+	// Before a game starts the game produces its styles in supported_game::scene::resource_load, then hands the battle's
+	// resources on with the character select pending, inside the scene handler (pbd::replay_native::scene_handler).
+	inline constexpr std::uint32_t style_producer = 0x5a554, resource_handoff = 0x53ee4;
 
 	// The VS flow object holds the mode and the set's history: the completed games, each side's wins and the drawn games,
 	// which the game advances as each game ends.
@@ -107,9 +184,11 @@ namespace pbd::replay_memory
 	inline constexpr std::uint32_t right_wins = 0x1008ebf8;
 	inline constexpr std::uint32_t drawn_games = 0x1008ebfc;
 	// Flow words a finished game leaves and the next game keeps; without them a fresh boot draws randomness a different
-	// number of times on its first frame.
+	// number of times on its first frame. The second and third are the side that won and the other side, which the game
+	// uses as an index. The last two count that side's wins in a row, before and with its last win; the game stops at 999.
 	inline constexpr std::array<std::uint32_t, 5> previous_game_flow = {
 		0x1008ec6c, 0x1008f08c, 0x1008f090, 0x100932a8, 0x100932ac};
+	inline constexpr std::array<std::uint32_t, 5> previous_game_flow_limits = {0xffffffff, 1, 1, 999, 999};
 
 	// The camera a finished game leaves. Stage objects read its unset part to decide whether effects spawn, which draws
 	// randomness.
@@ -117,6 +196,7 @@ namespace pbd::replay_memory
 	inline constexpr std::uint32_t camera_block_bytes = 0x850;
 	// The KO camera variant: each KO picks the next one, (x+1)%3, so the next game's first KO continues from it.
 	inline constexpr std::uint32_t ko_camera_variant = 0x10099f10;
+	inline constexpr std::uint32_t ko_camera_variant_count = 3;
 	// A stage fade word that the next game reads before it sets the word again.
 	inline constexpr std::uint32_t stage_fade_word = 0x10084ea0;
 
@@ -126,6 +206,14 @@ namespace pbd::replay_memory
 	// The four places that load and store the distance for the frusta, by digest.
 	inline constexpr code_digest::site<4> projection_code{{0x6d6b8, 0x6d6e8, 0x6d768, 0x6d76c},
 		code_digest::parse("7de4d58494e9af2dc2c10a6ebdd26345849c2df7f04a1f775e55f1e1de1d9466")};
+	// The constants the projection reads beside the distance: the radians of half a degree, the aspect above which a
+	// picture is wide and its extra scale, the two base scales, a least distance and the factor from width to numerator.
+	inline constexpr std::uint32_t projection_radians = toc - 0x6cb0, projection_wide_aspect = toc - 0x6ce4,
+								   projection_wide_scale = toc - 0x6c34, projection_minimum = toc - 0x6efc,
+								   projection_width_factor = toc - 0x6cb4;
+	inline constexpr std::array<std::uint32_t, 2> projection_scales{toc - 0x6c38, toc - 0x6c3c};
+	// The title's tangent routine, which the camera projection calls: one float in and out, using only its caller's stack.
+	inline constexpr std::uint32_t tangent_routine = 0x3a6e40;
 
 	// The fighters' effect controller, kept across games. Its frame phase never resets and picks the frames that draw
 	// randomness.
@@ -147,110 +235,12 @@ namespace pbd::replay_memory
 	// Both fighters' actors, the block the per-frame check hashes as its first region.
 	inline constexpr std::uint32_t actor_records_bytes = 2 * actor_stride;
 	inline constexpr std::uint32_t actors_toc_slot = toc - 0x7eec;
-	// The actor's side, 0 or 1.
-	inline constexpr std::uint32_t actor_side = 0x12;
-	inline constexpr std::uint32_t actor_style = 0x3e;
-	// The fighter (u16) and the row of the character pick table it was loaded from (u16). A row names fighter and
-	// costume, so two picks can share a COM style and still differ here.
-	inline constexpr std::uint32_t actor_fighter = 0x40;
-	inline constexpr std::uint32_t actor_row = 0x42;
-	inline constexpr std::uint32_t actor_com_bank = 0x50;
-	inline constexpr std::uint32_t actor_opponent = 0x5c;
-	// A link between the two actors that each writes to the other.
-	inline constexpr std::uint32_t actor_interaction = 0x60;
-	// Pointers into a loaded COM image that the move code leaves behind and the next game starts on. The move code sets
-	// the first three again, but reads the second before that.
-	inline constexpr std::array<std::uint32_t, 6> actor_move_records = {0xc0, 0xc4, 0x320, 0x7e4, 0x818, 0x81c};
-
-	// The quantized transform terms (stored by planar_x and planar_z) and their float sum (transform_sum).
-	inline constexpr std::uint32_t actor_planar = 0xe0;
-	inline constexpr std::uint32_t actor_transform_sum = 0x12c;
-	// The descriptor code (descriptor_code) and the descriptor deltas (descriptor_delta_store).
-	inline constexpr std::uint32_t actor_descriptor_code = 0x17a;
-	inline constexpr std::uint32_t actor_descriptor_deltas = 0x2b8;
-	// A reaction cursor in the opponent's COM bank (reaction_advance moves it). The actor initializer clears the cursor's
-	// run head and length but not the cursor itself.
-	inline constexpr std::uint32_t actor_reaction_cursor = 0x2bc;
-	// The reaction entry the actor hands to its partner actor.
-	inline constexpr std::uint32_t actor_reaction_entry = 0x300;
-	// The actor initializer starts the current bank and the two banks after actor_com_bank equal to it; the move code
-	// switches the current bank later. The partner's cursor is written through the partner link.
-	inline constexpr std::uint32_t actor_bank_54 = 0x54;
-	inline constexpr std::uint32_t actor_bank_58 = 0x58;
-	inline constexpr std::uint32_t actor_partner = 0x64;
-	inline constexpr std::uint32_t actor_current_bank = 0xbc;
-	// Float motion steps (stored by target_motion and reaction_motion).
-	inline constexpr std::uint32_t actor_motion_step = 0x2f8;
-	// The accepted reaction code, kept for repeated-reaction handling (last_reaction_update).
-	inline constexpr std::uint32_t actor_last_reaction_code = 0x308;
-	// The conditions of COM commands 0x11e and 0x22, kept after the commands are evaluated (reaction_conditions_update).
-	inline constexpr std::uint32_t actor_reaction_command_11e = 0x318;
-	inline constexpr std::uint32_t actor_reaction_command_22 = 0x31a;
-	// The result word of the returned command group, an inline record member included (reaction_result_store).
-	inline constexpr std::uint32_t actor_reaction_result = 0x324;
-	// The bone transforms keep four segments before the collision spheres.
-	inline constexpr std::uint32_t actor_bone_count = 0x197;
-	inline constexpr std::uint32_t actor_bone_segments = 0x328;
-	inline constexpr std::uint32_t bone_segment_bytes = 0x18;
-
-	// Contact geometry and a sphere index (hit_contact_output); a new game clears only the two slot flags
-	// (hit_contacts_initialize).
-	inline constexpr std::uint32_t actor_hit_contacts = 0x530;
-	inline constexpr std::uint32_t hit_contact_bytes = 0x50;
-	inline constexpr std::uint32_t hit_contact_end_offset = 0x10;
-	inline constexpr std::uint32_t hit_contact_delta_offset = 0x20;
-	inline constexpr std::uint32_t hit_contact_sphere_offset = 0x38;
-	inline constexpr std::uint32_t hurt_sphere_count = 14;
-	// Both contacts name the actor as their owner; the selected contact is one of them, the first after the actor
-	// initializer.
-	inline constexpr std::uint32_t actor_selected_contact = 0x5d0;
-
-	// The segment helpers keep their end-minus-start vector and the last copied vector.
-	inline constexpr std::uint32_t actor_segment_delta = 0x688;
-	inline constexpr std::uint32_t actor_copied_segment_delta = 0x694;
-	// Damage processing remembers the prior 16.16 life word before changing current life.
-	inline constexpr std::uint32_t actor_prior_life = 0x6b4;
-	// A signed reaction-record term is converted to float; blend mode 3 remembers the current weight.
-	inline constexpr std::uint32_t actor_reaction_scalar = 0x2ec;
-	inline constexpr std::uint32_t actor_previous_blend_weight = 0x804;
-	// Six clip slots. The first two words of slot i hold pair clip_slot_pairs[i] of the loaded COM image's pair list
-	// (com_clip_pairs), which the loader fills in. The rest of a slot is its time and flags.
-	inline constexpr std::uint32_t actor_clip_slots = 0x828;
-	inline constexpr std::uint32_t clip_slot_bytes = 0x14;
-	inline constexpr std::array<std::uint32_t, 6> clip_slot_pairs = {2, 1, 1, 3, 4, 5};
-	// The actor's word of the side-flag table (side_flags + 4 * side); the match initializer sets it again.
-	inline constexpr std::uint32_t actor_side_flag = 0x8a0;
+	// The side-flag table, a word per side (actor_field::side_flag).
 	inline constexpr std::uint32_t side_flags = 0x1041c170;
-	// Words a mode extension sets; a VS game start holds 0 in both.
-	inline constexpr std::array<std::uint32_t, 2> actor_mode_extension = {0x8a8, 0x8ac};
-	// The bone-root object; its pool address differs between a live set and a fresh boot, so the frame check skips this
-	// word.
-	inline constexpr std::uint32_t actor_bone_root = 0x8c0;
-	// The bone-root object's link back to the actor it belongs to.
+	// The bone-root object's link back to the actor it belongs to (actor_field::bone_root).
 	inline constexpr std::uint32_t bone_root_actor = 0x10;
-	// The load descriptor installs the fighter's model object here before the match initializer, whose kind-2 path reads
-	// through it.
-	inline constexpr std::uint32_t actor_model = 0x8a4;
-
-	// The COM loader publishes section starts, counts and the next section's start.
-	inline constexpr std::uint32_t com_version = 0x100;
-	inline constexpr std::uint32_t com_magic = 0x434f4d00;
-	inline constexpr std::uint32_t com_payload_offset = 0x274;
-	// The directory before the payload holds the (start, count) pairs the loader publishes.
-	inline constexpr std::uint32_t com_records_catalog = 0x188;
-	inline constexpr std::uint32_t com_groups_catalog = 0x198;
-	inline constexpr std::uint32_t com_samples_catalog = 0x1a8;
-	inline constexpr std::uint32_t com_record_bytes = 0x50;
-	inline constexpr std::uint32_t com_group_bytes = 12;
-	inline constexpr std::uint32_t com_group_result_offset = 8;
-	inline constexpr std::uint32_t com_record_result_offset = 16;
-	inline constexpr std::uint32_t com_sample_bytes = 2;
-	// How far the game reads through a pointer into the payload: a whole record.
-	inline constexpr std::uint32_t com_record_span = com_record_bytes;
-	// Six (A, B) word pairs naming the image's clips: A in the image, B in the motion archive (the loader sets the B
-	// words at every load).
-	inline constexpr std::uint32_t com_clip_pairs = 0x240;
-	inline constexpr std::uint32_t com_clip_pair_count = 6;
+	// How far the game reads through a pointer into a moveset's payload: a whole record.
+	inline constexpr std::uint32_t com_record_span = moveset_field::record_bytes;
 	inline constexpr std::uint32_t max_com_bank = 0xfffffe4f;
 
 	// The inherited flag, derived from byte 0x20 of the active descriptor (descriptor_flag_derive).
@@ -270,6 +260,8 @@ namespace pbd::replay_memory
 		const char* sha256;
 	};
 
+	inline constexpr body_signature match_initialize_body{
+		match_initialize, 0x1054, "b45802ad8d90b3bc1584caf64ee76b678b3ec86468682391cb0d059c61e1e2ad"};
 	inline constexpr body_signature history_update{
 		0x5eed4, 0x160, "98c8eea8f6d4d080c2bb54e558c73170568cea1deb659c355b4e7e90960016d2"};
 	inline constexpr body_signature history_initialize{

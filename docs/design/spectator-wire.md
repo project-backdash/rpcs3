@@ -1,64 +1,366 @@
-# Spectator wire format
+# Spectator channel
 
-The spectator is a local consumer with no peer transport. One `PBD_SPECTATOR_CHANNEL` directory belongs to one process and set. Start at the real checkpoint reader's clean NPUB30009 character select, apply the native session seed sync, replay confirmed source digital words, and continue through natural VS in the same emulation generation. A stopped, slow, malformed or divergent consumer parks only its local owner until the launcher stops it. Empty input never becomes neutral input.
+A spectator's game replays a live set from the players' confirmed inputs. The launcher receives the set from its service and hands it to the
+emulator as numbered files in one private folder, `PBD_SPECTATOR_CHANNEL`. The emulator answers with numbered files in the same folder.
+It opens no connection to the players or the service.
 
-`spectator-session.json` uses schema `pbd-spectator-session-1`: `generation` is a positive decimal string <= 9007199254740991 (launcher binding token, distinct from native generation); `bindingDigest` is lowercase SHA256 of the launcher's canonical identity; `build`, `compat`, `titleId`, `emulatorSha256`, `checkpointSha256`, `recipeSha256`, `seed`, `stageId`, `leftCharacterRow`, `rightCharacterRow`, `roundsPerGame:3`, `syncEncoding:"pbd-sync-facts-v1"`, `syncDefinition:"pbd-peer-sync-v3"`. A fixed set gives the three picks as numbers (stage 0..0x25, rows 0..84) and binds them for every game. An in-game set (the fighters choose in the stock select) gives all three as `null` or leaves them out; each game then binds the picks its own first intro applies. Any other mix is invalid. A full stream also declares `appliedEncoding:"pbd-applied-pad-v1"` and `inputPolicy` with booleans `sessionStartSkip`, `exitGate`, `phaseDelay`, integers `battleClockVersion`, `menuHashMask`. The native producer emits these policy values from owner storage; the consumer compares all simulation fields to its own actual configuration. `phaseDelay` documents the source's local input sampling delay and is not applied to a consumer without physical input sampling.
+This page is the format of those files. The code is in `rpcs3/Emu/PBD/core/match/`:
 
-`checkpointSha256` in the local session identifies the actual local verified checkpoint, while the source `start.checkpointSha256` retains the publisher's own reader result. Installs may have different checkpoint bytes. Consensus uses the shared recipe, seed, fixed selection and policies; it does not replace the local reader check with source assertions.
+| Part | File |
+| --- | --- |
+| Session file | `pbd_spectator_manifest.cpp`; a paired start in `pbd_paired_game_start.cpp` |
+| Input packets | `pbd_spectator_packet.cpp` |
+| Reports and button presses | `pbd_spectator_reports.cpp` |
+| Reading and writing numbered files, as in the [set channel](set-channel.md) | `core/util/pbd_numbered_files.cpp` |
+| The set as it is played | `pbd_spectator_local_channel.cpp` |
+| Controls | `pbd_spectator_channel_controls.cpp` |
+| The spectator's screen and controller | `pbd_spectator_ui.h` |
+| Sync record | `pbd_sync_facts.h` |
 
-Commands are immutable `spectator-control-N.json` in contiguous serial order, schema `pbd-spectator-control-1`, with `generation`, `bindingDigest`, `serial`, `type` and type fields:
+The session set-up and the held game are in `rpcs3/Emu/PBD/emulator/match/pbd_spectator_session.cpp`.
 
-- `begin_game`: `gameNumber`, `originBoundary`, `originCounter`, `kind` (`clean_character_select` for game 1, `natural_vs` thereafter), `stageId`, character rows and `roundsPerGame`. A fixed set repeats its picks. An in-game set sends the picks as `null` (or leaves them out) while they are unknown, or the lobby's agreed picks for that game, which the intro readback must then match. After a drawn game any `begin_game`, `game_picks` or `end_game` (the lobby's replay of the same number, which goes through the select again and may carry other fighters) ends the watch with a `stopped` report, reason `draw_replay`; the watcher does not follow the replay and never checks the replay's picks against the drawn game.
-- `game_picks`: `gameNumber` (the game being watched), `stageId`, `leftCharacterRow`, `rightCharacterRow`, from the stream's `game_picks` marker. A cross-check only, never waited on: before the intro it is held for the readback, after it it must equal what the game applied. A disagreement refuses `game_picks_mismatch`; a malformed marker or another game number refuses `game_picks_invalid`.
-- `end_game`: `gameNumber`, exclusive `finalFrame` digital sample watermark. This cannot execute an input or manufacture a result.
-- `presentation`: `mode` (`watch`, `broadcast`, `analyze`), `hidden`, `catchUp`, `leftName`, `rightName`, `score:{left,right}`, `delayFrames`. A host request to show the game remains covered until actual intro readback. Catch-up speeds character select and battle scenes only; loading retains normal pacing. Those frames run as a correction's replayed ticks do: frame limit off and one virtual vblank granted at each frame's boundary and served at once, with the 960 Hz vblank grid underneath. A catch-up on screen draws one frame per live frame period and the frames between skip the scene's draw calls, since the screen shows no more than the live pace and with VSync On drawing every frame would hold the catch-up to the display's refresh rate; under the cover every frame skips them. Either way it is silent. A virtual vblank runs the guest's own vblank handler, and every frame is still checked against the fighters' sync facts.
-- `chat`: `visible`, `additions` containing at most 20 `{messageId,authorName,text}` records. Existing Unicode/plain-text bounds, five-line fade and immediate hide apply. Broadcast clears chat.
-- `stop`: local containment and teardown.
-- `waiting` (keeps a watch alive between games): `gameNumber` (1..19, the game the watch waits for: the one after the last game it played, or 1 before any) and `phase` (`between_games` while the room's table is between games; `next_game` while the table plays a game whose `begin_game` has not been sent yet, that is its select and VS load, whose inputs reach the watcher only at that game's start). The native input wait is 60 s from the start of a wait (`spectator_buffer_timeout`); a `waiting` that names the game the watch waits for, while it waits for it (its last game ended, or none began, and no input of the next one is held), moves that deadline to its own arrival plus 60 s, so the launcher sends one at least every 20 s while either phase lasts. A stall still ends: 60 s after the last `waiting` without the game beginning refuses `spectator_source_stalled`, and 10 minutes of one wait without a game, however many came, refuses `spectator_wait_limit`. The awaited game's `begin_game` starts the wait for its first input afresh (60 s from its arrival, and a new 10-minute limit), however long the gap before it lasted. While it counts, the cover says what the watch waits for ("BETWEEN GAMES · Game 2 starts when both players are ready." / "NEXT GAME · The players are choosing their fighters for game 2."), until that game's `begin_game`. A `waiting` for another game, one that arrives while a game is still playing, or one after a drawn game changes nothing; a malformed one (another phase, a game number outside 1..19) refuses `waiting_invalid`.
-- `watch_ui` (the watcher's own screen; `rpcs3/Emu/PBD/core/match/pbd_spectator_ui.h`): the whole screen at once, each one replacing the last. Required: `revision` (integer, strictly higher than the previous `watch_ui`'s; pad events echo it), `bar` (boolean: the button bar), `firstTo` (0..10; the score strip's and the VS cards' set length), `unread` (0..99: the count on Chat). Optional, absent or `null` for off: `scoreStrip` (boolean: the tournament score strip at the top of the picture; each player's tab over the inner half of their life bar with the name and a crimson block with their games won over the bar's inner end, and over the timer a crest with the PBD mark and "FIRST TO n"; drawn while `firstTo` > 0, the cover is down and the watch is healthy, including through intros and `broadcast`). Optional, absent or `null` for none: `preview` `{id, author?, text}` (a new chat line: `id` 1..64 printable ASCII, `author` 0..16 bytes, `text` 1..160 bytes; shown for 6 s from the moment an `id` first shows, fading over the last second; the same `id` again keeps its time); `turn` `{id, text}` (the watcher's own turn in the lobby: `id` 1..64 printable ASCII as a preview's, `text` 1..160 bytes, the launcher's line such as "9 s · Press Start to play. The set is over."; drawn as "YOUR TURN" with the text under it on a band at the top centre, under the life bars and the score strip, whenever the watch is healthy: in every mode, in a fight, in the intros, at a K.O., in the round results, and over the cover (before the first intro, between games, waiting, preparing, catching up, after a draw, or `hidden`), which then offers no `{start}` Skip to Live; no fade, it stays until a `watch_ui` comes without it; while it is drawn the preview and the profiles are not, the bar offers no `{r2}` Profiles, a clip toast sits under its band (y 196..230), and a preview's 6 s start only once it shows); `chat` `{tabs?: [1..16 bytes] x0..4, tab?: index, to?: 0..48 bytes, lines?: [{author?: 0..16, text: 1..160, system?: boolean}] x0..8 (newest last)}` (the chat panel open over the match; present = open); `profiles` `{left: {name: 1..16, lines?: [0..48 bytes] x0..4}, right: {...}}` (open = present); `cards` `{left: {language: 0..16, region: 0..32}, right: {...}}` (the watcher's VS cards); `notice` `{id, text}` (the launcher's own word on the watch, such as "About 3 s behind. Start skips to live." or "Skipping to live.": `id` and `text` as a turn's; a top-centre band in every view of the HUD button, timed as a preview from when the game is first on screen with it, and not drawn while a turn is). All text is UTF-8 without control characters. The names and the score come from `presentation`, the game number from the game being watched. A malformed `watch_ui` or a revision that does not grow refuses `watch_ui_invalid`. The ordinary button bar, preview, chat and profile panels show in battle scenes starting with the watched game's first fight
-(pending phase 5 of scene 16/17) and stay through K.O.s, round results and reloads. They show after intro readback, outside `broadcast` and while `hidden` is false.
-The score strip and turn notice use their separate visibility conditions above. What the watcher sees (`pbd_spectator_overlay`, 1280x720 canvas, PBD panels and glyphs, no game art): the button bar at the bottom left (`{circle} Stop Watching`, `{square} Chat` with a gold count while `unread` > 0, `{dpad:u} HUD`, `{r2} Profiles`; with the chat open `{circle} End Chat`, `{l1}/{r1} Tab` with two or more tabs; with the profiles open `{r2} Close Profiles`, `{square} Chat`, `{circle} Stop Watching`), the names and the set score in the score strip at the top (no score line), the preview above the bar while the chat is closed, the chat panel over the left of the match (tabs, the newest lines that fit with authors in gold and lobby lines dim, `to`, "Type in the launcher's chat."), or the two profiles side by side. The status band ("Watching · names · About n s behind") is drawn only for a launcher that sends no `watch_ui`. A launcher that sends `watch_ui` should stop sending `chat` (the corner lines): the preview and the chat panel replace them. With `firstTo` > 0 the watcher's game also draws the VS cards (`pbd::vs_cards`: the presentation names, `cards` origins, `GAME n`, `FIRST TO n · 3 ROUNDS`, the stage that game loads) over its cover while the watched game shows its VS screen (scene 10).
+The launcher and the service belong to another repository. The path from the players' games to the spectator's launcher, with its own limits, is
+documented there. What a player's game publishes is [the last section](#what-a-player-publishes).
 
-Input is immutable `spectator-input-N.bin`, packet serial monotonic across games. Header is 96 bytes: magic `PBDSPC1\0` at 0, binding generation u64 LE at 8, game u32 at 16, first game-local digital ordinal u32 at 20, count u16 at 24 (1..120), flags u16 at 26, serial u32 at 28, binding SHA256 32 bytes at 32, payload SHA256 32 bytes at 64. Flag 0 selects a 64-byte row. Flag 1 is an 80-byte row and is required when the manifest declares applied encoding.
+## Files
 
-Each row starts with two eight-byte raw pad records: u16 buttons LE at bytes 0..1, then zero padding except that a table-bound custom-costume stream carries the agreed slot (0..10) at byte 2; bytes 3..7 remain zero. Without that binding, byte 2 is also zero. Applied pad records keep all six padding bytes zero. See [custom-costume compatibility](../custom-costume-compatibility.md) for binding and paired validation. The next 48 bytes are the native pre-input sync fact record: boundary u32, segment u32, synchronized game-flow counter u32, scene u32, hash mask u32, exit-gate hold u32, then three combat u64 words; all little endian. Flag 1 appends two eight-byte actual source applied pad records. Raw records preserve the synchronized START-held chain; applied records independently prove the words the source's stock handlers actually saw after neutral/START filtering.
+| File | Written by | Content |
+| --- | --- | --- |
+| `spectator-session.json` | launcher | Which set, which build and which start. Read once. |
+| `spectator-input-<N>.bin` | launcher | Confirmed frames, 1 to 120 in each packet. |
+| `spectator-control-<N>.json` | launcher | Game starts and ends, and everything the screen shows. |
+| `spectator-native-<N>.json` | emulator | Reports: what was received, played and refused. |
+| `spectator-pad-<N>.json` | emulator | Button presses of the spectator's own controller. |
+| `spectator-standby.json`, `spectator-standby-end.json` | emulator | A held game that is ready, or that ended without a session. |
 
-The native producer's `confirmed_inputs` carries side `data` (8 bytes/sample), `pairedData` (`pbd-paired-pad-v1`, 16 bytes/sample), `appliedData` (`pbd-applied-pad-v1`, 16 bytes/sample), and `syncFacts` (`pbd-sync-facts-v1`, 48 bytes/sample, definition `pbd-peer-sync-v3`); each object has base64url data and SHA256 digest. Chunks are 48 samples so the full extension remains within the lobby 8 KiB envelope. Paired and applied words come from completed, confirmed source rows, including corrected passes.
+- `N` starts at 1 in every numbered series and grows by one. A series runs on through every game of the set.
+- The emulator reads only file `N + 1` of a series, so a late file is waited for and never skipped.
+- It looks for new files every 5 ms while it waits for input, and every 10 ms in a held game.
+- A control or packet that the system refuses to open is tried again for one second, because the launcher may be putting it in place.
+- A report or a button press is written to a temporary file and moved into place. It is never replaced.
+- JSON files are at most 262,144 bytes, 8,192 values, 1,024 fields in one object, 4,096 bytes in one string and 16 levels deep. Duplicate field
+  names and invalid UTF-8 are refused. The session file may hold 16,384 values and longer strings.
 
-Peers can execute different numbers of loading updates before their alignment barrier. Use the actual left publisher's complete confirmed two-port timeline as the canonical spectator transcript. The right publisher attests overlapping masked native boundary hashes. Do not pair compressed loading ordinals blindly, or fill absent records with invented neutral samples. Canonical relay packets may repeat the identical 16-byte paired applied record on both side envelopes; private intake stores it once.
+## Session file
 
-Reports are immutable `spectator-native-N.json`, schema `pbd-spectator-consumer-2`, host `generation`, `nativeGeneration`, `bindingDigest`, game number and report serial. `prepared` proves native clean character select and actual checkpoint/executable identities. `received` advances only receipt. `ready` proves actual applied first intro and carries that game's applied `stageId`, `leftCharacterRow`, `rightCharacterRow` (equal to the set's picks for a fixed set; the stock choice for an in-game set, per game). `consumed` follows ordinary two-port native post readback, matching source applied words and existing three-region masked peer hashes; its `through` and `hashCheckedThrough` are equal game-local ordinals, while `boundaryThrough` is the last actual native boundary plus one. Ordinals need not equal native boundary differences because alignment holes are explicit. `ended` additionally requires the real local match end, winner/three-round readback and the exclusive source watermark. A drawn game (winner bytes naming neither side, both fighters at three rounds on the same final round, read as the lobby path reads it) ends with `outcome:"draw"`; the cover then shows "This game is replayed after a draw. Watching resumes with the next game." and the watch closes. `stopped` (`reason`, `through`) ends the watch without a fault: `draw_replay` at the next `begin_game`, `game_picks` or `end_game` after a draw, or when nothing arrives within the 60 s input wait after it (a `waiting` control never extends a watch that a draw closed); `window_closed` when the player closed the game window (Alt+F4, its close button, or the launcher's Close game) at any point of the watch, before `prepared` too, which the launcher ends as the player's own stop and does not restart. `refused` hides and contains the local process. A watch still healthy when its session ends is refused with the code that end is recorded with in `session-ended.json` (a guard's name, or a reason such as `emulation_stopped`), as is one stopped during its input wait after an earlier end; a window closed after such an end never renames it.
+`spectator-session.json` has schema `pbd-spectator-session-1`, or `pbd-spectator-session-2` when it holds a paired start.
 
-Watcher presses are immutable `spectator-pad-N.json`, a contiguous serial of their own starting at 1 (separate from the reports), schema `pbd-spectator-pad-1`: `{schema, bindingDigest, generation (the launcher binding token), serial, button, chatOpen, shown, uiRevision, turn?}`. `button` is `circle`, `start`, `square`, `r2`, `triangle`, `l1`, `r1` or `cross` (the HUD button is never reported: see below); `chatOpen` says a `chat` panel was open (Circle then means End Chat, otherwise Stop Watching); `shown` says the screen was on screen; `uiRevision` is the revision of the `watch_ui` the press was made on (0 before any); `turn` is the `id` of the `watch_ui` turn drawn when the button went down, absent when none was drawn. Only presses count (a button that goes down; one held when watching starts is not a press). Start requests local catch-up to the live game in either display state, and while a turn is drawn its press names that turn. While the screen shows, Circle, Start, Square, R2, Triangle, L1 and R1 report; while it does not (the cover, intros, a K.O., a broadcast), Circle and Start report, whether a turn is drawn or not. Cross, Select, L2, L3, R3 and the directions never report. The first controller read only tracks held buttons; reads claimed by the in-game Settings menu also emit no events or navigation, so releasing the menu cannot turn a held button into a fresh press. The controller is read by the host (`pbd::pads::spectator_watch::poll` in `rpcs3/Input/pbd_pad_spectator.cpp`, handler instances of the watcher's own for XInput, DualShock 4, DualSense and SDL pads, each with its default mapping), never through the game's ports, which stay virtual and neutral; it reads nothing while the game window does not have the focus (whatever the background input setting: the launcher reads the same pad while it has the focus), a button held when the game window takes the focus is no press until it is released, and keyboards are not read. A pad file that cannot be written is dropped and the watch goes on.
+| Field | Value | Meaning and limits |
+| --- | --- | --- |
+| `generation` | decimal text, 1 to 16 characters | Names this spectate. 1 to 9007199254740991. Every other file repeats it. |
+| `bindingDigest` | 64 lower-case hex digits | Binds the files to one set. Not all zero. Every other file repeats it. |
+| `build`, `compat` | text, 1 to 128 bytes | The players' build and compatibility family, for information: only the launcher compares them. |
+| `titleId` | text | The one supported title. |
+| `emulatorSha256`, `checkpointSha256`, `recipeSha256` | 64 lower-case hex digits | The emulator, start state and start recipe this game must run. |
+| `seed` | 1 to 4294967295 | The seed of the set. |
+| `roundsPerGame` | 3 | Fixed. |
+| `stageId`, `leftCharacterRow`, `rightCharacterRow` | 0 to 37, 0 to 84, 0 to 84 | Three numbers: fixed picks. Absent or null: picked in the game. |
+| `syncEncoding`, `syncDefinition` | `pbd-sync-facts-v1`, `pbd-peer-sync-v3` | The [sync record](#sync-record). |
+| `appliedEncoding` | `pbd-applied-pad-v1`, optional | The input packets hold the words the game used. `inputPolicy` is then required. |
+| `inputPolicy` | object, optional | The start and input rules of the players' games, below. |
+| `leftLook`, `rightLook` | object, optional | Fixed picks only: the [custom costume](../custom-costume-records.md) of each side. |
+| `leftLookTable`, `rightLookTable` | text, optional | In-game picks only: each player's table of custom costumes. |
+| `capsuleStart` | object, optional | Start in the middle of the set, below. |
 
-`PBD_SPECTATOR_EXECUTED_TRACE` optionally names an exclusive absolute JSONL output. A `spectator_frame` row is written after native commit and contains game ordinal, actual boundary, raw pad words, actual injected words, and SHA256-bound syncFacts generated from observed local state. This supports independent comparison to the source raw/applied transcript and both players' masked hashes.
+`inputPolicy`:
 
-Required launch policy uses the same pinned fighter start state and function probes: session/round lifecycle, synchronized seed, START skip, battle clock 2, stage/voice sync, exit gate, both virtual neutral LDD pads with Null handlers in the isolated profile, and tick instrumentation for real sync hash reads. Product keyed draws are explicitly off. Keep `SESSION_BLOCKING_LOADS` off as in the fighter launch policy; waits inside loading can depend on progress of the main and render threads. No `PBD_PEER_*`, Practice, replay controls, takeover or set channel is allowed in the spectator. A slower local loader or hash mismatch is an explicit local refusal and cannot influence the fighters.
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `sessionStartSkip`, `exitGate` | true or false | Whether the players' games run each rule. |
+| `phaseDelay` | true or false | Must be there and is not used: the packets hold the words that the players' games used. |
+| `keyedDraws` | false | A rule that no longer exists. A session that names it as true is refused. |
+| `battleClockVersion` | 1 or 2 | The clock of the fight. |
+| `menuHashMask` | 0 to 7 | Which hashes are compared in the menus. |
+| `banJinpachi` | true or false, optional | The banned character cannot be chosen. |
+| `directStart` | true or false, optional | The first game loads its fixed picks without a character select. |
 
-`inputPolicy.keyedDraws` is a required boolean whenever a native start or private manifest carries inputPolicy. The producer reads the immutable runtime probe configuration via `pbd::fn_hook::keyed_draws_enabled()`. Relay normalisation and the private binding retain it; missing or non-boolean values refuse instead of assuming off. The watcher compares it to that same native accessor before clean-start preparation. Native reason `spectator_keyed_draws_mismatch` logs "This spectator uses a different game setting (keyed draws)." The product watcher rejects keyed-on sources with the same sentence before creating its private profile.
+The checkpoint named here is the one of the spectator's own installation: its bytes may differ from the players', the recipe may not.
 
-The existing peer clean-start options barrier appends the actual keyed boolean to its full-width FNV digest, without changing the peer packet version, length or other fields. Both same-build players must agree before dispatching the session's first tick. A disagreement retains `session_options_mismatch` and reports "The other player uses a different game setting (keyed draws or match options)." The digest cannot identify which option differed, so the reason names both possibilities. Lobby sessions cannot disable this options barrier. The launcher's compatibility policy digest refuses a mismatch separately, before native loading. The producer, relay and binding change together; recordings made before the field existed carry no keyed value and are not backfilled.
+The spectator's own game must run the same rules. A difference ends the spectate with `spectator_input_policy_mismatch` or
+`spectator_keyed_draws_mismatch`. A session without `inputPolicy` has nothing to compare.
 
-## Standby and bind
+`capsuleStart` needs `PBD_SPECTATOR_NATIVE_2=1` and `appliedEncoding`:
 
-Held match games (`PBD_MATCH_STANDBY_CHANNEL`) can adopt the same watch without a second process. They reserve the
-spectator, chat and VS-card overlay layers and the watcher controller reader at boot even though `PBD_SPECTATOR_CHANNEL` is absent. Reserving them does
-not bind a spectator channel. A presentation published for the current native generation activates the spectator
-surface; an absent or stale generation leaves it inactive and clears the watcher controller word. While that surface is active, including preparation and
-catch-up, the player's connection and leave HUD stays hidden. The watcher HUD replaces the older spectator status band
-once `watch_ui` arrives. The names and the set score are the score strip's. Broadcast hides
-both watcher controls and the fallback status band; the score strip (`scoreStrip`) and the watcher's turn (`turn`) stay. An adopted watch's VS cards use the same cover rule as a cold watch.
+| Field | Value | Meaning and limits |
+| --- | --- | --- |
+| `capsule` | object | A [game start capsule](game-start-capsule.md). Its `sessionSeed`, source segment and `allowJinpachi` must match this session. |
+| `gameNumber` | 1 to 19 | The game to spectate. |
+| `sourceGame` | 1 to 65535 | The number of that game in the players' process. |
+| `gameOrigin` | 0 to `sourceBoundary` | The players' boundary at which the game's stream begins. |
+| `sourceBoundary` | 0 to 4294967294 | The players' boundary of the capsule. |
+| `firstFrame` | 0 to 65535 | The first frame sent. At most `sourceBoundary + 1 - gameOrigin`. |
+| `sourceSegment` | 0 to 255 | The players' segment of the capsule. |
+| `inputSegment` | 0 to 255, optional | The segment of the first input: `sourceSegment` or one more. Absent means `sourceSegment`. |
+| `pairedStart` | object, schema 2 only | The [paired start](paired-game-start.md). Needs `PBD_SPECTATOR_NATIVE_3=1`. |
+| `recordingEmulatorSha256` | 64 hex digits, schema 2 only | The emulator that made the capsule. |
 
-The HUD button (`rpcs3/Emu/PBD/core/display/pbd_watch_view.h`) is D-pad Up alone, never a stick pushed up: the controllers' word before the left stick joins the directions, the keyboard layout's Up keys, and the Up arrow of the focused window. Whenever the cover is down outside `broadcast`, including before the first fight and with the chat open, each press moves the view Full, Overlay, Controls, Clean and back to Full, in the game itself: it is no `spectator-pad-N.json` and never reaches the watched game. VS cards over the cover keep the fighters' names visible in every view. Overlay is the score strip, the VS cards over the visible game and the fallback status band; Controls is the bar on its scrim, the preview, the profiles and Analyze's history. An open chat keeps its panel and its own bar, and the turn and the notice always show. With the controls hidden and the chat closed a left click on the picture brings Full back. The click that only brings the game window forward never changes the view, on the picture or on the bar's `{dpad:u} HUD`. The view is saved as `game.watchView` (`full`, `overlay`, `controls`, `clean`) in the settings changes file the replays write too, and read from `PBD_GAME_SETTINGS_JSON` when the watch is configured. A game held ready takes the view saved since it booted from `watch-view.json` in its channel folder, written before the bind (`spectator-session.json` or `replay-standby-bind.json`): `{"schema":"pbd-watch-view-1","view":"clean"}`, exactly those two fields; anything else leaves the view as the game started. `broadcast` always draws as Full.
+A session file that breaks a rule ends the session with `spectator_manifest_invalid` before the first game. The game writes the exact reason
+to its log. Where one reason covers several fields, the first field that broke a rule follows it, as in `spectator_session_invalid: seed`.
+A paired start names the first value that differs in the same way.
 
-A watcher can start before there is a set to watch, so that a player waiting in line is watching within moments of the set starting. The launcher starts it as any watcher (the same profile, checkpoint, recipe, start-state and input policy switches, `PBD_SPECTATOR_CHANNEL` naming an empty channel directory) with `PBD_SPECTATOR_STANDBY=1` and without `PBD_MATCH_SEED`. The standby runs the standard policy: `PBD_SESSION_START_SKIP=1`, `PBD_SESSION_EXIT_GATE=1`, `PBD_BATTLE_CLOCK=2`, `PBD_SESSION_MENU_HASH=0`, keyed draws off. A seed in its environment, or any mode a watcher may not run, is a setup failure (`spectator_standby_conflict`).
+- `spectator_session_invalid`, `spectator_applied_encoding_invalid`
+- `spectator_input_policy_invalid`, `spectator_input_policy_missing`, `spectator_direct_start_needs_fixed_picks`
+- `spectator_capsule_invalid`, `spectator_capsule_identity_mismatch`, `spectator_capsule_look_mismatch`, `throw_break_rule_retired`
+- `spectator_paired_start_required`, `spectator_paired_start_unavailable`, `spectator_paired_start_invalid`,
+  `spectator_paired_start_build_family`
 
-At its first boundary, before the session start sync, the standby proves this install's clean character select: the checkpoint this process booted, the pinned code digests and native tables, the recipe, scene 3/44, three rounds and both button maps. It then writes `spectator-standby.json` and holds that boundary, as a fighter's session start holds it while the other player loads:
+## Input packets
 
-`{"schema":"pbd-spectator-standby-1","type":"ready","nativeGeneration":"<u64 decimal>","owner":<main PPU id>,"origin":0,"scene":3,"subscene":44,"checkpointSha256":"<hex>","emulatorSha256":"<hex>","recipeSha256":"<hex>","inputPolicy":{"sessionStartSkip":true,"exitGate":true,"keyedDraws":false,"battleClockVersion":2,"menuHashMask":0}}`
+`spectator-input-<N>.bin` is little endian. A packet has 1 to 120 frames and is at most 9,696 bytes.
 
-The bind is the set's `spectator-session.json`, exactly as a watcher started for that set reads it, written whole into the channel (beside it, then moved or linked into place). The standby polls for it every 10 ms; a read the system denies while the file is moved into place is tried again for up to a second, and a manifest that cannot be read or parsed ends the standby with `spectator_manifest_invalid`. It then takes the manifest's seed as the session seed and accepts the manifest as a launched watcher does: the watcher mode, the emulator digest, keyed draws, and the input policy, which must equal the standby's own. The seed is applied by the session start sync at the same boundary, exactly as for a watcher launched with it, and the watch continues with its `prepared` report and the usual controls and input. The launcher compares the set's policy and the reported digests before it binds; a set it cannot bind gets a watcher started for it instead.
+| Offset | Size | Field | Meaning and limits |
+| ---: | ---: | --- | --- |
+| 0 | 8 | magic | `PBDSPC1` and a zero byte |
+| 8 | 8 | generation | The session's generation |
+| 16 | 4 | game number | The game that is running |
+| 20 | 4 | first frame | Number of the first frame in the game. Must equal the frames received so far. |
+| 24 | 2 | frame count | 1 to 120. A game has at most 65,536 frames. |
+| 26 | 2 | flags | 0, or 1 when each row holds applied words. Must be 1 when the session declares `appliedEncoding`. |
+| 28 | 4 | packet number | `N` of the file name |
+| 32 | 32 | binding | The bytes of the session's `bindingDigest` |
+| 64 | 32 | payload hash | SHA-256 of all rows |
+| 96 | 64 or 80 each | rows | One for each frame. 80 bytes with applied words. |
 
-A standby that ends without being bound, or whose bind is refused, writes `spectator-standby-end.json` instead: `{"schema":"pbd-spectator-standby-1","type":"ended","reason":"<reason>","waitedMs":<n>}`. Reasons: `clean_start_unverified`, `report_publish_failed`, `spectator_manifest_invalid`, `emulation_stopped` (the launcher closed the game) and the launch refusals `spectator_mode_conflict`, `spectator_emulator_build_mismatch`, `spectator_keyed_draws_mismatch`, `spectator_input_policy_mismatch`, `spectator_channel_invalid`, `spectator_executed_trace_invalid`, `spectator_executed_trace_collision`. Neither standby file is ever replaced. The output stays silent while the standby waits: the game's sound opens after the start sync, and a hidden watch keeps it muted.
+One row:
 
-Tests: `rpcs3/tests/pbd/spectator_channel_test.cpp`, `spectator_standby_test.cpp`, `lobby_set_driver_test.cpp`, in the `rpcs3_test` GoogleTest program.
+| Offset | Size | Field | Meaning and limits |
+| ---: | ---: | --- | --- |
+| 0 | 8 | left pad | Bytes 0 and 1: the buttons. Byte 2: the custom costume slot, 0 to 10. Bytes 3 to 7: zero. |
+| 8 | 8 | right pad | As the left pad |
+| 16 | 48 | sync record | The state of the players' game at this frame |
+| 64 | 8 | left applied word | With flag 1. Bytes 0 and 1: the buttons the game used. Bytes 2 to 7: zero. |
+| 72 | 8 | right applied word | As the left applied word |
+
+Byte 2 of a pad is used only in a set with in-game picks and custom costumes. A slot above 10 is read as 0 there. In every other set the
+byte must be zero.
+
+| Refusal | Cause |
+| --- | --- |
+| `input_read_failed` | Not readable for a second |
+| `packet_invalid` | Wrong magic, or a file shorter than the header or larger than 9,696 bytes |
+| `packet_binding_or_sequence_mismatch` | Any other header field, the size of the rows or the payload hash is wrong |
+| `noncanonical_pad`, `noncanonical_applied_pad` | A byte that must be zero is not |
+| `sync_facts_invalid` | A sync record breaks a limit below |
+| `capsule_coordinate_mismatch` | The first frame after a capsule is not at `sourceBoundary + 1` in `inputSegment` |
+| `capsule_proof_mismatch` | The first sync record is not the one in the paired start |
+
+## Sync record
+
+48 bytes, little endian. This channel, the players' events, replay capsules and paired starts use the same record. Its encoding is
+`pbd-sync-facts-v1` and its definition `pbd-peer-sync-v3`.
+
+| Offset | Size | Field | Meaning and limits |
+| ---: | ---: | --- | --- |
+| 0 | 4 | boundary | Completed frames of the players' process. At most 4294967294, growing with every record. |
+| 4 | 4 | segment | Menu or fight segment of the session, at most 255 |
+| 8 | 4 | frame counter | The game's own frame counter |
+| 12 | 4 | scene | The game's scene, at most 32 |
+| 16 | 4 | hash mask | Which of the three hashes count, at most 7 |
+| 20 | 4 | exit gate | 1 while a loading screen is held for both players, otherwise 0 |
+| 24 | 8 | hash 0 | Both fighters |
+| 32 | 8 | hash 1 | The other battle state and the random generators |
+| 40 | 8 | hash 2 | The input history |
+
+The boundary may jump by up to 32,768 where the players' game had frames without input. The spectator runs those as its own load steps. A
+larger jump, or another scene than the record's, is `native_scene_or_boundary_mismatch`.
+
+While the game plays, its own state is compared with each record:
+
+| Difference | Result |
+| --- | --- |
+| Boundary, segment, frame counter, scene or hash mask | `native_coordinate_mismatch` |
+| A counted hash | Written to the log once. The game plays on. |
+| The word the game used, with applied words | `source_applied_input_mismatch` |
+| The word read back from the game | `two_pad_readback_mismatch` |
+
+`PBD_REPLAY_EXACT=1` refuses every hash difference. Only a diagnostic build reads it.
+
+## Controls
+
+`spectator-control-<N>.json` has schema `pbd-spectator-control-1`, the session's `generation` and `bindingDigest`, `serial` (`N`, at most
+131,072) and `type`. A file with another identity or number is `control_binding_mismatch`. An unknown type is `unknown_control`.
+
+| Type | Fields | Meaning |
+| --- | --- | --- |
+| `begin_game` | below | The next game. Accepted only when the game before it has ended. |
+| `game_witness` | `gameNumber`, `nativeRound`, `throwBreakLookahead` | The first round call of a game that is streamed from its character select. |
+| `end_game` | `gameNumber`, `finalFrame` | The number of frames of the running game, at most 65,536. |
+| `game_picks` | `gameNumber` and the three picks | The picks the players agreed. They must be the ones the game loaded. |
+| `waiting` | `gameNumber` 1 to 19, `phase` `between_games` or `next_game` | The players are between games. Moves the input deadline. |
+| `presentation` | below | What the spectator's window shows. |
+| `chat` | `visible`, `additions` | Chat lines for the corner of the picture. |
+| `watch_ui` | below | The spectator's own controls, chat panel and names. |
+| `stop` | none | The spectator leaves. |
+
+`begin_game`:
+
+| Field | Value | Meaning and limits |
+| --- | --- | --- |
+| `gameNumber` | 1 to 19 | The capsule's game, or the next one. The same number again after a draw. |
+| `kind` | text | `capsule_start`, `clean_character_select` (first game) or `natural_vs` (every later game). |
+| `originBoundary` | 0 to 4294967294 | Where the game's stream begins. 0 for a first game without a capsule, `gameOrigin` for a capsule. |
+| `originCounter` | 32 bits | The frame counter there. First game without a capsule: `0x80000000` with the low 24 bits of the seed. |
+| `stageId`, `leftCharacterRow`, `rightCharacterRow` | three numbers, or all absent | Required, and equal to the session's, in a set with fixed picks. |
+| `roundsPerGame` | 3 | Fixed. |
+| `nativeRound` | object, optional | `encoding` `pbd-native-round-start-v1`, `pendingPhase` 4, `roundOrdinal` 0 to 8, two 16-bit `randomWords`. |
+| `roundWitnessRequired` | true, optional | The stream begins in the character select; a `game_witness` follows. Needs applied words. |
+| `load` | object, optional | A rematch that loads directly. Required for every game after the first one that had it. |
+| `capsuleRematchEpoch` | 0 to 2^53 - 2, optional | Capsule start only: rematches played before this game. It counts on from one linked set to the next. |
+| `throwBreakLookahead` | object, optional | The throw-break rule of this game. A capsule must name the same. |
+| `rankScreens`, `rankProfiles` | objects, optional | Ranks to draw. An unreadable value draws none. |
+
+Its refusals are `game_control_unverified`, `native_round_control_invalid`, `native_round_contract_changed`,
+`spectator_capsule_identity_mismatch`, `throw_break_rule_retired`, `capsule_rematch_epoch_invalid`, `capsule_rematch_load_unexpected`,
+`rematch_load_missing`, `rematch_options_unverified`, `rematch_tail_unverified`, `rematch_load_changed` and `rematch_picks_changed`.
+
+A drawn game is played again under its own number. The next `begin_game` must then hold `load`; anything else ends the spectate with
+`draw_replay`, which is no error.
+
+A game whose input was all played and whose score cannot then be read ends without an outcome in the report. The watch goes on: the next
+`begin_game` may name the same game, which replays a draw, or the next one.
+
+### What the spectator sees
+
+Text on the screen never ends a spectate. A name, score, preview, turn, notice or part of the chat that cannot be shown is left out. The log
+names the first one of a spectate. A control whose own form is wrong is refused with `presentation_invalid`, `watch_ui_invalid` or
+`waiting_invalid`; in `watch_ui` that means the revision, the switches and the counts.
+
+`presentation`:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `mode` | `watch`, `broadcast` or `analyze` | A broadcast shows no chat; analyze adds input histories. |
+| `hidden`, `catchUp` | true or false | The cover is up; the game runs faster than live to reach the players. |
+| `delayFrames` | 0 to 3600 | How far behind the players the picture is. |
+| `leftName`, `rightName` | text | The players. The first 16 bytes show. |
+| `score` | `left` and `right`, 0 to 10 | Games won. |
+
+`chat` holds at most 20 `additions`, the messages of the [set channel](set-channel.md#commands).
+
+`watch_ui`:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `revision` | number that grows | A repeated or lower one is refused. |
+| `bar` | true or false | The button bar is shown. |
+| `scoreStrip` | true or false, optional | Names, wins and set length over the picture. |
+| `firstTo` | 0 to 10 | Set length. |
+| `unread` | 0 to 99 | Unread chat lines, on the Chat button. |
+| `preview` | `id` 1 to 64, `author` 0 to 16, `text` 1 to 160 bytes | The newest chat line. Shown for six seconds, then faded for one. |
+| `turn`, `notice` | `id` and `text` as above | It is the spectator's turn to play; a message to the spectator. |
+| `chat` | `tabs` (at most 4 of 1 to 16 bytes), `tab`, `to`, `lines` (at most 8) | The open chat panel. |
+| `cards` | `left`, `right`: `language`, `region` | The launcher still sends the players' countries. Nothing reads them. |
+
+The bar shows the pad's own symbols. With the chat closed it holds Stop Watching (Circle), Chat (Square) and HUD (D-pad up). With the chat open
+it holds End Chat (Circle) and, with several tabs, Tab (L1 and R1). A broadcast has no bar.
+
+HUD changes which of the spectator's layers are drawn: all, names and score only, controls only, or none. The launcher is not told of the
+press. The game's own display is never touched.
+
+## The spectator's controller
+
+The spectator's controllers and the mouse work the screen. They never reach the game that is played. They count only while the game window has
+the focus and no in-game menu is open.
+
+`spectator-pad-<N>.json` has schema `pbd-spectator-pad-1`. A press that cannot be written is dropped.
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `generation`, `bindingDigest` | as in the session | |
+| `serial` | 1 to 65536 | `N` of the file name |
+| `button` | `circle`, `start`, `square`, `triangle`, `l1`, `r1` or `cross` | The button that went down |
+| `chatOpen` | true or false | The chat panel was open |
+| `shown` | true or false | The spectator's screen was visible. While it is not, only Circle and Start are sent. |
+| `uiRevision` | number | The newest `watch_ui` read, 0 before the first |
+| `turn` | text, optional | The `id` of the turn on the screen. Cross is sent only while there is one. |
+
+## Reports
+
+`spectator-native-<N>.json` has schema `pbd-spectator-consumer-2`. A file is at most 4,096 bytes and a session writes at most 131,072.
+Every report has `bindingDigest`, `generation`, `nativeGeneration`, `gameNumber`, `serial` and `type`.
+
+| Type | `proof` | Meaning |
+| --- | --- | --- |
+| `prepared` | `clean-cs-owner-v1` or `capsule-clean-owner-v1` | The start state is verified; input may be sent |
+| `capsule_initialized` | `native-capsule-owner-v1` | The capsule's game was built |
+| `received` | none | A packet passed every check |
+| `ready` | `applied-intro-v1` | The fight's first screen shows the right fighters and stage |
+| `consumed` | `two-pad-post-v1` | The last frame of a packet was played |
+| `ended` | `natural-match-end-v1` | The game ended by itself |
+| `stopped` | none | The spectate ended without an error, for example `window_closed` |
+| `refused` | none | The spectate ended with an error |
+
+| Type | Further fields |
+| --- | --- |
+| `prepared` | `owner`, `cia`, `origin`, `through`, the three SHA-256, `seed`, `counter`, `titleId`, `scene`, `subscene` |
+| `capsule_initialized` | `capsuleGameNumber`, `sourceBoundary`, `sourceSegment`, `nativeBoundary` |
+| `received` | `chunkSerial`, `chunkDigest`, `through`, `frameCount` |
+| `ready` | `owner`, `cia`, `origin`, `through`, `introBoundary`, `introFrame`, `stageId`, the two rows, `roundsPerGame`, `nativeRound` |
+| `consumed` | `owner`, `cia`, `chunkSerial`, `chunkDigest`, `through`, `boundaryThrough`, `hashCheckedThrough` |
+| `ended` | `through`, `boundaryThrough`, `hashCheckedThrough`, and `outcome` `draw` after a draw |
+| `stopped`, `refused` | `reason`, `through` |
+
+`through` counts the frames of the game received or played so far. A report that cannot be written is tried again for 60 seconds, with the ones behind it waiting in order; then it is
+`report_publish_failed`. When the session
+ends for a reason outside this channel, the last report is `refused` with the reason that `session-ended.json` names.
+
+## Waiting and catching up
+
+| Situation | Result |
+| --- | --- |
+| No input for 60 seconds | `spectator_buffer_timeout` |
+| The same, 60 seconds after the last `waiting` control for the awaited game | `spectator_source_stalled` |
+
+Missing input is waited for. It is never replaced by a neutral pad, so the launcher repeats `waiting` for as long as the players are between
+games.
+
+To catch up, the emulator raises the vblank rate to 960 Hz and removes its frame limit. It does so only in the character select and the
+fight, never in a load. It draws one frame for each live frame, none under the cover, and mutes the sound. Every frame is still played, so
+the result is the same.
+
+## Held game
+
+`PBD_SPECTATOR_STANDBY=1` with a channel and without `PBD_MATCH_SEED` starts a game before there is a set. It stops at the clean character
+select and waits for the session file.
+
+| File | Schema | Fields |
+| --- | --- | --- |
+| `spectator-standby.json` | `pbd-spectator-standby-1` | `type` `ready`, `nativeGeneration`, `owner`, `origin`, scene, the three SHA-256, `inputPolicy` |
+| `spectator-standby-end.json` | `pbd-spectator-standby-1` | `type` `ended`, `reason`, `waitedMs` |
+| `watch-view.json` | `pbd-watch-view-1` | `view`: `full`, `overlay`, `controls` or `clean`. Written by the launcher before the session file. |
+
+The `inputPolicy` of a held game names `sessionStartSkip`, `exitGate`, `keyedDraws`, `battleClockVersion` and `menuHashMask`. A session that
+does not fit the held game ends it, with the reason in `spectator-standby-end.json`.
+
+## What the emulator requires
+
+Spectating needs the session, its start skip, exit gate, round lifecycle, tick checkpoints and battle clock version 2. It cannot be combined with
+a set of the player's own, a peer, a correction, Practice or a replay: `spectator_mode_conflict`. The emulator, checkpoint and
+recipe hashes must be the ones this process runs.
+
+`rpcs3 --pbd-features` prints which optional parts of this page a build knows (`rpcs3/Emu/PBD/core/game/pbd_features.h`):
+`watch-fast-forward-1`, `watch-turn-1`, `watch-turn-confirm-1` and `watch-view-1`.
+
+## What a player publishes
+
+With `publishConfirmedInputs` in its [set channel](set-channel.md), a player's game writes `confirmed_inputs` events. They hold
+only frames that can no longer be corrected. One event holds at most 15 frames.
+
+| Field | Encoding | Bytes for one frame | Meaning |
+| --- | --- | ---: | --- |
+| `gameNumber`, `side`, `firstFrame`, `frameCount` | numbers; `left` or `right` | | Which frames, and whose event |
+| `data`, `digest` | `pbd-pad-v1` | 8 | This player's pad |
+| `pairedData` | `pbd-paired-pad-v1` | 16 | Both players' pads |
+| `appliedData` | `pbd-applied-pad-v1` | 16 | The words the game used, of both sides |
+| `syncFacts` | `pbd-sync-facts-v1` | 48 | The [sync record](#sync-record) |
+
+Each `data` is base64url without padding and each `digest` is the SHA-256 of its bytes. `pairedData`, `appliedData` and `syncFacts` are
+objects with `encoding`, `data` and `digest`; `syncFacts` also names its `definition`.
+
+With `PBD_SPECTATOR_FROM_START=1` the frames begin at the character select. A `game_preparing` event then gives the start before the
+picks are known, and `game_started` completes it.
+
+## Tests
+
+`rpcs3/tests/pbd/`: `spectator_channel_test.cpp`, `spectator_start_test.cpp`, `spectator_set_test.cpp`, `spectator_view_test.cpp`,
+`spectator_packet_test.cpp`, `spectator_packet_random_test.cpp`, `spectator_ui_test.cpp` and `spectator_standby_test.cpp`.

@@ -58,7 +58,7 @@ namespace rsx
 		m_frame = frame;
 	}
 
-	::pbd::display_rate::sample display_output::refresh_rate() const
+	pbd::display_rate::sample display_output::refresh_rate() const
 	{
 		if (m_frame)
 		{

@@ -1,11 +1,18 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 #include "Emu/PBD/core/customs/pbd_catalogue_builder.h"
-
 #include "Emu/PBD/emulator/customs/pbd_catalogue_profile.h"
 
-#include <chrono>
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <map>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace
@@ -21,176 +28,170 @@ namespace
 			data.at(at + i) = static_cast<std::uint8_t>(value >> (8 * i));
 	}
 
-	buffer container(word pattern, std::initializer_list<std::pair<std::string, buffer>> files)
+	buffer item(word id, word part = 4, word costumes = 2)
 	{
-		buffer data(16);
-		data[0] = 'P';
-		data[1] = 'A';
-		data[2] = 'C';
-		data[3] = 1;
-		std::size_t header = 16;
-		for (const auto& file : files)
-			header += 12 + (file.first.size() + 4) / 4 * 4;
-		le(data, 8, static_cast<word>(header));
-		le(data, 12, static_cast<word>(files.size()));
-		data.resize(header);
-		std::size_t at = 16;
-		for (const auto& [name, body] : files)
+		buffer record{'P', 'A', 'N', 'T', 'E', 'R', 'A', 0};
+		record.resize(0x98 + 4 * std::popcount(costumes));
+		le(record, 8, id);
+		le(record, 12, part);
+		le(record, 16, costumes);
+		return record;
+	}
+
+	buffer colours(std::initializer_list<word> counts)
+	{
+		buffer record{3, 0, 0, 0};
+		for (const word count : counts)
 		{
-			const auto size = 8 + (name.size() + 4) / 4 * 4;
-			le(data, at, static_cast<word>(size));
-			std::copy(name.begin(), name.end(), data.begin() + at + 4);
-			le(data, at + size - 4, static_cast<word>(data.size()));
-			le(data, at + size, static_cast<word>(body.size()));
-			at += size + 4;
+			const auto at = record.size();
+			record.resize(at + 8 + count * 36);
+			le(record, at + 4, count);
+		}
+		return record;
+	}
+
+	// Row 12 holds `records` between bytes that belong to no record; every other row holds only such bytes.
+	buffer pack(std::initializer_list<buffer> records)
+	{
+		const buffer other(20, 0x5a);
+		buffer row = other;
+		for (const auto& record : records)
+		{
+			row.insert(row.end(), record.begin(), record.end());
+			row.insert(row.end(), other.begin(), other.end());
+		}
+		buffer data(builder::directory_size);
+		le(data, 0, row_count);
+		for (unsigned i = 0; i < row_count; ++i)
+		{
+			const auto& body = i == 12 ? row : other;
+			le(data, 4 + i * 8, static_cast<word>(data.size()));
+			le(data, 8 + i * 8, static_cast<word>(body.size()));
 			data.insert(data.end(), body.begin(), body.end());
 		}
-		for (std::size_t i = 16; i < header; ++i)
-			data[i] ^= static_cast<std::uint8_t>(pattern >> (24 - (i % 4) * 8));
 		return data;
 	}
 
-	buffer synthetic(word pattern, word id = 93, bool short_list = false)
+	// Guest memory holding `pack` behind the game's buffer table.
+	struct guest
 	{
-		buffer item{'P', 'A', 'N', 'T', 'E', 'R', 'A', 0};
-		item.resize(0x9c);
-		le(item, 8, id);
-		le(item, 12, 4);
-		le(item, 16, 2);
-		const auto group = container(pattern, {{"obj.iif", item}});
-		const auto parts = container(pattern, {{"demo_uppers.pac", group}});
-		buffer lists{3, 0, 0, 0};
-		for (word count : {2u, 5u, 1u})
+		static constexpr word table = 0x40001000, address = 0x20005000;
+		std::map<word, buffer> memory;
+
+		explicit guest(buffer pack)
 		{
-			auto at = lists.size();
-			lists.resize(at + 8 + count * 36);
-			le(lists, at + 4, count);
+			memory[pbd::game_address::resource_buffers] = big(table);
+			memory[table + 4 * pbd::game_address::costume_pack_buffer] = big(address);
+			memory[address] = std::move(pack);
 		}
-		if (short_list)
-			lists.pop_back();
-		const auto populated = container(pattern, {{"demo_parts.pac", parts}, {"demo_col.sel", lists}});
-		const auto empty = container(pattern, {{"blank_col.sel", {}}});
-		buffer packed(4 + row_count * 8);
-		le(packed, 0, row_count);
-		for (unsigned i = 0; i < row_count; ++i)
+		static buffer big(word value)
 		{
-			const auto& row = i == 12 ? populated : empty;
-			le(packed, 4 + i * 8, static_cast<word>(packed.size()));
-			le(packed, 8 + i * 8, static_cast<word>(row.size()));
-			packed.insert(packed.end(), row.begin(), row.end());
+			buffer bytes(4);
+			pbd::bytes::put_be32(bytes.data(), value);
+			return bytes;
 		}
-		return packed;
-	}
+		buffer read() const
+		{
+			return builder::loaded_pack([&](word from, std::span<std::uint8_t> out)
+				{
+					const auto found = memory.find(from);
+					if (found == memory.end() || found->second.size() < out.size())
+						return false;
+					std::copy_n(found->second.begin(), out.size(), out.begin());
+					return true;
+				});
+		}
+	};
 } // namespace
 
-PBD_TEST(CatalogueBuilder, AllPositionsAndEveryListComeFromTheInput)
+PBD_TEST(PbdCatalogueBuilder, EveryItemAndColourListOfARowComesFromThePack)
 {
-	for (word pattern : {0x24681357u, 0x369abe21u})
+	// The signature also opens tables that are no item: one has a size where an item has its number.
+	const auto file = builder::build(pack({item(484, 2, 156), item(93), item(7, 1, 7), colours({2, 5, 1})}));
+	check(file.has_value());
+	const std::array<std::uint8_t, pairs_size> pairs{};
+	const auto rows = parse(*file, pairs);
+	check(rows.has_value());
+	for (std::size_t i = 0; i < row_count; ++i)
 	{
-		auto packed = synthetic(pattern);
-		auto file = builder::build(packed, pattern);
-		check(file.has_value());
-		std::array<std::uint8_t, pairs_size> pairs{};
-		auto rows = parse(*file, pairs);
-		check(rows.has_value());
-		for (std::size_t i = 0; i < row_count; ++i)
+		row expected{};
+		if (i == 12)
 		{
-			row expected{};
-			if (i == 12)
-			{
-				expected.dressable = true;
-				expected.items[2][1] = 1ull << 29;
-				expected.colours = {2, 5, 1};
-			}
-			check((*rows)[i] == expected);
+			expected.dressable = true;
+			expected.items[0][0] = 1ull << 7;
+			expected.items[2][1] = 1ull << 29;
+			expected.colours = {2, 5, 1};
 		}
-		check(!builder::build(packed, pattern ^ 1));
+		check((*rows)[i] == expected);
 	}
 }
 
-PBD_TEST(CatalogueBuilder, IncompleteOrMisplacedRecordsCannotBecomeEmptyRows)
+PBD_TEST(PbdCatalogueBuilder, ARowThatContradictsItselfGivesNoFile)
 {
-	constexpr word pattern = 0x31527394;
-	check(!builder::build(synthetic(pattern, 128), pattern));
-	check(!builder::build(synthetic(pattern, 2, true), pattern));
-	auto packed = synthetic(pattern);
-	packed.pop_back();
-	check(!builder::build(packed, pattern));
-	packed.push_back(0);
-	le(packed, 4, 0xfffffff0);
-	check(!builder::build(packed, pattern));
-	le(packed, 0, row_count - 1);
-	check(!builder::build(packed, pattern));
+	const auto lists = colours({2, 5, 1});
+	check(builder::build(pack({item(2), lists})).has_value());
+	check(!builder::build(pack({item(2)})), "items without colours");
+	check(!builder::build(pack({item(2), item(2, 8), lists})), "one number on two items");
+	check(!builder::build(pack({lists, item(2), lists})), "two colour records");
+	check(!builder::build(pack({item(2), colours({2, 33, 1})})), "a colour list over the limit");
 }
 
-PBD_TEST(CatalogueBuilder, InputsVaryWithTheLocalImageAndSector)
+PBD_TEST(PbdCatalogueBuilder, ARowOutsideThePackGivesNoFile)
 {
-	for (word value : {0xa35be672u, 0x1345ae78u})
+	const auto whole = pack({item(2), colours({2, 5, 1})});
+	auto data = whole;
+	data.pop_back();
+	check(!builder::build(data));
+	data = whole;
+	le(data, 4, 0xfffffff0);
+	check(!builder::build(data));
+	data = whole;
+	le(data, 4, builder::directory_size - 4);
+	check(!builder::build(data), "a row inside the directory");
+	data = whole;
+	le(data, 0, row_count - 1);
+	check(!builder::build(data));
+	check(!builder::build(builder::view(whole).first(builder::directory_size - 1)));
+	check(!builder::build({}));
+}
+
+PBD_TEST(PbdCatalogueBuilder, ThePackIsReadThroughTheGamesBufferTable)
+{
+	const auto whole = pack({item(2), colours({2, 5, 1})});
+	check(guest(whole).read() == whole);
+
+	auto longer = whole;
+	longer.resize(whole.size() + 64);
+	check(guest(longer).read() == whole, "the directory gives the pack's size");
+}
+
+PBD_TEST(PbdCatalogueBuilder, APackThatIsNotLoadedIsNotRead)
+{
+	const auto whole = pack({item(2), colours({2, 5, 1})});
+	for (const word missing : {pbd::game_address::resource_buffers, guest::table + 4 * pbd::game_address::costume_pack_buffer, guest::address})
 	{
-		const word high = (15u << 26) | (6u << 21) | (value >> 16);
-		const word low = (24u << 26) | (6u << 21) | (6u << 16) | (value & 65535);
-		check(builder::header_pattern(high, low) == value);
-		check(!builder::header_pattern(high, low ^ (1u << 16)));
-		check(!builder::header_pattern(0, low));
-		buffer bytes(2051);
-		builder::transform(bytes, value);
-		check(bytes[0] == (value & 255) && bytes[3] == (value >> 24));
-		check(bytes[4] == ((value * 5 + 3) & 255));
-		check(std::equal(bytes.begin(), bytes.begin() + 3, bytes.begin() + 2048));
-		builder::transform(bytes, value);
-		check(bytes == buffer(2051));
+		guest game(whole);
+		game.memory.erase(missing);
+		check(game.read().empty());
 	}
+	guest empty_slot(whole);
+	empty_slot.memory[guest::table + 4 * pbd::game_address::costume_pack_buffer] = guest::big(0);
+	check(empty_slot.read().empty());
+
+	check(guest(buffer(whole.size())).read().empty(), "a buffer the game has not filled");
+	auto partial = whole;
+	partial.pop_back();
+	check(guest(partial).read().empty());
+	auto oversized = whole;
+	le(oversized, builder::directory_size - 4, builder::largest_pack);
+	check(guest(oversized).read().empty());
 }
 
-PBD_TEST(CatalogueBuilder, OnlyTheLiveFirstRunVsAttemptCanCreateAList)
-{
-	check(builder::requested("vs", "vs", "attempt", true, true, false));
-	check(!builder::requested("practice", "vs", "attempt", true, true, false));
-	check(!builder::requested("vs", "practice", "attempt", true, true, false));
-	check(!builder::requested("vs", "vs", "", true, true, false));
-	check(!builder::requested("vs", "vs", "attempt", false, true, false));
-	check(!builder::requested("vs", "vs", "attempt", true, false, false));
-	check(!builder::requested("vs", "vs", "attempt", true, true, true));
-}
-
-PBD_TEST(CatalogueBuilder, TheMemberHasToFitInTheOpenedArchive)
-{
-	buffer descriptor(28);
-	pbd::code_digest::put_big_endian(descriptor.data(), 3);
-	pbd::code_digest::put_big_endian(descriptor.data() + 4, 127);
-	pbd::code_digest::put_big_endian(descriptor.data() + 8, 512);
-	pbd::code_digest::put_big_endian(descriptor.data() + 20, 98765);
-	check(!builder::member(descriptor, 3 * 2048 + 126));
-	const auto entry = builder::member(descriptor, 3 * 2048 + 127);
-	check(entry.has_value());
-	check(entry->offset == 3 * 2048 && entry->stored == 127 && entry->expanded == 512 && entry->initial == 98765);
-	pbd::code_digest::put_big_endian(descriptor.data(), 1u << 21);
-	check(!builder::member(descriptor, 3 * 2048 + 127));
-	descriptor.pop_back();
-	check(!builder::member(descriptor, 1ull << 42));
-}
-
-PBD_TEST(CatalogueBuilder, ARegularBootRepairsOnlyItsProfileFile)
+PBD_TEST(PbdCatalogueBuilder, ARegularBootRepairsOnlyItsProfileFile)
 {
 	namespace fs = std::filesystem;
-	struct scratch
-	{
-		fs::path root = fs::canonical(fs::temp_directory_path()) /
-		                ("pbd-catalogue-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-
-		~scratch()
-		{
-			std::error_code ec;
-			fs::remove_all(root, ec);
-		}
-	} profile;
-	const auto candidate = profile.root;
-	if (!fs::create_directory(candidate))
-	{
-		profile.root.clear();
-		check(false);
-	}
-	const auto folder = profile.root / "custom-catalogue";
+	const pbd::test::temporary_directory profile;
+	const auto folder = profile.path / "custom-catalogue";
 	const auto path = folder / "catalogue.bin";
 	builder::result sample{};
 	sample.back() = 42;
@@ -200,7 +201,7 @@ PBD_TEST(CatalogueBuilder, ARegularBootRepairsOnlyItsProfileFile)
 		++calls;
 		return sample;
 	};
-	check(!repair_profile(profile.root / "catalogue.bin", generate));
+	check(!repair_profile(profile.path / "catalogue.bin", generate));
 	check(!repair_profile(folder / "other.bin", generate));
 	check(!repair_profile("custom-catalogue/catalogue.bin", generate));
 	check(calls == 0);
@@ -220,7 +221,7 @@ PBD_TEST(CatalogueBuilder, ARegularBootRepairsOnlyItsProfileFile)
 	check(calls == 2);
 #ifndef _WIN32
 	check(fs::remove(path));
-	const auto outside = profile.root / "other";
+	const auto outside = profile.path / "other";
 	check(fs::create_directory(outside));
 	fs::create_symlink(outside / "file", path);
 	check(!repair_profile(path, generate));

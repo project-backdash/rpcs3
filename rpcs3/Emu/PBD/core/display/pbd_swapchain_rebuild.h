@@ -99,7 +99,7 @@ namespace pbd::swapchain_rebuild
 		return made;
 	}
 
-	// Retries a refused swapchain rebuild until rendering can go on, the emulator stops, or all `attempts` fail.
+	// Retries a refused swapchain rebuild until rendering can go on, `stopped` says to give up, or all `attempts` fail.
 	template <typename Attempt, typename Stopped, typename Wait>
 	bool rebuild_with_retries(std::uint32_t attempts, Attempt&& attempt, Stopped&& stopped, Wait&& wait)
 	{

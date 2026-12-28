@@ -1,12 +1,12 @@
 #pragma once
 
 #include <algorithm>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -71,6 +71,8 @@ namespace pbd::env
 	// Text and paths crossing a host boundary use UTF-8. An absent value stays distinct from an empty value.
 	std::optional<std::string> read_utf8(std::string_view name);
 	bool set_utf8(std::string_view name, std::string_view value);
+	// Sets every value, then publishes them together. False when one was refused; those before it stay set.
+	bool set_utf8(const std::map<std::string, std::string>& values);
 
 	inline std::filesystem::path from_utf8(std::string_view value)
 	{
@@ -111,49 +113,11 @@ namespace pbd::env
 #endif
 	}
 
-	inline unsigned long to_unsigned_long(const native_char* value, native_char** end, int base) noexcept
-	{
-#ifdef _WIN32
-		return std::wcstoul(value, end, base);
-#else
-		// Session switches retain the Windows CRT's 32-bit unsigned range and sign handling.
-		const auto parsed = std::strtoll(value, end, base);
-		if (parsed < -std::int64_t{UINT32_MAX} || parsed > std::int64_t{UINT32_MAX})
-		{
-			errno = ERANGE;
-			return UINT32_MAX;
-		}
-		return static_cast<std::uint32_t>(parsed);
-#endif
-	}
-
 	// Paths retain the platform's complete native representation. On Windows the narrow lookup gives a player's folder in
 	// the system code page: its letters become '?' or bytes that are not UTF-8, so path switches are read here instead.
 	inline std::filesystem::path path(std::string_view name)
 	{
-#ifdef _WIN32
-		// Preserve every native code unit for existing Windows path consumers.
-		const auto* value = find_wide(name);
+		const auto* value = find_native(name);
 		return value ? std::filesystem::path(value) : std::filesystem::path{};
-#else
-		const auto value = read_utf8(name);
-		return value ? from_utf8(*value) : std::filesystem::path{};
-#endif
-	}
-
-	// A path switch naming a place on this PC: absolute and not a network share (\\server or //server); empty otherwise.
-	inline std::filesystem::path local_path(std::string_view name)
-	{
-		auto value = path(name);
-		const auto& text = value.native();
-		const bool share = text.size() >= 2 && text[0] == text[1] && (text[0] == '\\' || text[0] == '/');
-		return value.is_absolute() && !share ? value : std::filesystem::path{};
-	}
-
-	// A path switch as UTF-8 text, for code that keeps paths as UTF-8 strings; empty when it is not set.
-	inline std::string utf8_path(std::string_view name)
-	{
-		const auto text = path(name).u8string();
-		return std::string(text.begin(), text.end());
 	}
 } // namespace pbd::env

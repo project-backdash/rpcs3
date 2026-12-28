@@ -34,7 +34,7 @@ class gs_frame : public QWindow, public GSFrameBase
 {
 	Q_OBJECT
 
-	// PROJECT BACKDASH: the in-game Settings menu and the PBD pointer routing drive this window (pbd_game_window*.h).
+	// PBD: the in-game Settings menu and the PBD pointer routing drive this window (pbd_game_window*.h).
 	friend class pbd::game_window::settings_menu;
 	friend struct pbd::game_window::hooks;
 

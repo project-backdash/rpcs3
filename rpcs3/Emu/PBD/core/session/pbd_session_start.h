@@ -1,12 +1,15 @@
 #pragma once
 
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/util/pbd_json.h"
+
 #include <cstdint>
 #include <bit>
 #include <string>
 
 namespace pbd::session_start
 {
-	inline constexpr std::uint16_t start_button = 0x0800;
 	inline constexpr bool entry_counter_recovery(bool peer, bool soft, bool after_start) noexcept
 	{
 		return after_start && (peer || soft);
@@ -16,7 +19,7 @@ namespace pbd::session_start
 		return std::bit_cast<std::int32_t>(actual - initial - index);
 	}
 
-	// Keyread may reset the input-side frame counter before or after the main thread increments it.
+	// Keyread may reset the input counter before or after the main thread increments it.
 	// A reset after the increment is valid even when this update already entered at zero.
 	inline constexpr bool input_counter_restarted(std::uint32_t before, std::uint32_t after, bool completed) noexcept
 	{
@@ -32,10 +35,11 @@ namespace pbd::session_start
 	// Pending selects the next native dispatcher case; the completed battle counter is one update late.
 	inline constexpr bool permits_skip(const phase& next) noexcept
 	{
-		if (!next.verified || (next.scene != 16 && next.scene != 17))
+		if (!next.verified || !supported_game::battle_scene(next.scene))
 			return false;
-		// Case 9 consumes the stock round replay's skip mask; the KO setup and round call do not.
-		return next.pending <= 2 || (next.pending >= 9 && next.pending <= 12);
+		// The first result phase consumes the stock round replay's skip mask; the KO setup and round call do not.
+		namespace battle_phase = supported_game::battle_phase;
+		return next.pending <= battle_phase::right_intro || (next.pending >= battle_phase::first_result && next.pending <= battle_phase::last_result);
 	}
 
 	struct input
@@ -47,8 +51,8 @@ namespace pbd::session_start
 	// A press withheld outside a skippable presentation stays withheld until its own port releases Start.
 	inline constexpr input filter(std::uint16_t word, const phase& next, bool previously_suppressed) noexcept
 	{
-		const bool suppressed = (word & start_button) && (!permits_skip(next) || previously_suppressed);
-		return {static_cast<std::uint16_t>(suppressed ? word & ~start_button : word), suppressed};
+		const bool suppressed = (word & pad_bits::start) && (!permits_skip(next) || previously_suppressed);
+		return {static_cast<std::uint16_t>(suppressed ? word & ~pad_bits::start : word), suppressed};
 	}
 
 	struct confirmed_input
@@ -65,14 +69,20 @@ namespace pbd::session_start
 	// The confirmed words replace predictions; a withdrawn press produces no Start decision.
 	inline std::string describe(const confirmed_input& value)
 	{
-		if (!(value.raw & start_button))
+		if (!(value.raw & pad_bits::start))
 			return {};
-		return "{\"type\":\"start_skip\",\"boundary\":" + std::to_string(value.boundary) +
-		       ",\"port\":" + std::to_string(value.port) +
-		       ",\"masked\":" + (value.applied & start_button ? "false" : "true") +
-		       ",\"phase\":" + std::to_string(value.next.pending) +
-		       ",\"phase_read\":" + (value.next.verified ? "true" : "false") + ",\"scene\":" + std::to_string(value.next.scene) +
-		       ",\"counter\":" + std::to_string(value.counter) + ",\"counter_after\":" + std::to_string(value.counter_after) +
-		       ",\"counter_restart\":" + (value.counter_restart ? "true" : "false") + ",\"confirmed\":true}\n";
+		return json::object_writer{}
+		    .string("type", "start_skip")
+		    .integer("boundary", value.boundary)
+		    .integer("port", value.port)
+		    .boolean("masked", !(value.applied & pad_bits::start))
+		    .integer("phase", value.next.pending)
+		    .boolean("phase_read", value.next.verified)
+		    .integer("scene", value.next.scene)
+		    .integer("counter", value.counter)
+		    .integer("counter_after", value.counter_after)
+		    .boolean("counter_restart", value.counter_restart)
+		    .boolean("confirmed", true)
+		    .line();
 	}
 } // namespace pbd::session_start

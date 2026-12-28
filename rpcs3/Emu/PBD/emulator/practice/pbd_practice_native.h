@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.hpp"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/practice/pbd_practice_stage.h"
 #include "pbd_practice_callback_owner.h"
 #include "Emu/PBD/core/practice/pbd_practice_recording_guard.h"
@@ -13,7 +14,7 @@
 class ppu_thread;
 namespace pbd::practice::frames
 {
-	struct result;
+	struct attack_result;
 	struct event;
 	struct calculated;
 } // namespace pbd::practice::frames
@@ -28,6 +29,19 @@ namespace pbd::practice
 
 namespace pbd::practice::native
 {
+	// The stock routines the Practice operations call: the menu sound, the options commit, the command list and the
+	// character select request.
+	inline constexpr u32 menu_sound = 0xac9b8, options_commit = 0x456a4, command_list = 0x1ce80, character_select = 0x4e9dc;
+	// The move code's events frame_event reads: a move's preview, commit, transition, recovery and terminal frames, which
+	// hold the actor in r31, and a contact between the fighters, which holds it in r3.
+	namespace frame_site
+	{
+		inline constexpr u32 preview = 0xf0600, commit = 0xf26f4, transition = 0xf2c84, recovery = 0xf0764, terminal = 0xf07a4,
+							 contact = 0x16d9c;
+		inline constexpr std::array<u32, 6> all{preview, commit, transition, recovery, terminal, contact};
+		// The return address of the call that applies a contact, after the call that classifies it.
+		inline constexpr u32 contact_applied = 0x18490;
+	} // namespace frame_site
 	using wakeup_view = pbd::practice::wakeup_observation;
 	std::optional<wakeup_view> read_wakeup(unsigned side = 1) noexcept;
 	// The dummy while it is held in a throw whose escape window is open; nothing otherwise.
@@ -95,7 +109,8 @@ namespace pbd::practice::native
 	void frame_event(ppu_thread& ppu, u32 address) noexcept;
 	void frame_boundary(u32 counter, bool valid) noexcept;
 	void frame_reset() noexcept;
-	const std::array<pbd::practice::frames::result, 2>& frame_results() noexcept;
+	// Each side's latest attack with the whiff the game showed.
+	const std::array<pbd::practice::frames::attack_result, 2>& frame_attacks() noexcept;
 	// Each side's latest attack and its advantage from move data at contact.
 	const std::array<pbd::practice::frames::calculated, 2>& frame_calculated() noexcept;
 	const std::array<pbd::practice::reference::result, 2>& frame_references() noexcept;
@@ -106,64 +121,3 @@ namespace pbd::practice::native
 	void frame_restore(const std::shared_ptr<const frame_state>& saved) noexcept;
 	void frame_feedback(std::array<pbd::practice::feedback, 2>& out) noexcept;
 } // namespace pbd::practice::native
-
-// Specific stock setters for match resources and local Practice loads.
-namespace pbd::replay_native
-{
-	// Open immediately after service_owner succeeds, before any guest write; defer new scheduler work until the callback returns.
-	// Nested scopes restore the previous owner without servicing between guest calls.
-	class owner_guard
-	{
-		const ppu_thread* m_previous;
-
-	public:
-		explicit owner_guard(const ppu_thread& owner) noexcept;
-		~owner_guard() noexcept;
-		owner_guard(const owner_guard&) = delete;
-		owner_guard& operator=(const owner_guard&) = delete;
-	};
-	bool service_owner(ppu_thread& owner, u64 generation, const char** refusal = nullptr) noexcept;
-	struct choices
-	{
-		u32 left = 0, right = 0, stage = 0;
-	};
-	enum class resource_mode : u32
-	{
-		versus = 4,
-		practice = 10
-	};
-	bool apply_handicap_options(ppu_thread& owner, u64 generation, u32 left_percent, u32 right_percent) noexcept;
-	bool can_prepare_resources(ppu_thread& owner, u64 generation, const choices& selected, const char** refusal = nullptr,
-		resource_mode mode = resource_mode::versus) noexcept;
-	bool prepare_resources(ppu_thread& owner, u64 generation, const choices& selected, const char** refusal = nullptr,
-		resource_mode mode = resource_mode::versus) noexcept;
-	bool can_continue_resource_handoff(ppu_thread& owner, u64 generation, const choices& selected) noexcept;
-	bool check_match_initializer(ppu_thread& owner, u64 generation, const choices& selected, const char** refusal = nullptr,
-		u32* scheduler_flags = nullptr, bool* scheduler_preemption = nullptr) noexcept;
-	bool can_initialize_round(ppu_thread& owner, u64 generation, const char** refusal = nullptr) noexcept;
-	bool round_spawn_available(ppu_thread& owner, u64 generation, u32 selector) noexcept;
-	bool can_prepare_round_styles(ppu_thread& owner, u64 generation, u32 ordinal) noexcept;
-	bool prepare_round_styles(ppu_thread& owner, u64 generation, u32 ordinal) noexcept;
-	bool initialize_round(ppu_thread& owner, u64 generation, u32 kind) noexcept;
-} // namespace pbd::replay_native
-
-namespace pbd::fighter_side
-{
-	struct screen_sides
-	{
-		std::array<s32, 2> projected_x{};
-		std::array<bool, 2> on_right{}; // Indexed by fighter/player port, not by screen position.
-	};
-	// Read on the owner frame boundary, then retain the sample alongside that frame's inputs.
-	// The game's projection already includes its current camera and fighter transform. Ties/loading return false.
-	bool read(const ppu_thread& owner, u64 generation, screen_sides& out) noexcept;
-	// The side the game converts each fighter's pad directions with (see read_input): true reads Left as forward, false
-	// reads Right as forward. Indexed by fighter/player port.
-	struct input_sides
-	{
-		std::array<bool, 2> on_right{};
-	};
-	// Read at a frame boundary in a fight: the sides the next frame converts this boundary's words with. Plain memory reads
-	// (no camera or render state), so it answers on every fight boundary; false outside a fight or on unverified code.
-	bool read_input(u64 generation, input_sides& out) noexcept;
-} // namespace pbd::fighter_side

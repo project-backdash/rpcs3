@@ -6,7 +6,8 @@
 namespace pbd::move_list
 {
 	template <class Word, class Half>
-	auto readiness_walk<Word, Half>::follow(const part& p, u32 from, bool checks, std::optional<u32>* own, std::optional<u32>* inputs) const -> std::optional<course>
+	auto readiness_walk<Word, Half>::follow(const part& p, u32 from, bool checks, std::optional<u32>* own, std::optional<u32>* inputs) const
+		-> std::optional<course>
 	{
 		const u32 length = p.length;
 		from = (std::min)(from, length);
@@ -45,13 +46,12 @@ namespace pbd::move_list
 				picked = &command;
 				break;
 			}
-			if (picked && picked->data != 0x3fff)
+			if (picked && picked->data != leaves_by_end)
 			{
 				const u32 at = executes(*picked, cursor, length);
 				if (guard && *guard <= at)
 					return freed(*guard, standing(p.at));
-				return course{course::kind::hand_over, at, cursor, picked->target, picked->data,
-					picked->execute == 0xff ? length : picked->execute, via::command};
+				return course{course::kind::hand_over, at, cursor, picked->target, picked->data, execute_cursor(*picked, length), via::command};
 			}
 			const entry& end = p.end;
 			if (end.first && end.first <= cursor && cursor <= end.last)
@@ -79,12 +79,12 @@ namespace pbd::move_list
 	template <class Word, class Half>
 	auto readiness_walk<Word, Half>::run(u32 at, u32 cursor, u32 offset, bool committed, reading* out) const -> std::optional<stop>
 	{
-		if (committed && (at == record(0x8001) || at == record(0x8002)))
+		if (committed && standing(at) != state::stance)
 			return stop{offset + cursor, standing(at)};
 		std::array<visit, max_parts> visits{};
 		std::size_t parts = 0;
 		const bool committed_attack = committed && attack(at);
-		bool own_part = committed, stun = committed && reaction && !committed_attack && !down_bits(word(at + 0x0c));
+		bool own_part = committed, stun = committed && reaction && !committed_attack && !knocked_down(word(at + move_field::flags));
 		part p;
 		for (;;)
 		{
@@ -117,7 +117,7 @@ namespace pbd::move_list
 			if (const auto stance = neutral(found->target))
 				return stop{offset + e + 1, *stance};
 			const u32 next = record(found->target);
-			if (floor_alias(found->target))
+			if (move_data::is_floor_alias(found->target))
 			{
 				if (out)
 					note(*out, next);
@@ -129,7 +129,7 @@ namespace pbd::move_list
 			const u32 next_offset = offset + e + 1 - entered.cursor;
 			if (next_offset > 32767)
 				return {};
-			if (stun && down_bits(word(next + 0x0c)))
+			if (stun && knocked_down(word(next + move_field::flags)))
 			{
 				const stop collapse{offset + e + 1, state::stun};
 				if (out)
@@ -156,7 +156,8 @@ namespace pbd::move_list
 	}
 
 	template <class Word, class Half>
-	auto readiness_walk<Word, Half>::collect(const std::array<visit, max_parts>& visits, std::size_t parts, bool committed_attack, u32 before, reading& out) const -> void
+	auto readiness_walk<Word, Half>::collect(
+		const std::array<visit, max_parts>& visits, std::size_t parts, bool committed_attack, u32 before, reading& out) const -> void
 	{
 		std::array<u32, 4> totals{};
 		part p;
@@ -167,7 +168,7 @@ namespace pbd::move_list
 				continue;
 			for (const entry& command : p.entries)
 			{
-				if (!command.input || !command.escape || command.data == 0x3fff || floor_alias(command.target))
+				if (!command.input || !command.escape || command.data == leaves_by_end || move_data::is_floor_alias(command.target))
 					continue;
 				const u32 taken = (std::max<u32>)(command.first, place.cursor), latest = (std::min<u32>)(command.last, place.left);
 				const u32 target = record(command.target);
@@ -180,7 +181,7 @@ namespace pbd::move_list
 					rest = stop{1, *stance};
 				else
 				{
-					entered = entry_cursor(target, command.data, e, command.execute == 0xff ? p.length : command.execute, via::command);
+					entered = entry_cursor(target, command.data, e, execute_cursor(command, p.length), via::command);
 					rest = run(target, entered.cursor, 0, false, nullptr);
 				}
 				if (!rest || rest->at == state::down || rest->at == state::stun)

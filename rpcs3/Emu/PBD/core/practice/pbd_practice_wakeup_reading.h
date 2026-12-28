@@ -1,73 +1,67 @@
 #pragma once
 
+#include "Emu/PBD/core/practice/pbd_move_data.h"
+#include "Emu/PBD/core/practice/pbd_practice_frame_model.h"
 #include "Emu/PBD/core/practice/pbd_practice_wakeup.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 
+#include <algorithm>
+
 namespace pbd::practice
 {
-	// Only consume a floor option when the current move admits input. During an end-command window the target's cursor-1
-	// inputs are checked too; earlier landing frames cannot consume a kick or roll.
-	template <class Word, class Half>
-	bool floor_input_open(std::uint32_t bank, std::uint32_t allocation, std::uint32_t cursor, Word word, Half half, bool chain = true, std::uint32_t response = 0, std::uint32_t* entering = nullptr)
+	namespace detail
 	{
-		const auto member = [&](std::uint32_t offset, std::uint32_t stride, std::uint32_t address)
+		// Whether `accept` takes the target of a cancel that waits for input and is open on frame `cursor` of a move, 0 for
+		// any frame. `end` becomes the last cancel's target when the walk gets there while it is open.
+		template <class Word, class Half, class Accept>
+		bool find_input(std::uint32_t bank, std::uint32_t move, std::uint32_t cursor, Word word, Half half, Accept accept, std::optional<std::uint32_t>& end)
 		{
-			const auto table = word(bank + offset), count = word(bank + offset + 4);
-			return table >= pbd::supported_game::data_block.begin && count && count <= 65536 && address >= table &&
-			       std::uint64_t{table} + std::uint64_t{count} * stride <= 0x80000000 &&
-			       std::uint64_t{address} < std::uint64_t{table} + std::uint64_t{count} * stride && (address - table) % stride == 0;
-		};
-		std::uint32_t command = word(allocation + 0x14), resume = 0;
-		for (unsigned index = 0; index < 1024; ++index)
-		{
-			if (!member(0x1b0, 24, command) && !member(0x1b8, 24, command))
-				return false;
-			const auto input = word(command), head = input >> 16;
-			if (input == 0x80000000)
+			const auto open = [&](std::uint32_t command)
 			{
-				if (!chain || resume || (cursor && (!half(command + 16) || half(command + 16) > cursor || half(command + 18) < cursor)))
-					return false;
-				const auto target = half(command + 8);
-				const auto move = target >= 0x8000 && target < 0x8030 ? word(bank + 0xac + (target - 0x8000) * 4) : target;
-				const auto table = word(bank + 0x1e0), count = word(bank + 0x1e4);
-				if (!count || count > 8192 || move >= count || table < pbd::supported_game::data_block.begin || std::uint64_t{table} + std::uint64_t{count} * 0x4c > 0x80000000)
-					return false;
-				const bool open = floor_input_open(bank, table + move * 0x4c, cursor ? 1 : 0, word, half, false, response);
-				if (open && entering && ((target >= 0x8004 && target <= 0x800e) || target == 0x8017))
-					*entering = target - 0x8000;
-				return open;
-			}
-			if (head == 0x8005 && !resume)
-			{
-				resume = command + 24;
-				command = word(bank + 0x1b8) + half(command + 8) * 24;
-				continue;
-			}
-			if (head == 0x8006)
-			{
-				if (!resume)
-					return false;
-				command = resume;
-				resume = 0;
-				continue;
-			}
-			if (input && head < 0x8000 && (half(command + 22) & 0x42) == 0x40 &&
-				(!cursor || (half(command + 16) <= cursor && half(command + 18) >= cursor)))
-			{
-				if (!response)
-					return true;
-				const auto target = half(command + 8);
-				const auto move = target >= 0x8000 && target < 0x8030 ? word(bank + 0xac + (target - 0x8000) * 4) : target;
-				if (move < word(bank + 0x1e4) && word(bank + 0x1e0) + move * 0x4c == response)
-					return true;
-			}
-			command += 24;
+				return !cursor || (half(command + cancel_field::first) <= cursor && half(command + cancel_field::last) >= cursor);
+			};
+			bool found = false;
+			const std::uint32_t last = move_data::walk_cancels(bank, move, word, half, [&](std::uint32_t command, std::uint32_t input)
+				{
+					found = input && open(command) && accept(half(command + cancel_field::target));
+					return found;
+				});
+			if (last && open(last) && (!cursor || half(last + cancel_field::first)))
+				end = half(last + cancel_field::target);
+			return found;
 		}
-		return false;
-	}
 
-	// The game's dummy input asks for get-up with live flag 4, independently of the move alias.
-	// Aliases identify the available ground attacks; they do not decide whether the fighter needs floor input.
+		// The same for a move on the floor. While its end is open, the inputs of the move it ends in are read too, and
+		// `entering` becomes that move's alias if they are what is taken and the fighter lies in it.
+		template <class Word, class Half, class Accept>
+		bool find_floor_input(std::uint32_t bank, std::uint32_t move, std::uint32_t cursor, Word word, Half half, Accept accept, std::uint32_t& entering)
+		{
+			std::optional<std::uint32_t> end, end_of_next;
+			if (find_input(bank, move, cursor, word, half, accept, end))
+				return true;
+			const std::uint32_t next = end ? move_data::target_move(bank, *end, word) : 0;
+			if (!next || !find_input(bank, next, cursor ? 1 : 0, word, half, accept, end_of_next))
+				return false;
+			if (move_data::is_floor_alias(*end))
+				entering = *end;
+			return true;
+		}
+
+		constexpr ground_position lying_position(std::uint32_t floor_alias) noexcept
+		{
+			switch (floor_alias)
+			{
+			case 0x8004:
+			case 0x8006:
+			case 0x8007: return ground_position::face_up_feet_toward;
+			case 0x8005: return ground_position::face_up_feet_away;
+			default: return ground_position::face_down_feet_toward;
+			}
+		}
+	} // namespace detail
+
+	// How a fighter lies, stands or gets up. The game's own dummy gets up while lying_flag is set, whatever move it is
+	// in; the aliases of the move only tell which attacks it has on the ground.
 	template <class Word, class Half>
 	std::optional<wakeup_observation> dummy_read_wakeup(unsigned side, Word word, Half half)
 	{
@@ -75,76 +69,73 @@ namespace pbd::practice
 		if (side >= actors.size())
 			return {};
 		const auto actor = actors[side], opponent = actors[1 - side];
-		if (word(actor + 0x5c) != opponent || word(opponent + 0x5c) != actor)
+		if (word(actor + actor_field::opponent) != opponent || word(opponent + actor_field::opponent) != actor)
 			return {};
-		const auto allocation = word(actor + 0xc4), bank = word(actor + 0x50);
-		const auto member = [&](std::uint32_t owner)
+		const std::uint32_t allocation = word(actor + actor_field::move), bank = word(actor + actor_field::moveset);
+		const auto from = [&](std::uint32_t moveset)
 		{
-			const auto loaded = word(owner + 0x50);
-			if (loaded < pbd::supported_game::data_block.begin || loaded > 0x7ffffd00)
-				return false;
-			const auto table = word(loaded + 0x1e0), count = word(loaded + 0x1e4);
-			return table >= pbd::supported_game::data_block.begin && count && count <= 8192 &&
-			       std::uint64_t{table} + std::uint64_t{count} * 0x4c <= 0x80000000 && allocation >= table &&
-			       std::uint64_t{allocation} < std::uint64_t{table} + std::uint64_t{count} * 0x4c && (allocation - table) % 0x4c == 0;
+			return move_data::moveset_address(moveset) && move_data::contains(moveset, move_data::moves, allocation, word);
 		};
-		if (bank < pbd::supported_game::data_block.begin || bank > 0x7ffffd00 || (!member(actor) && !member(opponent)))
+		// A thrown fighter lies in the thrower's moves.
+		const bool own = from(bank);
+		const std::uint32_t owner = own ? bank : word(opponent + actor_field::moveset);
+		if (!move_data::moveset_address(bank) || (!own && !from(owner)))
 			return {};
 		wakeup_observation out;
 		out.allocation = allocation;
 		out.counter = word(game_address::battle_counter);
-		const auto flags = word(actor + 0xcc);
+		const std::uint32_t flags = word(actor + actor_field::live_flags);
 		if (out.counter == ~0u || flags == ~0u)
 			return {};
-		const auto table = word(bank + 0x1e0), count = word(bank + 0x1e4);
-		const auto alias = [&](std::uint32_t id)
+		const std::uint32_t number = (allocation - word(owner + moveset_field::moves)) / move_field::bytes;
+		const auto runs = [&](std::uint32_t alias)
 		{
-			const auto index = word(bank + 0xac + id * 4);
-			return index < count && allocation == table + index * 0x4c;
+			return move_data::alias_move(owner, alias, word) == number;
 		};
-		out.knocked_down = (flags & 0x6000) == 0x6000;
-		out.standing = !(flags & 4) && word(actor + 0x48) == 0 && word(actor + 0x320) == 0 && (alias(1) || alias(2));
-		out.on_floor = (flags & 4) != 0;
-		if (out.on_floor)
+		out.knocked_down = frames::knocked_down(flags);
+		out.on_floor = (flags & frames::lying_flag) != 0;
+		if (!out.on_floor)
 		{
-			const auto cursor = half(actor + 0x96), direction = half(actor + 0x146);
-			const auto length = half(allocation + 0x24);
-			const auto owner = member(actor) ? bank : word(opponent + 0x50);
-			std::uint32_t entering = 0;
-			out.actionable = direction > 0 && direction <= 0x7fff && cursor > 0 && length <= 0x7fff && cursor <= length &&
-			                 floor_input_open(owner, allocation, cursor, word, half, true, 0, &entering);
-			// A thrown fighter lies in the thrower's moves: its floor aliases are the bank that owns the current move.
-			const auto owned = [&](std::uint32_t id)
-			{
-				const auto index = word(owner + 0xac + id * 4);
-				return index < word(owner + 0x1e4) && allocation == word(owner + 0x1e0) + index * 0x4c;
-			};
-			bool resting = false, lying = false;
-			for (const std::uint32_t id : {4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 23u})
-				if (alias(id) || owned(id) || entering == id)
-				{
-					resting = alias(id);
-					lying = true;
-					out.position = (id == 4 || id == 6 || id == 7) ? ground_position::face_up_feet_toward :
-					               id < 8                          ? ground_position::face_up_feet_away :
-					                                                 ground_position::face_down_feet_toward;
-					break;
-				}
-			// Landing techs are the landing move's own commands; wake-up input waits for the lying move.
-			out.actionable = out.actionable && lying;
-			// Side rolls and some face-down get-ups keep flag 4. A target of the floor's input commands is a response;
-			// an automatic transition between its resting aliases is not.
-			if (!resting)
-				for (const std::uint32_t id : {6u, 7u, 9u, 10u, 14u, 23u})
-				{
-					const auto move = word(owner + 0xac + id * 4), begin = word(owner + 0x1e0);
-					if (move < word(owner + 0x1e4) && floor_input_open(owner, begin + move * 0x4c, 0, word, half, true, allocation))
-					{
-						out.recovering = true;
-						break;
-					}
-				}
+			out.standing = own && word(actor + actor_field::state) == 0 && word(actor + actor_field::queued_move) == 0 &&
+			               (runs(move_data::standing) || runs(move_data::crouching));
+			return out;
 		}
+
+		const std::uint32_t cursor = half(actor + actor_field::frame), direction = half(actor + actor_field::frame_direction);
+		const std::uint32_t length = half(allocation + move_field::length);
+		const bool runs_forward = direction > 0 && direction <= 0x7fff && cursor > 0 && length <= 0x7fff && cursor <= length;
+		std::uint32_t entering = 0;
+		const auto any = [](std::uint32_t)
+		{
+			return true;
+		};
+		const bool takes_input = runs_forward && detail::find_floor_input(owner, allocation, cursor, word, half, any, entering);
+		bool resting = false;
+		for (std::uint32_t alias = move_data::first_alias; alias < move_data::first_alias + moveset_field::alias_count; ++alias)
+		{
+			if (!move_data::is_floor_alias(alias) || (!runs(alias) && entering != alias))
+				continue;
+			resting = own && runs(alias);
+			out.position = detail::lying_position(alias);
+			// While the fighter is still landing, its move's inputs are the landing techs. Those of the get-up wait for the
+			// move it lies in.
+			out.actionable = takes_input;
+			break;
+		}
+		if (resting)
+			return out;
+		// Side rolls and some face-down get-ups keep lying_flag: a move that an input leads to from one of these floor moves
+		// is a get-up, while a move that follows by itself is not.
+		constexpr std::array<std::uint32_t, 6> floor_moves{0x8006, 0x8007, 0x8009, 0x800a, 0x800e, 0x8017};
+		const auto response = [&](std::uint32_t target)
+		{
+			return move_data::target_move(owner, target, word) == allocation;
+		};
+		out.recovering = std::any_of(floor_moves.begin(), floor_moves.end(), [&](std::uint32_t alias)
+			{
+				const std::uint32_t move = move_data::target_move(owner, alias, word);
+				return move && detail::find_floor_input(owner, move, 0, word, half, response, entering);
+			});
 		return out;
 	}
 } // namespace pbd::practice

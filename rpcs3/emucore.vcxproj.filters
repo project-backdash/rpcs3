@@ -288,16 +288,37 @@
     <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_configure.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_configure_link.cpp">
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_held_game.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_launcher_files.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_correction.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_confirmed_rows.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_match_observation.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_row_records.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_phase_input.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_script.cpp">
+      <Filter>Emu\PBD\emulator\replay</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\rollback\pbd_diagnostic_session.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_lobby.cpp">
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_lobby_session.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_lobby_command_steps.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\match\pbd_session_profiles.cpp">
@@ -306,16 +327,58 @@
     <ClCompile Include="Emu\PBD\emulator\match\pbd_spectator_session.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_match.cpp">
+    <ClCompile Include="Emu\PBD\emulator\match\pbd_spectator_boundary_steps.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_session.cpp">
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_configuration.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_input_readiness.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_boundary_steps.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_poll.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_receiver.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_peer_session.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\peer\pbd_state_comparison.cpp">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_slots.cpp">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_sides.cpp">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_input_capture.cpp">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_saved_settings.cpp">
       <Filter>Emu\PBD\emulator\practice</Filter>
     </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_control_steps.cpp">
       <Filter>Emu\PBD\emulator\practice</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_panel.cpp">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_dummy.cpp">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_dummy_journal.cpp">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_dummy_cycle.cpp">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\practice\pbd_dummy_move_runtime.cpp">
       <Filter>Emu\PBD\emulator\practice</Filter>
     </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_menu_choices.cpp">
@@ -327,8 +390,8 @@
     <ClCompile Include="Emu\PBD\emulator\practice\pbd_practice_publish.cpp">
       <Filter>Emu\PBD\emulator\practice</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_replay.cpp">
-      <Filter>Emu\PBD\emulator\rollback</Filter>
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_session_controls.cpp">
+      <Filter>Emu\PBD\emulator\replay</Filter>
     </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_rows.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
@@ -336,14 +399,17 @@
     <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_run.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_run_steps.cpp">
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_boot_records.cpp">
+      <Filter>Emu\PBD\emulator\session</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\emulator\session\pbd_session_start_sync.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_takeover.cpp">
-      <Filter>Emu\PBD\emulator\rollback</Filter>
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_session_takeover.cpp">
+      <Filter>Emu\PBD\emulator\replay</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_rewind.cpp">
-      <Filter>Emu\PBD\emulator\rollback</Filter>
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_session_rewind.cpp">
+      <Filter>Emu\PBD\emulator\replay</Filter>
     </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\rollback\pbd_rollback_session_tick.cpp">
       <Filter>Emu\PBD\emulator\rollback</Filter>
@@ -1041,10 +1107,37 @@
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_overlays.cpp">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_glyph_atlas.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_lettering.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_status_overlay.cpp">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_replay_overlay.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_menu_overlay.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_notice_drawing.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_overlay_canvas.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_overlay_drawing.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_challenger_drawing.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_lobby_panel_drawing.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_practice_menu_drawing.cpp">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClCompile>
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_practice_overlay.cpp">
@@ -1053,13 +1146,28 @@
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_clip_overlay.cpp">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_clip_drawing.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_score_strip_drawing.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_spectator_overlay.cpp">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClCompile>
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_lobby_set_overlay.cpp">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_costume_drawing.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_settings_overlay.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_button_layout_drawing.cpp">
+      <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\RSX\Overlays\pbd\pbd_versus_drawing.cpp">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClCompile>
     <ClCompile Include="Emu\Cell\Modules\StaticHLE.cpp">
@@ -1471,6 +1579,9 @@
     <ClCompile Include="Emu\RSX\RSXThread.cpp">
       <Filter>Emu\GPU\RSX\Host Mini-Driver</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\RSX\pbd_rsx_thread.cpp">
+      <Filter>Emu\GPU\RSX\Host Mini-Driver</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\gcm_printing.cpp">
       <Filter>Emu\GPU\RSX\Utils</Filter>
     </ClCompile>
@@ -1806,7 +1917,22 @@
     <ClInclude Include="Emu\PBD\emulator\rollback\pbd_boundary.h">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClInclude>
-    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_rollback_session_common.h">
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_confirmed_rows.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_tick_call.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_tick_recorder.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_match_observation.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_correction_steps.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_row_records.h">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClInclude>
     <ClInclude Include="Emu\PBD\emulator\rollback\pbd_rollback_engine.h">
@@ -1815,11 +1941,74 @@
     <ClInclude Include="Emu\PBD\emulator\rollback\pbd_diagnostic_session.h">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_callback_presence.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_checkpoint_ring.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_correction_state.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\rollback\pbd_tick_history.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\peer\pbd_input_readiness.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
     <ClInclude Include="Emu\PBD\emulator\peer\pbd_peer_match.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\peer\pbd_peer_session.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\peer\pbd_state_comparison.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_agreement_wait.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_memory_wait.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_session_wait_modal.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_segment_agreement.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_session_state.h">
+      <Filter>Emu\PBD\emulator\session</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_emulation_stop.h">
+      <Filter>Emu\PBD\emulator\session</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_end_codes.h">
+      <Filter>Emu\PBD\emulator\session</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_host_entropy.h">
+      <Filter>Emu\PBD\emulator\session</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_json_words.h">
+      <Filter>Emu\PBD\emulator\session</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_session_log.h">
+      <Filter>Emu\PBD\emulator\session</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\session\pbd_setup_checks.h">
+      <Filter>Emu\PBD\emulator\session</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\match\pbd_lobby_session.h">
+      <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\match\pbd_spectator_session.h">
       <Filter>Emu\PBD\emulator\rollback</Filter>
     </ClInclude>
     <ClInclude Include="Emu\PBD\emulator\match\pbd_spectator_state.h">
       <Filter>Emu\PBD\emulator\rollback</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\replay\pbd_replay_session.h">
+      <Filter>Emu\PBD\emulator\replay</Filter>
     </ClInclude>
     <ClInclude Include="Emu\PBD\emulator\replay\pbd_replay_playback.h">
       <Filter>Emu\PBD\emulator\rollback</Filter>
@@ -1827,10 +2016,22 @@
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_state.h">
       <Filter>Emu\PBD\emulator\practice</Filter>
     </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_input_capture.h">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_dummy_state.h">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_dummy_journal.h">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClInclude>
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_steps.h">
       <Filter>Emu\PBD\emulator\practice</Filter>
     </ClInclude>
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_control_steps.h">
+      <Filter>Emu\PBD\emulator\practice</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\PBD\emulator\practice\pbd_practice_panel.h">
       <Filter>Emu\PBD\emulator\practice</Filter>
     </ClInclude>
     <ClInclude Include="Emu\PBD\emulator\practice\pbd_dummy_move_state.h">
@@ -2496,10 +2697,10 @@
     <ClInclude Include="Emu\RSX\Overlays\overlay_perf_metrics.h">
       <Filter>Emu\GPU\RSX\Overlays</Filter>
     </ClInclude>
-    <ClInclude Include="Emu\RSX\Overlays\pbd\overlay_pbd_draw.h">
+    <ClInclude Include="Emu\RSX\Overlays\pbd\pbd_overlay_drawing.h">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClInclude>
-    <ClInclude Include="Emu\RSX\Overlays\pbd\overlay_pbd_button_layout.h">
+    <ClInclude Include="Emu\RSX\Overlays\pbd\pbd_button_layout_drawing.h">
       <Filter>Emu\GPU\RSX\Overlays\PBD</Filter>
     </ClInclude>
     <ClInclude Include="Emu\RSX\Overlays\pbd\pbd_glyph_atlas.h">
@@ -3596,6 +3797,9 @@
     <ClInclude Include="Emu\PBD\core\replay\pbd_replay_switches.h">
       <Filter>Emu\PBD\core\replay</Filter>
     </ClInclude>
+    <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_capsule_start.cpp">
+      <Filter>Emu\PBD\emulator\replay</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\PBD\emulator\replay\pbd_replay_game_carry.cpp">
       <Filter>Emu\PBD\emulator\replay</Filter>
     </ClCompile>

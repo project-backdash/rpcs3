@@ -1,13 +1,12 @@
-#include "Emu/PBD/platform/windows/pbd_peer_endpoint.h"
+#include "Emu/PBD/platform/pbd_peer_endpoint.h"
 #include "pbd_test.h"
-#include "Emu/PBD/platform/windows/pbd_peer_local_route.h"
+#include "Emu/PBD/platform/pbd_peer_local_route.h"
 #include "Emu/PBD/core/peer/pbd_peer_auth_state.h"
 #include "Emu/PBD/core/peer/pbd_peer_message.h"
 #include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 
 using pbd::test::check;
 
-#ifdef _WIN32
 namespace
 {
 	using endpoint = pbd::peer_endpoint::endpoint;
@@ -16,7 +15,7 @@ namespace
 	{
 		return *pbd::peer_endpoint::parse_address("::1", htons(socket.port()));
 	}
-	void send(SOCKET socket, endpoint target, std::span<const std::uint8_t> packet)
+	void send(pbd::socket::handle socket, endpoint target, std::span<const std::uint8_t> packet)
 	{
 		sockaddr_storage address{};
 		const auto length = pbd::peer_endpoint::to_sockaddr(target, address);
@@ -78,7 +77,7 @@ namespace
 			{
 				std::array<std::uint8_t, 1024> bytes{};
 				sockaddr_storage address{};
-				int length = sizeof(address);
+				pbd::socket::address_length length = sizeof(address);
 				for (int n; (n = ::recvfrom(socket, reinterpret_cast<char*>(bytes.data()), static_cast<int>(bytes.size()), 0,
 								 reinterpret_cast<sockaddr*>(&address), &length)) > 0;
 					length = sizeof(address))
@@ -113,8 +112,13 @@ namespace
 
 PBD_TEST(PbdDirectFallback, LoopbackKeepsAuthenticatedInputsAcrossDroppedAndAsymmetricPaths)
 {
-	WSADATA wsa{};
-	check(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+	check(pbd::socket::startup());
+	if (local_socket probe; !probe.open())
+	{
+		// The Windows build's GoogleTest is too old to mark a test as skipped.
+		testing::Test::RecordProperty("not_run", "this PC has no IPv6");
+		return;
+	}
 	for (const bool drop_direct : {false, true})
 	{
 		pbd::peer_auth::key key{};
@@ -161,6 +165,5 @@ PBD_TEST(PbdDirectFallback, LoopbackKeepsAuthenticatedInputsAcrossDroppedAndAsym
 		check(left.path.get().active_proposal == 1 && right.path.get().active_proposal == 1);
 		check(left.auth.epoch() == 1 && right.auth.epoch() == 1);
 	}
-	WSACleanup();
+	pbd::socket::cleanup();
 }
-#endif

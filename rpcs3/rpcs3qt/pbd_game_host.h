@@ -1,27 +1,23 @@
 #pragma once
-#include "Emu/PBD/core/util/pbd_platform.h"
-
-#include <memory>
-#include <cstdint>
 #include "Emu/PBD/core/display/pbd_display_rate.h"
+
+#include <cstdint>
+#include <memory>
 
 class QWindow;
 class QEvent;
 
 namespace pbd::game_host
 {
+	class window_host;
+
 	class window
 	{
-		struct state;
-		std::unique_ptr<state> m_state;
+		std::unique_ptr<window_host> m_host;
 
 	public:
 		explicit window(QWindow& game);
 		~window();
-		static platform::availability availability() noexcept
-		{
-			return platform::query(platform::service::game_host);
-		}
 		bool managed() const;
 		bool configured() const;
 		bool attached() const;

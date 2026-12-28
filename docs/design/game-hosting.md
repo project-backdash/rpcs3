@@ -1,71 +1,142 @@
-# The permanent game window
+# The game window
 
-The launcher owns the permanent Windows window. A hosted game creates its own Win32 child, Vulkan surface and swapchain.
-The launcher never copies or presents game frames. The game's hidden Qt window receives asynchronous input and geometry
-events, but is not parented to the launcher. Cross-process child parenting joins Windows input queues automatically;
-only a small native message thread joins that queue. Qt, rendering, settings writes and monitor-mode discovery stay on
-other threads. A delayed Qt GUI therefore does not require killing the game to restore launcher input.
+The launcher owns the window that the player sees. The emulator is another process and draws the game into that window or over it. This page describes
+the contract between the two. None of it changes the game's state or its inputs.
 
-The hidden Qt input window and the hosted render surface explicitly carry `WS_EX_TOOLWINDOW`, with `WS_EX_APPWINDOW`
-cleared. This stays true when a child becomes an owned popup: the shell must never choose either helper as the launcher's
-Alt-Tab representative. An external-overlay game intentionally has an unowned `WS_EX_APPWINDOW` surface while visible.
-The message thread checks its launcher's HWND and PID as well as process lifetime; closing that window ends the surface
-even while the launcher process is still shutting down. The render HWND is otherwise retained until rendering has stopped.
+On Windows the code is in `rpcs3/Emu/PBD/platform/windows/`: `pbd_game_host_window.cpp` (the window), `_input.cpp` (mouse and keys), `_pipe.cpp`
+(the launcher's pipe), `_request.cpp` (the contract below), `_visibility.cpp` (where the windows are, and bringing a lost one back) and
+`_screen_check.cpp` (is the picture seen; its rules are in `core/display/pbd_game_host_screen_policy.h`). On Linux it is
+`platform/linux/pbd_game_host_window.cpp`. Both implement `window_host` in `platform/qt/pbd_window_host.h`.
 
-`tools/pbd/window_shell_check.cpp` is a standalone Windows check of these production style helpers. Build from the repository root with C++20,
-`/I rpcs3`, `user32.lib` and `dwmapi.lib`, then run it only through an inactive-desktop harness. It refuses the input desktop, enumerates
-top-level windows over 30 cycles and 90 handoffs, checks an intentional external game entry, and verifies owner teardown.
+## The contract
 
-`PBD_GAME_HOST` carries schema `pbd-game-host-1`, decimal `hwnd`, launcher `pid`, and a positive 31-bit message `token`.
-Native verifies the window's process, root identity and Windows session. `displayMode` is `fullscreen`, `borderless` or
-`windowed`; the launcher applies the saved mode and writes the matching Vulkan fullscreen preference. `presentation`
-selects the hosted surface or the game window. Preparation does not receive the contract. This boundary does not
-change guest state or confirmed inputs.
+`PBD_GAME_HOST` holds one JSON object. Without it the emulator uses a window of its own that no launcher controls.
 
-The hosted child starts hidden. Launcher actions explicitly grant input to `game` or `launcher`; granting the launcher
-hides the child and releases game input. Granting the game shows it and focuses it only when the launcher already owns
-the foreground. Window focus and asynchronous foreground events update controller focus after Alt+Tab. There is no focus
-timer and no background focus reclamation. Menus and chat can retain ownership while the game loads.
+| Field | Meaning | Limits |
+|---|---|---|
+| `schema` | `pbd-game-host-1` | Must be equal |
+| `hwnd` | The launcher's window, as decimal text | Windows. A root window of process `pid`, in the same Windows session |
+| `pid` | The launcher's process | Not the emulator itself |
+| `token` | A secret for this game | 1 to 2,147,483,647 |
+| `displayMode` | `fullscreen`, `borderless` or `windowed` | Any other value is refused. Without it: `windowed` |
+| `presentation` | `hosted` or `standalone` | Any other value is refused. Without it: `hosted`. Only Windows uses it |
+| `surface` | `child` or `popup` | Windows. Without it, and for any other value: `child` |
+| `externalOverlay` | A window for the Steam overlay | Windows, only when hosted |
+| `paintedReturn` | The game waits up to 350 ms for the launcher's page before it goes | Windows |
+| `screenCheck` | `hidden` makes the check below fail | Windows, diagnostic build only |
+| `controlSocket` | Path of the command socket, with `{pid}` in it once | Linux only |
 
-The native message thread handles mouse and window messages, and keys when raw input is not in use, without synchronous
-calls into Qt or the renderer. It posts Qt events and stores client dimensions in physical pixels. Logical geometry uses
-the child's current DPI.
-Resize and monitor changes notify the control worker, which discovers display refresh outside the shared input queue.
-Fullscreen shortcuts post `WM_APP + 0x42` with the token. Action 2 toggles the launcher's fullscreen state; other actions
-include the Native process ID in the upper bits so stale game returns can be rejected.
+`platform/pbd_window_contract.cpp` reads it on both systems. A contract that cannot be used stops the start of the game.
 
-The keyboard does not use that shared queue. A third thread owns a message-only window (`rpcs3qt/pbd_raw_keyboard.h`),
-whose queue is its own, and registers it for the keyboard as raw input with `RIDEV_INPUTSINK`. A report reaches the game
-only while the hosted child is shown, has the keyboard focus and its root is the foreground window. Each report becomes
-the key message the child would have received: the scan code with the E0 flag as the extended bit, Pause as 0x45, Num
-Lock as an extended 0x45, a repeat when the key is already down, Alt in the context bit, and the escape-sequence fillers
-dropped. It is posted to Qt by the code the window's messages use, so custom keys see the same keys and scan codes.
-Losing the focus, or the first report that arrives without it, releases every key still down; that also covers key-ups
-lost to a secure desktop. The child window keeps only F11 and Alt+F4 and swallows every other key message. Raw input
-registration is per process: if another handler takes the keyboard, the sink notices within 250 ms, logs it once and
-the child window delivers keys again.
+## Where the game is drawn
 
-For the launcher's run summary, `game-presentation.jsonl` says how frames and keys travelled
-(`rpcs3/Emu/PBD/emulator/display/pbd_presentation_journal.h`). It lives in the run folder that holds `peer-transport.jsonl`; a run
-without one writes nothing. A present row (`hosted`, `flip_model`, `present_mode`) is appended when the first swap
-chain is made and again whenever one of the three changes: a swap chain rebuilt in another mode, or the fallback to the
-game window. A keyboard row (`raw`) is appended at start and when another handler takes the raw keyboard. A
-report only queues its row under a short lock and a writer thread appends it, so the render and input threads never
-wait on the disk.
+| Case | Window | Owner |
+|---|---|---|
+| Windows, `child` | A child window inside the launcher's window | Launcher |
+| Windows, `popup` | A window without a frame that covers the launcher's client area and follows it | Launcher |
+| Windows, `externalOverlay` | A top-level window with its own taskbar button. The Steam overlay needs that | None |
+| Windows, `standalone` | The emulator's normal window | None |
+| Linux | The emulator's normal window, full screen, borderless or windowed | None |
 
-The local named pipe `\\.\pipe\PBD-game-control-<pid>` accepts one bounded request:
-`PBD1 <token> <close|resize|launcher|game>\n`. It rejects remote clients, malformed commands and mismatched tokens.
-`OK\n` acknowledges that the command was queued, not that the game has exited; the client confirms receipt with `ACK\n`.
-Control I/O has a one-second bound and cancellation. Hosted close posts to the existing Qt window and uses the ordinary
-process-exit budget. It does not compile PowerShell or C# on the close path.
+The launcher never copies frames. On Windows the emulator's Qt window stays hidden while the game is hosted. A small thread owns the render window. Only
+that thread shares the launcher's input queue, so Qt, rendering and disk work cannot hold up the launcher's input.
 
-The worker observes launcher process lifetime. Launcher exit terminates its own orphaned game process; there is no GUI
-heartbeat timeout, healthy-load kill rule or hosting priority promotion. Shutdown hides the child and returns launcher
-ownership before emulation threads are joined. The render HWND remains valid until the frame is destroyed.
-Game-only runs skip emulator playtime bookkeeping, including its periodic QSettings flush, whether hosted or standalone.
+The hidden Qt window and the first two kinds of render window carry `WS_EX_TOOLWINDOW` and not `WS_EX_APPWINDOW`. Otherwise Windows could show one of
+them as the launcher in Alt+Tab.
 
-Hosting has to keep working with real keyboard and controller input, menus/chat ownership, startup and healthy streaming
-load, a delayed hidden Qt GUI, bounded close, display scaling, monitor moves, OBS capture and Discord streams. Hosted and
-standalone timings compare only under identical scheduling, playtime policy, resolution, refresh and requested Vulkan
-present mode. The Windows presentation path, including independent flip, is observed on each system; child hosting does
-not promise it.
+The native suite `PbdGameHost` checks the styles. `tools/test_qt_window_shell.ps1` creates real Qt windows and dialogs and checks that Qt keeps
+them when it changes a style or makes the window anew.
+
+## Showing and hiding
+
+- The render window starts hidden. `game` shows it, once the first frame exists and the game may be seen. `launcher` hides it and its sound.
+- When it appears, the game takes the keyboard if the launcher is in front. If another program is in front, a `child` or `externalOverlay` window comes
+  to the front. After that the focus follows Windows' own changes of the front window. Nothing takes it back on a timer.
+- A `popup` window takes the keyboard back only when no drag, resize or menu of the launcher is under way.
+- If the launcher's window or process is gone, the game ends. No timeout ends a game because the launcher is slow.
+- At shutdown the game returns the front to the launcher before it waits for its own threads. The render window lives until the renderer has let go of
+  it.
+- A hosted game keeps no playtime statistics.
+
+## Is the picture seen?
+
+On some PCs a child window can be placed under the launcher's own page: the game runs and nobody sees it. So the window thread looks at the screen after
+each show.
+
+1. It asks the renderer for the colours of the next presented image at 16 points, the centres of a 4 by 4 grid.
+2. It copies the same points of the desktop. A point counts only where the window under it is the game's or the launcher's. If the image has another
+   size than the window, the points are read twice: once for an image at its own size and once for a stretched one.
+3. It compares the two with each other, with the desktop just before the show and with earlier samples.
+
+The colours stay in memory. The log gets the 16 colours with the result. No picture is stored or sent.
+
+| Result | Meaning |
+|---|---|
+| `confirmed` | At least 4 points show the game's colours |
+| `launcher_background` | At least 10 points show the background of the launcher's window |
+| `launcher_unchanged` | The screen still shows what it showed before the game |
+| `frozen` | The screen stays the same while the game's image changes |
+| `undecided` | No proof either way |
+
+The first sample comes 300 ms after the show, then one every 500 ms. After 6.5 seconds without proof the check passes and looks on every two seconds for
+20 seconds more. It waits while the player is in another program. `launcher_background`, `launcher_unchanged` and `frozen` move a child window out of
+the launcher into a `popup`. In a window of its own the check only writes to the log.
+
+Shift+F11 is the player's own way out. It moves a child window into a `popup`. In a `popup` it asks the launcher to offer another way.
+
+## Commands
+
+The launcher sends one request per connection: `PBD1 <token> <command>` and a line feed, at most 127 bytes. The answer is one line. Then the launcher
+sends `ACK`. Each step has one second.
+
+- Windows: the pipe `\\.\pipe\PBD-game-control-<pid of the game>`. Only the user that runs the game can open it, and it refuses connections
+  from other PCs.
+- Linux: the socket of the contract. Its folder must belong to the user with rights 0700.
+
+| Command | Effect |
+|---|---|
+| `game` | Show the game |
+| `launcher` | Hide the game |
+| `resize` | Follow the launcher's size and monitor |
+| `visible` | Say whether the player sees the game |
+| `recover` | Bring a lost or minimised window back. Refused before the first frame |
+| `escape` | Press and release Escape in the game |
+| `audio <0-100> <0 or 1> <revision>` | Volume and mute |
+| `strip <choice> <revision>` | When Practice's challenge list shows: `always`, `fade-3`, `fade-5`, `fade-10` or `hide` |
+| `close` | Close the game the ordinary way |
+
+| Answer | Meaning |
+|---|---|
+| `OK` | Accepted. For `close` this means queued, not ended. For `visible` it means seen |
+| `NO` | Not seen yet |
+| `NO FRONT` | Not seen yet, and the player is in front of it |
+| `NO PENDING` | Windows: in a window of its own, in front, and the check has not decided |
+| `NO READY`, `NO READY FRONT`, `NO READY MIN`, `NO MINIMIZED` | Linux: whether a frame is ready, and whether the window is in front or minimised |
+| `ERR` | A wrong token, an unknown command or one that is not possible now |
+
+On Windows the game also posts messages to the launcher's window: `WM_APP + 0x42` with the token. The low byte says what happened (`host_notice` in
+`pbd_game_host_window.h`). Notices about one game carry its process ID above that byte, so the launcher can drop those of an older game.
+
+## Keyboard
+
+Key messages of a child window wait whenever the launcher is busy. So the game reads the keyboard as raw input, on a thread with a queue of its own
+(`platform/windows/pbd_raw_keyboard.h`).
+
+- A report reaches the game only while the render window is shown, has the focus and is in front.
+- Each report becomes the same Qt key event that a window message would give, with the same key and scan code.
+- When the focus goes, every key that is down is released. The next report without focus does the same, because Windows hides key releases while its
+  secure desktop is up.
+- F11 and Alt+F4 stay with the render window. It drops all other key messages.
+- Raw input belongs to the whole process. If another part takes the keyboard, the thread sees it within 250 ms and the window's messages are used again,
+  also for the keys that play.
+- With `externalOverlay` the game uses window messages, because the overlay must get them first.
+
+## How frames and keys travel
+
+`game-presentation.jsonl` in the folder of the run says how frames and keys reached the game. The launcher's summary of a run reads it. The folder is
+`PBD_TICK_PROBE_OUTPUT`, and only with `PBD_TICK_PROBE_PAGES` set and both absolute. A writer thread appends the rows.
+
+| Row | Fields | Written |
+|---|---|---|
+| `present` | `hosted`, `flip_model`, `present_mode` (the number of the `VkPresentModeKHR`) | With the first swap chain, then at each change |
+| `keyboard` | `raw` | At the start, and when raw input is lost |

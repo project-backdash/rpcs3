@@ -162,18 +162,57 @@ PBD_TEST(PbdStageBlur, OnlyTheExactResolveDrawMatches)
 		change(draw);
 		return !matches(draw);
 	};
-	check(rejected([](draw_facts& d) { d.fragment_hash ^= 1; }));
-	check(rejected([](draw_facts& d) { d.vertex_hash ^= 1; }));
-	check(rejected([](draw_facts& d) { d.elements = 6; }));
-	check(rejected([](draw_facts& d) { d.triangle_strip = false; }));
-	check(rejected([](draw_facts& d) { d.target_width = 2048; }));
-	check(rejected([](draw_facts& d) { d.target_height = 1792; }), "a draw into the offscreen scene target is not the pass");
-	check(rejected([](draw_facts& d) { d.depth_target = true; }));
-	check(rejected([](draw_facts& d) { d.depth_test = true; }));
-	check(rejected([](draw_facts& d) { d.blend = true; }), "a blended full-screen quad with the same programs is not the pass");
-	check(rejected([](draw_facts& d) { d.texture_units = 3; }));
-	check(rejected([](draw_facts& d) { d.samples_render_target = false; }), "a quad sampling a plain texture is not the pass");
-	check(rejected([](draw_facts& d) { d.fragment_ucode = d.fragment_ucode.first(512); }));
+	check(rejected([](draw_facts& d)
+		{
+			d.fragment_hash ^= 1;
+		}));
+	check(rejected([](draw_facts& d)
+		{
+			d.vertex_hash ^= 1;
+		}));
+	check(rejected([](draw_facts& d)
+		{
+			d.elements = 6;
+		}));
+	check(rejected([](draw_facts& d)
+		{
+			d.triangle_strip = false;
+		}));
+	check(rejected([](draw_facts& d)
+		{
+			d.target_width = 2048;
+		}));
+	check(rejected([](draw_facts& d)
+			  {
+				  d.target_height = 1792;
+			  }),
+		"a draw into the offscreen scene target is not the pass");
+	check(rejected([](draw_facts& d)
+		{
+			d.depth_target = true;
+		}));
+	check(rejected([](draw_facts& d)
+		{
+			d.depth_test = true;
+		}));
+	check(rejected([](draw_facts& d)
+			  {
+				  d.blend = true;
+			  }),
+		"a blended full-screen quad with the same programs is not the pass");
+	check(rejected([](draw_facts& d)
+		{
+			d.texture_units = 3;
+		}));
+	check(rejected([](draw_facts& d)
+			  {
+				  d.samples_render_target = false;
+			  }),
+		"a quad sampling a plain texture is not the pass");
+	check(rejected([](draw_facts& d)
+		{
+			d.fragment_ucode = d.fragment_ucode.first(512);
+		}));
 
 	// Weights that are not one blur kernel keep the original draw.
 	auto edited = ucode;

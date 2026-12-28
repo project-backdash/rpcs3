@@ -720,6 +720,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 {
 	const u64 op_start_time = get_guest_system_time();
 
+	// PBD: a look the player tries on in the game's shop must not reach the game's own save. Loading is not affected.
 	if (pbd::custom_editor::blocks_saves(static_cast<u64>(Emu.GetEmulationIdentifier())) &&
 		operation != SAVEDATA_OP_AUTO_LOAD && operation != SAVEDATA_OP_LIST_AUTO_LOAD &&
 		operation != SAVEDATA_OP_LIST_LOAD && operation != SAVEDATA_OP_FIXED_LOAD)

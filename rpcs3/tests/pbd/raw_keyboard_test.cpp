@@ -1,11 +1,17 @@
 #include "pbd_test.h"
 
-#include "rpcs3qt/pbd_raw_keyboard.h"
+#include "Emu/PBD/core/input/pbd_controller_mapper.h"
+#include "Emu/PBD/platform/windows/pbd_raw_keyboard.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 using pbd::test::check;
 
@@ -13,8 +19,8 @@ namespace
 {
 	using namespace pbd::raw_keyboard;
 
-	constexpr std::uint16_t vk_return = 0x0d, vk_left = 0x25, vk_home = 0x24, vk_a = 0x41, vk_numpad7 = 0x67,
-							vk_divide = 0x6f;
+	constexpr std::uint16_t vk_shift = 0x10, vk_control = 0x11, vk_menu = 0x12, vk_lwin = 0x5b, vk_return = 0x0d,
+							vk_left = 0x25, vk_home = 0x24, vk_a = 0x41, vk_numpad7 = 0x67, vk_divide = 0x6f;
 
 	report down(std::uint16_t make_code, std::uint16_t vkey, std::uint16_t flags = 0, std::uint32_t message = wm_keydown)
 	{
@@ -84,6 +90,30 @@ PBD_TEST(PbdRawKeyboard, PositionBindingsUseTheScanEvenWhenTheVirtualKeyDiffers)
 	check(!keys.pressed("Scan:124:5186", no_symbol));
 }
 
+// While raw input is lost the levels come from the window's messages.
+PBD_TEST(PbdRawKeyboard, AWindowMessageMovesTheLevelsOfItsReport)
+{
+	const auto no_name = [](std::string_view)
+	{
+		return false;
+	};
+	key_levels levels;
+	translator keys;
+	const auto window = [&](const report& key)
+	{
+		levels.observe(only(keys, key).raw());
+	};
+	window(down(0x24, 0x4a));
+	window(down(0x1c, vk_return, key_e0));
+	check(levels.pressed("Scan:36:4a", no_name) && levels.pressed("Num+Enter", no_name) && !levels.pressed("Return", no_name));
+	window(down(0x24, 0x4a));
+	check(levels.pressed("Scan:36:4a", no_name), "a repeat keeps the key down");
+	window(up(0x24, 0x4a));
+	window(up(0x1c, vk_return, key_e0));
+	window(down(0x1c, vk_return));
+	check(!levels.pressed("Scan:36:4a", no_name) && !levels.pressed("Num+Enter", no_name) && levels.pressed("Return", no_name));
+}
+
 PBD_TEST(PbdRawKeyboard, NumpadKeysMatchTheWindowMessages)
 {
 	translator keys;
@@ -147,6 +177,41 @@ PBD_TEST(PbdRawKeyboard, ModifiersComeFromTheKeysThisSideHolds)
 			"focus loss releases the remaining modifier scan");
 		check(keys.release_all().empty());
 	}
+}
+
+PBD_TEST(PbdRawKeyboard, KeyboardBindingsKeepTheTwoEnterKeysDistinct)
+{
+	namespace pad = pbd::controllers;
+	key_levels physical;
+	std::array<std::vector<std::string>, pad::count> keys;
+	keys[pad::cross] = {"Return"};
+	keys[pad::circle] = {"Num+Enter"};
+	keys[pad::square] = {"J"};
+	keys[pad::l1] = {"Ctrl Right"};
+	const auto sample = [&]
+	{
+		return pad::sample_keyboard(keys, [&](std::string_view key)
+			{
+				return physical.pressed(key, [](std::string_view name)
+					{
+						return name == "J" || name == "Ctrl Right";
+					});
+			});
+	};
+	constexpr auto other = pad::bit(pad::square) | pad::bit(pad::l1);
+	check(sample().buttons == other);
+	physical.observe({0x1c, 0, 0x0d, wm_keydown});
+	check(sample().buttons == (other | pad::bit(pad::cross)), "main Enter contributes only its own binding");
+	physical.observe({0x1c, key_e0, 0x0d, wm_keydown});
+	check(sample().buttons == (other | pad::bit(pad::cross) | pad::bit(pad::circle)), "both physical Enter keys contribute their bindings");
+	physical.observe({0x1c, key_break, 0x0d, wm_keyup});
+	check(sample().buttons == (other | pad::bit(pad::circle)), "keypad Enter remains held after main Enter releases");
+	physical.observe({0x1c, key_e0 | key_break, 0x0d, wm_keyup});
+	check(sample().buttons == other);
+	physical.observe({0x1c, key_e0, 0x0d, wm_keydown});
+	check(sample().buttons == (other | pad::bit(pad::circle)), "keypad Enter alone cannot press main Enter's action");
+	physical.clear();
+	check(sample().buttons == other, "registration loss releases both Enter bindings");
 }
 
 PBD_TEST(PbdRawKeyboard, LosingTheFocusReleasesEveryHeldKeyOnce)
@@ -255,6 +320,16 @@ PBD_TEST(PbdRawKeyboard, AnotherKeyboardRegistrationSendsKeysBackToTheWindow)
 	counters seen;
 	sink keys(make_sink(seen));
 	check(keys.active());
+	const key_message j{wm_keydown, 0x4a, 1u | (0x24u << 16)};
+	const auto j_down = [&]()
+	{
+		return keys.levels().pressed("Scan:36:4a", [](std::string_view)
+			{
+				return false;
+			});
+	};
+	keys.window_key(j);
+	check(!j_down(), "the registered keyboard answers for the window");
 	const HWND other = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
 	const RAWINPUTDEVICE keyboard{0x01, 0x06, RIDEV_INPUTSINK, other};
 	check(other && RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard)));
@@ -269,6 +344,14 @@ PBD_TEST(PbdRawKeyboard, AnotherKeyboardRegistrationSendsKeysBackToTheWindow)
 			  }),
 		"the loss callback completes");
 	check(seen.lost == 1, "and says so once");
+	keys.window_key(j);
+	check(j_down(), "the default keys are places on the keyboard and work on");
+	keys.release();
+	check(eventually([&]()
+			  {
+				  return !j_down();
+			  }),
+		"no key stays down when the window loses the focus");
 	const RAWINPUTDEVICE remove{0x01, 0x06, RIDEV_REMOVE, nullptr};
 	RegisterRawInputDevices(&remove, 1, sizeof(remove));
 	DestroyWindow(other);

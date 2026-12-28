@@ -85,7 +85,7 @@ pad_thread::~pad_thread()
 void pad_thread::Init()
 {
 	std::lock_guard lock(pad::g_pad_mutex);
-	m_pbd_match.swap_if_bound(m_pads, m_pads_connected);
+	m_pbd_match.swap_if_bound(m_pads, m_pads_connected); // PBD: the ports of a match go back to their own slots while they are rebuilt
 
 	// Reset mouse-based gyro state
 	m_mouse_gyro.set_enabled(g_cfg.io.mouse_based_gyro_enabled.get());
@@ -158,6 +158,7 @@ void pad_thread::Init()
 		input_log.notice("Reloaded empty pad config");
 	}
 
+	// PBD: the ports the fork's own controllers take. No pad handler of RPCS3 opens a device for those.
 	const auto pbd_ports = pbd_configure_ports([&](u32 port)
 		{
 			return pad_settings[port].is_ldd_pad;
@@ -264,7 +265,7 @@ void pad_thread::Init()
 	}
 
 	// Initialize active mouse and keyboard. Activate pad handler if one exists.
-	m_pbd_match.swap_if_bound(m_pads, m_pads_connected);
+	m_pbd_match.swap_if_bound(m_pads, m_pads_connected); // PBD: and from there to the sides of the match
 	input::set_mouse_and_keyboard(m_handlers.contains(pad_handler::keyboard) ? input::active_mouse_and_keyboard::pad : input::active_mouse_and_keyboard::emulated);
 	if (m_pbd_takeover)
 		m_pbd_takeover->ports_rebuilt();
@@ -313,7 +314,7 @@ void pad_thread::apply_copilots()
 		return (value - 128) / 127.0f;
 	};
 
-	std::unique_lock lock(pad::g_pad_mutex);
+	std::lock_guard lock(pad::g_pad_mutex);
 
 	for (auto& pad : m_pads)
 	{
@@ -404,10 +405,6 @@ void pad_thread::apply_copilots()
 			stick.m_value = static_cast<u16>(std::round(std::clamp(accumulated_value * 127.0f + 128.0f, 0.0f, 255.0f)));
 		}
 	}
-
-	// Device discovery and settings reads must not hold up the game's cellPad reads.
-	lock.unlock();
-	pbd_update_controllers();
 }
 
 void pad_thread::update_pad_states()
@@ -584,6 +581,7 @@ void pad_thread::operator()()
 		}
 
 		pbd_poll_controllers();
+
 		// Update variables
 		const bool needs_reset = pad::g_reset && pad::g_reset.exchange(false);
 		const pad_handler_mode new_pad_mode = g_cfg.io.pad_mode.get();
@@ -628,6 +626,7 @@ void pad_thread::operator()()
 		}
 
 		apply_copilots();
+		pbd_update_controllers(); // Not under the pad lock: finding devices and reading settings must not hold up the game's reads.
 
 		if (Emu.IsRunning())
 		{

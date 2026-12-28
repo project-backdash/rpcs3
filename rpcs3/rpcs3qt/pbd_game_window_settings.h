@@ -1,6 +1,7 @@
 #pragma once
 
-#include "Emu/PBD/core/display/pbd_settings_runtime.h"
+#include "Emu/PBD/core/display/pbd_settings_controller.h"
+#include "Emu/PBD/core/display/pbd_settings_launcher.h"
 #include "Emu/PBD/core/input/pbd_controller_display.h"
 #include "util/types.hpp"
 
@@ -18,8 +19,9 @@ class QPointF;
 
 namespace pbd::game_window
 {
-	// The in-game Settings menu (pbd::settings_menu, Emu/PBD/core/display) in Practice, replays and spectating, on the game window's
-	// thread. Its timer reads the controller there, so the menu answers while the game waits or is paused.
+	// The in-game Settings menu (pbd::settings_menu, Emu/PBD/core/display) of a run that offers it: online sets, offline play,
+	// Practice, replays and spectating. It lives on the game window's thread, where its timer reads the controller, so the menu
+	// answers while the game waits or is paused.
 	class settings_menu
 	{
 	public:
@@ -58,6 +60,7 @@ namespace pbd::game_window
 			// What the changes file holds (nothing changed yet: no file is written).
 			std::string written;
 			std::string menu_state_written;
+			bool menu_state_failed = false; // said once in the log
 			// Where Return to Launcher and Exit Game write their request (PBD_NAVIGATE_REQUEST); without it Esc opens Settings directly.
 			std::optional<std::filesystem::path> navigate_file = pbd::settings_menu::navigate_path();
 			// After either is chosen the launcher ends this run as its own End or Stop would. If the game still runs at
@@ -72,11 +75,16 @@ namespace pbd::game_window
 		state m_state;
 		QTimer m_timer;
 
+		bool fullscreen() const;
+		void show_pointer();
 		void tick();
 		void grant_launcher_foreground();
 		void stop_polling();
 		bool suppress_for_broadcast();
 		void poll_closed(const std::optional<u16>& held);
+		void follow_hud_view();
+		void follow_launcher();
+		bool close_unanswered_leave();
 		void refresh_inputs();
 		void list_outputs();
 		void take_values();
@@ -90,5 +98,6 @@ namespace pbd::game_window
 		void write_changes();
 		void write_menu_state();
 		std::optional<std::pair<float, float>> canvas_point(const QPointF& position);
+		void point_in_menu(QEvent* ev);
 	};
 } // namespace pbd::game_window

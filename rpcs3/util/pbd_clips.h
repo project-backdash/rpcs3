@@ -23,6 +23,8 @@ namespace pbd::clips
 		bool background = false;
 		bool recording = false;
 		std::string encoder, saved, error;
+		// Counts the errors, so that the same one reported again is told again.
+		std::uint64_t errors = 0;
 		std::uint64_t dropped = 0;
 	};
 
@@ -42,6 +44,10 @@ namespace pbd::clips
 		{
 			return true;
 		}
+		bool needs_every_sample() const override
+		{
+			return true;
+		}
 		bool offer_frame(std::vector<u8>& frame, u32 pitch, u32 width, u32 height, s32 pixel_format, usz timestamp_ms) override;
 		bool offer_samples(const u8* buf, u32 sample_count, u16 channels, usz timestamp_us) override;
 		void frame_dropped() override;
@@ -52,15 +58,11 @@ namespace pbd::clips
 	// Auxiliary pad buttons have no PS3 input bits. These requests do not touch the game's pad state.
 	void request_save();
 	void request_record();
-	unsigned take_requests();
-	bool hardware_available();
-} // namespace pbd::clips
-
-#include "Emu/PBD/core/util/pbd_platform.h"
-namespace pbd::clips
-{
-	inline platform::availability availability() noexcept
+	struct pad_requests
 	{
-		return platform::query(platform::service::clip_encoding);
-	}
+		bool save = false, record = false;
+	};
+	pad_requests take_requests();
+	// Whether the recorder can work here: it starts the video encoder the way the recorder does, and closes it again.
+	bool hardware_available();
 } // namespace pbd::clips

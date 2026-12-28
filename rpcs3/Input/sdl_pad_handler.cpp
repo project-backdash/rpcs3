@@ -3,6 +3,7 @@
 #include "stdafx.h"
 #include "sdl_pad_handler.h"
 #include "sdl_instance.h"
+#include "pbd_menu_input.h"
 #include "Emu/system_utils.hpp"
 #include "Emu/system_config.h"
 
@@ -1121,15 +1122,8 @@ std::unordered_map<u32, u16> sdl_pad_handler::get_button_values(const std::share
 		}
 	}
 
-	const bool touch_was_down = dev->practice_touchpad.down;
-	const auto system = dev->practice_touchpad.update(values[SDLKeyCodes::Touchpad] != 0, touch_x,
-		pbd::practice::controls::touchpad_enabled());
-	if (system && !touch_was_down)
-		sdl_log.notice("Practice: touchpad click is %s", dev->practice_touchpad.describe());
-	if (system & 0x0100)
-		values[SDLKeyCodes::Back] = 255;
-	if (system & 0x0800)
-		values[SDLKeyCodes::Start] = 255;
+	pbd::menu_input::apply_touchpad_click(dev->practice_touchpad, values, SDLKeyCodes::Touchpad, SDLKeyCodes::Back,
+		SDLKeyCodes::Start, touch_x, sdl_log);
 	return values;
 }
 

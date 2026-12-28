@@ -6,7 +6,7 @@
 #include "Emu/System.h"
 #include "Utilities/File.h"
 #include "util/logs.hpp"
-#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -22,20 +22,15 @@ namespace pbd
 		{
 			try
 			{
-#ifdef _WIN32
-				const wchar_t* requested = pbd::configuration::current().find_wide("PBD_INPUT_TAPE");
-#else
-				const char* requested = pbd::configuration::current().find("PBD_INPUT_TAPE");
-#endif
+				const auto* requested = pbd::configuration::current().find_native("PBD_INPUT_TAPE");
 				if (!requested || !*requested)
 					return pad_input_script{};
-				if (Emu.GetTitleID() != pbd::supported_game::title_id)
+				if (!pbd::supported_title::running())
 					throw input_script_error{"Diagnostic tape is restricted to NPUB30009"};
 				const std::filesystem::path path(requested);
 				if (!path.is_absolute())
 					throw input_script_error{"PBD_INPUT_TAPE must be an absolute path"};
-				const auto utf8 = path.u8string();
-				fs::file file(std::string(utf8.begin(), utf8.end()), fs::read + fs::isfile);
+				fs::file file(pbd::env::to_utf8(path), fs::read + fs::isfile);
 				if (!file)
 					throw input_script_error{"Input tape missing"};
 				const auto size = file.size();

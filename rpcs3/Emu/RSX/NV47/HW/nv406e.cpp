@@ -5,9 +5,10 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/system_config.h"
 #include "Emu/PBD/core/replay/pbd_replay_pacing.h"
-#include "Emu/PBD/core/replay/pbd_replay_viewer_menu.h"
+#include "Emu/PBD/core/replay/pbd_replay_viewer_presentation.h"
 #include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 #include "Emu/PBD/core/session/pbd_session_wait.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 
 #include "context_accessors.define.h"
 
@@ -62,8 +63,9 @@ namespace rsx
 			u64 last_check_val = start;
 
 			// Record only: the frame handshake (label 253) waits for the guest's NEXT present; while parked here
-			// the renderer has consumed everything up to the end of the last present (the bounded wait at window start polls this).
-			const bool pbd_handshake = addr == ctx->fw.label_addr + 0xFD0;
+			// the renderer has consumed everything up to the end of the last present. The restore of Take Control waits for that;
+			// a correction only notes it in its row.
+			const bool pbd_handshake = pbd::supported_title::running() && addr == ctx->fw.label_addr + 0xFD0;
 			if (pbd_handshake)
 			{
 				RSX(ctx)->pbd_pacing.handshake_waits.fetch_add(1, std::memory_order_relaxed);
@@ -107,10 +109,10 @@ namespace rsx
 				}
 
 				const bool pbd_paused_viewer = pbd_handshake && !ctx->in_begin_end &&
-				                               ::pbd::replay_viewer::presentation.enabled.load(std::memory_order_relaxed) &&
-				                               ::pbd::replay_viewer::presentation.paused.load(std::memory_order_relaxed);
-				const bool pbd_network_hold = ::pbd::peer_recovery::refresh_at_handshake(pbd_handshake, ctx->in_begin_end,
-					::pbd::session_wait::recovering().load(std::memory_order_acquire), ::pbd::session_wait::showing().load(std::memory_order_acquire));
+				                               pbd::replay_viewer::presentation.enabled.load(std::memory_order_relaxed) &&
+				                               pbd::replay_viewer::presentation.paused.load(std::memory_order_relaxed);
+				const bool pbd_network_hold = pbd::peer_recovery::refresh_at_handshake(pbd_handshake, ctx->in_begin_end,
+					pbd::session_wait::recovering().load(std::memory_order_acquire), pbd::session_wait::showing().load(std::memory_order_acquire));
 				const bool pbd_controlled_pause = pbd_paused_viewer || pbd_network_hold;
 				// A deliberate host pause cannot be a guest semaphore timeout; resume keeps the normal timeout.
 				if (pbd_controlled_pause)

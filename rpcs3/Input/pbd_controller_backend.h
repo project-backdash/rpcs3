@@ -7,11 +7,11 @@ namespace pbd::controllers
 {
 	class backend
 	{
-		struct impl;
+		class impl;
 		std::unique_ptr<impl> m;
 
 	public:
-		explicit backend(std::string config, bool standalone = false);
+		explicit backend(const std::string& settings_file, bool standalone = false);
 		~backend();
 		bool available() const;
 		state poll(bool focused, bool typing = false, std::string_view locked = {});
@@ -24,19 +24,10 @@ namespace pbd::controllers
 		std::uint16_t dpad() const;
 	};
 
-	// A hidden, parent-bound stream of normalized and raw SDL samples for the launcher.
+	// A hidden, parent-bound stream of normalized and raw SDL samples for the launcher (pbd_controller_stream.cpp).
 	int run_controller_stream(int argc, char** argv);
 
 	// The keyboard's Up arrow, held in the game window: a watcher without PBD's controllers reads it as the HUD button.
 	// The caller checks the window focus.
 	bool up_arrow() noexcept;
-} // namespace pbd::controllers
-
-#include "Emu/PBD/core/util/pbd_platform.h"
-namespace pbd::controllers
-{
-	inline platform::availability availability() noexcept
-	{
-		return platform::query(platform::service::controller_stream);
-	}
 } // namespace pbd::controllers

@@ -1,24 +1,49 @@
-# Record the committed native tree independently of compiler, OS and executable bytes.
+# Record the native source tree independently of compiler, OS and executable bytes. Source with local changes gets an
+# identity of its own, so its build only meets a build of the same changes. RELEASE_BUILD refuses such source.
 cmake_minimum_required(VERSION 3.20)
 if(NOT DEFINED SOURCE_ROOT OR NOT DEFINED OUTPUT_HEADER)
     message(FATAL_ERROR "SOURCE_ROOT and OUTPUT_HEADER are required")
 endif()
 find_package(Git REQUIRED)
-execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${SOURCE_ROOT}" diff --quiet HEAD --
-    RESULT_VARIABLE dirty)
-if(NOT dirty EQUAL 0)
-    message(FATAL_ERROR "Commit native source changes before recording its build family")
-endif()
-execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${SOURCE_ROOT}" ls-files --others --exclude-standard
-    OUTPUT_VARIABLE untracked RESULT_VARIABLE untracked_result)
-if(NOT untracked_result EQUAL 0 OR NOT untracked STREQUAL "")
-    message(FATAL_ERROR "Native source has untracked files; its build tree is not complete")
-endif()
-execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${SOURCE_ROOT}" rev-parse "HEAD^{tree}"
+set(git "${GIT_EXECUTABLE}" -C "${SOURCE_ROOT}" -c core.quotepath=false)
+execute_process(COMMAND ${git} rev-parse "HEAD^{tree}"
     OUTPUT_VARIABLE source_tree OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE tree_result)
 string(LENGTH "${source_tree}" tree_length)
 if(NOT tree_result EQUAL 0 OR NOT tree_length EQUAL 40 OR NOT source_tree MATCHES "^[0-9a-f]+$")
     message(FATAL_ERROR "Native source tree could not be recorded")
+endif()
+# .gitmodules hides edits inside submodules, but the build compiles them. Untracked files there are build output.
+set(diff diff --no-ext-diff --no-textconv --ignore-submodules=untracked)
+execute_process(COMMAND ${git} ${diff} --name-only HEAD --
+    OUTPUT_VARIABLE edited RESULT_VARIABLE edited_result ENCODING UTF8)
+execute_process(COMMAND ${git} ls-files --others --exclude-standard
+    OUTPUT_VARIABLE untracked RESULT_VARIABLE untracked_result ENCODING UTF8)
+if(NOT edited_result EQUAL 0 OR NOT untracked_result EQUAL 0)
+    message(FATAL_ERROR "Git could not compare the native source with its commit")
+endif()
+if(NOT "${edited}${untracked}" STREQUAL "")
+    string(REGEX REPLACE "([^\n]+)" "  \\1" changes "${edited}${untracked}")
+    if(RELEASE_BUILD)
+        message(FATAL_ERROR "A release build needs committed source. These files differ from the commit:\n${changes}")
+    endif()
+    message(WARNING "This build can only play against a build with the same local changes:\n${changes}")
+    execute_process(COMMAND ${git} -c core.safecrlf=false ${diff} --full-index --submodule=diff HEAD --
+        COMMAND ${git} hash-object --stdin
+        OUTPUT_VARIABLE edits RESULTS_VARIABLE edit_results)
+    if(NOT edit_results STREQUAL "0;0")
+        message(FATAL_ERROR "Local changes to the native source could not be recorded")
+    endif()
+    set(local_source "pbd-local-source-v1\n${source_tree}\n${edits}")
+    string(REPLACE "\n" ";" paths "${untracked}")
+    foreach(path IN LISTS paths)
+        # Another repository or a broken link in the tree counts by its name.
+        set(digest "")
+        if(EXISTS "${SOURCE_ROOT}/${path}" AND NOT IS_DIRECTORY "${SOURCE_ROOT}/${path}")
+            file(SHA256 "${SOURCE_ROOT}/${path}" digest)
+        endif()
+        string(APPEND local_source "${path} ${digest}\n")
+    endforeach()
+    string(SHA1 source_tree "${local_source}")
 endif()
 file(READ "${SOURCE_ROOT}/tools/pbd_build_family.json" config)
 string(JSON session_rules GET "${config}" sessionRules)
@@ -33,7 +58,7 @@ if(netplay STREQUAL "" OR custom_netplay STREQUAL "")
 endif()
 set(identity "pbd-native-family-v1\n${source_tree}\n${session_rules}\n${netplay},${custom_netplay}\n${replay_format}\n")
 string(SHA256 family "${identity}")
-set(content "// Generated from the clean native source tree at build time.\n#pragma once\n#define PBD_NATIVE_BUILD_MARKER \"PBD_NATIVE_FAMILY_V1_${family}_${source_tree}\"\n")
+set(content "// Generated from the native source tree at build time.\n#pragma once\n#define PBD_NATIVE_BUILD_MARKER \"PBD_NATIVE_FAMILY_V1_${family}_${source_tree}\"\n")
 if(EXISTS "${OUTPUT_HEADER}")
     file(READ "${OUTPUT_HEADER}" previous)
 endif()

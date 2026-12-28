@@ -10,6 +10,8 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace vk
 {
@@ -222,7 +224,8 @@ namespace vk
 
 		void destroy(bool = true) override;
 
-		std::pair<VkSurfaceCapabilitiesKHR, bool> init_surface_capabilities();
+		// Nothing when the driver has lost the surface; last_create_result() then says so.
+		std::optional<std::pair<VkSurfaceCapabilitiesKHR, bool>> init_surface_capabilities();
 
 		using WSI_swapchain_base::init;
 		bool init() override;

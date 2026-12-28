@@ -4,14 +4,16 @@
 #include "util/types.hpp"
 #include "Utilities/geometry.h"
 
+#include <QtCore/qnamespace.h>
+
 #include <utility>
 
 class gs_frame;
 class QEvent;
+class QMouseEvent;
 class QShowEvent;
 class QKeySequence;
 class QPointF;
-class QWindow;
 
 namespace pbd::game_window
 {
@@ -39,6 +41,9 @@ namespace pbd::game_window
 		static game_area area(gs_frame& frame);
 		// A Qt position, in device-independent pixels, as physical pixels of the window.
 		static std::pair<float, float> pixels(gs_frame& frame, const game_area& area, const QPointF& position);
+		// Whether `ev` clicks `button`. QWindow sends the second press of a double click before its double-click notice, so only
+		// a press clicks: two fast clicks change a setting twice, not three times.
+		static bool clicks(const QEvent& ev, Qt::MouseButton button);
 
 	private:
 		static bool hosted_event(gs_frame& frame, QEvent* ev);
@@ -46,17 +51,8 @@ namespace pbd::game_window
 		static bool replay_pointer(gs_frame& frame, QEvent* ev);
 		static bool spectator_pointer(gs_frame& frame, QEvent* ev);
 		static bool practice_pointer(gs_frame& frame, QEvent* ev);
+		static void practice_mouse(gs_frame& frame, const QMouseEvent& mouse);
 		static void practice_point(gs_frame& frame, const QPointF& position, bool choose);
+		static void show_arrow(gs_frame& frame);
 	};
-
-	// In a session the game runs on two PCs in lockstep, and some shortcuts would act on this PC alone; they are ignored.
-	bool session_ignores_shortcut(gui::shortcuts::shortcut shortcut_key, const QKeySequence& key_sequence);
-
-	// PBD_QUIET_WINDOW=1: the process plays the game unattended for the launcher's first-time setup
-	// while the player keeps using the PC, so its window stays beyond the right edge of the virtual desktop.
-	bool quiet_window();
-	// Keeps a quiet window off screen when it is shown; false (and nothing done) for any other run.
-	bool keep_quiet_window_off_screen(QWindow& window);
-	// Shows a quiet window off screen without taking the focus; false (and nothing done) for any other run.
-	bool show_quiet_window(QWindow& window);
 } // namespace pbd::game_window

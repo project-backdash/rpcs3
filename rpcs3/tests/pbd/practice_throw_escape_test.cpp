@@ -1,7 +1,7 @@
 #include "pbd_test.h"
 
 #include "Emu/PBD/core/practice/pbd_practice_throw_escape.h"
-#include "Emu/PBD/core/practice/pbd_practice_controls.h"
+#include "Emu/PBD/core/practice/pbd_practice_button_map.h"
 
 #include <vector>
 
@@ -13,7 +13,7 @@ namespace
 	constexpr std::uint16_t neutral = 0, button_1 = 0x0080, button_2 = 0x0010, buttons_1_2 = 0x0090;
 } // namespace
 
-PBD_TEST(PbdPracticeThrowEscape, OptionsAndBreakWords)
+PBD_TEST(PbdPracticeThrowEscape, ABreakPressesItsStockButtons)
 {
 	check(static_cast<std::uint32_t>(throw_escape_option::none) == 0 && static_cast<std::uint32_t>(throw_escape_option::random) == 2,
 		"the options are numbered in menu order");
@@ -25,7 +25,7 @@ PBD_TEST(PbdPracticeThrowEscape, OptionsAndBreakWords)
 	check(throw_escape_word(0) == 0 && throw_escape_word(4) == 0 && throw_escape_word(~0u) == 0, "nothing else presses a button");
 }
 
-PBD_TEST(PbdPracticeThrowEscape, NoneAllRandom)
+PBD_TEST(PbdPracticeThrowEscape, NoneNeverBreaksAllAlwaysAndRandomByItsWord)
 {
 	for (std::uint32_t word = 0; word < 64; ++word)
 	{
@@ -35,7 +35,7 @@ PBD_TEST(PbdPracticeThrowEscape, NoneAllRandom)
 	}
 }
 
-PBD_TEST(PbdPracticeThrowEscape, OnePressThenLetsGo)
+PBD_TEST(PbdPracticeThrowEscape, TheBreakIsPressedOnceAndThePortIsLetGo)
 {
 	throw_escape_control control;
 	const throw_escape_view open{0x2166e000, 1, 0}, taken{0x2166e000, 1, 1};
@@ -49,7 +49,7 @@ PBD_TEST(PbdPracticeThrowEscape, OnePressThenLetsGo)
 	check(control.fresh(open), "the next throw is decided again");
 }
 
-PBD_TEST(PbdPracticeThrowEscape, MissedPressIsFreshAgain)
+PBD_TEST(PbdPracticeThrowEscape, AMissedPressIsDecidedAgain)
 {
 	throw_escape_control control;
 	const throw_escape_view open{0x2166e04c, 3, 0};
@@ -61,7 +61,7 @@ PBD_TEST(PbdPracticeThrowEscape, MissedPressIsFreshAgain)
 	check(!control.next(open) && !control.fresh(open), "and does not start again in the same throw");
 }
 
-PBD_TEST(PbdPracticeThrowEscape, KeptThrowsAndNewThrows)
+PBD_TEST(PbdPracticeThrowEscape, EachThrowIsDecidedOnItsOwn)
 {
 	throw_escape_control control;
 	const throw_escape_view first{0x2166e000, 2, 0}, second{0x2166e098, 2, 0};

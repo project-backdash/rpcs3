@@ -17,7 +17,14 @@ namespace
 	// A battle whose last boundary call ended at 100 s while the other PC's input keeps arriving.
 	pbd::session_health::stall_facts battle_at(std::uint64_t now_ns)
 	{
-		return {.idle = true, .battle = true, .held = false, .boundary_seen = true, .quiet_from_ns = 100 * second, .now_ns = now_ns, .peer_heard_us = now_ns / 1000 - 16'000, .now_us = now_ns / 1000};
+		return {.idle = true,
+			.battle = true,
+			.held = false,
+			.boundary_seen = true,
+			.quiet_from_ns = 100 * second,
+			.now_ns = now_ns,
+			.peer_heard_us = now_ns / 1000 - 16'000,
+			.now_us = now_ns / 1000};
 	}
 
 	struct record
@@ -31,18 +38,25 @@ namespace
 		record result{};
 		for (std::size_t i = 0; i < result.state.size(); ++i)
 			result.state[i] = static_cast<unsigned char>(i * 7 + 3);
-		result.header = {.magic = pbd::shader_build::record_magic, .version = pbd::shader_build::record_version, .vendor_id = 0x1002, .device_id = 0x747e, .options = options, .state_bytes = static_cast<std::uint32_t>(result.state.size()), .reserved = 0};
+		result.header = {.magic = pbd::shader_build::record_magic,
+			.version = pbd::shader_build::record_version,
+			.vendor_id = 0x1002,
+			.device_id = 0x747e,
+			.options = options,
+			.state_bytes = static_cast<std::uint32_t>(result.state.size()),
+			.reserved = 0};
 		return result;
 	}
 
 	std::string name_of(const record& value)
 	{
-		return pbd::shader_build::record_name(value.header.options, pbd::shader_build::fnv1a64(value.state.data(), value.state.size()));
+		return pbd::shader_build::record_name(value.header.options, pbd::shader_build::hash_state(value.state.data(), value.state.size()));
 	}
 
 	bool valid(const std::string& name, const record& value, std::uint64_t file_bytes = sizeof(pbd::shader_build::record_header) + 40)
 	{
-		return pbd::shader_build::record_valid(name, value.header, file_bytes, 0x1002, 0x747e, value.state.data(), static_cast<std::uint32_t>(value.state.size()));
+		return pbd::shader_build::record_valid(
+			name, value.header, file_bytes, 0x1002, 0x747e, value.state.data(), static_cast<std::uint32_t>(value.state.size()));
 	}
 } // namespace
 
@@ -210,12 +224,12 @@ PBD_TEST(PbdShaderBuild, ARecordIsAcceptedOnlyFromThisGpuIntactAndUnderItsOwnNam
 PBD_TEST(PbdShaderBuild, TheNewestValidRecordsAreTakenUpToTheLimit)
 {
 	using pbd::shader_build::record_file;
-	const auto name = [](int index)
+	const auto name = [](std::uint64_t index)
 	{
-		return pbd::shader_build::record_name(static_cast<std::uint64_t>(index), 0x1000 + index);
+		return pbd::shader_build::record_name(index, 0x1000 + index);
 	};
 	std::vector<record_file> files;
-	for (int index = 0; index < 100; ++index)
+	for (std::uint32_t index = 0; index < 100; ++index)
 		files.push_back({name(index), 1000 + index, 72});
 	files.push_back({name(200), 5000, 71});   // newest, but a torn write
 	files.push_back({"notes.txt", 6000, 72}); // not a record

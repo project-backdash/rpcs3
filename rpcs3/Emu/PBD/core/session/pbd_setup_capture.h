@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 // Hold setup captures at a frame boundary, with the requesting game still active.
@@ -18,12 +19,33 @@ namespace pbd::setup_capture
 		return path && *path;
 	}
 
-#if defined(_WIN32) && defined(PBD_DIAGNOSTIC_BUILD)
-	// Where the next savestate is written (PBD_NATIVE_CHECKPOINT_OUTPUT); the inspection probe sets it before it saves.
-	inline const wchar_t* checkpoint_output() noexcept
+	// Where the save path writes a savestate. A player's game and Setup use the ordinary place. A diagnostic build on
+	// Windows can be given a file of its own (PBD_NATIVE_CHECKPOINT_OUTPUT, an absolute path): the file must not exist yet,
+	// is compressed only when its name ends in .zst, and saving it removes no other savestate.
+	struct save_destination
 	{
-		return pbd::configuration::current().find_wide("PBD_NATIVE_CHECKPOINT_OUTPUT");
+		std::string file; // UTF-8; empty for the ordinary place
+
+		bool ordinary() const noexcept
+		{
+			return file.empty();
+		}
+		bool compressed() const noexcept
+		{
+			return ordinary() || file.ends_with(".zst");
+		}
+	};
+	inline save_destination savestate_destination()
+	{
+#if defined(_WIN32) && defined(PBD_DIAGNOSTIC_BUILD)
+		if (const auto named = pbd::configuration::current().path("PBD_NATIVE_CHECKPOINT_OUTPUT"); named.is_absolute())
+			return {pbd::env::to_utf8(named)};
+#endif
+		return {};
 	}
+
+#if defined(_WIN32) && defined(PBD_DIAGNOSTIC_BUILD)
+	// The inspection probe names its file just before it saves.
 	inline bool set_checkpoint_output(const wchar_t* path) noexcept
 	{
 		return pbd::env::set_wide("PBD_NATIVE_CHECKPOINT_OUTPUT", path);
@@ -36,12 +58,6 @@ namespace pbd::setup_capture
 	inline const wchar_t* probe_evidence() noexcept
 	{
 		return pbd::configuration::current().find_wide("PBD_NATIVE_PROBE_EVIDENCE");
-	}
-#elif defined(_WIN32)
-	// Player builds write every savestate to its ordinary path.
-	constexpr const wchar_t* checkpoint_output() noexcept
-	{
-		return nullptr;
 	}
 #endif
 	// The save path answers explicitly whether the capture may go on. Only an open guarded HLE call is transient here.

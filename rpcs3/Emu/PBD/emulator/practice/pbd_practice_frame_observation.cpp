@@ -1,12 +1,14 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
 #include "pbd_dummy_move_runtime.h"
 #include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
-#include "Emu/PBD/core/practice/pbd_practice_frames.h"
-#include "pbd_practice_start.h"
+#include "Emu/PBD/core/practice/pbd_move_data.h"
+#include "Emu/PBD/core/practice/pbd_practice_frame_calculator.h"
+#include "Emu/PBD/core/practice/pbd_practice_whiff.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
-
-namespace start = pbd::practice::start;
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 
 void pbd::session_runtime::practice_control_steps::observe_frame()
 {
@@ -17,274 +19,307 @@ void pbd::session_runtime::practice_control_steps::observe_frame()
 	practice.native.flag = pause.paused;
 	practice.native.menu_word = pause.valid && pause.menu != 0;
 	practice.native.paused = pbd::practice::controls::native_paused(pause.paused, practice.native.ran);
-	log_practice_select(index);
+	log_select(index);
 	// Gameplay runs after input conversion. The Practice frame counter advances exactly once between entrances only for an
 	// unpaused Practice frame.
-	const bool advancing = practice.history_pending && practice.boundary_counter_valid && pause.valid &&
+	const bool advancing = practice.completed.pending && practice.boundary_counter_valid && pause.valid &&
 	                       pause.counter == practice.boundary_counter + 1;
-	const bool counter_jump = practice.history_pending && practice.boundary_counter_valid && pause.valid &&
+	const bool counter_jump = practice.completed.pending && practice.boundary_counter_valid && pause.valid &&
 	                          pause.counter != practice.boundary_counter && pause.counter != practice.boundary_counter + 1;
 	practice.frame_advanced = advancing;
 	if (counter_jump)
 	{
-		practice.precision.reset();
+		practice.found.precision.reset();
 		practice.lessons.invalidate_capture();
 	}
-	update_input_history(advancing);
-	discard_unplayed_input(pause, advancing);
-	practice.history_pending = false;
-	practice.record_word_valid = false;
-	practice.play_before.valid = false;
-	practice.boundary_counter_valid = pause.valid;
-	practice.boundary_counter = pause.counter;
-	practice.view.inputs = practice.history.inputs();
-	update_damage(pause, advancing, counter_jump);
-	// The panels follow the Practice fight dispatcher, hiding at K.O. and selection. This path runs only on fresh
-	// boundaries, so the panels describe presented frames rather than correction re-execution.
-	{
-		u32 phase_mode = 0, phase_scene = 0, phase_pending = 0;
-		practice.view.fight_live = read_word(pbd::supported_game::game_mode_address, phase_mode) &&
-		                           read_word(pbd::supported_game::scene_address, phase_scene) &&
-		                           read_word(game_address::pending_phase, phase_pending) && pbd::practice::practice_fight(phase_mode, phase_scene, phase_pending);
-	}
-	memory_boundary();
-	pbd::practice::native::frame_boundary(pause.counter, pause.valid && practice.view.fight_live);
-	for (const auto& event : pbd::practice::native::frame_events())
-		practice_dummy_log(fmt::format("{\"type\":\"practice_frame_event\",\"boundary\":%u,\"counter\":%u,\"pc\":%u,\"side\":%u,\"move\":%u,\"cursor\":%u,\"queued\":%u,\"state\":%u,\"flags\":%u,\"window_start\":%u,\"window_end\":%u,\"target\":%u}\n",
-			index, event.counter, event.pc, event.side, event.move, event.cursor, event.queued, event.state, event.flags,
-			event.window_start, event.window_end, event.target));
-	pbd::practice::native::frame_events_clear();
-	publish_frame_data(pause);
-	if (!practice.rewind_quiet)
-		practice_dummy_log(fmt::format("{\"type\":\"practice_boundary\",\"index\":%u,\"boundary\":%u,\"counter\":%u,\"pause_read\":%s,\"paused\":%s,\"native_pause_state\":%u,\"native_pause_request\":%u,\"native_menu_state\":%u,\"session_mode\":%u,\"advancing\":%s}\n",
-			index, index, pause.counter, json_bool(pause.valid), json_bool(pause.paused), pause.blocked, pause.request, pause.menu, pause.mode, json_bool(advancing)));
-}
-
-void pbd::session_runtime::practice_control_steps::update_movement_streak()
-{
-	{
-		const u16 word = practice.history_words[0];
-		const auto& side = practice.history_sides[0];
-		if (const auto ended = practice.streak.frame(side ? pbd::practice::movement::oriented(word, *side) : word))
-		{
-			u32 p1_row = umax;
-			const bool has_move = ended->what != pbd::practice::streak::kind::wavedash || !read_word(game_address::selected_rows[0], p1_row) || p1_row > 0xff ||
-			                      pbd::practice::movement::wavedash_character(p1_row);
-			const bool shown = pbd::practice::shown_displays(practice.view).movement_streaks && has_move;
-			const char* kind = ended->what == pbd::practice::streak::kind::wavedash      ? "wavedash" :
-			                   ended->what == pbd::practice::streak::kind::single_cancel ? "single_cancel" :
-			                                                                               "backdash_cancel";
-			practice_dummy_log(fmt::format("{\"type\":\"practice_streak\",\"boundary\":%u,\"kind\":\"%s\",\"count\":%u,\"per_second\":%.3f,\"cancel_frames\":%.1f,\"shown\":%s}\n",
-				index, kind, ended->count, ended->per_second, ended->cancel_frames, json_bool(shown)));
-			if (shown)
-			{
-				practice.show_notice(pbd::practice::streak::text(*ended), std::chrono::milliseconds(pbd::practice::streak::shown_frames * 1000 / 60));
-			}
-		}
-	}
-}
-
-void pbd::session_runtime::practice_control_steps::update_input_precision()
-{
-	namespace precision = pbd::practice::precision;
-	namespace moves = pbd::practice::dummy_move;
-	const auto& side = practice.history_sides[0];
-	if (!side || practice.dummy.state == dummy_state::recording || practice.dummy.state == dummy_state::ready ||
-		!pbd::practice::native::boundary_readable(ppu))
-	{
-		practice.precision.reset();
-		return;
-	}
-	constexpr u32 actor = game_address::actor(0);
-	const u32 bank = moves::native_word(actor + 0x50), allocation = moves::native_word(actor + 0xc4);
-	precision::performed performed;
-	if (bank >= pbd::supported_game::data_block.begin && bank <= 0x7ffffd00 &&
-		pbd::move_list::table_member(bank, 0x1e0, 0x4c, allocation, 8192, moves::native_word) &&
-		pbd::practice::frames::attack_window(moves::native_half(allocation + 0x44), moves::native_half(allocation + 0x46), moves::native_half(allocation + 0x24)))
-	{
-		performed = {allocation, moves::native_half(actor + 0x96), moves::native_half(allocation + 0x44),
-			precision::move_name(moves::native_word(allocation), [](u32 address) -> u32
-				{
-					u8 value = 0;
-					return vm::try_access(address, &value, sizeof(value), false) ? value : umax;
-				})};
-	}
-	practice.precision.frame(pbd::practice::movement::oriented(practice.history_words[0], *side),
-		moves::native_half(actor + 0x42), performed);
-}
-
-void pbd::session_runtime::practice_control_steps::discard_unplayed_input(const practice_pause_observation& pause, bool advancing)
-{
-	if (practice.play_before.valid && !advancing && practice.dummy.state == dummy_state::playing &&
-		practice.dummy.preview == practice.play_before.preview)
-	{
-		const auto& before = practice.play_before;
-		practice.dummy.have_play_slot = before.have_slot;
-		practice.dummy.play_slot = before.slot;
-		practice.dummy.play_pos = before.position;
-		practice.dummy.wait = before.wait;
-		practice.dummy.rng = before.rng;
-		practice.dummy.cycles = before.cycles;
-		practice.movement.pos = before.movement;
-		practice.dummy.phase = before.phase;
-		practice.dummy.gate = before.gate;
-		practice.dummy.gap_over = before.gap_over;
-		practice.dummy.neutral_run = before.neutral_run;
-		practice.dummy.caps = before.caps;
-		practice.dummy.moved = before.moved;
-		practice.dummy.facing.caps = before.facing_caps;
-		practice.dummy.move_gate = before.move_gate;
-		practice.movement.started = before.movement_started;
-		practice.dummy.facing.proven = before.facing_proven;
-		practice.dummy.turn.frames = before.turn;
-		practice.dummy.flow_given = before.flow_given;
-		practice.dummy.play_first = before.play_first;
-		practice.dummy.flow = before.flow;
-		practice_dummy_log(fmt::format("{\"type\":\"dummy_preparation_discard\",\"boundary\":%u,\"source_boundary\":%u,\"position\":%u,\"pause_read\":%s,\"paused\":%s}\n",
-			index, practice.history_index, before.position, json_bool(pause.valid), json_bool(pause.paused)));
-	}
-}
-
-void pbd::session_runtime::practice_control_steps::update_input_history(bool advancing)
-{
+	frame_watch watch{practice.found, practice.completed, practice.chosen, practice.dummy, practice.view, ppu, index};
 	if (advancing)
 	{
-		practice.history.sample(practice.history_index, practice.history_words);
 		++practice.input_frame;
-		// P1's own movement streaks, read toward and away from the opponent on the side P1 was read on. A wavedash
-		// streak shows only for a fighter with a crouch dash (P1's character-table row); an unreadable row holds none back.
-		update_movement_streak();
-		update_input_precision();
-		practice_capture_inputs();
-		// The take keeps each word relative to the side the game read it with (practice_dummy_slot).
-		if (practice.record_word_valid && practice.dummy.state == dummy_state::recording &&
-			practice.dummy.pending.words.size() < 1800)
-		{
-			if (practice.dummy.pending.words.empty())
-				practice.dummy.pending.side = practice.record_side;
-			practice.dummy.pending.words.push_back(pbd::practice::movement::record_word(practice.record_word, practice.record_side));
-		}
+		watch.input_history();
+		capture().capture_inputs();
+	}
+	watch.discard_unplayed(pause, advancing);
+	practice.completed.pending = false;
+	practice.chosen.clear();
+	practice.left_boundary(pause);
+	practice.view.inputs = practice.found.history.inputs();
+	watch.damage(pause, advancing, counter_jump);
+	// The panels hide at K.O. and selection. This path runs only on fresh boundaries, so the panels describe presented
+	// frames rather than correction re-execution.
+	u32 mode = 0, scene = 0, phase = 0;
+	practice.view.fight_live = read_word(pbd::supported_game::game_mode_address, mode) && read_word(pbd::supported_game::scene_address, scene) &&
+	                           read_word(game_address::pending_phase, phase) && pbd::practice::practice_fight(mode, scene, phase);
+	store().at_boundary();
+	pbd::practice::native::frame_boundary(pause.counter, pause.valid && practice.view.fight_live);
+	watch.log_events();
+	watch.frame_data(pause);
+	watch.punishment(pause);
+	if (!practice.quiet)
+		practice.dummy.log(pbd::json::object_writer{}
+				.string("type", "practice_boundary")
+				.integer("index", index)
+				.integer("boundary", index)
+				.integer("counter", pause.counter)
+				.boolean("pause_read", pause.valid)
+				.boolean("paused", pause.paused)
+				.integer("native_pause_state", pause.blocked)
+				.integer("native_pause_request", pause.request)
+				.integer("native_menu_state", pause.menu)
+				.integer("session_mode", pause.mode)
+				.boolean("advancing", advancing)
+				.line());
+}
+
+// Player 1's movement streaks, read toward and away from the opponent on the side P1 was read on.
+void pbd::session_runtime::frame_watch::movement_streak()
+{
+	namespace streak = pbd::practice::streak;
+	const u16 word = completed.words[0];
+	const auto& side = completed.sides[0];
+	const auto ended = found.streak.frame(side ? pbd::practice::movement::oriented(word, *side) : word);
+	if (!ended)
+		return;
+	// A wavedash streak shows only for a fighter with a crouch dash; an unreadable row holds none back.
+	u32 p1_row = umax;
+	const bool has_move = ended->what != streak::kind::wavedash || !read_word(game_address::selected_rows[0], p1_row) || p1_row > 0xff ||
+	                      pbd::practice::movement::wavedash_character(p1_row);
+	const bool shown = pbd::practice::shown_displays(view).movement_streaks && has_move;
+	const char* kind = ended->what == streak::kind::wavedash      ? "wavedash" :
+	                   ended->what == streak::kind::single_cancel ? "single_cancel" :
+	                                                                "backdash_cancel";
+	dummy.log(practice_row("practice_streak", index)
+			.string("kind", kind)
+			.integer("count", ended->count)
+			.fixed("per_second", ended->per_second, 3)
+			.fixed("cancel_frames", ended->cancel_frames, 1)
+			.boolean("shown", shown)
+			.line());
+	if (shown)
+		view.show_notice(streak::text(*ended), std::chrono::milliseconds(streak::shown_frames * 1000 / 60));
+}
+
+// What the game's own code reported about both fighters' moves since the last boundary.
+void pbd::session_runtime::frame_watch::log_events()
+{
+	for (const auto& event : pbd::practice::native::frame_events())
+		dummy.log(practice_row("practice_frame_event", index)
+				.integer("counter", event.counter)
+				.integer("pc", event.pc)
+				.integer("side", event.side)
+				.integer("move", event.move)
+				.integer("cursor", event.cursor)
+				.integer("queued", event.queued)
+				.integer("state", event.state)
+				.integer("flags", event.flags)
+				.integer("window_start", event.window_start)
+				.integer("window_end", event.window_end)
+				.integer("target", event.target)
+				.line());
+	pbd::practice::native::frame_events_clear();
+}
+
+// How exactly Player 1 presses: the inputs of the frame that just ran beside the attack it performs, if any.
+void pbd::session_runtime::frame_watch::input_precision()
+{
+	namespace precision = pbd::practice::precision;
+	const auto& side = completed.sides[0];
+	if (!side || dummy.state == dummy_state::recording || dummy.state == dummy_state::ready ||
+		!pbd::practice::native::boundary_readable(ppu))
+	{
+		found.precision.reset();
+		return;
+	}
+	using pbd::guest_memory::halfword, pbd::guest_memory::word;
+	constexpr u32 actor = game_address::actor(0);
+	const u32 moveset = word(actor + actor_field::moveset), move = word(actor + actor_field::move);
+	const bool move_known = pbd::move_data::moveset_address(moveset) &&
+	                        pbd::move_data::contains(moveset, pbd::move_data::moves, move, word);
+	precision::performed performed;
+	if (move_known && pbd::practice::frames::attack_window(
+						  halfword(move + move_field::attack_first), halfword(move + move_field::attack_last), halfword(move + move_field::length)))
+		performed = {move, halfword(actor + actor_field::frame), halfword(move + move_field::attack_first),
+			precision::move_name(word(move + move_field::name), pbd::guest_memory::byte)};
+	found.precision.frame(pbd::practice::movement::oriented(completed.words[0], *side), halfword(actor + actor_field::row), performed);
+}
+
+void pbd::session_runtime::frame_watch::discard_unplayed(const practice_pause_observation& pause, bool advancing)
+{
+	if (chosen.play_before && !advancing && dummy.state == dummy_state::playing)
+	{
+		static_cast<dummy_play_position&>(dummy) = *chosen.play_before;
+		dummy.log(practice_row("dummy_preparation_discard", index)
+				.integer("source_boundary", completed.index)
+				.integer("position", dummy.play_pos)
+				.boolean("pause_read", pause.valid)
+				.boolean("paused", pause.paused)
+				.line());
 	}
 }
 
-void pbd::session_runtime::practice_control_steps::update_damage(const practice_pause_observation& pause, bool advancing, bool counter_jump)
+// The words of the frame that just ran, for the input display, the streaks and a take in progress. A frame that did not run
+// has none.
+void pbd::session_runtime::frame_watch::input_history()
 {
+	found.history.sample(completed.index, completed.words);
+	movement_streak();
+	input_precision();
+	// The take keeps each word relative to the side the game read it with (practice_dummy_slot).
+	auto& take = dummy.pending;
+	if (chosen.recorded && dummy.state == dummy_state::recording && take.words.size() < pbd::practice::max_take_words)
+	{
+		if (take.words.empty())
+			take.side = chosen.side;
+		take.words.push_back(pbd::practice::movement::record_word(chosen.word, chosen.side));
+	}
+}
+
+// The damage numbers: a drop in one fighter's health on the frame that just ran is the other fighter's damaging hit.
+void pbd::session_runtime::frame_watch::damage(const practice_pause_observation& pause, bool advancing, bool counter_jump)
+{
+	constexpr u32 full_health = 1000u << 16;
 	std::array<u32, 2> health{};
-	const bool health_ok = advancing && read_word(game_address::actor(0) + game_address::actor_health, health[0]) && read_word(game_address::actor(1) + game_address::actor_health, health[1]) &&
-	                       health[0] <= (1000u << 16) && health[1] <= (1000u << 16);
-	// Once the health reader passes, the totals are readings (0 until the first hit) rather than "---".
-	if (health_ok)
-		for (auto& fighter : practice.view.fighters)
-		{
-			if (!fighter.total_damage)
-				fighter.total_damage = 0u;
-			if (!fighter.hits)
-				fighter.hits = 0u;
-			if (!fighter.combo_damage)
-				fighter.combo_damage = 0u;
-		}
-	if (health_ok && practice.health_valid)
+	const bool readable = advancing && read_word(game_address::actor(0) + actor_field::life, health[0]) &&
+	                      read_word(game_address::actor(1) + actor_field::life, health[1]) && health[0] <= full_health && health[1] <= full_health;
+	if (!readable)
+	{
+		// A frame that did not run leaves the last reading standing.
+		if (advancing || !pause.valid || counter_jump)
+			found.health_valid = false;
+		return;
+	}
+	// Once the health can be read, the totals are readings (0 until the first hit) rather than "---".
+	for (auto& fighter : view.fighters)
+	{
+		fighter.total_damage = fighter.total_damage.value_or(0u);
+		fighter.hits = fighter.hits.value_or(0u);
+		fighter.combo_damage = fighter.combo_damage.value_or(0u);
+	}
+	if (found.health_valid)
 	{
 		std::array<u32, 2> dealt{};
 		for (u32 side = 0; side < 2; ++side)
-			if (health[side] < practice.health_previous[side])
+			if (health[side] < found.health_previous[side])
 			{
-				// A drop in one fighter's health is the other fighter's damaging hit.
-				auto& attacker = practice.view.fighters[1 - side];
-				const u32 damage = (practice.health_previous[side] - health[side] + 0xffff) >> 16;
-				dealt[1 - side] = damage;
-				attacker.damage = damage;
-				attacker.total_damage = attacker.total_damage.value_or(0u) + damage;
+				auto& attacker = view.fighters[1 - side];
+				const u32 amount = (found.health_previous[side] - health[side] + 0xffff) >> 16;
+				dealt[1 - side] = amount;
+				attacker.damage = amount;
+				attacker.total_damage = attacker.total_damage.value_or(0u) + amount;
 				// Fighter 1 is the dummy: a hit for Offense's Action After a Hit or Block.
 				if (side == 1)
-					practice.dummy.hit = true;
+					dummy.hit = true;
 			}
 		// Hits and Combo Damage follow each attacker's latest combo. Only the dummy has a rest reading to end P1's.
 		for (u32 attacker = 0; attacker < 2; ++attacker)
 		{
-			auto& combo = practice.combos[attacker];
-			combo.frame(dealt[attacker], attacker == 0 ? practice.dummy.rest : std::nullopt);
-			practice.view.fighters[attacker].hits = combo.hits;
-			practice.view.fighters[attacker].combo_damage = combo.damage;
+			auto& combo = found.combos[attacker];
+			combo.frame(dealt[attacker], attacker == 0 ? dummy.rest : std::nullopt);
+			view.fighters[attacker].hits = combo.hits;
+			view.fighters[attacker].combo_damage = combo.damage;
 		}
 	}
-	if (health_ok)
-	{
-		practice.health_previous = health;
-		practice.health_valid = true;
-	}
-	else if (advancing || !pause.valid || counter_jump)
-		practice.health_valid = false;
+	found.health_previous = health;
+	found.health_valid = true;
 }
 
-void pbd::session_runtime::practice_control_steps::publish_frame_data(const practice_pause_observation& pause)
+// The fighters' panels: startup, advantage and hit level of the move each performs, with a log line when they change.
+void pbd::session_runtime::frame_watch::frame_data(const practice_pause_observation& pause)
 {
+	pbd::practice::native::frame_feedback(view.fighters);
+	const auto& references = pbd::practice::native::frame_references();
+	for (u32 side = 0; side < 2; ++side)
 	{
-		const auto number = [](const auto& value)
-		{
-			return value ? std::to_string(*value) : std::string("null");
-		};
-		pbd::practice::native::frame_feedback(practice.view.fighters);
-		const auto& frames = pbd::practice::native::frame_results();
-		const auto& calculated = pbd::practice::native::frame_calculated();
-		const auto& references = pbd::practice::native::frame_references();
-		for (u32 side = 0; side < 2; ++side)
-		{
-			const auto& reading = frames[side];
-			const auto& reached = calculated[side];
-			auto& shown = practice.view.fighters[side];
-			const bool current = reached.move != 0 && reached.move == reading.move;
-			// Hit Properties belongs to the same contact as Hit / Block, so it shows and clears with it.
-			shown.hit_level = current && reached.contacted ? pbd::practice::frames::hit_level_text(reached.level) : std::string_view{};
-			shown.calculated = reading.move == references[side].allocation ? references[side] : pbd::practice::reference::result{};
-			if (!practice.changed_frame_data(side, reading.revision, reached.revision))
-				continue;
-			practice_dummy_log(fmt::format("{\"type\":\"practice_frame_data\",\"boundary\":%u,\"counter\":%u,\"side\":%u,\"startup_qualified\":true,\"advantage_qualified\":true,\"move\":%u,\"startup\":%s,\"on_block\":%s,\"on_hit\":%s,\"on_whiff\":%s,\"whiff_last_active\":%s,\"whiff_ready\":%s,\"contact\":%u,\"impact\":%s,\"attacker_ready\":%s,\"defender_ready\":%s,\"contact_flags\":%u,\"pending_reaction\":%u,\"defender_state\":%u,"
-										   "\"calculated_move\":%u,\"calculated_contacted\":%s,\"calculated_contact\":%u,\"calculated_reaction\":%u,\"calculated_advantage\":%s,\"calculated_attacker_ready\":%s,\"calculated_defender_ready\":%s,\"calculated_label\":%u,\"calculated_level\":%u}\n",
-				index, pause.counter, side, reading.move, number(reading.startup), number(reading.on_block),
-				number(reading.on_hit), number(reading.on_whiff), number(reading.whiff_last_active), number(reading.whiff_ready), static_cast<u32>(reading.outcome), number(reading.impact), number(reading.attacker_ready), number(reading.defender_ready),
-				reading.contact_flags, reading.pending_reaction, reading.defender_state,
-				reached.move, json_bool(reached.contacted), static_cast<u32>(reached.outcome), reached.reaction, number(reached.advantage), number(reached.attacker_ready), number(reached.defender_ready),
-				static_cast<u32>(reached.label), reached.level));
-			const auto& reference = shown.calculated;
-			practice_dummy_log(fmt::format("{\"type\":\"practice_reference_data\",\"boundary\":%u,\"side\":%u,\"move\":%u,\"startup\":%s,\"active\":%s,\"recovery\":%s,\"block_stun\":%s,\"hit_stun\":%s,\"on_block\":%s,\"on_hit\":%s}\n",
-				index, side, reference.allocation, number(reference.startup), number(reference.active), number(reference.recovery),
-				number(reference.block_stun), number(reference.hit_stun), number(reference.on_block), number(reference.on_hit)));
-			// The readiness behind the text; "*" follows the number of the branch that was taken.
-			std::string logged = shown.advantage_text;
-			if (shown.advantage_marked_size)
-				logged.insert(shown.advantage_marked_at + shown.advantage_marked_size, "*");
-			practice_dummy_log(fmt::format("{\"type\":\"practice_frame_readiness\",\"boundary\":%u,\"side\":%u,\"move\":%u,\"text\":\"%s\",\"attacker_state\":%u,\"defender_state\":%u,"
-										   "\"attacker_alt\":%s,\"defender_alt\":%s,\"alternative\":%s,\"whiff_alternative\":%s,\"defender_chooses\":%s,\"taken\":%u}\n",
-				index, side, reached.move, logged, static_cast<u32>(reached.attacker_state), static_cast<u32>(reached.defender_state),
-				number(reached.attacker_alt), number(reached.defender_alt), number(reached.alternative), number(reached.whiff_alternative),
-				json_bool(reached.defender_chooses), static_cast<u32>(reached.taken)));
-		}
-		judge_punishment(pause);
+		const auto& reading = pbd::practice::native::frame_attacks()[side];
+		const auto& reached = pbd::practice::native::frame_calculated()[side];
+		auto& shown = view.fighters[side];
+		const bool current = reached.move != 0 && reached.move == reading.move;
+		// Hit Properties belongs to the same contact as Hit / Block, so it shows and clears with it.
+		shown.hit_level = current && reached.contacted ? pbd::practice::frames::hit_level_text(reached.level) : std::string_view{};
+		shown.calculated = reading.move == references[side].allocation ? references[side] : pbd::practice::reference::result{};
+		if (found.changed(side, reading.revision, reached.revision))
+			log_frame_data(side, pause.counter);
 	}
 }
 
-void pbd::session_runtime::practice_control_steps::judge_punishment(const practice_pause_observation& pause)
+// One fighter's frame data in three records: what was observed beside what was calculated, the move's own table values, and the
+// readiness of both fighters behind the shown text.
+void pbd::session_runtime::frame_watch::log_frame_data(u32 side, u32 counter)
 {
+	const auto& reading = pbd::practice::native::frame_attacks()[side];
+	const auto& reached = pbd::practice::native::frame_calculated()[side];
+	const auto& shown = view.fighters[side];
+	dummy.log(practice_row("practice_frame_data", index)
+			.integer("counter", counter)
+			.integer("side", side)
+			.integer("move", reading.move)
+			.integer("startup", reading.startup)
+			.integer("on_whiff", reading.on_whiff)
+			.integer("whiff_last_active", reading.last_active)
+			.integer("whiff_ready", reading.ready)
+			.integer("calculated_move", reached.move)
+			.boolean("calculated_contacted", reached.contacted)
+			.integer("calculated_contact", static_cast<u32>(reached.outcome))
+			.integer("calculated_reaction", reached.reaction)
+			.integer("calculated_advantage", reached.advantage)
+			.integer("calculated_attacker_ready", reached.attacker_ready)
+			.integer("calculated_defender_ready", reached.defender_ready)
+			.integer("calculated_label", static_cast<u32>(reached.label))
+			.integer("calculated_level", reached.level)
+			.line());
+	const auto& reference = shown.calculated;
+	dummy.log(practice_row("practice_reference_data", index)
+			.integer("side", side)
+			.integer("move", reference.allocation)
+			.integer("startup", reference.startup)
+			.integer("active", reference.active)
+			.integer("recovery", reference.recovery)
+			.integer("block_stun", reference.block_stun)
+			.integer("hit_stun", reference.hit_stun)
+			.integer("on_block", reference.on_block)
+			.integer("on_hit", reference.on_hit)
+			.line());
+	// "*" follows the number of the branch that was taken.
+	std::string text = shown.advantage_text;
+	if (shown.advantage_marked_size)
+		text.insert(shown.advantage_marked_at + shown.advantage_marked_size, "*");
+	dummy.log(practice_row("practice_frame_readiness", index)
+			.integer("side", side)
+			.integer("move", reached.move)
+			.string("text", text)
+			.integer("attacker_state", static_cast<u32>(reached.attacker_state))
+			.integer("defender_state", static_cast<u32>(reached.defender_state))
+			.integer("attacker_alt", reached.attacker_alt)
+			.integer("defender_alt", reached.defender_alt)
+			.integer("alternative", reached.alternative)
+			.integer("whiff_alternative", reached.whiff_alternative)
+			.boolean("defender_chooses", reached.defender_chooses)
+			.integer("taken", static_cast<u32>(reached.taken))
+			.line());
+}
+
+// Punishment practice; nothing is judged while the player drives the dummy.
+void pbd::session_runtime::frame_watch::punishment(const practice_pause_observation& pause)
+{
+	namespace punish = pbd::practice::punish;
+	const bool player_drives_dummy = dummy.state == dummy_state::recording || dummy.state == dummy_state::ready;
+	if (!view.fight_live || !pause.valid || player_drives_dummy)
+		return;
 	const auto& calculated = pbd::practice::native::frame_calculated();
-	const auto number = [](const auto& value)
-	{
-		return value ? std::to_string(*value) : std::string("null");
-	};
-	// Punishment practice; nothing is judged while the player drives the dummy.
-	const bool player_drives_dummy = practice.dummy.state == dummy_state::recording || practice.dummy.state == dummy_state::ready;
-	const auto judged = practice.view.fight_live && pause.valid && !player_drives_dummy ?
-	                        practice.punish.boundary(calculated[0], calculated[1], pause.counter) :
-	                        std::nullopt;
-	if (judged)
-	{
-		const bool shown = pbd::practice::shown_displays(practice.view).frame_data;
-		practice_dummy_log(fmt::format("{\"type\":\"practice_punish\",\"boundary\":%u,\"counter\":%u,\"punished\":%s,\"advantage\":%d,\"crouching\":%s,\"startup\":%s,\"frames\":%u,\"blocked\":%s,\"shown\":%s}\n",
-			index, pause.counter, json_bool(judged->outcome == pbd::practice::punish::verdict::punished), judged->advantage, json_bool(judged->crouching),
-			number(judged->startup), judged->frames, json_bool(judged->blocked), json_bool(shown)));
-		if (shown)
-		{
-			practice.show_notice(pbd::practice::punish::text(*judged), std::chrono::milliseconds(pbd::practice::punish::shown_frames * 1000 / 60));
-		}
-	}
+	const auto judged = found.punish.boundary(calculated[0], calculated[1], pause.counter);
+	if (!judged)
+		return;
+	const bool shown = pbd::practice::shown_displays(view).frame_data;
+	dummy.log(practice_row("practice_punish", index)
+			.integer("counter", pause.counter)
+			.boolean("punished", judged->outcome == punish::verdict::punished)
+			.integer("advantage", judged->advantage)
+			.boolean("crouching", judged->crouching)
+			.integer("startup", judged->startup)
+			.integer("frames", judged->frames)
+			.boolean("blocked", judged->blocked)
+			.boolean("shown", shown)
+			.line());
+	if (shown)
+		view.show_notice(punish::text(*judged), std::chrono::milliseconds(punish::shown_frames * 1000 / 60));
 }

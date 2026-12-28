@@ -49,7 +49,7 @@ namespace pbd::memory_dump
 		{
 			if (in.read_at(record_offset(i), address.data(), address.size()) != address.size())
 				return std::nullopt;
-			addresses[i] = little_u32(address.data());
+			addresses[i] = pbd::bytes::load<u32>(address, 0);
 		}
 		return index_pages(addresses);
 	}

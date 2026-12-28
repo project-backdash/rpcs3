@@ -31,7 +31,9 @@ namespace pbd::session_history
 		{
 			resize(extent);
 		}
-		T& operator[](std::uint32_t index) noexcept
+		// The owner's write path. A slot that still holds an older tick starts again from the default, so a new tick
+		// never inherits the row it replaces.
+		T& claim(std::uint32_t index) noexcept
 		{
 			auto& item = m_entries[slot(index)];
 			const std::uint64_t identity = std::uint64_t{index} + 1;
@@ -42,8 +44,9 @@ namespace pbd::session_history
 			}
 			return item.value;
 		}
-		// The publication/retirement handshake owns the lifetime of a reader's row. A slot that holds no row of this
-		// tick reads as the default, as the owner's first use of it would, so a read-only view never sees an older tick.
+		// The read path, which never changes a slot. The publication/retirement handshake owns the lifetime of a reader's
+		// row. A slot that holds no row of this tick reads as the default, as the owner's first claim of it would, so a
+		// reader never sees an older tick.
 		const T& operator[](std::uint32_t index) const noexcept
 		{
 			const auto& item = m_entries[slot(index)];

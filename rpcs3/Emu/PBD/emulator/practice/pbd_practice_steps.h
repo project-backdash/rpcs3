@@ -1,205 +1,256 @@
 #pragma once
 
-// Practice's recording and dummy playback at one boundary, with the Practice store borrowed for it.
+// Practice's recording and dummy playback at one boundary. Each part's type holds what its work reads and writes;
+// practice_steps hands them out, with the Practice store borrowed for the call.
+
+#include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/session/pbd_session_log.h"
+
 namespace pbd::session_runtime
 {
-	struct practice_steps : boundary
+	// What Practice uses of the run it is played in; it reaches nothing of the rollback behind it.
+	struct practice_run
 	{
-		practice_store::memory* practice_memory;
-		explicit practice_steps(boundary call) : boundary(call), practice_memory(call.practice.store.get()) {}
-		template <typename... Args>
-		void log_error(Args&&... args)
-		{
-			pbd_session_log.error(std::forward<Args>(args)...);
-		}
+		const bool& in_match;
+		const u32& matches;     // the match under way,
+		const u32& match_start; // and its first boundary
+		const bool online;
+		const game_overlay_state& overlay; // the launcher's panel over the game
+		const std::filesystem::path& directory;
+		const u32& remembered_tick;     // the boundary of the remembered moment,
+		const u32& restores;            // and how often a moment was gone back to
+		bool& ignore_pad_until_release; // set by whoever used a press that the game must not read too
+	};
 
-		// The recording, input and movement observations share the same Practice state.
-		u32 practice_dummy_saved();
-		std::string practice_record_name();
-		u32 practice_record_log_slot();
-		u32 practice_record_row();
-		void practice_measure_pending();
-		void practice_clear_pending();
-		bool practice_can_change_situation();
-		bool practice_dummy_available();
-		bool practice_dummy_all_zero();
-		u64 practice_dummy_digest(const std::vector<u16>& frames);
-		void practice_dummy_log(std::string text);
-		void practice_dummy_publish();
-		u32 practice_dummy_random();
-		void practice_read_sides();
-		void practice_sides_row(u32 index, u32 after, const char* at, const pbd::game_lifecycle::sides_sample& sample,
-			bool provisional);
-		void practice_sides_follow(u32 index);
-		void practice_capture_inputs();
-		void practice_capture_mark(const char* kind, u32 index);
-		std::string practice_facing_json();
-		void practice_read_moves(u32 index);
-		void read_dummy_facing(bool paired);
-		void learn_dummy_rest(u32 index, const std::optional<practice_move_sample>& dummy);
-		void practice_save_input_sequence(const auto& slot, u32 log_slot, const std::string& name, u32 index);
-		void practice_movement_refresh();
-		void practice_pick_slot_move(u32 slot_index);
-		void practice_slot_moves_refresh();
-		// Practice menus and saved game options hold input and pause.
-		u16 practice_select_word(u16 raw);
-		bool practice_memory_pause();
-		// Practice's dummy playback, contact reads and native routes.
-		bool practice_offense_movement_on();
-		bool practice_offense_reacts();
-		void practice_watch_contact(u32 index);
-		std::optional<u32> release_dummy_route(u32 index, u32 singleton, u32 page, std::array<be_t<u32>, 2>& actions, bool controlled);
-		std::optional<u32> apply_dummy_route(u32 index, u32 singleton, std::array<be_t<u32>, 2>& actions, bool driven, bool getup, bool lifted);
-		void observe_dummy_playback_contact(u32 index, bool hit);
+	// Follows a restart at a wall in the dummy's log: what the camera and the rule for the sides read on the frames after it.
+	struct practice_side_log
+	{
+		practice_sides_log& followed;
+		const practice_sides& sides;
+		practice_dummy& dummy;
+		const bool& frame_advanced;
+		const bool& in_match;
+		void row(u32 index, u32 after, const char* at, const pbd::game_lifecycle::sides_sample& sample, bool provisional);
+		void follow(u32 index);
+	};
+
+	// What Practice's settings give the dummy to play: its movement, its recorded actions and the reaction after a contact.
+	struct dummy_options
+	{
+		const pbd::practice::training_mode& training_mode;
+		const practice_store::offense_rows& offense;
+		const practice_store::defense_rows& defense;
+		const bool& offense_off;
+		pbd::practice::dummy_move::session_bank& move_bank;
+		practice_state::movement_state& movement;
+		practice_dummy& dummy;
+
+		bool dummy_available() const;
+		bool dummy_all_zero() const;
+		void movement_refresh();
+		pbd::practice::movement::preset active_movement() const;
+		const char* movement_label() const;
+		bool movement_alone() const;
+		bool move_reactions_on() const;
+		bool offense_movement_on() const;
+		bool offense_reacts() const;
+	};
+
+	// Starts the dummy's playback and picks what each round of it plays.
+	struct dummy_playback : dummy_options
+	{
+		practice_view& view;
+		const u32& interval;
+
+		u32 action_interval();
+		bool dummy_choose_slot();
 		bool choose_reaction_slot();
+		void dummy_begin_cycle();
+		bool dummy_begin_routine();
+		bool dummy_start_playback(u32 index);
+	};
+
+	// The playback steps of dummy_word() that end a reaction or start the next cycle.
+	struct dummy_word_steps : dummy_playback
+	{
+		const u32 index;
+
+		void end_routine(const char* reason);
+		bool next_cycle();
+	};
+
+	// The dummy's get-ups and throw escapes, as Offense's rows set them.
+	struct dummy_escapes
+	{
+		practice_state::reactions_state& reactions;
+		const practice_store::offense_rows& offense;
+		practice_dummy& dummy;
+		const practice_sides& sides;
+
+		void arm_wakeup();
 		std::optional<u16> dummy_throw_escape(u32 index);
 		std::optional<u16> dummy_wakeup_word(u32 index);
-		u16 practice_recording_wakeup();
-		u32 practice_dummy_route(u32 index);
-		void practice_getup_guard();
-		void practice_guard_frame(const std::array<u32, 2>& contacts, bool hit);
-		void practice_counter_hit_write(bool on);
-		bool practice_dummy_choose_slot();
-		void practice_dummy_begin_cycle();
-		bool practice_dummy_begin_routine();
-		bool practice_dummy_start_playback(u32 index);
-		void practice_offense_begin(u32 index);
-		void practice_restart_after_restore(u32 from);
-		void practice_dummy_stop_playback(u32 index, const char* reason);
-		void practice_dummy_start_record(u32 index);
-		void practice_dummy_arm(u32 index);
-		void practice_dummy_stop_record(u32 index, const char* reason, u32 chord_tail = 0);
-		void practice_dummy_accept(u32 index, bool autoplay = true);
-		u16 practice_dummy_word(u32 index);
-		// The dummy's word when no playback cycle runs: none, the word being recorded, or the preview's.
+	};
+
+	// The word at the dummy's port when its playback cycle does not give one, and P1's get-up while its controller drives the
+	// dummy.
+	struct dummy_port : dummy_escapes
+	{
+		const practice_native_state& game;
+		dummy_word_choice& chosen;
+		pbd::practice::controls::select_modifier& record_select;
+		const pbd::practice::controls::button_map& button_map;
+		const bool& boundary_counter_valid;
+		const bool& ignore_pad_until_release;
+		const game_overlay_state& overlay; // the launcher's panel over the game
+
+		void suspend_dummy_reactions();
+		u16 player_dummy_word();
+		// None, the player's, or a throw escape's or get-up's.
 		std::optional<u16> dummy_word_without_cycle(u32 index);
-		void log_practice_select(u32 index);
-		auto practice_slot_frames(const auto& slot);
-		auto practice_slot_playable(const auto& slot);
-		auto& practice_record_slot();
-		auto practice_pending_body();
-		auto practice_pending_frames();
-		auto practice_dummy_side();
-		auto practice_active_movement();
-		const char* practice_movement_label();
-		auto practice_movement_alone();
-		auto practice_dummy_reacting();
-		bool practice_move_reactions_on();
+		u16 recording_wakeup();
+	};
+
+	// The contacts of the frame that ran: a hit interrupts the playback, the contacts draw guard and counter hit, and a
+	// reaction to them comes due.
+	struct contact_watch : dummy_options
+	{
+		dummy_escapes escapes;
+		practice_state::contact_state& contact;
+		const bool& frame_advanced;
+		const bool& in_match;
+		const u32& boundary_counter;
+		const bool& boundary_counter_valid;
+
+		void watch_contact(u32 index);
+		void guard_frame(const std::array<u32, 2>& contacts, bool hit);
+		void update_hit_pause(u32 index, bool hit);
+		void interrupt_playback(u32 index);
+		void watch_for_reaction(u32 index, const std::array<u32, 2>& contacts, bool hit);
+	};
+
+	// The game's Dummy Action while Practice drives the dummy, and the guard it holds while it gets up or moves.
+	struct dummy_native_route
+	{
+		const practice_state& state; // read for dummy_route() alone
+		practice_native_state& game;
+		practice_dummy& dummy;
+		const practice_state::reactions_state& reactions;
+		const practice_store::offense_rows& offense;
+		const pbd::practice::training_mode& training_mode;
+		bool& offense_off;
+		const practice_menu_state& menu;
+		practice_view& view;
+		pbd::practice::lesson::channel& lessons;
+
+		u32 route_dummy(u32 index);
+		std::optional<u32> release_dummy_route(u32 index, u32 singleton, u32 page, std::array<be_t<u32>, 2>& actions, bool controlled);
+		std::array<u32, 2> dummy_route_actions(bool getup, bool lifted);
+		std::optional<u32> apply_dummy_route(u32 index, u32 singleton, std::array<be_t<u32>, 2>& actions, bool driven, bool getup, bool lifted);
+		void getup_guard();
+	};
+
+	// Each fighter is the other's opponent, as in a fight between the two.
+	bool fighters_linked();
+	// The dummy's row in the game's table of characters and costumes.
+	std::optional<u32> dummy_row();
+	// The game's practice options as the player set them, or nothing while they cannot be read.
+	std::optional<std::array<u32, pbd::practice::game_option_count>> read_game_options(
+		const practice_native_state& game, const practice_state::reactions_state& reactions);
+	// The fight under way, which a remembered position and a requested restart belong to.
+	pbd::game_lifecycle::scope fight_scope(u32 matches, u32 match_start);
+
+	// Reads both fighters' moves after a frame: the dummy's facing and resting stance, and the capture's move rows.
+	struct dummy_move_reader
+	{
+		const bool& in_match;
+		practice_dummy& dummy;
+		practice_state::movement_state& movement;
+		const practice_state::contact_state& contacts;
+		const practice_route_snapshot& route;
+		const bool& frame_advanced;
+		const practice_completed_words& completed;
+		practice_input_capture& inputs;
+		const u64& input_frame;
+
+		void read_moves(u32 index);
+		void learn_dummy_rest(u32 index, const std::optional<practice_move_sample>& sample);
+	};
+
+	// The input capture's rows: the words the ports consumed, and the mark where a new stretch begins.
+	struct practice_capture
+	{
+		practice_input_capture& inputs;
+		const practice_completed_words& completed;
+		const u64& input_frame;
+		practice_state::movement_state& movement; // the moves logged last
+		pbd::practice::lesson::channel& lessons;
+
+		void capture_inputs();
+		void capture_mark(const char* kind, u32 index);
+	};
+
+	// Its references expire with the boundary call.
+	struct practice_steps
+	{
+		practice_run run;
+		practice_state& practice;
+		ppu_thread& ppu;
+		practice_store::memory* practice_memory;
+		explicit practice_steps(const boundary& call)
+			: run{call.engine.session.in_match, call.engine.session.matches, call.engine.session.match_start, call.match.peer.enabled, call.engine.game_overlay,
+				  call.engine.checkpoint.capture_directory, call.playback.takeover.keyframe.index, call.playback.takeover.restore_pass,
+				  call.playback.takeover.ignore_pad_until_release},
+			  practice(call.practice), ppu(call.ppu), practice_memory(call.practice.store.get())
+		{
+		}
+		dummy_options options()
+		{
+			return {practice.training_mode, practice.offense, practice.defense, practice.offense_off, practice.move_bank,
+				practice.movement, practice.dummy};
+		}
+		dummy_playback playback()
+		{
+			return {options(), practice.view, practice.interval};
+		}
+		dummy_escapes escapes()
+		{
+			return {practice.reactions, practice.offense, practice.dummy, practice.sides};
+		}
+		dummy_port port()
+		{
+			return {escapes(), practice.native, practice.chosen, practice.record_select, practice.button_map,
+				practice.boundary_counter_valid, run.ignore_pad_until_release, run.overlay};
+		}
+		contact_watch contacts()
+		{
+			return {options(), escapes(), practice.contact, practice.frame_advanced, run.in_match, practice.boundary_counter,
+				practice.boundary_counter_valid};
+		}
+		dummy_native_route native_route()
+		{
+			return {.state = practice, .game = practice.native, .dummy = practice.dummy, .reactions = practice.reactions,
+				.offense = practice.offense, .training_mode = practice.training_mode, .offense_off = practice.offense_off,
+				.menu = practice.menu, .view = practice.view, .lessons = practice.lessons};
+		}
+		dummy_move_reader move_reader()
+		{
+			return {.in_match = run.in_match, .dummy = practice.dummy, .movement = practice.movement, .contacts = practice.contact,
+				.route = practice.native.route, .frame_advanced = practice.frame_advanced, .completed = practice.completed,
+				.inputs = practice.inputs, .input_frame = practice.input_frame};
+		}
+		practice_capture capture()
+		{
+			return {practice.inputs, practice.completed, practice.input_frame, practice.movement, practice.lessons};
+		}
+		practice_side_log side_log()
+		{
+			return {practice.restart.sides, practice.sides, practice.dummy, practice.frame_advanced, run.in_match};
+		}
+
+		// What reaches across the parts: starting Offense's routine, a rewind, and the dummy's word for a frame.
+		void offense_begin(u32 index);
+		void restart_after_restore(u32 from);
+		u16 dummy_word(u32 index);
 	};
 } // namespace pbd::session_runtime
-
-// A slot with moves from the move list plays its next move; otherwise its recording.
-auto pbd::session_runtime::practice_steps::practice_slot_frames(const auto& slot)
-{
-	if (!slot.moves.empty())
-		return std::span<const u16>(slot.move_sequence);
-	return pbd::practice::controls::playback_frames(pbd::practice::controls::take_body(slot.frames, slot.stop_chord_frames),
-		slot.leading_neutral_frames, slot.trailing_neutral_frames, slot.trim_neutral);
-}
-
-// A slot can be scheduled as an action only with at least one input left to play.
-auto pbd::session_runtime::practice_steps::practice_slot_playable(const auto& slot)
-{
-	return slot.enabled && pbd::practice::controls::has_input(practice_slot_frames(slot));
-}
-
-// Writes an accepted take to practice-dummy-slot-<n>.json with opponent-relative words. Diagnostic only.
-void pbd::session_runtime::practice_steps::practice_save_input_sequence(const auto& slot, u32 log_slot, const std::string& name,
-	u32 index)
-{
-	if (engine.checkpoint.capture_directory.empty() || practice.dummy.diagnostic_write_failed)
-		return;
-	try
-	{
-		namespace movement = pbd::practice::movement;
-		const auto played = practice_slot_frames(slot);
-		const u32 first = played.empty() ? 0u : static_cast<u32>(played.data() - slot.frames.data());
-		std::string words;
-		words.reserve(slot.frames.size() * 9);
-		for (const u16 word : slot.frames)
-		{
-			if (!words.empty())
-				words += ",";
-			words += "\"" + movement::word_hex(word) + "\"";
-		}
-		const auto side = movement::screen_side::left;
-		const std::string text = fmt::format("{\"schema\":2,\"slot\":%u,\"name\":\"%s\",\"boundary\":%u,\"recording\":%u,\"side\":\"%s\","
-											 "\"frames\":%u,\"trim\":%s,\"leading_neutral_frames\":%u,\"trailing_neutral_frames\":%u,\"stop_chord_frames\":%u,\"playback_first\":%u,\"playback_end\":%u,"
-											 "\"playback_frames\":%u,\"digest\":\"%016x\",\"steps\":%s,\"words\":[%s]}\n",
-			log_slot, name, index, practice.dummy.recordings, movement::side_text(slot.side), static_cast<u32>(slot.frames.size()),
-			json_bool(slot.trim_neutral), slot.leading_neutral_frames, slot.trailing_neutral_frames, slot.stop_chord_frames, first,
-			first + static_cast<u32>(played.size()), static_cast<u32>(played.size()), practice_dummy_digest(slot.frames),
-			movement::steps_json(slot.frames, side), words);
-		const std::string file = fmt::format("practice-dummy-slot-%u.json", log_slot);
-		const bool written = write_diagnostic_file(engine.checkpoint.capture_directory / file, text);
-		if (!written)
-		{
-			practice.dummy.diagnostic_write_failed = true;
-			log_error("Dummy recording diagnostics disabled: slot %u could not be written.", log_slot);
-		}
-		practice_dummy_log(fmt::format("{\"type\":\"dummy_tape_saved\",\"boundary\":%u,\"slot\":%u,\"file\":\"%s\",\"written\":%s}\n",
-			index, log_slot, file, json_bool(written)));
-	}
-	catch (...)
-	{
-		practice.dummy.diagnostic_write_failed = true;
-		log_error("Dummy recording diagnostics disabled: slot %u publication failed.", log_slot);
-	}
-}
-
-// The take in progress belongs to the action slot that chose Record. The dummy log numbers action slots from 1.
-inline auto& pbd::session_runtime::practice_steps::practice_record_slot()
-{
-	return practice.dummy.slots[practice.dummy.slot_index];
-}
-
-inline auto pbd::session_runtime::practice_steps::practice_pending_body()
-{
-	return pbd::practice::controls::take_body(practice.dummy.pending.words, practice.dummy.pending.chord);
-}
-
-inline auto pbd::session_runtime::practice_steps::practice_pending_frames()
-{
-	return pbd::practice::controls::playback_frames(practice_pending_body(), practice.dummy.pending.leading,
-		practice.dummy.pending.trailing, practice_record_slot().trim_neutral);
-}
-
-// The dummy's side for converting relative words; without a reading the last side stands, and before any the right.
-inline auto pbd::session_runtime::practice_steps::practice_dummy_side()
-{
-	return practice.side_of(1).value_or(practice.last_sides[1].value_or(pbd::practice::movement::screen_side::right));
-}
-
-// The movement of the training mode in view: Defense's Movement Between Actions, or Offense's Movement Technique.
-inline auto pbd::session_runtime::practice_steps::practice_active_movement()
-{
-	return practice.training_mode == pbd::practice::training_mode::offense ? practice.offense.movement : practice.movement.preset;
-}
-
-// The name of what the movement sequence plays: Offense's reaction input when Action After a Hit or Block is one, otherwise
-// the training mode's movement.
-inline const char* pbd::session_runtime::practice_steps::practice_movement_label()
-{
-	if (practice.training_mode == pbd::practice::training_mode::offense && practice.offense.after == pbd::practice::after_contact::movement)
-		return pbd::practice::movement::reaction_input_name(practice.offense.reaction_input);
-	return pbd::practice::movement::preset_name(practice_active_movement());
-}
-
-// Offense's Action After a Hit or Block plays moves from the move list: its own contact watch
-// and playback drive the dummy, and the recorded and movement reactions stand aside.
-inline bool pbd::session_runtime::practice_steps::practice_move_reactions_on()
-{
-	return practice.training_mode == pbd::practice::training_mode::offense && practice.move_bank.get().link.reactions.enabled();
-}
-
-// Whether the movement plays with no action: a continuous one, or any one played once after a contact.
-inline auto pbd::session_runtime::practice_steps::practice_movement_alone()
-{
-	return !practice.movement.input_sequence.empty() && (practice.dummy.once || pbd::practice::movement::plays_alone(practice.movement.input_sequence));
-}
-
-// The playback in progress is Offense's Dummy Action reaction: that one slot, played once.
-inline auto pbd::session_runtime::practice_steps::practice_dummy_reacting()
-{
-	return practice.dummy.once && practice.dummy.reaction;
-}

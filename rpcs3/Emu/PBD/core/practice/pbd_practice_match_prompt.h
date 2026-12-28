@@ -13,8 +13,8 @@ namespace pbd::practice::match_prompt
 			return panel.row_count == 2 && panel.timer.total_ms == 15000;
 		if (panel.kind != pbd::game_overlay::panel_kind::challenger)
 			return false;
-		return (panel.row_count == 0 && panel.timer.total_ms == 1000) || (panel.row_count == 2 &&
-																			 (panel.timer.total_ms == 15000 || panel.timer.total_ms == 20000 || panel.timer.total_ms == 24000));
+		return (panel.row_count == 0 && panel.timer.total_ms == 1000) ||
+		       (panel.row_count == 2 && (panel.timer.total_ms == 15000 || panel.timer.total_ms == 20000 || panel.timer.total_ms == 24000));
 	}
 
 	inline bool expired(const pbd::game_overlay::snapshot& panel, std::uint64_t now_ms) noexcept

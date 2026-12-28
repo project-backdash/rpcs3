@@ -202,6 +202,32 @@ PBD_TEST(PbdPracticeRecordingGuard, MoveHooksCannotRenewAnOldRecording)
 	check(fighter.writes == writes && !fighter.control.active, "only a recording boundary can renew the override, never a move probe");
 }
 
+PBD_TEST(PbdPracticeRecordingGuard, AGuardThatCannotBeRestoredIsTriedAgainDuringItsMove)
+{
+	for (const bool new_move : {false, true})
+	{
+		recording_fighter fighter;
+		fighter.boundary(true);
+		fighter.writable[1] = false;
+		for (unsigned frame = 0; frame < 3; ++frame)
+		{
+			++fighter.now.counter;
+			fighter.boundary(false);
+			check(fighter.now.flags == guard_values{0x1952, 0x1942, 0x1952} && fighter.control.active);
+		}
+		fighter.writable[1] = true;
+		if (new_move)
+		{
+			fighter.now.flags = {0x1952, 0x1942, 0x1952};
+			fighter.entered();
+		}
+		++fighter.now.counter;
+		fighter.boundary(false);
+		check(fighter.now.flags == guard_values{0x1952, new_move ? 0x1942u : 0x1952u, 0x1952} && !fighter.control.active,
+			"a new move keeps the flags it came with");
+	}
+}
+
 PBD_TEST(PbdPracticeRecordingGuard, UnreadableAndUnwrittenFlagsAreNeverRestored)
 {
 	recording_fighter fighter;

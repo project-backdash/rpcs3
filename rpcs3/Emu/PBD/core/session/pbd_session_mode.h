@@ -24,8 +24,8 @@ namespace pbd::session_mode
 		}
 	} // namespace detail
 
-	// How the launcher started this game, from the current environment snapshot. A caller that needs one answer for the
-	// whole process keeps its own copy.
+	// How the launcher started this game, from the current environment snapshot: a held game's next set is answered from
+	// the switches that set brought.
 	inline bool session_requested() noexcept
 	{
 		return detail::started().session;
@@ -92,42 +92,35 @@ namespace pbd::session_mode
 	}
 
 	// With the battle clock (PBD_BATTLE_CLOCK set and not 0) the game's GPU timestamps read as zero, so its frame-load
-	// measurement is the same on every PC at any correction depth. The first answer holds for the process.
+	// measurement is the same on every PC at any correction depth. The answer holds for the process: a return that brings
+	// another clock is refused (configuration::fixed_names).
 	inline bool gpu_timestamps_constant() noexcept
 	{
-		static const bool enabled = []
-		{
-			const auto* clock = pbd::configuration::current().find_native("PBD_BATTLE_CLOCK");
-			return clock && *clock && !(clock[0] == '0' && clock[1] == 0);
-		}();
-		return enabled;
+		return detail::started().battle_clock;
 	}
 
 	inline bool active() noexcept
 	{
-		static const bool value = session_requested();
-		return value;
+		return session_requested();
 	}
 
 	// PBD_MEASUREMENT=0: the game makes none of the measurements only test runs read. The launcher sets it for every game a
-	// player starts; any other value, or none, keeps them. Not cached: a resident return brings a new environment.
+	// player starts; any other value, or none, keeps them.
 	inline bool measured() noexcept
 	{
 		return detail::started().measured;
 	}
 
 	// Offline play and Customize answer for the in-game menu, the second local player's port
-	// and Versus. The first answer holds for the process.
+	// and Versus.
 	inline bool offline_play() noexcept
 	{
-		static const bool value = detail::started().offline_play;
-		return value;
+		return detail::started().offline_play;
 	}
 
 	inline bool customize() noexcept
 	{
-		static const bool value = detail::started().customize;
-		return value;
+		return detail::started().customize;
 	}
 
 	inline bool offline_versus() noexcept

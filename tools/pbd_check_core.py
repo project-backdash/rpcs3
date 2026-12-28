@@ -13,7 +13,7 @@ An include list is not the whole story. A file can use the emulator through what
 that defines a member of the session object, a header that logs through a channel declared elsewhere. So the check
 also looks for the emulator's names in core's code. --compile parses each core header as the only include of a
 source file. It does not establish template instantiation, link closure or independence from the guest layout.
-It needs MSVC's cl on PATH (a Visual Studio developer prompt) and the submodules.
+It needs MSVC's cl on PATH (a Visual Studio developer prompt).
 
 Exit code: 0 when core is clean, 1 on a finding, 2 when git or the compiler cannot run.
 """
@@ -43,7 +43,7 @@ EMULATOR_NAMES = (
     (re.compile(r"\bEmu\."), "the system object (Emu.)"),
     (re.compile(r"\bvm::"), "guest memory (vm::)"),
     (re.compile(r"\bg_(?:cfg|fxo)\b"), "the emulator's configuration or state (g_cfg, g_fxo)"),
-    # The spectator UI has a namespace of button constants called pad; these two are the emulator's.
+    # A file may name a namespace of its own pad; these two names are the emulator's.
     (re.compile(r"(?<![\w:])pad::(?:g_pad_mutex|get_pad_thread)\b"), "the pad thread (pad::)"),
     (re.compile(r"\brsx::"), "the renderer (rsx::)"),
     (re.compile(r"\b(?:ppu|cpu|spu)_thread\b"), "an emulator thread"),
@@ -63,15 +63,38 @@ DEFINES = ("NOMINMAX", "_ENABLE_EXTENDED_ALIGNED_STORAGE", "_SILENCE_CXX17_ITERA
            "_HAS_EXCEPTIONS=0")
 COMPILER_ERROR = re.compile(r": (?:fatal )?error ")
 
-
 # Production OS services belong in these implementation directories. Tests may exercise a native implementation directly.
 ADAPTERS = ("rpcs3/Emu/PBD/platform/",)
-WINDOWS_HEADERS = re.compile(r"^(?:(?:windows(?:x)?|winbase|winuser|winnt|winternl|winerror|windef|wingdi|winreg|wincon)\.h|(?:processthreadsapi|synchapi|handleapi|fileapi|namedpipeapi|tlhelp32|psapi|dbghelp|comdef|objbase|objidl|oleidl|combaseapi|avrt|propvarutil|shellscalingapi|dwmapi|mmsystem|winioctl|sddl|securitybaseapi|bcrypt|hidusage|setupapi)\.h|winsock2\.h|ws2tcpip\.h|io\.h|d3d\w*\.h|dxgi\w*\.h|mf\w*\.h|wrl/.*|audiopolicy\.h|mmdeviceapi\.h|shlobj\.h|shellapi\.h|strmif\.h|codecapi\.h)$", re.I)
-WINDOWS_CALLS = re.compile(r"\b(?:CreateFile[AW]?|MoveFileEx[AW]?|DeleteFile[AW]?|GetLastError|CloseHandle|SetPriorityClass|GetCurrentProcess|GetCurrentThread|GetModuleFileName[AW]?|GetEnvironmentVariable[AW]?|GetAsyncKeyState|GetKeyState|ReadFile|WriteFile|QueryPerformanceCounter|QueryPerformanceFrequency|QueryThreadCycleTime|GetThreadTimes|CancelSynchronousIo|SetEvent|WaitForSingleObject|WaitForMultipleObjects|OpenProcess|VirtualProtect|VirtualAlloc|VirtualFree|WSAStartup|WSACleanup|WSAGetLastError|ioctlsocket|closesocket|RegisterHotKey|UnregisterHotKey|GetForegroundWindow|GetAncestor|IsIconic|IsWindowVisible|EnumDisplayDevices[AW]?|EnumDisplayMonitors|GetMonitorInfo[AW]?|_wfopen|_wgetenv|_wputenv_s|_commit|_fileno|gmtime_s)\s*\(")
-WINDOWS_FAMILIES = re.compile(r"(?<![.>\w])(?:Create|Get|Set|WaitFor|Register|Unregister|OpenProcess|Virtual|WSA|Co|MF|SH)[A-Z]\w*\s*\(")
-WINDOWS_NATIVE_CALLS = re.compile(r"\b(?:AddVectoredExceptionHandler|RemoveVectoredExceptionHandler|AllowSetForegroundWindow|BitBlt|ClientToScreen|CommandLineToArgvW|ConnectNamedPipe|DisconnectNamedPipe|EqualRect|FlushFileBuffers|GdiFlush|IntersectRect|LocalFree|MapVirtualKeyEx[AW]?|MonitorFromPoint|MonitorFromRect|MonitorFromWindow|MulDiv|OffsetRect|ProcessIdToSessionId|Reg(?:CloseKey|OpenKey(?:Ex)?[AW]?|QueryValue(?:Ex)?[AW]?|SetValue(?:Ex)?[AW]?|CreateKey(?:Ex)?[AW]?|DeleteKey(?:Ex)?[AW]?|EnumKey(?:Ex)?[AW]?|LoadKey[AW]?|SaveKey(?:Ex)?[AW]?|RestoreKey[AW]?)|ReleaseCapture|ReleaseDC|ResetEvent|ScreenToClient|SelectObject|TerminateProcess|TerminateThread|UnhookWinEvent|VkKeyScanEx[AW]?|WindowFromPoint|Dwm[A-Z]\w*|D3D\w*|K32GetProcessMemoryInfo|Thread32First|Thread32Next|DuplicateHandle|OutputDebugString[AW]?)\s*\(")
-EMULATOR_METHODS = {"GetPads", "GetHandler", "GetInfo", "GetTitleID"}
+# Windows headers without their ".h", and the starts of the names of the Direct3D, Media Foundation and WRL headers.
+WINDOWS_HEADERS = set("""
+    audiopolicy avrt bcrypt codecapi combaseapi comdef dbghelp dwmapi fileapi handleapi hidusage io mmdeviceapi mmsystem
+    namedpipeapi objbase objidl oleidl processthreadsapi propvarutil psapi sddl securitybaseapi setupapi shellapi
+    shellscalingapi shlobj strmif synchapi tlhelp32 winbase wincon windef windows windowsx winerror wingdi winioctl winnt
+    winreg winsock2 winternl winuser ws2tcpip
+    """.split())
+WINDOWS_HEADER_STARTS = ("d3d", "dxgi", "mf", "wrl/")
+# Windows functions, each also with the endings Ex, A and W. A function whose name begins like one of the starts counts
+# without being listed.
+WINDOWS_CALLS = """
+    AddVectoredExceptionHandler AllowSetForegroundWindow BitBlt CancelSynchronousIo ClientToScreen CloseHandle
+    CommandLineToArgv ConnectNamedPipe DeleteFile DisconnectNamedPipe DuplicateHandle EnumDisplayDevices
+    EnumDisplayMonitors EqualRect FlushFileBuffers GdiFlush IntersectRect IsIconic IsWindowVisible
+    K32GetProcessMemoryInfo LocalFree MapVirtualKey MonitorFromPoint MonitorFromRect MonitorFromWindow MoveFile MulDiv
+    OffsetRect OpenProcess OutputDebugString ProcessIdToSessionId QueryPerformanceCounter QueryPerformanceFrequency
+    QueryThreadCycleTime ReadFile RegCloseKey RegCreateKey RegDeleteKey RegEnumKey RegLoadKey RegOpenKey RegQueryValue
+    RegRestoreKey RegSaveKey RegSetValue ReleaseCapture ReleaseDC RemoveVectoredExceptionHandler ResetEvent
+    ScreenToClient SelectObject TerminateProcess TerminateThread Thread32First Thread32Next UnhookWinEvent VkKeyScan
+    WindowFromPoint WriteFile _commit _fileno _wfopen _wgetenv _wputenv_s closesocket gmtime_s ioctlsocket
+    """.split()
+WINDOWS_CALL_STARTS = "Co Create D3D Dwm Get MF Register SH Set Unregister Virtual WSA WaitFor".split()
+WINDOWS_CALL = re.compile(rf"(?<![.>\w])(?:(?:{'|'.join(WINDOWS_CALLS)})(?:Ex)?[AW]?|(?:{'|'.join(WINDOWS_CALL_STARTS)})[A-Z\d]\w*)\s*\(")
+# Functions of the emulator that such a start would catch.
+EMULATOR_METHODS = {"GetEmulationIdentifier", "GetGpr", "GetHandler", "GetInfo", "GetPads", "GetTitleID", "GetVr", "SetGpr", "SetVr"}
 
+
+def windows_header(written):
+    name = written.lower()
+    return name.startswith(WINDOWS_HEADER_STARTS) or name.removesuffix(".h") in WINDOWS_HEADERS
 
 
 def platform_findings(path, text):
@@ -81,13 +104,13 @@ def platform_findings(path, text):
     found = []
     for match in INCLUDE.finditer(text):
         written = match.group(1) or match.group(2)
-        if WINDOWS_HEADERS.fullmatch(written):
+        if windows_header(written):
             found.append((text.count("\n", 0, match.start()) + 1, "Windows-only header " + written))
     code = code_only(text)
-    for match in {m.start(): m for p in (WINDOWS_CALLS, WINDOWS_FAMILIES, WINDOWS_NATIVE_CALLS) for m in p.finditer(code)}.values():
-        if match.group(0).rstrip(" (") in EMULATOR_METHODS:
-            continue
-        found.append((code.count("\n", 0, match.start()) + 1, "Windows-only call " + match.group(0).rstrip(" (")))
+    for match in WINDOWS_CALL.finditer(code):
+        name = match.group(0).rstrip(" (")
+        if name not in EMULATOR_METHODS:
+            found.append((code.count("\n", 0, match.start()) + 1, "Windows-only call " + name))
     return sorted(found)
 
 
@@ -211,8 +234,7 @@ def main():
         for line, what in uses(text):
             print(f"{path}:{line}: uses {what}, which only the emulator declares")
             total += 1
-    production = sorted(name for name in tracked if name.startswith("rpcs3/") and CPP.search(name)
-                        and ("pbd" in name.lower() or name.endswith("WindowsAudioSessionIdentity.h")))
+    production = sorted(name for name in tracked if name.startswith("rpcs3/") and CPP.search(name) and "pbd" in name.lower())
     for path in production:
         text = (root / path).read_text(encoding="utf-8", errors="replace")
         for line, what in platform_findings(path, text):

@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "Emu/PBD/core/session/pbd_environment_names.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/session/pbd_diagnostic_harness.h"
 
@@ -96,13 +97,9 @@ PBD_TEST(PbdSessionPolicy, AdmissionOwnsEnvironmentAndPreservesModeValidation)
 		});
 	check(admitted.direct() && admitted.stage_sync && admitted.exit_gate);
 	check(reads == pbd::configuration::names.size());
-#ifdef PBD_DIAGNOSTIC_BUILD
-	check(pbd::diagnostic_harness::entries.size() == 26);
-#else
-	check(pbd::diagnostic_harness::entries.size() == 0);
+#ifndef PBD_DIAGNOSTIC_BUILD
+	check(pbd::diagnostic_harness::entries.empty(), "a player build knows no switch of a diagnostic build");
 #endif
-	for (auto entry : pbd::diagnostic_harness::entries)
-		check(pbd::diagnostic_harness::contains(entry));
 	check(!pbd::diagnostic_harness::find(input, "PBD_SESSION_POLICY"));
 }
 

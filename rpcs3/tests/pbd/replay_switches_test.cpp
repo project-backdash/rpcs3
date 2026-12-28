@@ -1,9 +1,9 @@
 #include "pbd_test.h"
+#include "test_switches.h"
 
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/replay/pbd_replay_switches.h"
 
-#include <cstdlib>
 #include <map>
 #include <set>
 #include <string>
@@ -11,8 +11,8 @@
 
 namespace
 {
-	using ::pbd::test::check;
-	namespace switches = ::pbd::replay_switches;
+	using pbd::test::check;
+	namespace switches = pbd::replay_switches;
 
 	// A process environment held in a map, looked up the way pbd::env::find is.
 	struct environment
@@ -30,24 +30,9 @@ namespace
 	{
 		return found && std::string_view(found) == expected;
 	}
-
-	// Sets a variable for this process, or removes it when value is null.
-	void put(const char* name, const char* value)
-	{
-#ifdef _WIN32
-		_putenv_s(name, value ? value : "");
-#else
-		if (value)
-			setenv(name, value, 1);
-		else
-			unsetenv(name);
-#endif
-		pbd::configuration::capture();
-	}
-
 } // namespace
 
-PBD_TEST(PbdReplaySwitches, ListChecks)
+PBD_TEST(PbdReplaySwitches, EachRefusedSwitchIsListedOnceUnderTheReadPrefix)
 {
 	std::set<std::string_view> seen;
 	bool prefixed = true;
@@ -61,7 +46,7 @@ PBD_TEST(PbdReplaySwitches, ListChecks)
 	check(!seen.contains(switches::opt_in), "the opt-in refuses its own replay");
 }
 
-PBD_TEST(PbdReplaySwitches, RefusalChecks)
+PBD_TEST(PbdReplaySwitches, ATestSwitchThatIsOnRefusesAReplayAndIsNamed)
 {
 	check(!switches::first_refused(environment{}), "an empty environment refuses a replay");
 	bool each = true;
@@ -77,7 +62,7 @@ PBD_TEST(PbdReplaySwitches, RefusalChecks)
 		check(!switches::first_refused(environment{{{release, "1"}}}), "a switch that is not a test switch refuses a replay");
 }
 
-PBD_TEST(PbdReplaySwitches, OptInChecks)
+PBD_TEST(PbdReplaySwitches, OnlyAnOptInOfOneLetsTestSwitchesThrough)
 {
 	const std::string opt_in(switches::opt_in);
 	check(!switches::first_refused(environment{{{"PBD_ANCHOR_DUMP", "dumps"}, {opt_in, "1"}}}), "a test replay that opts in is refused");
@@ -88,14 +73,12 @@ PBD_TEST(PbdReplaySwitches, OptInChecks)
 	check(!switches::first_refused(environment{{{opt_in, "1"}}}), "the opt-in alone refuses a replay");
 }
 
-PBD_TEST(PbdReplaySwitches, ProcessChecks)
+PBD_TEST(PbdReplaySwitches, TheSwitchesOfThisProcessAreRead)
 {
-	put("PBD_TEST_STEER_STAGE", "1");
-	const bool refused = switches::first_refused(::pbd::env::find) != nullptr;
-	put("PBD_TEST_REPLAY_DIAGNOSTICS", "1");
-	const bool opted_in = switches::first_refused(::pbd::env::find) == nullptr;
-	put("PBD_TEST_REPLAY_DIAGNOSTICS", nullptr);
-	put("PBD_TEST_STEER_STAGE", nullptr);
+	pbd::test::test_switches process{{"PBD_TEST_STEER_STAGE", "1"}};
+	const bool refused = switches::first_refused(pbd::env::find) != nullptr;
+	process.set("PBD_TEST_REPLAY_DIAGNOSTICS", "1");
+	const bool opted_in = switches::first_refused(pbd::env::find) == nullptr;
 	check(refused, "a test switch set in the process is not refused");
 	check(opted_in, "the process opt-in is not read");
 }

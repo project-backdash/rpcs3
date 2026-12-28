@@ -16,6 +16,8 @@ if(MSVC)
     target_compile_options(pbd_core_options INTERFACE /W4 /WX /wd4324 /permissive- /utf-8 /EHsc /constexpr:steps16777216)
 else()
     target_compile_options(pbd_core_options INTERFACE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
+    # Visual C++'s /W4 refuses a local name that hides another one, so GCC does too.
+    target_compile_options(pbd_core_options INTERFACE $<$<CXX_COMPILER_ID:GNU>:-Wshadow=local>)
 endif()
 
 # Each header is the only include of its own unit, so a header that misses an include fails to compile.
@@ -44,12 +46,15 @@ add_library(pbd_example_crypto STATIC "${PBD_ROOT}/rpcs3/Crypto/sha256.cpp")
 target_include_directories(pbd_example_crypto PRIVATE "${PBD_ROOT}/rpcs3")
 target_compile_features(pbd_example_crypto PRIVATE cxx_std_20)
 
-add_library(pbd_example_host STATIC example_host.cpp
+# Core's own sources read the environment and write files through the host, so they are built together with one.
+file(GLOB_RECURSE PBD_CORE_SOURCES CONFIGURE_DEPENDS "${PBD_ROOT}/rpcs3/Emu/PBD/core/*.cpp")
+add_library(pbd_example_host STATIC example_host.cpp ${PBD_CORE_SOURCES}
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_environment.cpp"
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_file_host.cpp"
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_diagnostic_file.cpp"
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_host.cpp"
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_peer_key_pipe.cpp")
+target_include_directories(pbd_example_host SYSTEM PRIVATE "${PBD_ROOT}/3rdparty/zstd/zstd/lib")
 target_compile_definitions(pbd_example_host PRIVATE PBD_EXTERNAL_PLATFORM_QUERY)
 target_link_libraries(pbd_example_host PUBLIC pbd_core pbd_example_crypto "${PBD_CORE_ZSTD_LIBRARY}")
 if(WIN32)
@@ -76,5 +81,44 @@ if(PBD_CORE_BUILD_TESTS)
     add_executable(pbd_core_tests ${PBD_CORE_TESTS} test_main.cpp)
     target_compile_definitions(pbd_core_tests PRIVATE GTEST_HAS_EXCEPTIONS=0)
     target_link_libraries(pbd_core_tests PRIVATE pbd_example_host pbd_core_gtest)
+    if(MSVC)
+        # A header's local name may be the same as one that a test file declares for itself.
+        target_compile_options(pbd_core_tests PRIVATE /wd4459)
+    endif()
     add_test(NAME core_behavior COMMAND pbd_core_tests)
+
+    # Programs that give the readers of other people's data whatever bytes they are handed. Clang's fuzzer makes those bytes
+    # up. Without it each target reads the seeds once, as a test.
+    option(PBD_CORE_FUZZER "Link the fuzz targets with Clang's fuzzer" OFF)
+    set(PBD_FUZZ_SEEDS "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
+    add_executable(pbd_fuzz_seeds fuzz/seeds.cpp)
+    target_link_libraries(pbd_fuzz_seeds PRIVATE pbd_example_host pbd_core_gtest)
+    add_test(NAME fuzz_seeds COMMAND pbd_fuzz_seeds "${PBD_FUZZ_SEEDS}")
+    set_tests_properties(fuzz_seeds PROPERTIES FIXTURES_SETUP fuzz_seeds)
+    foreach(target peer replay spectator text)
+        add_executable(pbd_fuzz_${target} fuzz/${target}.cpp)
+        target_link_libraries(pbd_fuzz_${target} PRIVATE pbd_example_host pbd_core_gtest)
+        if(PBD_CORE_FUZZER)
+            target_link_options(pbd_fuzz_${target} PRIVATE -fsanitize=fuzzer)
+        else()
+            target_sources(pbd_fuzz_${target} PRIVATE fuzz/run_files.cpp)
+            add_test(NAME fuzz_${target} COMMAND pbd_fuzz_${target} "${PBD_FUZZ_SEEDS}/${target}")
+            set_tests_properties(fuzz_${target} PROPERTIES FIXTURES_REQUIRED fuzz_seeds)
+        endif()
+    endforeach()
+
+    # The timestamp policy comes from the environment a process starts with, so each setting gets its own process.
+    add_executable(pbd_timestamp_test timestamp_test.cpp)
+    target_link_libraries(pbd_timestamp_test PRIVATE pbd_example_host)
+    function(check_timestamp name setting expected)
+        add_test(NAME timestamp_${name} COMMAND pbd_timestamp_test "${expected}")
+        set_tests_properties(timestamp_${name} PROPERTIES ENVIRONMENT_MODIFICATION "PBD_BATTLE_CLOCK=${setting}")
+    endfunction()
+    check_timestamp(unset   "unset:"    varying)
+    check_timestamp(empty   "set:"      varying)
+    check_timestamp(zero    "set:0"     varying)
+    check_timestamp(one     "set:1"     constant)
+    check_timestamp(two     "set:2"     constant)
+    check_timestamp(double  "set:00"    constant)
+    check_timestamp(text    "set:true"  constant)
 endif()

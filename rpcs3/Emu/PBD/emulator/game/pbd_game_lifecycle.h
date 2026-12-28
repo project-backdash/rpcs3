@@ -10,6 +10,9 @@ class ppu_thread;
 
 namespace pbd::game_lifecycle
 {
+	// The two points in the game's full reset where a restart places the fighters: the return addresses of its actor
+	// initialization and of its first pose pass.
+	inline constexpr u32 reset_phase = 0x15f5c, wall_phase = 0x16018;
 	// A placement token deliberately contains no battle state. A new match or selection screen invalidates its scope.
 	struct scope
 	{
@@ -75,12 +78,14 @@ namespace pbd::game_lifecycle
 	struct receipt
 	{
 		u64 request_id = 0, stage_generation = 0, pair_generation = 0;
-		u32 native_kind = 0x14, counter_before = 0, counter_after = 0;
+		u32 counter_before = 0, counter_after = 0;
 		// statistics_attempted: the statistics clear that precedes the reset was entered. attempted: the kind-20 reset itself
 		// was entered, so a failure after it may have left the fight part-way through a reset.
 		bool statistics_attempted = false, attempted = false, completed = false, preserved = false, readback = false;
 		bool placement_phase = false, neutral_verified = false;
+		// Why the restart did not run, and whether that can clear while the request waits.
 		const char* reason = "unavailable";
+		bool may_clear = false;
 		// Exact placement read at the guarded phase, followed by the actual sample after native animation/controller work.
 		std::array<actor_placement, 2> applied_positions{};
 		std::array<actor_placement, 2> positions{};

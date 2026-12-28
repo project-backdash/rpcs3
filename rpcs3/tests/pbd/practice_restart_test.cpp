@@ -3,14 +3,12 @@
 #include "Emu/PBD/core/practice/pbd_practice_presentation.h"
 #include "Emu/PBD/core/practice/pbd_practice_menu.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_position.h"
-#include "Emu/PBD/core/practice/pbd_practice_store.h"
 #include "practice_room_fixtures.h"
 
+#include <array>
 #include <bit>
 #include <cmath>
-#include <numbers>
-#include <string>
-#include <string_view>
+#include <optional>
 
 namespace
 {
@@ -139,34 +137,4 @@ PBD_TEST(PbdPracticeRestart, RestartSettingsListDummyDirectionAndSwitchPositions
 	for (const auto& list : {front, stay})
 		for (const auto& option : list.options)
 			check(option.enabled && !option.help.empty(), "every choice can be taken and says what it does");
-}
-
-PBD_TEST(PbdPracticeStore, RestartSettingsAndInputDelayAreRemembered)
-{
-	using namespace pbd::practice_store;
-	profile value;
-	value.dummy_back = true;
-	value.switch_positions = true;
-	value.input_delay = 4;
-	const auto text = serialize(value, "x");
-	const auto parsed = parse_profile(text);
-	check(parsed.value && *parsed.value == value, "they come back next launch");
-	const auto older = parse_profile(R"({"schema":"pbd-practice-profile-1","restartPosition":"left_wall"})");
-	check(older.value && !older.value->dummy_back && !older.value->switch_positions && older.value->input_delay == 0 &&
-			  older.value->restart == restart_position::left_wall,
-		"a profile from before them keeps Front, Don't Switch Position and Not Set");
-	const auto field = [](std::string_view name, std::string_view json)
-	{
-		const auto read = parse_profile(R"({"schema":"pbd-practice-profile-1",")" + std::string(name) + "\":" + std::string(json) + "}");
-		check(read.value.has_value(), "the profile reads");
-		return *read.value;
-	};
-	for (const auto invalid : {"\"BACK\"", "\"left\"", "1", "true", "null"})
-		check(!field("dummyDirection", invalid).dummy_back, "only \"back\" turns the dummy");
-	for (const auto invalid : {"1", "\"true\"", "null", "[]"})
-		check(!field("switchPositions", invalid).switch_positions, "only true switches positions");
-	check(field("inputDelay", "6").input_delay == 6 && field("inputDelay", "99").input_delay == pbd::practice::max_input_delay,
-		"a delay above the menu's last choice is its last choice");
-	for (const auto invalid : {"-1", "\"3\"", "null", "2.5"})
-		check(field("inputDelay", invalid).input_delay == 0, "anything but a whole number of frames is Not Set");
 }

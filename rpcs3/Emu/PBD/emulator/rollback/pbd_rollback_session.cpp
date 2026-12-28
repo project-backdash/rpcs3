@@ -1,9 +1,28 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/rollback/pbd_row_records.h"
+#include "Emu/PBD/emulator/replay/pbd_replay_session.h"
+#include "Emu/PBD/emulator/session/pbd_memory_wait.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
-#include "Emu/PBD/emulator/match/pbd_spectator_standby.h"
+#include "Emu/PBD/core/display/pbd_live_stats_publisher.h"
+#include "Emu/PBD/core/match/pbd_corner_chat.h"
+#include "Emu/PBD/core/match/pbd_select_band.h"
+#include "Emu/PBD/core/match/pbd_set_leave.h"
+#include "Emu/PBD/core/match/pbd_vs_cards.h"
+#include "Emu/PBD/core/peer/pbd_peer_message.h"
+#include "Emu/PBD/emulator/session/pbd_launcher_files.h"
 #include "Emu/PBD/core/util/pbd_json.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+#include "Emu/PBD/emulator/session/pbd_upstream_counters.h"
+#include "Emu/PBD/emulator/session/pbd_setup_checks.h"
+#include "Emu/PBD/emulator/session/pbd_end_codes.h"
+#include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
+#include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+#include "Emu/System.h"
+
+using namespace pbd::session_runtime;
 
 pbd::rollback_session::rollback_session() noexcept = default;
 
@@ -55,12 +74,13 @@ void pbd::rollback_session::finish_hud()
 		}
 	}
 	g_pbd_tick_undo_enabled.store(false, std::memory_order_release);
-	// The two in-window clears are unreachable once m_active is false (observe returns early), so without this a
-	// guard failure, match end or emulation stop would leave the replay flag set for the rest of the process.
-	g_pbd_replay_timing.store(false, std::memory_order_relaxed);
+	// A correction clears these when it is done. One cut short by a failed guard, the match's end or a stop never
+	// does, because observe() returns early from then on, and they would stay set for the rest of the process.
 	g_pbd_replay_frame.store(false, std::memory_order_relaxed);
 	if (m_engine)
+	{
 		m_engine->pacing.skip_draws.store(0u, std::memory_order_relaxed);
+	}
 }
 
 void pbd::rollback_session::write_audio_health()
@@ -75,8 +95,8 @@ void pbd::rollback_session::write_audio_health()
 		                      .integer("audio_time_advances", g_pbd_audio_time_advances.load())
 		                      .integer("audio_silence_blocks", g_pbd_audio_silence_blocks.load())
 		                      .line();
-		const auto path = (m_engine->checkpoint.capture_directory / "audio-health.json").u8string();
-		if (pbd::diagnostic_output out(std::string(path.begin(), path.end()), fs::rewrite); out)
+		const auto path = pbd::env::to_utf8(m_engine->checkpoint.capture_directory / "audio-health.json");
+		if (pbd::diagnostic_output out(path, fs::rewrite); out)
 			out.write(text.data(), text.size());
 	}
 }
@@ -91,7 +111,6 @@ void pbd::rollback_session::write_dummy_health()
 			saved += !slot.frames.empty();
 			frames += static_cast<u32>(slot.frames.size());
 		}
-		const bool test_complete = diagnostic_hooks::dummy_test_complete(*m_practice);
 		const auto text = pbd::json::object_writer{}
 		                      .integer("schema", 1)
 		                      .boolean("enabled", true)
@@ -100,12 +119,11 @@ void pbd::rollback_session::write_dummy_health()
 		                      .integer("recordings", m_practice->dummy.recordings)
 		                      .integer("plays", m_practice->dummy.plays)
 		                      .integer("cycles", m_practice->dummy.cycles)
-		                      .boolean("test_complete", test_complete)
 		                      .string("rng_source", "host_xorshift32")
 		                      .boolean("guest_rng_used", false)
 		                      .line();
-		const auto path = (m_engine->checkpoint.capture_directory / "practice-dummy-health.json").u8string();
-		if (pbd::diagnostic_output out(std::string(path.begin(), path.end()), fs::rewrite); out)
+		const auto path = pbd::env::to_utf8(m_engine->checkpoint.capture_directory / "practice-dummy-health.json");
+		if (pbd::diagnostic_output out(path, fs::rewrite); out)
 			out.write(text.data(), text.size());
 	}
 }
@@ -127,7 +145,7 @@ void pbd::rollback_session::write_input_policy()
 		                      .integer("leave_hold_samples", session_leave_hold_ticks)
 		                      .string("pending_end", session.pending_end == collecting ? "none" : reason_text(session.pending_end))
 		                      .line();
-		if (!pbd::spectator_standby::publish(m_engine->status_directory / "session-input-policy.json", text))
+		if (!pbd::launcher_files::publish(m_engine->status_directory / "session-input-policy.json", text))
 			pbd_session_log.error("Session input policy end record could not be published.");
 	}
 }
@@ -135,56 +153,74 @@ void pbd::rollback_session::write_input_policy()
 void pbd::rollback_session::send_session_end(u32 reason)
 {
 #if defined(_WIN32) || defined(__linux__)
+	// Nothing answers this message. One bad moment of the link loses all that is sent in it, so the notices are spread over
+	// 100 ms and go to every path of the match.
+	constexpr u32 notices = 5;
+	constexpr std::chrono::milliseconds notice_interval{25};
 	if (m_engine)
 	{
-		std::lock_guard socket_lock(m_match->peer.link.socket_mutex);
-		if (m_engine->session.enabled && m_match->peer.enabled && m_engine->session.failstop && m_match->peer.link.socket_handle != ~u64{0} && !m_engine->session.end_sent.exchange(true))
+		auto& link = m_match->peer.link;
+		std::lock_guard socket_lock(link.socket_mutex);
+		if (m_engine->session.enabled && m_match->peer.enabled && m_engine->session.failstop && link.socket_handle != ~u64{0} &&
+			!m_engine->session.end_sent.exchange(true))
 		{
 			const auto message = pbd::peer_message::encode_end({m_match->peer.role, m_match->peer.session, reason, pbd::fn_hook::current_tick.load()});
-			std::array<u8, pbd::peer_auth::maximum_bytes> authenticated;
-			const auto size = m_match->peer.link.auth.send(message, authenticated);
-			const auto endpoint = m_match->peer.link.target.load();
-			const auto sender = m_match->peer.link.relay_socket.sender(static_cast<pbd::socket::handle>(m_match->peer.link.socket_handle), pbd::peer_endpoint::is_loopback(endpoint));
-			for (u32 attempt = 0; attempt < 5; attempt++)
-				if (size)
-				{
-					const int result = pbd::peer_transport::send(sender, std::span(authenticated).first(size), endpoint);
-					m_match->peer.link.recovery.send_result(result == static_cast<int>(size), pbd::socket::send_error(result));
-				}
+			const auto notify = [&](const pbd::peer_endpoint::endpoint& endpoint)
+			{
+				// Each datagram has its own sequence: one that comes by a path the other PC refuses must not use up another's.
+				std::array<u8, pbd::peer_auth::maximum_bytes> authenticated;
+				if (const auto size = link.auth.send(message, authenticated))
+					link.send(std::span(authenticated).first(size), endpoint);
+			};
+			const auto epoch = link.auth.epoch();
+			for (u32 notice = 0; notice < notices; ++notice)
+			{
+				if (notice)
+					std::this_thread::sleep_for(notice_interval);
+				notify(link.target.load());
+				if (const auto candidate = link.recovery.probe(epoch))
+					notify(*candidate);
+				if (const auto previous = link.recovery.previous(epoch, session_us()))
+					notify(*previous);
+			}
 		}
 	}
 #endif
 }
 
-bool pbd::session_runtime::write_peer_stop(peer_state& peer, const std::filesystem::path& directory, const char* reason, u32 remote_reason, u32 remote_tick, u64 last_valid_us) noexcept
+bool pbd::session_runtime::write_peer_stop(peer_state::link_state& link, u32 role, u32 session, const std::filesystem::path& directory, const char* reason,
+	u32 remote_reason, u32 remote_tick, u64 last_valid_us) noexcept
 {
 	// The receiver's silence, recovery and end watches and the record writer's stall watch share one record. The first one
-	// written stands; a record that cannot be opened leaves the next notice free to try.
+	// written stands; a record that cannot be written leaves the next notice free to try.
 	try
 	{
-		std::lock_guard lock(peer.link.stop_mutex);
-		if (peer.link.stop_recorded.load(std::memory_order_relaxed))
+		std::lock_guard lock(link.stop_mutex);
+		if (link.stop_recorded.load(std::memory_order_relaxed))
 			return false;
 		const auto text = pbd::json::object_writer{}
 		                      .integer("schema", 1)
 		                      .string("reason", reason)
-		                      .integer("peer_role", 1 - peer.role)
-		                      .integer("session", peer.session)
+		                      .integer("peer_role", 1 - role)
+		                      .integer("session", session)
 		                      .integer("remote_reason", remote_reason)
 		                      .integer("remote_tick", remote_tick)
 		                      .integer("last_valid_receive_us", last_valid_us)
 		                      .line();
-		const auto path = (directory / "session-peer-stop.json").u8string();
-		fs::file out(std::string(path.begin(), path.end()), fs::rewrite);
-		if (!out)
+		// Moved into place whole: the launcher watches for this file and may read it at any moment. An earlier session's
+		// record in the same folder is replaced.
+		const auto path = pbd::env::to_utf8(directory / "session-peer-stop.json");
+		fs::pending_file out(path);
+		if (!out.file || out.file.write_checked(text.data(), text.size()) != text.size() || !out.commit(true, true))
 			return false;
-		if (out.write_checked(text.data(), text.size()) != text.size())
-			return false;
-		peer.link.stop_recorded.store(true, std::memory_order_release);
+		link.stop_recorded.store(true, std::memory_order_release);
 		return true;
 	}
 	catch (...)
 	{
+		// The next notice tries again, so only the first failure is logged.
+		if (!link.stop_failure_logged.exchange(true))
+			pbd_session_log.error("Peer stop record not written: %s", pbd::current_exception_text());
 		return false;
 	}
 }
@@ -192,7 +228,9 @@ bool pbd::session_runtime::write_peer_stop(peer_state& peer, const std::filesyst
 void pbd::rollback_session::restore_session_presentation()
 {
 	if (m_engine && m_playback->replay.fast.active)
-		end_replay_fast(*m_engine, *m_playback, pbd::fn_hook::current_tick.load());
+		end_replay_fast(m_engine->pacing, *m_playback, pbd::fn_hook::current_tick.load(), m_engine->session.matches);
+	if (m_engine)
+		pbd::host_pace::put_back(m_engine->pacing);
 	if (m_engine && m_spectator->channel)
 	{
 		// The watch ends with the session's first end and its code; the player's own close is a stop the launcher does
@@ -205,13 +243,12 @@ void pbd::rollback_session::restore_session_presentation()
 				watch.close("window_closed");
 			else
 				watch.refuse(end_code(reason, m_engine->setup_failure, m_engine->guard_failure.load()));
+			watch.flush();
 		}
 		rsx::set_native_ui_flip();
-		g_cfg.video.vblank_rate.set(m_spectator->saved_vblank);
 		g_disable_frame_limit = m_spectator->saved_frame_limit_disabled;
 		m_engine->pacing.skip_draws.store(m_spectator->saved_skip_draws, std::memory_order_release);
 		m_engine->pacing.resume_exact_withhold(m_spectator->saved_exact_withhold);
-		m_engine->pacing.vblank_request.store(static_cast<u32>(m_spectator->saved_vblank), std::memory_order_release);
 		pbd::player_volume::restore();
 		pbd::corner_chat::clear();
 		pbd::vs_cards::hide(m_engine->generation);
@@ -230,7 +267,7 @@ void pbd::rollback_session::restore_session_presentation()
 		pbd::vs_cards::hide(m_engine->generation);
 	if (m_engine && m_engine->game_overlay.enabled)
 		pbd::game_overlay::publish({});
-	if (m_engine && m_practice->rewind)
+	if (m_engine && m_practice->enabled)
 		m_practice->end_presentation();
 	if (m_engine && m_practice->dummy.audio_muted)
 	{
@@ -238,13 +275,9 @@ void pbd::rollback_session::restore_session_presentation()
 		m_practice->dummy.audio_muted = false;
 	}
 	if (m_engine && m_playback->replay.controls && (m_playback->replay.speed || m_playback->replay.paused))
-	{
-		g_cfg.video.vblank_rate.set(m_playback->replay.fast.saved_vblank);
-		m_engine->pacing.vblank_request.store(static_cast<u32>(m_playback->replay.fast.saved_vblank), std::memory_order_release);
 		pbd::player_volume::restore();
-	}
-	if (m_engine && m_engine->fault.armed_all)
-		m_engine->fault_disarm_all();
+	if (m_engine)
+		m_engine->writes.release();
 }
 
 void pbd::session_runtime::finish(rollback_engine& engine, peer_match& match, u32 reason) noexcept
@@ -263,7 +296,7 @@ void pbd::session_runtime::finish(rollback_engine& engine, peer_match& match, u3
 	facts.still_collecting = true;
 	facts.peer_ended = match.peer.link.stop_noticed.load(std::memory_order_acquire);
 	facts.peer_heard_us = match.peer.link.last_valid_us.load(std::memory_order_acquire);
-	facts.now_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(session_clock::now().time_since_epoch()).count());
+	facts.now_us = session_us();
 	u32 expected = collecting;
 	// Gather only atomic facts before reception can stop. The winning caller owns this snapshot until all callers join.
 	if (engine.reason.compare_exchange_strong(expected, reason))
@@ -290,14 +323,14 @@ void pbd::rollback_session::finalize() noexcept
 	if (pbd::fn_hook::requested())
 		pbd::fn_hook::write_report(m_engine ? m_engine->checkpoint.capture_directory : std::filesystem::path());
 	write_audio_health();
-	if (m_engine && m_practice->rewind)
+	if (m_engine && m_practice->enabled)
 		m_practice->inputs.flush();
 	write_dummy_health();
 	if (m_engine && m_engine->match_summary.active)
-		session_runtime::finish_match_summary(*m_engine, *m_match, false);
+		session_runtime::finish_match_summary(*m_engine, m_match->peer, false);
 	write_input_policy();
 	if (m_engine)
-		session_runtime::write_host_timing(*m_engine, *m_match, true);
+		session_runtime::write_host_timing(m_engine->host_timing, m_engine->correction, m_engine->writes, m_engine->next_index, m_match->peer.prediction, true);
 	send_session_end(reason);
 	// Every thread that writes the correction journal has joined: drain it, close it with its summary row. After the end
 	// notice, so a stalled disk never delays it to the other PC.
@@ -313,7 +346,6 @@ void pbd::rollback_session::finalize() noexcept
 		pacing.player_rate.store(0, std::memory_order_release);
 		pacing.slew_us.store(0);
 		pacing.exact.store(0);
-		m_engine->direct_match.stop_round_request();
 		m_playback->match_replay.live.close_incomplete(reason_text(m_engine->reason.load()));
 		if (m_engine->live_stats)
 			pbd::live_stats::publish_end(reason_text(m_engine->reason.load()));
@@ -335,14 +367,17 @@ void pbd::rollback_session::operator=(thread_state state) noexcept
 		if (state != thread_state::aborting && m_engine && m_engine->writer.joinable())
 			m_engine->writer.join();
 		if (m_engine)
+		{
 			m_match->peer.rx.stop.store(true, std::memory_order_release);
+			m_match->lobby.return_watch.request_stop();
+		}
 		if (state != thread_state::aborting && m_engine && m_match->peer.rx.thread.joinable())
 			m_match->peer.rx.thread.join();
 #if defined(_WIN32) || defined(__linux__)
 		if (state != thread_state::aborting && m_engine)
 		{
 			// An exceptional writer exit may precede the final owner callback.
-			while (m_engine->in_callback.load())
+			while (m_engine->callback.inside())
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
 #endif
@@ -365,71 +400,54 @@ void pbd::rollback_session::observe(ppu_thread& ppu, u32 pc) noexcept
 		return;
 	if (pbd::practice::native::in_native_call())
 		return;
+	run_boundary(ppu, pc);
+	// Every way out of the boundary leads here, after the correction's leases have unwound.
+	park_after_end(ppu);
+}
+
+void pbd::rollback_session::park_after_end(ppu_thread& ppu) noexcept
+{
 	auto& engine = *m_engine;
-	// Injected preference callbacks cannot reenter the input observer while its first-boundary state is pending.
-	if (engine.sound_options.in_guest_call())
+	if (!engine.session.enabled || !engine.session.failstop || engine.reason.load() == collecting || Emu.IsStopped())
 		return;
-	// An ended session never returns to local play; this runs after the correction's leases unwind.
-	struct session_end_scope_t
-	{
-		rollback_session& session;
-		rollback_engine& engine;
-		peer_match& match;
-		ppu_thread& ppu;
-		~session_end_scope_t()
-		{
-			if (!engine.session.enabled || !engine.session.failstop || engine.reason.load() == collecting || Emu.IsStopped())
-				return;
-			// The host ends the process while the owner is parked, so finalize() never runs. The end notice goes out here,
-			// on the thread that sends every other datagram of the session; finalize() then finds it sent.
-			session.send_session_end(engine.reason.load());
-			write_host_timing(engine, match, true);
-			pbd_session_log.warning("session ended (%s): gameplay owner parked until host shutdown", reason_text(engine.reason.load()));
-			engine.in_callback.store(false);
-			vm::temporary_unlock(ppu);
-			// The closing host_timing row can follow the summary the session's end already waited for, when the end came
-			// between two callbacks. This thread parks anyway: give the journal a bounded wait for a summary covering it.
-			engine.correction.file.finish();
-			while (!(ppu.state & (cpu_flag::exit + cpu_flag::req_exit)) && !Emu.IsStopped())
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		}
-	} session_end_scope{*this, engine, *m_match, ppu};
+	const memory_wait away{ppu};
+	// The host ends the process while the owner is parked, so finalize() never runs. The end notice goes out here, or from the
+	// record writer when that comes to it first; the second of the two finds it sent.
+	send_session_end(engine.reason.load());
+	write_host_timing(engine.host_timing, engine.correction, engine.writes, engine.next_index, m_match->peer.prediction, true);
+	pbd_session_log.warning("session ended (%s): gameplay owner parked until host shutdown", reason_text(engine.reason.load()));
+	engine.release_callback();
+	// The closing host_timing row can follow the summary the session's end already waited for, when the end came
+	// between two callbacks. This thread parks anyway: let it wait a short time for the journal's summary to cover it.
+	engine.correction.file.finish();
+	while (!(ppu.state & (cpu_flag::exit + cpu_flag::req_exit)) && !Emu.IsStopped())
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+void pbd::rollback_session::run_boundary(ppu_thread& ppu, u32 pc) noexcept
+{
+	auto& engine = *m_engine;
 	if (!engine.active.load())
 		return;
-	engine.in_callback.store(true);
+	engine.callback.enter();
 	if (!engine.active.load())
 	{
-		engine.in_callback.store(false);
+		engine.release_callback();
 		return;
 	}
-	engine.correction.window.scope_start = session_clock::now();
-	if (!engine.fault.owner_stack_hi)
-	{
-		engine.fault.owner_stack_lo = ppu.stack_addr;
-		engine.fault.owner_stack_hi = ppu.stack_addr + ppu.stack_size;
-	}
+	engine.correction.callbacks.enter();
+	engine.writes.set_owner_stack(ppu.stack_addr, ppu.stack_size);
 	struct hook_scope_t
 	{
 		correction_state& correction;
 		u32 pc;
 		~hook_scope_t()
 		{
-			if (!correction.window.open)
-				return;
-			const u64 ns = std::chrono::duration_cast<std::chrono::nanoseconds>(session_clock::now() - correction.window.scope_start).count();
-			correction.window.hook_ns += ns;
-			for (auto& e : correction.window.hook_by_pc)
-				if (e[0] == pc || !e[0])
-				{
-					e[0] = pc;
-					e[1] += ns;
-					e[2]++;
-					break;
-				}
+			if (correction.window.open())
+				correction.callbacks.leave(pc);
 		}
 	} hook_scope{engine.correction, pc};
-	engine.callback_ns = engine.now_ns();
-	engine.last_callback_ns.store(engine.callback_ns | 1, std::memory_order_relaxed);
+	engine.callback.entered_at(engine.now_ns());
 
 	session_runtime::boundary{engine, *m_match, *m_playback, *m_practice, *m_spectator, ppu, pc}.run();
 }
@@ -437,7 +455,7 @@ void pbd::rollback_session::observe(ppu_thread& ppu, u32 pc) noexcept
 void pbd::session_runtime::configure_live_recording(rollback_engine& engine, peer_match& match, replay_playback& playback, const practice_state& practice)
 {
 	const auto trace_environment = engine.configuration.path("PBD_TICK_TRACE");
-	std::array<pbd_live_replay::player, 2> players{{{"local-left", "Player 1"}, {"local-right", "Player 2"}}};
+	std::array<pbd::live_replay::player, 2> players{{{"local-left", "Player 1"}, {"local-right", "Player 2"}}};
 	if (match.lobby.channel)
 	{
 		const auto& identity = match.lobby.channel->identity();
@@ -451,7 +469,7 @@ void pbd::session_runtime::configure_live_recording(rollback_engine& engine, pee
 	                                trace_environment.parent_path() :
 	                                engine.checkpoint.capture_directory;
 	if (!playback.match_replay.live.configure(engine.generation, recording_root, engine.session.enabled, engine.round_lifecycle,
-			(playback.replay.session_replay && !checkpoint_source) || practice.rewind || pbd_direct_match::requested(),
+			(playback.replay.session_replay && !checkpoint_source) || practice.enabled || pbd::direct_match::requested(),
 			engine.session.seed, std::move(players), checkpoint_source))
 		pbd_session_log.warning("Replay recording unavailable; gameplay continues.");
 	if (match.lobby.friend_plates)
@@ -470,6 +488,6 @@ void pbd::session_runtime::configure_live_recording(rollback_engine& engine, pee
 		});
 	playback.match_replay.live.record_throw_break([&engine](bool round)
 		{
-			return throw_break_round_start(engine, round);
+			return throw_break_round_start(engine.throw_break, engine.rows, round);
 		});
 }

@@ -1,25 +1,25 @@
 # Compiled object names
 
-Code: `rpcs3/Emu/PBD/emulator/game/pbd_ppu_object_name.h`, the object name in `ppu_initialize` and the checks in `ppu_initialize2`
-(`rpcs3/Emu/Cell/PPUThread.cpp`), the probe tests in `rpcs3/Emu/Cell/PPUTranslator.cpp`, and `--pbd-ppu-codegen` in
-`rpcs3/rpcs3.cpp`.
+Code: `pbd_ppu_object_name.h` and `.cpp` in `rpcs3/Emu/PBD/emulator/game/`, the object name in `ppu_initialize` and the checks in
+`ppu_initialize2` (`rpcs3/Emu/Cell/PPUThread.cpp`), the probe tests in `rpcs3/Emu/Cell/PPUTranslator.cpp`, and
+`--pbd-ppu-codegen` in `rpcs3/rpcs3.cpp`.
 
 ## Why
 
 RPCS3 takes a compiled object from the cache purely by its name. A name that stays the same while the emitted code changes
 makes one PC run code another PC does not: a crash, or two PCs that drift apart.
 
-Each launch mode emits its own function probes (a lobby set, a watcher, Practice, a match). The game executable is split into
-objects of at least 100 KiB and 1000 functions, independently of any probe. A probe changes only the objects whose emitted code reaches it. Object identities therefore include
-their own reachable probes; using the complete run-wide list for every object would unnecessarily split the cache
-for objects with identical code.
+Each launch mode of the supported game emits its own function probes (a lobby set, a watcher, Practice, a match); another
+title emits none. The game executable is split into objects of at least 100 KiB and 1000 functions, independently of any
+probe. A probe changes only the objects whose emitted code reaches it, so an object's name lists only the probes that
+reach it. With the run's complete list in every name, objects with the same code would be compiled again for each mode.
 
 ## How
 
 An object's name carries:
 
-- the prefix: the name revision, the ABI revision and the `ppu_thread` layout the generated code bakes in;
-- the run's switch that changes every object: input probes (`input1-`);
+- the prefix: the name revision, the ABI revision and the parts of the `ppu_thread` layout that the generated code uses;
+- the run's switch for input probes (`input1-`), which every game object of a session with rollback input carries;
 - the object's own probes: a hash of the probe and skippable sites the translator can test while it builds the object's
   functions (`fn<hash>-`, none when there are none), and `cp16a-` when the object holds a copy loop that JIT copy16
   compiles as one fused copy;
@@ -28,8 +28,8 @@ An object's name carries:
 The sites an object can test are the instructions of each function it builds and the seven-word window of a copy loop on
 that fast path. The translator and the namer read the loop table from the same header.
 
-A firmware library is relocatable: no PBD code reaches it, and its name is the prefix, the guest code hash, the settings and
-the CPU alone, without game-only probe tags.
+A firmware library is relocatable. No probe reaches it, so its name is the prefix, the guest code hash, the settings and the
+CPU alone. Its time-base reads always go to the fork's helper, because titles share the compiled firmware.
 
 Before an object is written, `ppu_initialize2` makes two checks; an object that fails either is not written and the boot
 stops, as for an object that fails LLVM verification:
@@ -57,7 +57,8 @@ The per-object probe tags identify exactly the emitted code:
 
 Instrumented objects emit:
 
-- a time-base read calls `pbd::ppu_import::read_timebase(thread, pc)` instead of `__get_tb`;
+- a time-base read of the supported game or of firmware calls `pbd::ppu_import::read_timebase(thread, pc)` instead of
+  `__get_tb`;
 - the input probe materializes every live vector register before its call, so the restore inside it is followed by a true
   reload;
 - a function probe calls `pbd::ppu_import::function_probe(thread, pc)` and branches on its tri-state answer before the

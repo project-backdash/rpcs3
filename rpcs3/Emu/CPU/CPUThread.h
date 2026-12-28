@@ -51,9 +51,11 @@ constexpr bool is_paused(bs_t<cpu_flag> state)
 
 class cpu_thread
 {
-	std::atomic<void*> diagnostic_suspend_slot{nullptr}, diagnostic_suspend_stamp{nullptr};
-
 public:
+	// PBD: 16 bytes nothing uses. The names of compiled PPU objects carry the offset of `state` (pbd_ppu_object_name.cpp), so
+	// without them every player would compile the game and the firmware again. They go with the next change to those names.
+	u64 pbd_unused[2]{};
+
 	u64 block_hash = 0;
 
 protected:

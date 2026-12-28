@@ -9,7 +9,7 @@ namespace
 	using pbd::test::check;
 } // namespace
 
-PBD_TEST(PbdPracticeFloor, Checks)
+PBD_TEST(PbdPracticeFloor, RandomPositionsStayOnAFlatFloor)
 {
 	namespace geometry = pbd::practice::walls;
 	const auto arena = pbd::practice::floor_boundary(room_fixture::tiled_floor);
@@ -28,6 +28,10 @@ PBD_TEST(PbdPracticeFloor, Checks)
 		check(std::abs(geometry::distance(pair->actors[0], pair->actors[1]) - 2000.f) < .01f,
 			"pair preserves restart separation");
 	}
+}
+
+PBD_TEST(PbdPracticeFloor, OnlyAWholeFlatGridIsAFloor)
+{
 	check(!pbd::practice::floor_boundary(room_fixture::octagon_room), "physical-wall collection uses its own reading");
 	check(!pbd::practice::floor_boundary({}), "empty floor is refused");
 	auto incomplete = std::vector(room_fixture::tiled_floor.begin(), room_fixture::tiled_floor.end());

@@ -1,8 +1,9 @@
 #pragma once
 
+#include "Emu/PBD/core/util/pbd_json.h"
+
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -13,7 +14,7 @@ namespace pbd::host
 {
 	void normal_priority() noexcept;
 
-	// Optional measurements. Callers retain admission and sampling cadence; unavailable hosts return empty observations.
+	// Measurements. The caller decides whether and how often to take one; a host that cannot answer gives an empty one.
 	namespace metrics
 	{
 		struct thread_usage
@@ -92,20 +93,7 @@ namespace pbd::host
 
 	// Text from the host, safe inside a JSON string and a problem report: printable ASCII only, without quotes or backslashes,
 	// and with each slash made a space so no part of it reads as a path. At most `limit` characters.
-	inline std::string printable(std::string_view text, std::size_t limit = 64)
-	{
-		std::string out;
-		for (const char c : text)
-		{
-			if (out.size() == limit)
-				break;
-			if (c == '/')
-				out += ' ';
-			else if (c >= 0x20 && c <= 0x7e && c != '"' && c != '\\')
-				out += c;
-		}
-		return out;
-	}
+	std::string printable(std::string_view text, std::size_t limit = 64);
 
 	// This process's host, worked out once.
 	const facts& current() noexcept;
@@ -133,20 +121,5 @@ namespace pbd::host
 	call_timings probe(const probe_counts& counts = {}) noexcept;
 
 	// The answer to --pbd-host-info, one line of JSON.
-	inline std::string info_json(const facts& found, const call_timings& measured)
-	{
-		const auto number = [](double value, const char* format)
-		{
-			char text[32];
-			if (value < 0)
-				return std::string("null");
-			std::snprintf(text, sizeof(text), format, value);
-			return std::string(text);
-		};
-		return std::string("{\"schema\":\"pbd-host-info-1\",\"host\":\"") + name(found.host) + "\",\"seen\":\"" + name(found.seen) +
-		       "\",\"wine\":\"" + found.version + "\",\"build\":\"" + found.build + "\",\"system\":\"" + found.system +
-		       "\",\"release\":\"" + found.release + "\",\"probe\":{\"thread_times_us\":" + number(measured.thread_times_us, "%.3f") +
-		       ",\"cycle_time\":" + (measured.cycle_time ? "true" : "false") + ",\"protect_us\":" + number(measured.protect_us, "%.3f") +
-		       ",\"write_fault_us\":" + number(measured.write_fault_us, "%.3f") + ",\"clock_ns\":" + number(measured.clock_ns, "%.1f") + "}}";
-	}
+	std::string info_json(const facts& found, const call_timings& measured);
 } // namespace pbd::host

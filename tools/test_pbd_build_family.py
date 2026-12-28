@@ -3,10 +3,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
-import textwrap
 import unittest
 
 
@@ -58,30 +58,58 @@ class PlayerRecipes(unittest.TestCase):
                 self.assertEqual([d for d in definitions if d.split("=")[0] == "PBD_DIAGNOSTIC_BUILD"],
                                  ["PBD_DIAGNOSTIC_BUILD=1"] if value == "true" else [])
 
-    def test_windows_release_sets_the_diagnostic_property_explicitly(self):
-        script = (self.root / "tools/pbd/build-rpcs3.ps1").read_text(encoding="utf-8")
-        arguments = script.split("$arguments = @(", 1)[1].split("\n    )", 1)[0]
-        self.assertIn("'/p:PbdDiagnosticBuild=false'", arguments)
 
-    def test_windows_root_check_precedes_dependencies_in_the_source(self):
-        script = (self.root / "tools/pbd/build-rpcs3.ps1").read_text(encoding="utf-8")
-        self.assertIn("if ($repository.Length -gt 80)", script)
-        self.assertLess(script.index("$repository.Length"), script.index("storage-guard.ps1"))
+@unittest.skipUnless(os.name == "nt", "Windows build script")
+class WindowsBuildScript(unittest.TestCase):
+    """Runs the real script in a repository without dependencies, where it stops at the first missing one."""
 
-    @unittest.skipUnless(os.name == "nt", "Windows build script")
-    def test_windows_linker_limit_accepts_80_and_refuses_81(self):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="pbd-")
+        self.addCleanup(temporary.cleanup)
+        # The longest folder the script accepts.
+        parent = str(Path(temporary.name).resolve())
+        self.root = Path(parent, "x" * (80 - len(parent) - 1))
+        scripts = Path(__file__).with_name("pbd")
+        shutil.copytree(scripts, self.root / "tools/pbd")
+        (self.root / "rpcs3.sln").touch()
+        self.definition = self.root / "3rdparty/library.txt"
+        self.definition.parent.mkdir()
+        self.definition.write_text("pinned\n")
+        self.git("init", "--quiet")
+        self.commit()
+        lock = json.loads((scripts / "dependencies.lock.json").read_text(encoding="utf-8"))
+        lock.update(rpcs3_commit=self.git("rev-parse", "HEAD"), thirdparty_tree=self.git("rev-parse", "HEAD:3rdparty"))
+        (self.root / "tools/pbd/dependencies.lock.json").write_text(json.dumps(lock))
+        self.commit()
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
+
+    def commit(self):
+        self.git("add", ".")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "--quiet", "-m", "Record")
+
+    def check(self, *options):
         shell = shutil.which("powershell") or shutil.which("pwsh")
-        script = (self.root / "tools/pbd/build-rpcs3.ps1").read_text(encoding="utf-8")
-        guard = script[script.index("$source = $repository"):script.index("$executable = Join-Path")]
-        for size, expected in ((80, 0), (81, 1)):
-            command = f"$repository = 'x' * {size}\n" + guard + "Write-Output 'Reached dependency checks'"
-            result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, expected)
-            self.assertEqual("Reached dependency checks" in result.stdout, expected == 0)
-            if expected:
-                self.assertEqual(len(result.stderr.strip().splitlines()), 1)
-                self.assertIn(r"C:\src\pbd", result.stderr)
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                                 str(self.root / "tools/pbd/build-rpcs3.ps1"), "-CheckOnly", *options],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        return " ".join((result.stdout + result.stderr).split())
+
+    def test_a_path_too_long_for_the_linker_stops_before_the_dependencies(self):
+        self.assertIn("Missing Qt dependency", self.check())
+        self.root = self.root.rename(str(self.root) + "x")
+        refusal = self.check()
+        self.assertNotIn("Missing Qt dependency", refusal)
+        self.assertIn(r"C:\src\pbd", refusal)
+
+    def test_only_a_release_refuses_edited_dependencies(self):
+        for options in ([], ["-ReleaseBuild"]):
+            self.assertIn("Missing Qt dependency", self.check(*options))
+        self.definition.write_text("edited\n")
+        self.assertIn("Missing Qt dependency", self.check())
+        self.assertNotIn("Missing Qt dependency", self.check("-ReleaseBuild"))
 
 
 class BuildFamilyTests(unittest.TestCase):
@@ -95,24 +123,34 @@ class BuildFamilyTests(unittest.TestCase):
         self.peer.write_text("input_version = 12;\ncustom_input_version = 13;\n")
         self.config = self.root / "tools/pbd_build_family.json"
         self.config.write_text(json.dumps({"sessionRules": 1, "replayFormat": "pbd-replay-v2:2:draft-2"}))
+        self.source = self.root / "source.cpp"
+        self.source.write_text("committed\n")
         self.git("init", "--quiet")
         self.commit()
 
-    def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
+    def git(self, *args, root=None):
+        return subprocess.check_output(["git", "-C", str(root or self.root), *args], text=True).strip()
 
-    def commit(self):
-        self.git("add", ".")
+    def commit(self, root=None):
+        self.git("add", ".", root=root)
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
-                 "commit", "--quiet", "-m", "Record source")
+                 "commit", "--quiet", "-m", "Record source", root=root)
 
-    def generate(self, filename):
+    def generate(self, filename, *options):
         output = self.root.parent / (self.root.name + filename)
         self.addCleanup(output.unlink, missing_ok=True)
-        result = subprocess.run(["cmake", f"-DSOURCE_ROOT={self.root}", f"-DOUTPUT_HEADER={output}",
+        result = subprocess.run(["cmake", f"-DSOURCE_ROOT={self.root}", f"-DOUTPUT_HEADER={output}", *options,
                                  "-P", str(Path(__file__).with_name("pbd_build_family.cmake"))],
                                 text=True, capture_output=True)
         return result, output
+
+    def family(self, *options):
+        """The family and source id an executable built now would carry, as the launcher reads them."""
+        result, output = self.generate("-family.h", *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        marker = re.search(r'"PBD_NATIVE_FAMILY_V1_([0-9a-f]{64})_([0-9a-f]{40})"', output.read_text())
+        self.assertIsNotNone(marker, output.read_text())
+        return marker.groups()
 
     def test_identical_tree_has_identical_windows_and_linux_marker(self):
         windows, win = self.generate("-windows.h")
@@ -135,26 +173,79 @@ class BuildFamilyTests(unittest.TestCase):
         self.assertNotEqual(original, output.read_text())
         self.assertIn(self.git("rev-parse", "HEAD^{tree}"), output.read_text())
 
-    def test_uncommitted_source_cannot_reuse_committed_tree_identity(self):
-        self.peer.write_text("input_version = 14;\ncustom_input_version = 15;\n")
-        result, output = self.generate("-dirty.h")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(output.exists())
+    def test_every_local_change_gets_a_family_of_its_own(self):
+        seen = [self.family()]
+
+        def check_new_family():
+            changed = self.family()
+            for family, source in seen:
+                self.assertNotEqual(changed[0], family)
+                self.assertNotEqual(changed[1], source)
+            self.assertEqual(changed, self.family(), "an unchanged tree keeps its family between builds")
+            seen.append(changed)
+
+        self.source.write_text("first edit\n")
+        check_new_family()
+        self.source.write_text("second edit\n")
+        check_new_family()
+        self.git("add", ".")
+        self.assertEqual(self.family(), seen[-1], "staging an edit does not change what is built")
+        added = self.root / "näme with space.cpp"
+        added.write_text("first\n")
+        check_new_family()
+        added.write_text("other\n")
+        check_new_family()
+        added.unlink()
+        self.git("reset", "--quiet", "--hard")
+        self.assertEqual(self.family(), seen[0])
+
+    def test_edits_inside_a_submodule_count(self):
+        temporary = tempfile.TemporaryDirectory(prefix="pbd-native-library-")
+        self.addCleanup(temporary.cleanup)
+        library = Path(temporary.name)
+        (library / "library.c").write_text("committed\n")
+        self.git("init", "--quiet", root=library)
+        self.commit(library)
+        self.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(library), "3rdparty/library")
+        self.git("config", "-f", ".gitmodules", "submodule.3rdparty/library.ignore", "dirty")
+        self.commit()
+        module = self.root / "3rdparty/library"
+        committed = self.family("-DRELEASE_BUILD=ON")
+        (module / "library.o").write_text("build output\n")
+        self.assertEqual(self.family("-DRELEASE_BUILD=ON"), committed)
+        (module / "library.c").write_text("first edit\n")
+        first = self.family()
+        (module / "library.c").write_text("second edit\n")
+        self.assertEqual(len({committed, first, self.family()}), 3)
+        refused, _ = self.generate("-release.h", "-DRELEASE_BUILD=ON")
+        self.assertNotEqual(refused.returncode, 0)
+
+    def test_another_repository_inside_the_tree_does_not_stop_a_build(self):
+        committed = self.family()
+        nested = self.root / "nested"
+        self.git("init", "--quiet", "nested")
+        (nested / "file.txt").write_text("nested\n")
+        self.commit(nested)
+        self.assertNotEqual(self.family(), committed)
+
+    def test_a_release_refuses_local_changes(self):
+        self.assertEqual(self.family("-DRELEASE_BUILD=ON"), self.family())
+        for path in (self.source, self.root / "untracked.cpp"):
+            path.write_text("local\n")
+            result, output = self.generate("-release.h", "-DRELEASE_BUILD=ON")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+            self.git("reset", "--quiet", "--hard")
 
     @unittest.skipUnless(shutil.which("ninja"), "Ninja is required to check its incremental dependency graph")
     def test_incremental_link_uses_current_family_in_one_build(self):
-        native = Path(__file__).resolve().parents[1]
-        rules = (native / "rpcs3/CMakeLists.txt").read_text()
-        start = rules.index("    # Build rpcs3 executable\n")
-        end = rules.index('    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")', start)
+        rules = Path(__file__).resolve().parents[1] / "rpcs3/pbd-build-family.cmake"
         (self.root / "CMakeLists.txt").write_text(
-            'cmake_minimum_required(VERSION 3.20)\nproject(BuildIdentity C)\n'
-            + textwrap.dedent(rules[start:end]).replace("main.cpp", "main.c").replace(" WIN32 MACOSX_BUNDLE", "")
-            + 'target_sources(rpcs3 PRIVATE main.c)\n')
+            'cmake_minimum_required(VERSION 3.20)\nproject(BuildIdentity CXX)\nadd_executable(rpcs3 main.cpp)\n'
+            f'include("{rules.as_posix()}")\n')
         (self.root / ".gitignore").write_text("/pbd-build-family.h\n/build/\n")
-        (self.root / "main.c").write_text('#include "pbd-build-family.h"\n#include <stdio.h>\n'
-                                            'int main(void) { puts(PBD_NATIVE_BUILD_MARKER); }\n')
-        shutil.copyfile(native / "tools/pbd_build_family.cmake", self.root / "tools/pbd_build_family.cmake")
+        (self.root / "main.cpp").write_text('#include "pbd-build-family.h"\n#include <stdio.h>\n'
+                                            'int main() { puts(PBD_NATIVE_BUILD_MARKER); }\n')
         self.commit()
         first = self.git("rev-parse", "HEAD^{tree}")
         build = self.root / "build"
@@ -168,9 +259,11 @@ class BuildFamilyTests(unittest.TestCase):
 
         self.assertTrue(build_marker().endswith(first))
         self.config.write_text(json.dumps({"sessionRules": 2, "replayFormat": "pbd-replay-v2:2:draft-2"}))
+        local = build_marker()
         self.commit()
         second = self.git("rev-parse", "HEAD^{tree}")
         self.assertNotEqual(first, second)
+        self.assertFalse(local.endswith((first, second)), f"Local changes carry a committed tree: {local}")
         marker = build_marker()
         self.assertTrue(marker.endswith(second), f"Incremental link still contains {marker}")
 

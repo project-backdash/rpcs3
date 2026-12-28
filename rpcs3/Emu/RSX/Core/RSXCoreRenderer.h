@@ -42,7 +42,7 @@ namespace rsx
 		void on_renderer_changed();
 
 		// The guest's stage and scene words at a frame end, read on the renderer thread for the stage blur option.
-		void stage_blur_frame_end(bool enabled, ::pbd::stage_blur::frame_words words);
+		void stage_blur_frame_end(bool enabled, pbd::stage_blur::frame_words words);
 
 	private:
 		context* m_ctx = nullptr;
@@ -54,8 +54,8 @@ namespace rsx
 		bool m_draw_lost = false;
 
 		// Stage blur option: the stage whose resolve pass loses its blur, and the host copy of that pass's ucode for its draw.
-		::pbd::stage_blur::frame_gate m_pbd_stage_blur;
-		::pbd::stage_blur::resolve_ucode m_pbd_sharpened{};
+		pbd::stage_blur::frame_gate m_pbd_stage_blur;
+		pbd::stage_blur::resolve_ucode m_pbd_sharpened{};
 		RSXFragmentProgram::data_storage_helper m_pbd_guest_ucode{};
 
 		bool pbd_sharpen_resolve();

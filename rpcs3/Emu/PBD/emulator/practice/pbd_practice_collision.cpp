@@ -1,25 +1,68 @@
 #include "stdafx.h"
 #include "pbd_practice_reset_internal.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/practice/pbd_practice_floor.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_position.h"
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
 
 namespace pbd::game_lifecycle::detail
 {
-	bool collision_span_valid(u32 address, u64 bytes)
+	static bool collision_span_valid(u32 address, u64 bytes)
 	{
 		return address && !(address & 3) && bytes && bytes <= 2 * 1024 * 1024 &&
 		       static_cast<u64>(address) + bytes <= 0x100000000ull;
 	}
 
-	void mix_collision(collision_view& out, u32 value)
+	// Finds the imported collection. Returns why it cannot be read, or nullptr.
+	static const char* find_collision(collision_view& out)
 	{
-		out.digest ^= value;
-		out.digest *= 1099511628211ull;
+		using pbd::guest_memory::word;
+		static constexpr code_digest::site<4> collection_code{
+			{0x6db80, 0x77b34, 0x78d04, 0x78d08}, code_digest::parse("5b8666c331a3a81b26a9c1b7e7dd7bb05b6000ccd454ffbeddc221db7cf67bf4")};
+		if (word(game_address::collision_source_toc_slot) != game_address::collision_source ||
+			word(game_address::collision_shapes_toc_slot) != game_address::collision_shapes ||
+			word(game_address::collision_pairs_toc_slot) != game_address::collision_pairs ||
+			!pbd::guest_code::matches(collection_code))
+			return "collection_code_mismatch";
+		out.source = word(game_address::collision_source);
+		out.query = word(game_address::collision_query);
+		// The import sets the imported flag at +10, just after the format string's terminator. Read the same byte as the
+		// importer and the paused collection observer before treating its pointers as relocated.
+		if (!collision_span_valid(out.source, 0x40) || !collision_span_valid(out.query, 0x60) ||
+			pbd::guest_memory::byte(out.source + 0x10) != 1 || word(out.source + 0x30) != out.query)
+			return "collection_not_imported";
+		out.count = word(out.source + 0x34);
+		out.objects = word(out.source + 0x38);
+		if (!out.count || out.count > 2048 || !collision_span_valid(out.objects, out.count * 0x60ull) || word(out.query + 0x40) != 5)
+			return "collection_shape";
+		const u32 grid = word(out.query + 0x44);
+		if (!collision_span_valid(grid, 12))
+			return "collection_grid";
+		const u32 width = word(grid), height = word(grid + 4);
+		const float cell = std::bit_cast<float>(word(grid + 8));
+		if (!width || width > 256 || !height || height > 256 || !std::isfinite(cell) || cell <= 0)
+			return "collection_grid";
+		return nullptr;
 	}
 
-	const char* read_collision_polygons(collision_view& out, std::vector<pbd::practice::walls::polygon>& polygons)
+	static bool collision_unchanged(const collision_view& read)
 	{
-		using pbd::practice::native::word;
+		using pbd::guest_memory::word;
+		return word(game_address::collision_source) == read.source && word(game_address::collision_query) == read.query &&
+		       word(read.source + 0x30) == read.query && word(read.source + 0x34) == read.count &&
+		       word(read.source + 0x38) == read.objects;
+	}
+
+	static const char* read_collision_polygons(collision_view& out, std::vector<pbd::practice::walls::polygon>& polygons)
+	{
+		using pbd::guest_memory::word;
 		using namespace pbd::practice::walls;
 		for (u32 index = 0; index < out.count; ++index)
 		{
@@ -28,10 +71,10 @@ namespace pbd::game_lifecycle::detail
 			if (!vm::try_access(address, object.data(), sizeof(object), false))
 				return "object_unreadable";
 			const u32 kind = object[16], payload = object[17];
-			mix_collision(out, address);
-			mix_collision(out, kind);
-			mix_collision(out, payload);
-			mix_collision(out, active_polygon(object[23]) ? 1u : 0u);
+			out.digest.add_word(address);
+			out.digest.add_word(kind);
+			out.digest.add_word(payload);
+			out.digest.add_word(active_polygon(object[23]) ? 1u : 0u);
 			if (kind != 3 && kind != 5 && kind != 6 && kind != 9)
 				return "object_kind";
 			if (kind != 3 && kind != 9)
@@ -45,7 +88,7 @@ namespace pbd::game_lifecycle::detail
 				return "polygon_budget";
 			if (count && !collision_span_valid(payload, record_offset + count * 0x50ull))
 				return "polygon_payload";
-			mix_collision(out, count);
+			out.digest.add_word(count);
 			for (u32 record = 0; record < count; ++record)
 			{
 				std::array<be_t<u32>, 20> words{};
@@ -55,7 +98,7 @@ namespace pbd::game_lifecycle::detail
 				for (u32 at = 0; at < words.size(); ++at)
 				{
 					const u32 bits = words[at];
-					mix_collision(out, bits);
+					out.digest.add_word(bits);
 					if (at < 16)
 						polygon.vertices[at / 4][at % 4] = std::bit_cast<float>(bits);
 					else
@@ -70,7 +113,6 @@ namespace pbd::game_lifecycle::detail
 
 	std::optional<collision_view> read_collision(const scope& lifetime, wall_report* report, bool check_floor)
 	{
-		using pbd::practice::native::word;
 		using namespace pbd::practice::walls;
 		const auto refuse = [&](const char* reason) -> std::optional<collision_view>
 		{
@@ -80,40 +122,18 @@ namespace pbd::game_lifecycle::detail
 		};
 		if (!same_scope(lifetime))
 			return refuse("stale_scope");
-		static constexpr code_digest::site<4> collection_code{{0x6db80, 0x77b34, 0x78d04, 0x78d08}, code_digest::parse("5b8666c331a3a81b26a9c1b7e7dd7bb05b6000ccd454ffbeddc221db7cf67bf4")};
-		if (word(0x469704) != game_address::collision_source || word(0x46965c) != game_address::collision_shapes || word(0x469654) != game_address::collision_pairs ||
-			!pbd::guest_code::matches(collection_code))
-			return refuse("collection_code_mismatch");
 		collision_view out;
-		out.source = word(game_address::collision_source);
-		out.query = word(game_address::collision_query);
-		// The import sets the imported flag at +10, just after the format string's terminator. Read the same byte as the
-		// importer and the paused collection observer before treating its pointers as relocated.
-		if (!collision_span_valid(out.source, 0x40) || !collision_span_valid(out.query, 0x60) ||
-			pbd::practice::native::byte(out.source + 0x10) != 1 || word(out.source + 0x30) != out.query)
-			return refuse("collection_not_imported");
-		out.count = word(out.source + 0x34);
-		out.objects = word(out.source + 0x38);
-		if (!out.count || out.count > 2048 || !collision_span_valid(out.objects, out.count * 0x60ull) || word(out.query + 0x40) != 5)
-			return refuse("collection_shape");
-		const u32 grid = word(out.query + 0x44);
-		if (!collision_span_valid(grid, 12))
-			return refuse("collection_grid");
-		const u32 width = word(grid), height = word(grid + 4);
-		const float cell = std::bit_cast<float>(word(grid + 8));
-		if (!width || width > 256 || !height || height > 256 || !std::isfinite(cell) || cell <= 0)
-			return refuse("collection_grid");
+		if (const auto* error = find_collision(out))
+			return refuse(error);
 		// Read the persistent imported collection, never the last actor's transient nearby-query results. Its complete
 		// records also become the placement lifetime signature, so changed flags or relocated payloads invalidate a reset.
-		out.digest = 14695981039346656037ull;
 		std::vector<polygon> polygons;
 		if (const auto* error = read_collision_polygons(out, polygons))
 			return refuse(error);
-		if (!same_scope(lifetime) || word(game_address::collision_source) != out.source || word(game_address::collision_query) != out.query ||
-			word(out.source + 0x30) != out.query || word(out.source + 0x34) != out.count || word(out.source + 0x38) != out.objects)
+		if (!same_scope(lifetime) || !collision_unchanged(out))
 			return refuse("collection_changed");
-		// The strict closed-convex reading first, so every stage it served keeps exactly its placements; otherwise the
-		// general reading, which tolerates gaps, slight concavity and stray polygons.
+		// The strict closed-convex reading is used where it fits; otherwise the general reading, which tolerates gaps, slight
+		// concavity and stray polygons.
 		auto surveyed = survey(polygons);
 		if (check_floor && surveyed.path == wall_path::none)
 		{
@@ -130,7 +150,7 @@ namespace pbd::game_lifecycle::detail
 			report->reason = surveyed.refusal;
 			report->path = path_name(surveyed.path);
 			report->objects = out.count;
-			report->digest = out.digest;
+			report->digest = out.digest.value();
 			report->counts = surveyed.counts;
 			report->raw = std::move(polygons);
 		}
@@ -142,26 +162,27 @@ namespace pbd::game_lifecycle::detail
 	}
 	bool same_collision(const collision_view& a, const collision_view& b) noexcept
 	{
-		return a.source == b.source && a.query == b.query && a.objects == b.objects && a.count == b.count && a.digest == b.digest;
+		return a.source == b.source && a.query == b.query && a.objects == b.objects && a.count == b.count && a.digest.value() == b.digest.value();
 	}
 	pbd::practice::walls::position wall_position(placement target) noexcept
 	{
 		return static_cast<pbd::practice::walls::position>(static_cast<u32>(target) - static_cast<u32>(placement::left_wall));
 	}
+	// One of the spheres a fighter collides with walls by, relative to the fighter's own position.
 	struct body_sample
 	{
 		pbd::practice::walls::point offset;
 		float radius = 0;
 	};
 	using body_samples = std::array<body_sample, 6>;
-	std::optional<body_samples> collision_body(u32 actor)
+	static std::optional<body_samples> collision_body(u32 actor)
 	{
-		using pbd::practice::native::word;
+		using pbd::guest_memory::word;
 		// The supported layout points to adjacent radius and bone-index arrays. Take one snapshot:
 		// the values used below must be the very bytes whose identity we have verified.
 		constexpr std::size_t count = std::tuple_size_v<body_samples>;
 		std::array<be_t<u32>, 2 * count> table{};
-		const u32 radii = word(0x468d68), bones = word(0x468d74);
+		const u32 radii = word(game_address::collision_radii_toc_slot), bones = word(game_address::collision_bones_toc_slot);
 		if (radii != game_address::collision_radii || bones != radii + count * sizeof(u32) ||
 			!vm::try_access(radii, table.data(), sizeof(table), false))
 			return {};
@@ -171,7 +192,7 @@ namespace pbd::game_lifecycle::detail
 		actor_placement centre;
 		if (!read_position(actor, centre))
 			return {};
-		const u32 owner = word(actor + 0x8a4);
+		const u32 owner = word(actor + actor_field::model);
 		if (!owner || (owner & 3) || owner > 0xfffffff0u)
 			return {};
 		const u32 matrices = word(owner + 0x10);
@@ -198,52 +219,67 @@ namespace pbd::game_lifecycle::detail
 			if (std::hypot(out[at].offset.x, out[at].offset.z) > 5000.f)
 				return {};
 		}
-		if (word(actor + 0x8a4) != owner || word(owner + 0x10) != matrices)
+		if (word(actor + actor_field::model) != owner || word(owner + 0x10) != matrices)
 			return {};
 		return out;
+	}
+	// The fighter's spheres turned to the way it will face, with offsets from its new spot.
+	static std::optional<body_samples> turned_body(u32 actor, const actor_placement& facing)
+	{
+		auto body = collision_body(actor);
+		actor_placement initial;
+		if (!body || !read_position(actor, initial))
+			return {};
+		const float delta = std::bit_cast<float>(facing.yaw_bits) - std::bit_cast<float>(initial.yaw_bits);
+		const float cosine = std::cos(delta), sine = std::sin(delta);
+		for (auto& sample : *body)
+		{
+			const auto offset = sample.offset;
+			sample.offset = {cosine * offset.x + sine * offset.z, -sine * offset.x + cosine * offset.z};
+		}
+		return body;
+	}
+	// Each fighter as it will stand: its spot and facing in the pair, after Restart Settings' variant.
+	static std::array<actor_placement, 2> standing(const pbd::practice::walls::pair_placement& pair, placement_variant variant)
+	{
+		const pbd::practice::walls::point back{-pair.forward.x, -pair.forward.z};
+		return pbd::practice::arranged({pbd::practice::facing_placement(pair.actors[0], pair.forward),
+										   pbd::practice::facing_placement(pair.actors[1], back)},
+			variant);
+	}
+	// The pair the menu offered this wall for.
+	static std::optional<pbd::practice::walls::pair_placement> menu_pair(const collision_view& arena, placement target)
+	{
+		return pbd::practice::walls::place(arena.geometry, wall_position(target), wall_menu_clearance, wall_pair_separation);
 	}
 	std::optional<placement_token> wall_destination(const collision_view& arena, const practice_reset& command)
 	{
 		using namespace pbd::practice::walls;
 		const auto target = wall_position(command.target);
-		// Runs inside the native reset, where a refusal ends Practice. Both readings take the orientation from the
-		// placement the menu admitted, because a pair that fits at the menu's clearance may not fit nearer the wall.
-		const auto trial = place(arena.geometry, target, wall_menu_clearance, wall_pair_separation);
-		if (!trial)
+		// Runs inside the native reset, where a refusal ends Practice. The facings come from the pair the menu offered,
+		// because a pair that fits at the menu's clearance may not fit nearer the wall. The variant only trades the two
+		// spots or turns the dummy along the pair's line, so every pair tried below has these facings.
+		const auto offered = menu_pair(arena, command.target);
+		if (!offered)
 			return {};
 		placement_token out;
 		out.lifetime = command.lifetime;
 		out.actors = actors();
-		// Each fighter as it will stand: its spot and facing in the pair, after Restart Settings' variant. The variant only
-		// trades the two spots or turns the dummy along the pair's line, so every try's facings are the trial's.
-		const auto standing = [&](const pair_placement& pair)
-		{
-			const point back{-pair.forward.x, -pair.forward.z};
-			return pbd::practice::arranged({pbd::practice::facing_placement(pair.actors[0], pair.forward),
-											   pbd::practice::facing_placement(pair.actors[1], back)},
-				command.variant);
-		};
-		const auto oriented = standing(*trial);
+		const auto facings = standing(*offered, command.variant);
 		std::array<body_samples, 2> bodies;
+		// How far each body reaches from its own centre toward the wall.
 		std::array<float, 2> reach{};
 		const auto hit = intersect(arena.geometry, wall_ray(target));
 		if (!hit)
 			return {};
 		for (u32 side = 0; side < 2; ++side)
 		{
-			const auto body = collision_body(out.actors[side]);
-			actor_placement initial;
-			if (!body || !read_position(out.actors[side], initial))
+			const auto body = turned_body(out.actors[side], facings[side]);
+			if (!body)
 				return {};
-			const float delta = std::bit_cast<float>(oriented[side].yaw_bits) - std::bit_cast<float>(initial.yaw_bits);
-			const float cosine = std::cos(delta), sine = std::sin(delta);
 			bodies[side] = *body;
-			for (auto& sample : bodies[side])
-			{
-				const auto offset = sample.offset;
-				sample.offset = {cosine * offset.x + sine * offset.z, -sine * offset.x + cosine * offset.z};
+			for (const auto& sample : bodies[side])
 				reach[side] = std::max(reach[side], sample.radius - dot(hit->inward, sample.offset));
-			}
 		}
 		const float clearance = anchor_clearance(target, command.variant.switched, wall_pair_separation, reach);
 		// Fresh pose spheres must fit the walls and stay reachable from the origin; on a neighbouring wall retry in
@@ -262,7 +298,7 @@ namespace pbd::game_lifecycle::detail
 			const auto placed = place(arena.geometry, target, wanted, wall_pair_separation, spots);
 			if (!placed)
 				continue;
-			const auto pair = standing(*placed);
+			const auto pair = standing(*placed, command.variant);
 			const auto fits = [&](u32 side)
 			{
 				const point at{std::bit_cast<float>(static_cast<u32>(pair[side].x)),
@@ -283,22 +319,18 @@ namespace pbd::game_lifecycle::detail
 	// as the exact pair.
 	std::optional<placement_token> rough_wall_pair(const collision_view& arena, const practice_reset& command)
 	{
-		using namespace pbd::practice::walls;
-		const auto rough = place(arena.geometry, wall_position(command.target), wall_menu_clearance, wall_pair_separation);
+		const auto rough = menu_pair(arena, command.target);
 		if (!rough)
 			return {};
 		placement_token out;
 		out.lifetime = command.lifetime;
 		out.actors = actors();
-		const point back{-rough->forward.x, -rough->forward.z};
-		out.positions = pbd::practice::arranged({pbd::practice::facing_placement(rough->actors[0], rough->forward),
-													pbd::practice::facing_placement(rough->actors[1], back)},
-			command.variant);
+		out.positions = standing(*rough, command.variant);
 		return out;
 	}
 	bool wall_choice_available(placement target, const scope& lifetime)
 	{
-		using pbd::practice::native::word;
+		using pbd::guest_memory::word;
 		struct menu_cache
 		{
 			scope lifetime;
@@ -332,8 +364,6 @@ namespace pbd::game_lifecycle::detail
 		}
 		if (cache.collision->floor_only)
 			return false;
-		return pbd::practice::walls::place(cache.collision->geometry, wall_position(target),
-			wall_menu_clearance, wall_pair_separation)
-		    .has_value();
+		return menu_pair(*cache.collision, target).has_value();
 	}
 } // namespace pbd::game_lifecycle::detail

@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/display/pbd_swapchain_rebuild.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -157,13 +158,14 @@ namespace
 	{
 		std::vector<bool> answers;
 		int stop_after = -1;
-		int attempts = 0, refusals = 0, waits = 0;
+		std::size_t attempts = 0;
+		int refusals = 0, waits = 0;
 
 		bool run()
 		{
 			const auto attempt = [this]()
 			{
-				const bool made = attempts < static_cast<int>(answers.size()) && answers[attempts];
+				const bool made = attempts < answers.size() && answers[attempts];
 				++attempts;
 				refusals += made ? 0 : 1;
 				return made;

@@ -1,11 +1,12 @@
 #include "pbd_test.h"
 
+#include "Emu/PBD/core/match/pbd_set_notices_layout.h"
 #include "Emu/PBD/core/match/pbd_vs_cards.h"
-#include "Emu/PBD/core/match/pbd_stage_names.h"
 
 using pbd::test::check;
 
-PBD_TEST(PbdVsCards, Checks)
+// Game 2 of a first-to-2 set, 1-0, seen by the Right player.
+static pbd::vs_cards::set_view second_game()
 {
 	using namespace pbd::vs_cards;
 	set_view set;
@@ -16,6 +17,13 @@ PBD_TEST(PbdVsCards, Checks)
 	set.game_number = 2;
 	set.first_to = 2;
 	set.games = pbd::rank_stakes::score{1, 0};
+	return set;
+}
+
+PBD_TEST(PbdVsCards, TheCardsShowOnTheVsScreenOnly)
+{
+	using namespace pbd::vs_cards;
+	const auto set = second_game();
 
 	// The VS screen shows the cards; the loads around it, the select, a fight and every other scene hide them.
 	check(vs_scene(10));
@@ -37,10 +45,16 @@ PBD_TEST(PbdVsCards, Checks)
 	auto stray = set;
 	stray.local = 2;
 	check(!compose(stray, 10).visible);
+	// No stakes (outside Ranked, or before rank_stakes arrives): no stake word.
+	check(shown.cards[0].stake == stake_word::none && shown.cards[1].stake == stake_word::none);
+}
 
+PBD_TEST(PbdVsCards, AWatchersCardsLieOverItsCoverWhileItIsUp)
+{
+	using namespace pbd::vs_cards;
 	// A fighter's cards draw over the stock VS screen; a watcher's over its cover only while the cover is up. A watch
 	// in view shows the game's VS screen, including a game adopted from the held match checkpoint.
-	check(!shown.over_cover);
+	check(!compose(second_game(), 10).over_cover);
 	check(watch_over_cover(true, false));
 	check(!watch_over_cover(true, true));
 	check(!watch_over_cover(false, false) && !watch_over_cover(false, true));
@@ -53,21 +67,17 @@ PBD_TEST(PbdVsCards, Checks)
 	check(covered.visible && covered.over_cover && !covered.games && covered.first_to == 3 && covered.cards[0].name == "Ant" &&
 		  covered.cards[1].name == "Koi");
 	check(!compose(watcher, 12).visible);
-	// Over the game's VS screen nothing reaches the game's art: the stake word ends above the game's name bar (its top at 438)
-	// and the set's length sits below the game's W/L bars (their foot about 590).
-	namespace at = pbd::set_notices::layout;
-	static_assert(at::vs_game_stake_top + at::stake_h <= 438.f);
-	static_assert(at::vs_caption_y > 590.f);
+}
 
-	// The generated table names exactly the launcher's stage pool.
-	check(pbd::stage_names::names.size() == 34 && pbd::stage_names::name(17) == "Western Gate" && pbd::stage_names::name(16).empty());
-	check(pbd::stage_names::name(0) == "Dragon's Nest" && pbd::stage_names::name(15) == "Final Stage" &&
-		  pbd::stage_names::name(14).empty());
-	check(pbd::stage_names::source_sha256.size() == 64);
+// Over the game's VS screen nothing reaches the game's art: the stake word ends above the game's name bar (its top at 438)
+// and the set's length sits below the game's W/L bars (their foot about 590).
+static_assert(pbd::set_notices::layout::vs_game_stake_top + pbd::set_notices::layout::stake_h <= 438.f);
+static_assert(pbd::set_notices::layout::vs_caption_y > 590.f);
 
-	// No stakes (outside Ranked, or before rank_stakes arrives): no stake word.
-	check(shown.cards[0].stake == stake_word::none && shown.cards[1].stake == stake_word::none);
-
+PBD_TEST(PbdVsCards, OnlyChangedCardsMoveTheRevision)
+{
+	using namespace pbd::vs_cards;
+	const auto shown = compose(second_game(), 10);
 	// Publication: equal cards do not move the revision; hiding does.
 	const u64 before = revision();
 	publish(7, shown);

@@ -9,25 +9,21 @@
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/System.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 
 extern atomic_t<bool> g_game_window_focused;
 
 namespace
 {
-	u64 steady_us()
-	{
-		return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-	}
-
 	void show_buttons(Pad& pad, u16 word)
 	{
 		for (auto& button : pad.m_buttons)
 		{
-			const u16 mask = button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 ? static_cast<u16>(button.m_outKeyCode << 8) : static_cast<u16>(button.m_outKeyCode);
+			const u16 mask =
+				button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 ? static_cast<u16>(button.m_outKeyCode << 8) : static_cast<u16>(button.m_outKeyCode);
 			button.m_pressed = (word & mask) != 0;
 			button.m_value = button.m_pressed ? 255 : 0;
 		}
@@ -105,7 +101,8 @@ namespace pbd::pads
 				pad->m_buttons.emplace_back(mask > 255 ? CELL_PAD_BTN_OFFSET_DIGITAL1 : CELL_PAD_BTN_OFFSET_DIGITAL2,
 					std::vector<std::set<u32>>{}, mask > 255 ? mask >> 8 : mask);
 		}
-		constexpr std::array<u32, 4> offsets{CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X, CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y, CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X, CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y};
+		constexpr std::array<u32, 4> offsets{
+			CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X, CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y, CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X, CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y};
 		for (usz axis = 0; axis < offsets.size(); ++axis)
 			pad->m_sticks[axis] = AnalogStick(offsets[axis], {}, {});
 		m_ports[port == chosen.controller ? 0 : 1].pad = pad;
@@ -147,7 +144,7 @@ namespace pbd::pads
 
 	void controller_ports::apply_reports(const std::array<pbd::controllers::state, 2>& reports)
 	{
-		const u64 now_us = steady_us();
+		const u64 now_us = pbd::steady_us();
 		// Only completed reports cross the pad lock; SDL, files and menu settings stay on this thread outside it.
 		std::lock_guard lock(pad::g_pad_mutex);
 		for (usz i = 0; i < m_ports.size(); ++i)
@@ -170,7 +167,7 @@ namespace pbd::pads
 	u16 controller_ports::read_taps(input_taps::reader reader, const Pad& pad)
 	{
 		if (auto* port = find(pad))
-			return port->taps.read(reader, steady_us());
+			return port->taps.read(reader, pbd::steady_us());
 		return 0;
 	}
 
@@ -178,7 +175,7 @@ namespace pbd::pads
 	{
 		if (auto* port = find(pad))
 		{
-			port->taps.read(input_taps::reader::game, steady_us());
+			port->taps.read(input_taps::reader::game, pbd::steady_us());
 			show_buttons(*port->pad, port->taps.level());
 		}
 	}

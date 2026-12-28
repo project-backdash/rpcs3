@@ -1,10 +1,15 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 #include "Emu/PBD/core/session/pbd_match_summary.h"
+#include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 #include "Emu/PBD/emulator/session/pbd_match_summary_file.h"
+#include <array>
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 using pbd::test::check;
 using namespace pbd::match_summary;
@@ -195,24 +200,10 @@ PBD_TEST(PbdMatchSummary, FreezeReaderObservesFaultThreadTotalWithoutOwnerPublic
 
 namespace
 {
-	struct summary_directory
-	{
-		std::filesystem::path path = std::filesystem::temp_directory_path() / ("pbd-summaries-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-		summary_directory()
-		{
-			std::filesystem::create_directory(path);
-		}
-		~summary_directory()
-		{
-			std::filesystem::remove_all(path);
-		}
-	};
-
 	std::vector<std::string> summary_lines(const std::filesystem::path& path)
 	{
-		const auto utf8 = path.u8string();
 		// The live writer requests DELETE access on Windows, so the reader must share it too.
-		fs::file file(std::string(utf8.begin(), utf8.end()), fs::read);
+		fs::file file(pbd::env::to_utf8(path), fs::read);
 		check(file, "summary reader must open while the append handle is live");
 		// read(std::string&) reads only the string's current size; to_string reads the whole file.
 		const std::string contents = file.to_string();
@@ -226,7 +217,7 @@ namespace
 
 PBD_TEST(PbdMatchSummary, EachFinishedGameIsVisibleBeforeTheHandleCloses)
 {
-	summary_directory directory;
+	const pbd::test::temporary_directory directory;
 	const auto path = directory.path / "match-summaries.jsonl";
 	append_file summaries;
 	counter c;
@@ -240,7 +231,7 @@ PBD_TEST(PbdMatchSummary, EachFinishedGameIsVisibleBeforeTheHandleCloses)
 		check(saved.back() == text);
 		for (unsigned i = 0; i < saved.size(); ++i)
 		{
-			const auto parsed = pbd::json::detail::json_parser(saved[i]).parse();
+			const auto parsed = pbd::json::json_parser(saved[i]).parse();
 			check(parsed.value && parsed.value->find("game")->text == std::to_string(i + 1));
 		}
 	}
@@ -248,7 +239,7 @@ PBD_TEST(PbdMatchSummary, EachFinishedGameIsVisibleBeforeTheHandleCloses)
 
 PBD_TEST(PbdMatchSummary, AnotherSessionAppendsWithoutReplacingPreviousGames)
 {
-	summary_directory directory;
+	const pbd::test::temporary_directory directory;
 	const auto path = directory.path / "match-summaries.jsonl";
 	counter c;
 	std::vector<std::string> expected;
@@ -267,7 +258,7 @@ PBD_TEST(PbdMatchSummary, AnotherSessionAppendsWithoutReplacingPreviousGames)
 
 PBD_TEST(PbdMatchSummary, AppendFailureIsReported)
 {
-	summary_directory directory;
+	const pbd::test::temporary_directory directory;
 	append_file summaries;
 	check(!summaries.append(directory.path / "missing" / "match-summaries.jsonl", "{}"));
 }

@@ -3,6 +3,10 @@
 #include "pbd_replay_carry_guard.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
+
+LOG_CHANNEL(pbd_carry_log, "PBD_REPLAY_CARRY");
 
 namespace pbd::replay_carry
 {
@@ -18,12 +22,10 @@ namespace pbd::replay_carry
 		}
 		bool retained_word(u32 address, u32& bits, bool write)
 		{
-			be_t<u32> word = bits;
-			if (!vm::try_access(address, &word, sizeof(word), write))
-				return false;
 			if (!write)
-				bits = word;
-			return true;
+				return guest_memory::read(address, bits);
+			be_t<u32> word = bits;
+			return vm::try_access(address, &word, sizeof(word), true);
 		}
 		bool delta_access(actor_segment_deltas& saved, bool write)
 		{
@@ -31,8 +33,8 @@ namespace pbd::replay_carry
 			{
 				const u32 actor = mem::actors + side * mem::actor_stride;
 				auto& port = saved.ports[side];
-				if (!vector_access(actor + mem::actor_segment_delta, port.own_bits, write) ||
-					!vector_access(actor + mem::actor_copied_segment_delta, port.copied_bits, write))
+				if (!vector_access(actor + actor_field::segment_delta, port.own_bits, write) ||
+					!vector_access(actor + actor_field::copied_segment_delta, port.copied_bits, write))
 					return false;
 			}
 			return true;
@@ -42,9 +44,9 @@ namespace pbd::replay_carry
 			for (u32 side = 0; side < 2; ++side)
 			{
 				const u32 actor = mem::actors + side * mem::actor_stride;
-				if (!retained_word(actor + mem::actor_prior_life, saved.prior_life[side], write) ||
-					!retained_word(actor + mem::actor_reaction_scalar, saved.reaction_scalar[side], write) ||
-					!retained_word(actor + mem::actor_previous_blend_weight, saved.previous_blend_weight[side], write))
+				if (!retained_word(actor + actor_field::prior_life, saved.prior_life[side], write) ||
+					!retained_word(actor + actor_field::reaction_scalar, saved.reaction_scalar[side], write) ||
+					!retained_word(actor + actor_field::previous_blend_weight, saved.previous_blend_weight[side], write))
 					return false;
 			}
 			return true;
@@ -66,65 +68,49 @@ namespace pbd::replay_carry
 	} // namespace
 	bool read_actor_segment_deltas(ppu_thread& owner, u64 generation, actor_segment_deltas& out) noexcept
 	{
-		try
-		{
-			actor_segment_deltas sample;
-			if (!retained_context(owner, generation) || !delta_access(sample, false))
-				return false;
-			out = sample;
-			return true;
-		}
-		catch (...)
-		{
-			return false;
-		}
+		return logging_failure(pbd_carry_log, "Reading the actor segment deltas", [&]() -> bool
+			{
+				actor_segment_deltas sample;
+				if (!retained_context(owner, generation) || !delta_access(sample, false))
+					return false;
+				out = sample;
+				return true;
+			});
 	}
 	bool apply_actor_segment_deltas(ppu_thread& owner, u64 generation, const actor_segment_deltas& saved) noexcept
 	{
-		try
-		{
-			if (!owner_ready(owner, generation) || owner.cia != mem::match_initialize || owner.gpr[3] != 2 ||
-				!retained_context(owner, generation))
-				return false;
-			auto copy = saved;
-			actor_segment_deltas observed;
-			return delta_access(copy, true) && read_actor_segment_deltas(owner, generation, observed) &&
-			       observed.ports == saved.ports;
-		}
-		catch (...)
-		{
-			return false;
-		}
+		return logging_failure(pbd_carry_log, "Writing the actor segment deltas", [&]() -> bool
+			{
+				if (!at_game_start(owner, generation) ||
+					!retained_context(owner, generation))
+					return false;
+				auto copy = saved;
+				actor_segment_deltas observed;
+				return delta_access(copy, true) && read_actor_segment_deltas(owner, generation, observed) &&
+			           observed.ports == saved.ports;
+			});
 	}
 	bool read_actor_retained_scalars(ppu_thread& owner, u64 generation, actor_retained_scalars& out) noexcept
 	{
-		try
-		{
-			actor_retained_scalars sample;
-			if (!retained_context(owner, generation) || !scalar_access(sample, false))
-				return false;
-			out = sample;
-			return true;
-		}
-		catch (...)
-		{
-			return false;
-		}
+		return logging_failure(pbd_carry_log, "Reading the actor retained scalars", [&]() -> bool
+			{
+				actor_retained_scalars sample;
+				if (!retained_context(owner, generation) || !scalar_access(sample, false))
+					return false;
+				out = sample;
+				return true;
+			});
 	}
 	bool apply_actor_retained_scalars(ppu_thread& owner, u64 generation, const game_values& saved) noexcept
 	{
-		try
-		{
-			if (!owner_ready(owner, generation) || owner.cia != mem::match_initialize || owner.gpr[3] != 2 ||
-				!retained_context(owner, generation))
-				return false;
-			return apply_scalar(mem::actor_prior_life, saved.prior_life) &&
-			       apply_scalar(mem::actor_reaction_scalar, saved.reaction_scalar) &&
-			       apply_scalar(mem::actor_previous_blend_weight, saved.previous_blend_weight);
-		}
-		catch (...)
-		{
-			return false;
-		}
+		return logging_failure(pbd_carry_log, "Writing the actor retained scalars", [&]() -> bool
+			{
+				if (!at_game_start(owner, generation) ||
+					!retained_context(owner, generation))
+					return false;
+				return apply_scalar(actor_field::prior_life, saved.prior_life) &&
+			           apply_scalar(actor_field::reaction_scalar, saved.reaction_scalar) &&
+			           apply_scalar(actor_field::previous_blend_weight, saved.previous_blend_weight);
+			});
 	}
 } // namespace pbd::replay_carry

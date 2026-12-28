@@ -4,9 +4,9 @@
 
 using pbd::test::check;
 
-PBD_TEST(PbdRenderScale, Checks)
+PBD_TEST(PbdRenderScale, ANamedSizeIsMatchedExactly)
 {
-	using rsx::pbd::render_ratio;
+	using pbd::render_ratio;
 	for (const auto size : {720u, 1080u, 1440u, 2160u})
 	{
 		const auto percentage = static_cast<std::uint16_t>(size == 720 ? 67 : size == 1080 ? 100 :
@@ -22,6 +22,11 @@ PBD_TEST(PbdRenderScale, Checks)
 		check(width * ratio.denominator / ratio.numerator == 1920);
 		check(height * ratio.denominator / ratio.numerator == 1080);
 	}
+}
+
+PBD_TEST(PbdRenderScale, AnyOtherScaleIsItsPercentage)
+{
+	using pbd::render_ratio;
 	for (const auto percentage : {25u, 67u, 100u, 133u, 150u, 200u, 300u})
 	{
 		const auto ratio = render_ratio(static_cast<std::uint16_t>(percentage), "");

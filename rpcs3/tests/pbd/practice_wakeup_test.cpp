@@ -14,7 +14,7 @@ namespace
 	using pbd::test::check;
 	using option = wakeup_option;
 	using position = ground_position;
-}
+} // namespace
 
 PBD_TEST(PbdPracticeWakeup, StockTechValuesAndUntechableFallback)
 {
@@ -116,24 +116,27 @@ PBD_TEST(PbdPracticeWakeup, AnUnavailableCharacterAttackFallsBackToStandUp)
 	floor_wakeup sequence;
 	sequence.reset(choose_wakeup_input(option::toe_kick, position::face_up_feet_toward, false));
 	check(sequence.next(true, true, false) == 0x4020, "Toe Kick is d+4");
-	for (unsigned frame = 0; frame < 7; ++frame) check(!sequence.next(true, true, false));
+	for (unsigned frame = 0; frame < 7; ++frame)
+		check(!sequence.next(true, true, false));
 	check(sequence.next(true, true, false) == 0x1000, "an unaccepted shared floor attack falls back to Stand Up");
 	sequence.reset(choose_wakeup_input(option::side_roll_up, position::face_up_feet_toward, false));
 	check(sequence.next(true, true, false) == 0x80);
 	check(!sequence.next(true, true, true));
-	for (unsigned frame = 0; frame < 120; ++frame) check(!sequence.next(true, true, false), "a completed side roll stays down instead of triggering fallback");
+	for (unsigned frame = 0; frame < 120; ++frame)
+		check(!sequence.next(true, true, false), "a completed side roll stays down instead of triggering fallback");
 }
 
 PBD_TEST(PbdPracticeWakeup, FloorOwnershipEndsAtStandingAndResetsAcrossClockGaps)
 {
 	wakeup_controller control;
 	control.arm(option::stay_down);
-	wakeup_observation now{34, 100, true, true, false, position::face_up_feet_toward};
+	wakeup_observation now{.allocation = 34, .counter = 100, .on_floor = true, .actionable = true, .position = position::face_up_feet_toward};
 	check(control.sample(now) == 0 && control.active, "Stay Down owns neutral input on the floor");
 	check(control.sample(now) == 0 && control.floor.given == 0, "a repeated counter consumes no extra input");
 	now.counter++;
 	check(control.sample(now) == 0);
-	now.standing = true; now.on_floor = false;
+	now.standing = true;
+	now.on_floor = false;
 	check(!control.sample(now) && !control.active && !control.armed, "standing restores the neutral dummy action");
 	control.arm(option::spring_kick);
 	now = {34, 200, true, true, false, position::face_up_feet_toward};
@@ -348,7 +351,7 @@ PBD_TEST(PbdPracticeWakeup, ChangingFloorMovesDoesNotAcknowledgeAnIgnoredOpening
 {
 	wakeup_controller control;
 	control.arm(option::stand_up);
-	wakeup_observation now{34, 100, true, true, false, position::face_up_feet_toward};
+	wakeup_observation now{.allocation = 34, .counter = 100, .on_floor = true, .actionable = true, .position = position::face_up_feet_toward};
 	check(control.sample(now) == 0x1000);
 	for (unsigned frame = 1; frame <= 7; ++frame)
 	{
@@ -485,11 +488,13 @@ PBD_TEST(PbdPracticeWakeup, LandingPoseChoosesAvailableGroundAttacksWhenTheWindo
 		memory.words[table + 7 * 0x4c + 0x24] = 60;
 		wakeup_controller control;
 		control.arm(selected);
-		check(control.sample(*memory.read(1)) == 0 && control.floor.plan.option == option::stand_up, "an unidentified locked landing has not spent its opening");
+		check(
+			control.sample(*memory.read(1)) == 0 && control.floor.plan.option == option::stand_up, "an unidentified locked landing has not spent its opening");
 		memory.words[actor + 0x96] = 60;
 		memory.words[0x1008f05c]++;
 		const auto now = memory.read(1);
-		check(now && now->actionable && now->position == position::face_up_feet_toward, "the terminal's floor alias identifies the available get-up before the hand-over");
+		check(now && now->actionable && now->position == position::face_up_feet_toward,
+			"the terminal's floor alias identifies the available get-up before the hand-over");
 		const auto opening = control.sample(*now);
 		check(control.floor.plan.option == selected && opening == (selected == option::toe_kick ? 0x4020 : 0x8000),
 			"toe and spring kicks are chosen from the pose that admits input, including after a locked throw landing");

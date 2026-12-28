@@ -2,9 +2,17 @@
 
 // The lobby set driver tests' set: a manifest, its channel in a fresh temporary directory and the driver writing to it, with
 // helpers that record, publish and play out whole games.
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/match/pbd_lobby_set_driver.h"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
 
 namespace lobby_test_state
 {
@@ -25,7 +33,6 @@ namespace lobby_test_state
 		m.session_id = "session-test";
 		m.set_id = "set-test";
 		m.match_id = "match-test";
-		m.local_member_id = "left-test";
 		m.local_side = side::left;
 		m.left.member_id = "left-test";
 		m.left.name = "Left";
@@ -39,8 +46,6 @@ namespace lobby_test_state
 		m.stage_id = 17;
 		m.first_to_games = first_to;
 		m.rounds_per_game = 3;
-		m.build = "test-build";
-		m.compat = "test-compat";
 		m.publish_confirmed_inputs = true;
 		m.allow_jinpachi = allow_jinpachi;
 		if (chosen)
@@ -52,7 +57,6 @@ namespace lobby_test_state
 			m.selection.stage_seconds = 15;
 			for (auto* player : {&m.left, &m.right})
 			{
-				player->has_character = false;
 				player->character_id.clear();
 				player->row = 0;
 			}
@@ -67,76 +71,99 @@ namespace lobby_test_state
 			edit(m);
 		return m;
 	}
+	inline bool add_observation(pbd::lobby_set::driver& driver, std::uint32_t boundary, phase value, std::uint32_t left = 0,
+		std::uint32_t right = 0, winner result = winner::none, pbd::lobby_set::context picks = applied(17, 12, 32))
+	{
+		observation o;
+		o.boundary = boundary;
+		o.native_phase = value;
+		o.phase_verified = true;
+		o.result_verified = true;
+		o.score_left = left;
+		o.score_right = right;
+		o.outcome = result;
+		return driver.record(o, picks);
+	}
+	inline bool publish_rows(pbd::lobby_set::driver& driver, std::uint32_t through)
+	{
+		return driver.publish_through(through, [](std::uint32_t)
+			{
+				return true;
+			},
+			[](std::uint32_t)
+			{
+				return pbd::lobby_set::input_records{{0x0040, 0x0020}, {0x0040, 0x0020}, true};
+			},
+			[](std::uint32_t boundary)
+			{
+				return pbd::lobby_set::sync_facts{boundary, 0, 0x8000007b + boundary, 17, 7, 0, {11, 22, 33}, true};
+			});
+	}
+	// Left wins three straight rounds; the match end is 11.
+	inline void win_game(pbd::lobby_set::driver& driver)
+	{
+		check(add_observation(driver, 0, phase::vs));
+		check(add_observation(driver, 1, phase::character_intro));
+		for (std::uint32_t won = 1, boundary = 2; won <= 3; ++won)
+		{
+			check(add_observation(driver, boundary++, phase::round_intro));
+			check(add_observation(driver, boundary++, phase::fight));
+			check(add_observation(driver, boundary++, phase::round_result, won));
+		}
+		check(add_observation(driver, 11, phase::match_end, 3, 0, winner::left));
+		check(publish_rows(driver, 11));
+		check(driver.complete());
+	}
 	struct sample_document
 	{
-		std::filesystem::path parent = std::filesystem::canonical(std::filesystem::temp_directory_path());
-		std::filesystem::path directory;
+		const pbd::test::temporary_directory scratch;
+		const std::filesystem::path& directory = scratch.path;
 		channel events;
+		std::string record_lost, stream_ended;
 		pbd::lobby_set::driver driver;
-		explicit sample_document(unsigned id, std::uint32_t first_to = 1, bool chosen = false, bool ban_jinpachi = false,
+		explicit sample_document(std::uint32_t first_to = 1, bool chosen = false, bool ban_jinpachi = false,
 			std::function<std::shared_ptr<const std::string>()> start_record = {}, const std::function<void(manifest&)>& edit = {})
-			: directory(parent / ("pbd-lobby-driver-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-									 "-" + std::to_string(id))),
-			  events(directory, edited(identity(first_to, chosen, !ban_jinpachi), edit)), driver(events, [](const std::vector<std::uint8_t>&)
+			: events(directory, edited(identity(first_to, chosen, !ban_jinpachi), edit)), driver(
+																							  events,
+																							  [](const std::vector<std::uint8_t>&)
 																							  {
 																								  return std::string(64, 'a');
 																							  },
-																							  std::move(start_record), std::string(64, 'e'))
+																							  std::move(start_record), std::string(64, 'e'), {},
+																							  [this](const char* why)
+																							  {
+																								  record_lost = why;
+																							  },
+																							  [this](const char* why)
+																							  {
+																								  stream_ended += why;
+																							  })
 		{
-			check(std::filesystem::create_directory(directory));
 		}
-		~sample_document()
+		bool begin(bool clean = true, bool round_state = false, bool from_start = false, bool ban_jinpachi = false)
 		{
-			const auto resolved = std::filesystem::canonical(directory);
-			check(std::filesystem::equivalent(resolved.parent_path(), parent) &&
-				  resolved.filename().string().starts_with("pbd-lobby-driver-test-"));
-			std::filesystem::remove_all(resolved);
-		}
-		bool begin(bool selection = true, bool clean = true, bool round_state = false, bool keyed_draws = false, bool from_start = false,
-			bool ban_jinpachi = false)
-		{
-			pbd::lobby_set::clean_start start{123, 7, std::string(64, 'b'), "NPUB30009", clean, selection};
+			pbd::lobby_set::clean_start start{123, 7, std::string(64, 'b'), "NPUB30009", clean};
 			start.require_round_state = round_state;
-			start.keyed_draws = keyed_draws;
 			start.publish_from_start = from_start;
 			start.ban_jinpachi = ban_jinpachi;
 			return driver.begin(0, 0x8000007b, std::move(start));
 		}
 		json_value read(std::uint64_t serial)
 		{
-			const auto source = detail::read_text(directory / ("set-event-" + std::to_string(serial) + ".json"));
+			const auto source = read_text(directory / ("set-event-" + std::to_string(serial) + ".json"));
 			check(source.value);
-			const auto parsed = detail::json_parser(*source.value).parse();
+			const auto parsed = json_parser(*source.value).parse();
 			check(parsed.value);
 			return *parsed.value;
 		}
 		bool record(std::uint32_t boundary, phase value, std::uint32_t left = 0, std::uint32_t right = 0, winner result = winner::none,
 			pbd::lobby_set::context picks = applied(17, 12, 32))
 		{
-			observation o;
-			o.boundary = boundary;
-			o.native_phase = value;
-			o.phase_verified = true;
-			o.result_verified = true;
-			o.score_left = left;
-			o.score_right = right;
-			o.outcome = result;
-			return driver.record(o, picks);
+			return add_observation(driver, boundary, value, left, right, result, picks);
 		}
 		bool publish(std::uint32_t through)
 		{
-			return driver.publish_through(through, [](std::uint32_t)
-				{
-					return true;
-				},
-				[](std::uint32_t)
-				{
-					return pbd::lobby_set::input_records{{0x0040, 0x0020}, {0x0040, 0x0020}, true};
-				},
-				[](std::uint32_t boundary)
-				{
-					return pbd::lobby_set::sync_facts{boundary, 0, 0x8000007b + boundary, 17, 7, 0, {11, 22, 33}, true};
-				});
+			return publish_rows(driver, through);
 		}
 		// Rounds trade to 2-2, then a double K.O. gives both fighters their third round in one update: the game is drawn at 3-3.
 		// Boundaries 0..17; the match end is 17. Two input packets preserve every boundary before its result.
@@ -162,21 +189,11 @@ namespace lobby_test_state
 			check(read(2).find("firstFrame")->text == "0" && read(2).find("frameCount")->text == "15");
 			check(read(3).find("firstFrame")->text == "15" && read(3).find("frameCount")->text == "2");
 		}
-		// Left wins three straight rounds; the match end is 11. Events: game_started, confirmed_inputs, game_result, then set_ended
-		// in a first-to-one set or between_games_ready in a longer one.
+		// win_game's events: game_started, confirmed_inputs, game_result, then set_ended in a first-to-one set or
+		// between_games_ready in a longer one.
 		void won_game()
 		{
-			check(record(0, phase::vs));
-			check(record(1, phase::character_intro));
-			for (std::uint32_t won = 1, boundary = 2; won <= 3; ++won)
-			{
-				check(record(boundary++, phase::round_intro));
-				check(record(boundary++, phase::fight));
-				check(record(boundary++, phase::round_result, won));
-			}
-			check(record(11, phase::match_end, 3, 0, winner::left));
-			check(publish(11));
-			check(driver.complete());
+			win_game(driver);
 			check(events.last_event() == 4);
 		}
 	};

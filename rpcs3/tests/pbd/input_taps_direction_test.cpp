@@ -1,13 +1,15 @@
 #include "pbd_test.h"
 #include "Emu/PBD/core/input/pbd_input_taps.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 #include <array>
 
 namespace
 {
 	using namespace pbd::input_taps;
+	using pbd::pad_bits::down, pbd::pad_bits::left, pbd::pad_bits::right, pbd::pad_bits::up;
 	using pbd::test::check;
-	constexpr std::uint16_t left = 0x8000, right = 0x2000, up = 0x1000, down = 0x4000, attack = 0x0080;
+	constexpr std::uint16_t attack = pbd::pad_bits::square;
 } // namespace
 
 PBD_TEST(PbdInputDirections, SequentialOppositesKeepTheLatestDirectionAndAttack)

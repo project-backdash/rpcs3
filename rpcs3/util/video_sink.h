@@ -24,6 +24,8 @@ namespace utils
 		{
 			return add_frame(frame, pitch, width, height, pixel_format, timestamp_ms);
 		}
+		// A sink that puts the blocks one after another needs all of them, also two that arrive at almost the same time.
+		virtual bool needs_every_sample() const { return false; }
 		virtual bool offer_samples(const u8* buf, u32 sample_count, u16 channels, usz timestamp_us)
 		{
 			return add_audio_samples(buf, sample_count, channels, timestamp_us);

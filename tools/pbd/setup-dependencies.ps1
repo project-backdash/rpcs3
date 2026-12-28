@@ -1,7 +1,9 @@
 # Fetches what build-rpcs3.ps1 needs into this clone: the archives in dependencies.lock.json, each checked against its
 # hash, and the submodules of upstream's Windows build. Every path is inside the repository (build\ and packages\,
-# which git ignores). Vulkan's copy-only installer keeps its SDK inside the clone.
+# which git ignores). The Vulkan SDK is an installer. It runs in copy-only mode, which keeps the SDK inside the clone, and
+# accepts the SDK's licences for the user. -VulkanSdk names an SDK that is already on this PC and leaves both out.
 param(
+    [string]$VulkanSdk,
     [switch]$SkipSubmodules,
     [switch]$SkipArchives
 )
@@ -12,11 +14,21 @@ $repository = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Assert-PbdStorage $repository 'dependencies'
 $deps = Join-Path $repository 'build\deps'
 $downloads = Join-Path $deps 'downloads'
+if ($VulkanSdk) {
+    foreach ($relative in @('Include\vulkan\vulkan.h', 'Lib\vulkan-1.lib')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $VulkanSdk $relative) -PathType Leaf)) {
+            throw "No Vulkan SDK in ${VulkanSdk}: $relative is missing"
+        }
+    }
+}
 $manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'dependencies.lock.json') | ConvertFrom-Json
 $actualCommit = (& git -C $repository rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the repository HEAD' }
 & git -C $repository merge-base --is-ancestor $manifest.rpcs3_commit HEAD
 if ($LASTEXITCODE -ne 0) {
+    if ((& git -C $repository rev-parse --is-shallow-repository) -eq 'true') {
+        throw "This is a shallow clone without RPCS3 commit $($manifest.rpcs3_commit). Run git fetch --unshallow first"
+    }
     throw "Dependency lock requires RPCS3 base $($manifest.rpcs3_commit); found unrelated HEAD $actualCommit"
 }
 . (Join-Path $PSScriptRoot 'dependency-definitions.ps1')
@@ -74,6 +86,7 @@ if (-not $SkipArchives) {
     Copy-Item -LiteralPath $sevenArchive -Destination $seven -Force
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     foreach ($artifact in $manifest.artifacts | Where-Object name -ne '7zr') {
+        if ($VulkanSdk -and $artifact.name -eq 'vulkansdk') { continue }
         $archive = Get-VerifiedArtifact $artifact
         $destination = Join-Path $repository $artifact.destination
         # Only a completed extraction of the current locked artifact can be reused.
@@ -136,5 +149,6 @@ if (-not $SkipSubmodules) {
 $qtArtifact = $manifest.artifacts | Where-Object name -eq 'qtbase'
 $vulkanArtifact = $manifest.artifacts | Where-Object name -eq 'vulkansdk'
 if ($qtArtifact) { Write-Host "QTDIR=$(Join-Path $repository $qtArtifact.destination)" }
-if ($vulkanArtifact) { Write-Host "VULKAN_SDK=$(Join-Path $repository $vulkanArtifact.destination)" }
+if (-not $VulkanSdk -and $vulkanArtifact) { $VulkanSdk = Join-Path $repository $vulkanArtifact.destination }
+if ($VulkanSdk) { Write-Host "VULKAN_SDK=$VulkanSdk" }
 Write-Host 'Dependencies restored.'

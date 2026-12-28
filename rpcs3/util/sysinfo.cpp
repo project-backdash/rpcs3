@@ -1010,6 +1010,7 @@ static const bool s_tsc_freq_evaluated = []() -> bool
 		if (!fs::is_file(clocksource_file))
 		{
 			// OS doesn't support sysfs?
+			// PBD: this function writes to stderr, because the launcher reads answers from the standard output (--pbd-ppu-codegen).
 			std::fprintf(stderr, "[TSC calibration] Could not determine available clock sources. Disabling TSC.\n");
 			return 0;
 		}

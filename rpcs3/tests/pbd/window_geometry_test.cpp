@@ -3,6 +3,7 @@
 #include "rpcs3qt/window_geometry.h"
 
 using gui::utils::centered_window_geometry;
+using gui::utils::framed_window_geometry;
 using gui::utils::window_geometry;
 using pbd::test::check;
 
@@ -55,6 +56,17 @@ PBD_TEST(PbdWindowGeometry, RecoversSavedGeometryFromRemovedMonitor)
 	const window_geometry saved{-1920, -1080, 1920, 1080};
 	expect_geometry(centered_window_geometry({0, 0, 1366, 728}, saved, saved.width, saved.height), {0, 0, 1294, 728});
 	expect_geometry(centered_window_geometry({0, 0, 1366, 728}, {2000, 1500, 960, 540}, 960, 540), {406, 188, 960, 540});
+}
+
+PBD_TEST(PbdWindowGeometry, TheTitleBarFitsTheScreenToo)
+{
+	// A 1920x1080 picture on a screen of that size: the title bar's 29 pixels come off its height.
+	expect_geometry(framed_window_geometry({0, 0, 1920, 1080}, {0, 0, 1922, 1110}, 2, 30), {27, 0, 1868, 1080});
+	// Beside a panel at the top, and with borders wide enough to be the limit.
+	expect_geometry(framed_window_geometry({0, 30, 1280, 994}, {0, 30, 1300, 750}, 20, 30), {0, 36, 1280, 738});
+	// A window that fits only moves.
+	expect_geometry(framed_window_geometry({0, 0, 1920, 1040}, {300, 100, 1296, 759}, 16, 39), {300, 100, 1296, 759});
+	expect_geometry(framed_window_geometry({0, 0, 1920, 1040}, {900, 500, 1296, 759}, 16, 39), {624, 281, 1296, 759});
 }
 
 PBD_TEST(PbdWindowGeometry, HandlesExactFitAndInvalidSizes)

@@ -28,27 +28,6 @@ namespace pbd::anchor_dump
 		constexpr std::array<dump::range, 3> anchor_ranges{{{supported_game::data_block.begin, supported_game::data_block.end},
 			{0x20000000, 0x30000000}, {0x40000000, 0x50000000}}};
 
-		// Paths are read from the wide environment on Windows, where they may hold text outside the ANSI code page.
-#ifdef _WIN32
-		using setting_char = wchar_t;
-		const wchar_t* setting(std::string_view name) noexcept
-		{
-			return pbd::configuration::current().find_wide(name);
-		}
-#else
-		using setting_char = char;
-		const char* setting(std::string_view name) noexcept
-		{
-			return pbd::configuration::current().find(name);
-		}
-#endif
-
-		std::string utf8(const std::filesystem::path& path)
-		{
-			const auto text = path.u8string();
-			return std::string(text.begin(), text.end());
-		}
-
 		// Pastes one range and logs what it wrote. False when the snapshot could not be read or nothing was written.
 		bool paste_range(const fs::file& in, const dump::page_index& pages, dump::range wanted, u32 game, const std::string& path)
 		{
@@ -85,7 +64,7 @@ namespace pbd::anchor_dump
 		}
 
 		// Pastes every range `text` requests; false when the request or the snapshot cannot be read or a range wrote nothing.
-		bool paste_request(std::basic_string_view<setting_char> text, u32 game)
+		bool paste_request(pbd::env::native_string_view text, u32 game)
 		{
 			const auto request = dump::parse_paste(text);
 			if (!request)
@@ -93,7 +72,7 @@ namespace pbd::anchor_dump
 				pbd_anchor_log.error("PBD_TEST_ANCHOR_PASTE refused: expected <snapshot file>;<begin>-<end>[,<begin>-<end>...] in hex");
 				return false;
 			}
-			const auto path = utf8(std::filesystem::path(request->file));
+			const auto path = pbd::env::to_utf8(request->file);
 			const fs::file in(path, fs::read + fs::isfile);
 			const auto pages = in ? dump::read_index(in) : std::nullopt;
 			if (!pages)
@@ -112,7 +91,7 @@ namespace pbd::anchor_dump
 		// PBD_TEST_ANCHOR_PASTE writes guest memory; everything it does sits behind this one read.
 		bool paste(u32 game)
 		{
-			const setting_char* text = setting("PBD_TEST_ANCHOR_PASTE");
+			const auto* text = pbd::configuration::current().find_native("PBD_TEST_ANCHOR_PASTE");
 			return !text || !*text || paste_request(text, game);
 		}
 	} // namespace
@@ -123,13 +102,13 @@ namespace pbd::anchor_dump
 #ifdef PBD_DIAGNOSTIC_BUILD
 		try
 		{
-			const setting_char* folder = setting("PBD_ANCHOR_DUMP");
+			const auto* folder = pbd::configuration::current().find_native("PBD_ANCHOR_DUMP");
 			if (!folder || !*folder)
 				return;
 			const auto started = std::chrono::steady_clock::now();
 			for (u32 index = 1; index <= max_dumps_per_game; ++index)
 			{
-				const auto path = utf8(std::filesystem::path(folder) / fmt::format("anchor-%u-%u.bin", game, index));
+				const auto path = pbd::env::to_utf8(std::filesystem::path(folder) / fmt::format("anchor-%u-%u.bin", game, index));
 				if (fs::is_file(path))
 					continue;
 				std::optional<u32> pages;

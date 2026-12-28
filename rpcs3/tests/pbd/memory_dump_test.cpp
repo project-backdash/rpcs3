@@ -60,7 +60,7 @@ namespace
 	{
 		std::vector<std::uint32_t> out;
 		for (std::uint32_t i = 0; i < count; ++i)
-			out.push_back(little_u32(file.data() + record_offset(i)));
+			out.push_back(pbd::bytes::load<std::uint32_t>(file, record_offset(i)));
 		return out;
 	}
 } // namespace
@@ -94,7 +94,7 @@ PBD_TEST(PbdMemoryDump, ARangeStartsAtThePageThatHoldsItsBeginning)
 	buffer out;
 	const std::array<range, 1> inside{{{0x1009a010, 0x1009a020}}};
 	check(pbd::memory_dump::write(inside, read_guest, out) == 1u, "The page holding the range was not written");
-	check(little_u32(out.bytes.data() + record_offset(0)) == 0x1009a000, "The record's address is not the page's start");
+	check(pbd::bytes::load<std::uint32_t>(out.bytes, record_offset(0)) == 0x1009a000, "The record's address is not the page's start");
 }
 
 PBD_TEST(PbdMemoryDump, AFailedWriteIsReportedAsNoDump)

@@ -30,7 +30,8 @@ namespace pbd::practice
 	{
 		std::uint64_t generation = 0;
 		std::uint32_t counter = 0, move = 0;
-		bool active = false;
+		// `stopping`: the recording has ended, and a flag that could not be written back is still to be restored.
+		bool active = false, stopping = false;
 		std::array<std::optional<std::uint32_t>, 3> saved{};
 
 		bool current(const dummy_recording_guard_view& now) const noexcept
@@ -61,16 +62,27 @@ namespace pbd::practice
 			const bool owned = current(*now) && move == now->move;
 			if (!recording)
 			{
-				if (owned)
-					for (unsigned field = 0; field < saved.size(); ++field)
-						if (saved[field] && now->flags[field] == without_guard(*saved[field]))
-							write(field, *saved[field]);
-				*this = {};
+				bool left = false;
+				for (unsigned field = 0; owned && field < saved.size(); ++field)
+				{
+					if (saved[field] && (now->flags[field] != without_guard(*saved[field]) || write(field, *saved[field])))
+						saved[field].reset();
+					left |= saved[field].has_value();
+				}
+				// The next frame tries again, as long as the same move lasts.
+				if (left)
+				{
+					stopping = true;
+					counter = now->counter;
+				}
+				else
+					*this = {};
 				return;
 			}
 			if (!owned)
 				saved = {};
 			active = true;
+			stopping = false;
 			generation = now->generation;
 			counter = now->counter;
 			move = now->move;
@@ -82,7 +94,7 @@ namespace pbd::practice
 		template <class Write>
 		void entered(const std::optional<dummy_recording_guard_view>& now, Write write)
 		{
-			if (!now || !current(*now))
+			if (stopping || !now || !current(*now))
 			{
 				*this = {};
 				return;

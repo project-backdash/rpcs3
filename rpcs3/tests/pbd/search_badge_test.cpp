@@ -1,10 +1,11 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/match/pbd_search_badge.h"
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 
 using pbd::test::check;
@@ -64,27 +65,27 @@ PBD_TEST(PbdSearchBadge, StaysClearOfTheHudAndGivesWayToLauncherPanels)
 	check(placement(false).right_aligned && placement(false).x == 1228.f && placement(false).centre + 12.f <= 166.f - 11.f);
 	// Over Practice's pause menu: above its panel (top 112), left-aligned with it.
 	check(!placement(true).right_aligned && placement(true).x == 56.f && placement(true).centre + 12.f <= 112.f);
-	search running{1, true, search_mode::quick, 5};
+	const search running{1, true, search_mode::quick, 5, std::nullopt};
 	check(shows(running, false));
 	check(!shows(running, true));
-	check(!shows(search{2, false}, false));
+	check(!shows(search{2, false, search_mode::quick, 0, std::nullopt}, false));
 }
 
 PBD_TEST(PbdSearchBadge, PollReadsNewFilesAndKeepsTheNewestGeneration)
 {
 	using namespace pbd::search_badge;
-	const auto dir = std::filesystem::temp_directory_path() / ("pbd-search-badge-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-	std::filesystem::create_directories(dir);
+	const pbd::test::temporary_directory scratch;
+	const auto file = scratch.path / "search.pbd";
 	// Each write gets its own write time, as each launcher publish (a new file renamed over the old) does.
 	const auto base = std::filesystem::file_time_type::clock::now();
 	int writes = 0;
 	const auto write = [&](const std::string& text)
 	{
-		std::ofstream(dir / "search.pbd", std::ios::binary | std::ios::trunc) << text;
-		std::filesystem::last_write_time(dir / "search.pbd", base + std::chrono::seconds(++writes));
+		std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+		std::filesystem::last_write_time(file, base + std::chrono::seconds(++writes));
 	};
 	reader from;
-	from.file = dir / "search.pbd";
+	from.file = file;
 	std::chrono::steady_clock::time_point now{};
 	publish({});
 	check(poll(from, now).empty() && !load().active); // no file yet
@@ -104,6 +105,4 @@ PBD_TEST(PbdSearchBadge, PollReadsNewFilesAndKeepsTheNewestGeneration)
 	now += std::chrono::milliseconds(250);
 	check(poll(from, now).empty() && !load().active);
 	publish({});
-	std::error_code ec;
-	std::filesystem::remove_all(dir, ec);
 }

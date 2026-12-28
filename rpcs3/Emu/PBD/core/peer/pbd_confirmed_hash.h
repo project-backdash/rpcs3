@@ -1,11 +1,12 @@
 #pragma once
 
-#include "Emu/PBD/core/util/pbd_json.h"
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <optional>
 #include <string>
 #include <cstdint>
+#include <vector>
 
 namespace pbd::confirmed_hash
 {
@@ -22,21 +23,34 @@ namespace pbd::confirmed_hash
 		bool equal;
 	};
 
-	// Both arrival paths use the same masked comparison and evidence contract.
+	// Stands for the hash of a region whose bytes could not be read. It travels in the hash's place, so the other PC knows.
+	inline constexpr std::uint64_t unread_region = ~0ull;
+
+	// Compares the hashes `mask` names and gives the comparison to `record`, whether the peer's hashes came after this side
+	// ran the tick (immediate) or before (deferred). Regions that either side could not read take no part: the others can
+	// still show a difference, but not that the tick agrees, so it is then one without a report and the result is true.
 	template <typename Recorder>
 	bool compare_and_record(std::uint32_t boundary, std::uint32_t tick, std::uint32_t mask, arrival path,
 		const std::array<std::uint64_t, 3>& local, const std::array<std::uint64_t, 3>& remote, Recorder record)
 	{
-		bool equal = true;
+		std::uint32_t read = 0, differing = 0;
 		for (std::uint32_t k = 0; k < 3; ++k)
-			equal = equal && (!((mask >> k) & 1u) || remote[k] == local[k]);
-		record(comparison{boundary, tick, mask, path, local, remote, equal});
+		{
+			if (!((mask >> k) & 1u) || local[k] == unread_region || remote[k] == unread_region)
+				continue;
+			read |= 1u << k;
+			differing |= local[k] != remote[k] ? 1u << k : 0;
+		}
+		const bool equal = differing == 0;
+		if (equal && read != mask)
+			return true;
+		record(comparison{boundary, tick, read, path, local, remote, equal});
 		return equal;
 	}
-	inline std::optional<std::string> hash_row(const comparison& proof, std::uint32_t deferred_count)
+	inline std::optional<std::string> hash_row(const comparison& compared, std::uint32_t deferred_count)
 	{
-		const bool deferred = proof.path == arrival::deferred;
-		if (deferred && proof.equal && deferred_count > 3 && proof.tick % 60 != 0)
+		const bool deferred = compared.path == arrival::deferred;
+		if (deferred && compared.equal && deferred_count > 3 && compared.tick % 60 != 0)
 			return {};
 		std::string out;
 		out.reserve(96);
@@ -47,32 +61,101 @@ namespace pbd::confirmed_hash
 			out.append(digits.data(), end);
 		};
 		out += "{\"type\":\"hash\",\"boundary\":";
-		number(proof.boundary);
+		number(compared.boundary);
 		out += ",\"tick\":";
-		number(proof.tick);
+		number(compared.tick);
 		out += ",\"equal\":";
-		out += proof.equal ? "true" : "false";
+		out += compared.equal ? "true" : "false";
 		out += deferred ? ",\"deferred\":true}\n" : "}\n";
 		return out;
 	}
 
-	inline std::string hash_word(std::uint64_t value)
-	{
-		std::array<char, 16> digits{};
-		const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), value, 16).ptr;
-		return std::string(16 - static_cast<std::size_t>(end - digits.data()), '0') + std::string(digits.data(), end);
-	}
+	// A difference ends the set only once a region has differed this many ticks apart, with at least this many reports of it
+	// in between. A message carries the newest confirmed tick alone, so on a real connection some ticks have no report.
+	inline constexpr std::uint32_t lasting_ticks = 60, lasting_reports = 30;
+	// A report this far behind the newest compared tick is not compared any more.
+	inline constexpr std::uint32_t late_ticks = 64;
 
-	inline std::string mismatch_row(std::uint32_t session, std::uint32_t role, const comparison& proof, std::string_view cpu)
+	// The differences of a running scene that may still be there, judged region by region.
+	class difference_watch
 	{
-		const auto hashes = [](const auto& words)
+	public:
+		// Notes the regions of `tick` that both sides read and that agree, also when another region was unread.
+		void agree(std::uint32_t tick, std::uint32_t mask, const std::array<std::uint64_t, 3>& local, const std::array<std::uint64_t, 3>& remote) noexcept
 		{
-			return "[\"" + hash_word(words[0]) + "\",\"" + hash_word(words[1]) + "\",\"" + hash_word(words[2]) + "\"]";
-		};
-		return "{\"type\":\"hash_mismatch\",\"session\":" + std::to_string(session) + ",\"role\":" + std::to_string(role) +
-		       ",\"tick\":" + std::to_string(proof.tick) + ",\"mask\":" + std::to_string(proof.mask) +
-		       ",\"local_hashes\":" + hashes(proof.local) + ",\"peer_hashes\":" + hashes(proof.remote) +
-		       ",\"cpu_model\":" + pbd::json::quoted(cpu) + "}\n";
-	}
+			m_newest = std::max(m_newest, tick);
+			for (std::uint32_t k = 0; k < 3; ++k)
+				if ((mask >> k) & 1u && local[k] != unread_region && local[k] == remote[k])
+					m_agreed[k] = std::max<std::int64_t>(m_agreed[k], tick);
+		}
+		void differ(const comparison& compared)
+		{
+			m_newest = std::max(m_newest, compared.tick);
+			m_open.push_back(compared);
+		}
+		bool empty() const noexcept
+		{
+			return m_open.empty();
+		}
+		// Gives `overtaken` the differences whose regions all agreed at a later tick. Returns the oldest difference of a region
+		// that lasted and is still there. Only ticks whose reports have all come, or can come no more, count towards that: an
+		// agreement among them that arrives late is always heard first.
+		template <typename Overtaken>
+		std::optional<comparison> lasting(Overtaken overtaken)
+		{
+			std::erase_if(m_open, [&](const comparison& differing)
+				{
+					if (standing(differing))
+						return false;
+					overtaken(differing);
+					return true;
+				});
+			const comparison* oldest = nullptr;
+			for (std::uint32_t k = 0; k < 3; ++k)
+			{
+				const comparison* first = nullptr;
+				std::uint32_t last = 0, reports = 0;
+				for (const comparison& differing : m_open)
+				{
+					if (!((standing(differing) >> k) & 1u) || m_newest - differing.tick < late_ticks)
+						continue;
+					if (!first || differing.tick < first->tick)
+						first = &differing;
+					last = std::max(last, differing.tick);
+					++reports;
+				}
+				if (first && last - first->tick >= lasting_ticks && reports >= lasting_reports && (!oldest || first->tick < oldest->tick))
+					oldest = first;
+			}
+			return oldest ? std::optional<comparison>(*oldest) : std::nullopt;
+		}
+		// Gives every difference still open to `passed` and forgets it.
+		template <typename Passed>
+		void clear(Passed passed)
+		{
+			for (const comparison& differing : m_open)
+				passed(differing);
+			m_open.clear();
+		}
+
+	private:
+		// The regions in which the comparison differs and that have not agreed at a later tick.
+		std::uint32_t standing(const comparison& differing) const noexcept
+		{
+			std::uint32_t regions = 0;
+			for (std::uint32_t k = 0; k < 3; ++k)
+				if ((differing.mask >> k) & 1u && differing.local[k] != differing.remote[k] && m_agreed[k] < differing.tick)
+					regions |= 1u << k;
+			return regions;
+		}
+
+		std::array<std::int64_t, 3> m_agreed{-1, -1, -1}; // the newest tick at which each region agreed
+		std::uint32_t m_newest = 0;                       // the newest compared tick
+		std::vector<comparison> m_open;
+	};
+
+	std::string mismatch_row(std::uint32_t session, std::uint32_t role, const comparison& compared, std::string_view cpu);
+	// A difference that did not end the set.
+	std::string passing_difference_row(const comparison& compared);
 
 } // namespace pbd::confirmed_hash

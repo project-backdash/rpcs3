@@ -3,5 +3,3 @@
 rpcs3/emucore.vcxproj -text
 rpcs3/emucore.vcxproj.filters -text
 rpcs3/Emu/RSX/VK/vkutils/swapchain.cpp -text
-tools/pbd/clone-source.sh text eol=lf
-tools/pbd/test-clone-source.sh text eol=lf

@@ -18,7 +18,7 @@ namespace
 	{
 		std::string text;
 		bool fail_open = false, short_write = false, throws = false, stall = false;
-		std::binary_semaphore entered{0}, release{0};
+		std::binary_semaphore entered{0}, release{0}, closed{0};
 	};
 	struct file
 	{
@@ -40,6 +40,14 @@ namespace
 			const auto written = target->short_write && size ? size - 1 : size;
 			target->text.append(static_cast<const char*>(bytes), written);
 			return written;
+		}
+	};
+	struct reported_file : file
+	{
+		~reported_file()
+		{
+			if (target)
+				target->closed.release();
 		}
 	};
 } // namespace
@@ -192,6 +200,34 @@ PBD_TEST(PbdPeerLog, BlockedDiagnosticWorkerCannotStopAdvancingHealth)
 		"isolating diagnostic I/O hid a genuinely stopped game");
 }
 
+PBD_TEST(PbdPeerLog, StopLeavesAWorkerBehindThatTheDiskNeverGivesBack)
+{
+	using namespace std::chrono_literals;
+	static disk output; // Outlives the test: the worker left in the stalled write still owns its file.
+	std::future<void> stopped;
+	bool blocked = false, bounded = false, complete = false;
+	{
+		pbd::peer_log::buffered_file<reported_file, 32768> log;
+		check(log.open(&output));
+		check(log.write("header\n", 7) == 7);
+		output.stall = true;
+		log.start();
+		blocked = output.entered.try_acquire_for(1s);
+		stopped = std::async(std::launch::async, [&]
+			{
+				log.stop();
+			});
+		bounded = stopped.wait_for(5s) == std::future_status::ready;
+		complete = static_cast<bool>(log);
+		output.stall = false;
+		output.release.release();
+		stopped.wait();
+	}
+	check(blocked && bounded, "closing a log waited for a stalled disk");
+	check(!complete, "a log whose writer was left behind counts as complete");
+	check(output.closed.try_acquire_for(5s), "the writer left behind never closed its file");
+}
+
 PBD_TEST(PbdPeerLog, WorkerDrainsFinalRowsBeforeItsFileIsDestroyed)
 {
 	disk output;
@@ -229,8 +265,7 @@ PBD_TEST(PbdPeerLog, RealDiagnosticFileIsExclusiveAndPreservesUtf8Paths)
 		}
 	} temporary{std::filesystem::temp_directory_path() / std::filesystem::path(u8"pbd-peer-log-\u00e9-")};
 	temporary.path += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".jsonl";
-	const auto utf8 = temporary.path.u8string();
-	const std::string name(utf8.begin(), utf8.end());
+	const auto name = pbd::env::to_utf8(temporary.path);
 	{
 		pbd::peer_log::buffered_file<pbd::peer_log::diagnostic_file, 128> log;
 		check(log.open(name));

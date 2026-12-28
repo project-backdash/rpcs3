@@ -1,7 +1,9 @@
 #include "pbd_test.h"
 
+#include "Emu/PBD/core/peer/pbd_peer_announcements.h"
 #include "Emu/PBD/core/session/pbd_setup_digest.h"
 
+#include <array>
 #include <cstring>
 #include <string_view>
 #include <vector>
@@ -64,21 +66,27 @@ namespace
 		enter_vs(m);
 		return m;
 	}
+
+	// A new install's checkpoint: default preferences, keys and last characters 5/6, copied into both records.
+	memory first_checkpoint()
+	{
+		memory fresh;
+		const u8 prefs[] = {1, 2, 2, 0, 0, 0, 1, 12, 12, 12, 0};
+		std::memcpy(fresh.image.data() + 4, prefs, sizeof(prefs));
+		fresh.image[0x33] = 5;
+		fresh.image[0x37] = 6;
+		std::memcpy(fresh.image.data() + 0x2d14, "2026093018293960265", 19);
+		for (u32 i = 0x1d8c0; i < 0x1d970; i++)
+			fresh.image[i] = static_cast<u8>(i * 7);
+		enter_vs(fresh);
+		return fresh;
+	}
 } // namespace
 
-PBD_TEST(PbdSetupDigest, Checks)
+PBD_TEST(PbdSetupDigest, InstallTimeAndSoundOptionsNeverChangePeerAgreement)
 {
-	// A new install's checkpoint: default preferences, keys and last characters 5/6, copied into both records.
-	memory fresh;
-	const u8 prefs[] = {1, 2, 2, 0, 0, 0, 1, 12, 12, 12, 0};
-	std::memcpy(fresh.image.data() + 4, prefs, sizeof(prefs));
-	fresh.image[0x33] = 5;
-	fresh.image[0x37] = 6;
-	std::memcpy(fresh.image.data() + 0x2d14, "2026093018293960265", 19);
-	for (u32 i = 0x1d8c0; i < 0x1d970; i++)
-		fresh.image[i] = static_cast<u8>(i * 7);
-	enter_vs(fresh);
-	const parts base = fresh.now();
+	const memory fresh = first_checkpoint();
+	const parts base = first_checkpoint().now();
 
 	// Another new install: its save was created at another time, so the stamp and the block derived from it differ.
 	memory other = fresh;
@@ -98,7 +106,19 @@ PBD_TEST(PbdSetupDigest, Checks)
 	other.image[0x0d] = 0;
 	enter_vs(other);
 	check(same(other.now(), base));
+}
 
+PBD_TEST(PbdSetupDigest, TheDigestOfASaveNeverChangesItsValue)
+{
+	const parts fresh = first_checkpoint().now(), whole = installed().now();
+	check(fresh.save == 0x614b0191u && fresh.record0 == 0x802d3cd1u && fresh.record1 == 0x802d3cd1u, "a new install");
+	check(whole.save == 0x698bd5f8u && whole.record0 == 0x1e96b6b8u && whole.record1 == 0x1e96b6b8u, "a save with every byte set");
+}
+
+PBD_TEST(PbdSetupDigest, APlayedSaveDiffersFromANewInstall)
+{
+	const memory fresh = first_checkpoint();
+	const parts base = first_checkpoint().now();
 	// A PC that had finished matches: its save holds other last characters, play counts and flags.
 	for (const u32 offset : {0x2cu, 0x33u, 0x4fu, 0x46bbu, 0x4867u})
 	{
@@ -108,7 +128,12 @@ PBD_TEST(PbdSetupDigest, Checks)
 		const parts p = played.now();
 		check(p.save != base.save && p.record0 != base.record0 && p.record1 != base.record1);
 	}
+}
 
+PBD_TEST(PbdSetupDigest, EachRecordIsComparedOnItsOwn)
+{
+	const memory fresh = first_checkpoint();
+	const parts base = first_checkpoint().now();
 	// The records are compared on their own: the save copy, the record head and the record tail.
 	for (const u32 offset : {0u, 0xfu, record_save + 0x09, record_save + 0x0f, record_save + 0x33, record_save + 0x2d13,
 			 record_save + 0x2d30, record_save + 0x1d8bf, record_save + 0x1d970, record_stride - 1})
@@ -122,7 +147,12 @@ PBD_TEST(PbdSetupDigest, Checks)
 		const parts q = changed.now();
 		check(q.save == base.save && q.record0 == base.record0 && q.record1 != base.record1);
 	}
+}
 
+PBD_TEST(PbdSetupDigest, TheExcludedSpansEndAtTheirEdges)
+{
+	const memory fresh = first_checkpoint();
+	const parts base = first_checkpoint().now();
 	// The excluded spans end exactly at their edges in the image too.
 	for (const u32 offset : {0x09u, 0x0fu, 0x2d13u, 0x2d30u, 0x1d8bfu, 0x1d970u, save_size - 1})
 	{
@@ -140,11 +170,82 @@ PBD_TEST(PbdSetupDigest, Checks)
 		changed.table[record_stride + record_save + offset] ^= 0x80;
 		check(same(changed.now(), base));
 	}
+}
 
+PBD_TEST(PbdSetupDigest, OnlyTheFirstSegmentNamesTheSetup)
+{
 	// Only the session start's segment names the setup.
 	check(std::string_view(segment_mismatch_guard(1)) == "session_setup_mismatch");
 	check(std::string_view(segment_mismatch_guard(2)) == "session_segment_state_mismatch");
 	check(std::string_view(segment_mismatch_guard(9)) == "session_segment_state_mismatch");
+}
+
+PBD_TEST(PbdSetupDigest, TheSecondOfTwoDigestsIsComparedWhicheverPcWasFirst)
+{
+	using pbd::peer_announcements::session_digests;
+	const auto message = [](u32 segment, u32 value)
+	{
+		return pbd::peer_message::digest_fields{.state_segment = segment, .state = value};
+	};
+	session_digests here;
+	here.segment.take(1, 5);
+	check(!here.segment.compared() && !here.mismatch(), "this PC is first");
+	here.receive(message(2, 6));
+	check(!here.segment.compared() && !here.mismatch(), "a segment this PC has not reached");
+	here.receive(message(1, 5));
+	check(here.segment.compared() && !here.mismatch(), "equal");
+	here.segment.take(2, 7);
+	check(std::string_view(here.mismatch()) == "session_segment_state_mismatch", "the other PC was first");
+
+	session_digests options;
+	options.options.take(session_digests::start_options_seq, 5);
+	options.receive({.options_seq = session_digests::start_options_seq, .options = 6});
+	check(std::string_view(options.mismatch()) == "session_options_mismatch");
+	// A match start's options take the place of the session start's, and only equal numbers are compared.
+	options.options.take(8, 6);
+	check(!options.options.compared() && !options.mismatch());
+
+	session_digests stage;
+	stage.receive({.stage_match = 1, .stage = 5});
+	stage.stage.take(1, 6);
+	check(std::string_view(stage.mismatch()) == "session_stage_mismatch");
+	const auto sent = stage.message();
+	check(sent.stage_match == 1 && sent.stage == 6 && !sent.options_seq && !sent.state_segment);
+}
+
+// A digest never changes after it was sent. The first one of a number counts, however often and in which order they come.
+PBD_TEST(PbdSetupDigest, TheFirstDigestOfANumberCounts)
+{
+	using pbd::peer_announcements::session_digests;
+	const auto value = [](u32 number)
+	{
+		return number * 0x9e3779b1u;
+	};
+	session_digests here;
+	const auto receive = [&](u32 number, u32 digest)
+	{
+		here.receive({.stage_match = number, .stage = digest, .options_seq = number, .options = digest, .state_segment = number, .state = digest});
+	};
+	const auto take = [&](u32 number)
+	{
+		for (auto* digest : {&here.segment, &here.options, &here.stage})
+			digest->take(number, value(number));
+	};
+	// Every message comes twice and the one before it late. Either PC is the first to reach a number.
+	for (u32 number = 1; number <= 40; ++number)
+	{
+		if (number % 2)
+			take(number);
+		for (const u32 heard : {number, number - 1, number})
+			receive(heard, value(heard));
+		if (number % 2 == 0)
+			take(number);
+		check(here.segment.compared() && here.options.compared() && here.stage.compared() && !here.mismatch(), "equal games were taken for different ones");
+	}
+	receive(41, value(41));
+	receive(41, value(41) ^ 1);
+	take(41);
+	check(!here.mismatch(), "a later value took the first one's place");
 }
 
 PBD_TEST(PbdSetupDigest, ADigestOfReadableMemoryIsComplete)

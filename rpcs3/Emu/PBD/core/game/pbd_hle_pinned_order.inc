@@ -1,5 +1,5 @@
-// PBD pinned HLE slot order: generated from a build whose natural slot order matches the slot addresses stored in the
-// checkpoints. One key per slot index. Do not edit by hand; regenerate only with a savestate-compatible build.
+// The slot of each firmware function that RPCS3 implements itself, one key for each slot. Never change or move a line: every
+// checkpoint holds the addresses of these slots. See docs/pbd-hle-order.md.
 "builtin:0",
 "builtin:1",
 "cellCamera:bf47c5dd",

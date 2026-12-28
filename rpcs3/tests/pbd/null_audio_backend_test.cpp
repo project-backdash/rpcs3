@@ -5,7 +5,7 @@
 
 using pbd::test::check;
 
-PBD_TEST(NullAudioBackend, AutomaticLayoutIsConcreteBeforeMixing)
+PBD_TEST(PbdNullAudioBackend, AutomaticLayoutIsConcreteBeforeMixing)
 {
 	NullAudioBackend backend;
 	for (const auto channels : {AudioChannelCnt::STEREO, AudioChannelCnt::SURROUND_5_1, AudioChannelCnt::SURROUND_7_1})
@@ -23,7 +23,7 @@ PBD_TEST(NullAudioBackend, AutomaticLayoutIsConcreteBeforeMixing)
 	}
 }
 
-PBD_TEST(NullAudioBackend, ReopenUsesTheRequestedFormatAndConcreteLayout)
+PBD_TEST(PbdNullAudioBackend, ReopenUsesTheRequestedFormatAndConcreteLayout)
 {
 	NullAudioBackend backend;
 	check(backend.Open("", AudioFreq::FREQ_44K, AudioSampleSize::S16, AudioChannelCnt::SURROUND_7_1, audio_channel_layout::automatic));

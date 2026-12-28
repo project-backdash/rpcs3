@@ -1,31 +1,19 @@
 #pragma once
 
-#include "Emu/PBD/core/practice/pbd_practice_frames.h"
+#include "Emu/PBD/core/practice/pbd_move_data.h"
+#include "Emu/PBD/core/practice/pbd_practice_frame_calculator.h"
 #include "Emu/PBD/core/practice/pbd_practice_reference.h"
 #include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
 #include <vector>
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
 
 // How Practice reads a loaded character's move list, and what each reader answers: docs/design/move-list-reader.md.
 namespace pbd::move_list
 {
 	using u32 = std::uint32_t;
 	using u64 = std::uint64_t;
-	inline bool range(u32 address, u32 count, u32 stride, u32 limit)
-	{
-		return address >= pbd::supported_game::data_block.begin && count && count <= limit && u64{address} + u64{count} * stride <= 0x80000000;
-	}
-	// Whether `address` is a record of the bank table at `offset` (pointer, then count) with records of `stride` bytes.
-	template <class Word>
-	bool table_member(u32 bank, u32 offset, u32 stride, u32 address, u32 limit, Word word)
-	{
-		const u32 table = word(bank + offset), count = word(bank + offset + 4);
-		return table >= pbd::supported_game::data_block.begin && count && count <= limit && u64{table} + u64{count} * stride <= 0x80000000 &&
-		       address >= table && u64{address} < u64{table} + u64{count} * stride && (address - table) % stride == 0;
-	}
 
 	struct entry
 	{
@@ -58,7 +46,7 @@ namespace pbd::move_list
 	template <class Half>
 	std::optional<std::u16string> text(u32 address, Half half)
 	{
-		if (!range(address, 256, 2, 256) || (address & 1))
+		if (!move_data::fits(address, 256, 2, 256) || (address & 1))
 			return {};
 		std::u16string out;
 		bool trailing = false;
@@ -76,29 +64,55 @@ namespace pbd::move_list
 		}
 		return {};
 	}
+	namespace detail
+	{
+		// The tables the move list's commands are read from.
+		struct command_tables
+		{
+			u32 ids = 0, id_count = 0, records = 0, record_count = 0, samples = 0, sample_count = 0;
+			bool operator==(const command_tables&) const = default;
+			bool valid() const noexcept
+			{
+				return move_data::fits(ids, id_count, 2, 65536) && move_data::fits(records, record_count, list_command_field::bytes, 8192) &&
+				       move_data::fits(samples, sample_count, moveset_field::command_sample_bytes, 262144);
+			}
+			// Whether `count` samples, at most 4096, can lie at `address` in the table of samples.
+			bool holds(u32 address, u32 count) const noexcept
+			{
+				constexpr u32 bytes = moveset_field::command_sample_bytes;
+				return move_data::fits(address, count, bytes, 4096) && !(address & 1) && address >= samples && (address - samples) % bytes == 0 &&
+				       u64{address} + u64{count} * bytes <= u64{samples} + u64{sample_count} * bytes;
+			}
+		};
+		template <class Word>
+		command_tables read_command_tables(u32 bank, Word word)
+		{
+			return {word(bank + moveset_field::command_ids), word(bank + moveset_field::command_ids + 4),
+				word(bank + moveset_field::commands), word(bank + moveset_field::commands + 4),
+				word(bank + moveset_field::command_samples), word(bank + moveset_field::command_samples + 4)};
+		}
+	} // namespace detail
 	template <class Word, class Half>
 	std::optional<command> read_command(u32 bank, u32 id, Word word, Half half)
 	{
-		if (bank < pbd::supported_game::data_block.begin || bank > 0x7ffffd00)
+		if (!move_data::moveset_address(bank))
 			return {};
-		const u32 mapping = word(bank + 0x200), count = word(bank + 0x204);
-		const u32 records = word(bank + 0x208), total = word(bank + 0x20c);
-		const u32 sample_table = word(bank + 0x210), sample_count = word(bank + 0x214);
-		if (!range(mapping, count, 2, 65536) || !range(records, total, 20, 8192) || id >= count)
+		const auto tables = detail::read_command_tables(bank, word);
+		if (!tables.valid() || id >= tables.id_count)
 			return {};
-		const u32 slot = half(mapping + id * 2);
-		if (slot >= total)
+		const u32 slot = half(tables.ids + id * 2);
+		if (slot >= tables.record_count)
 			return {};
-		const u32 record = records + slot * 20, samples = half(record + 14), data = word(record + 16);
-		if (!range(sample_table, sample_count, 6, 262144) || !range(data, samples, 6, 4096) || (data & 1) ||
-			data < sample_table || (data - sample_table) % 6 || u64{data} + u64{samples} * 6 > u64{sample_table} + u64{sample_count} * 6)
+		const u32 record = tables.records + slot * list_command_field::bytes;
+		const u32 samples = half(record + list_command_field::sample_count), data = word(record + list_command_field::samples);
+		if (!tables.holds(data, samples))
 			return {};
 		command out;
 		out.id = id;
 		out.record = slot;
 		for (u32 at = 0; at < 3; ++at)
-			out.header[at] = word(record + at * 4);
-		const u32 kind = half(record + 12);
+			out.header[at] = word(record + list_command_field::header + at * 4);
+		const u32 kind = half(record + list_command_field::kind);
 		if (kind > 0xffff)
 			return {};
 		out.kind = static_cast<std::uint16_t>(kind);
@@ -108,37 +122,38 @@ namespace pbd::move_list
 			std::array<std::uint16_t, 3> sample{};
 			for (u32 field = 0; field < 3; ++field)
 			{
-				const u32 value = half(data + at * 6 + field * 2);
+				const u32 value = half(data + at * moveset_field::command_sample_bytes + field * 2);
 				if (value > 0xffff)
 					return {};
 				sample[field] = static_cast<std::uint16_t>(value);
 			}
 			out.samples.push_back(sample);
 		}
-		if (mapping != word(bank + 0x200) || count != word(bank + 0x204) || records != word(bank + 0x208) ||
-			total != word(bank + 0x20c) || sample_table != word(bank + 0x210) || sample_count != word(bank + 0x214) ||
-			slot != half(mapping + id * 2) || data != word(record + 16) || samples != half(record + 14))
+		if (tables != detail::read_command_tables(bank, word) || slot != half(tables.ids + id * 2) ||
+			data != word(record + list_command_field::samples) || samples != half(record + list_command_field::sample_count))
 			return {};
 		return out;
 	}
 	template <class Word, class Half>
 	std::optional<catalog> read_catalog(u32 bank, u32 character, Word word, Half half)
 	{
-		if (bank < pbd::supported_game::data_block.begin || bank > 0x7ffffd00 || character >= 64)
+		if (!move_data::moveset_address(bank) || character >= 64)
 			return {};
-		const u32 table = word(bank + 0x218), count = word(bank + 0x21c), commands = word(bank + 0x204);
-		if (!range(table, count, 60, 4096) || !commands || commands > 65536)
+		const u32 table = word(bank + moveset_field::move_list), count = word(bank + moveset_field::move_list_count);
+		const u32 commands = word(bank + moveset_field::command_ids + 4);
+		if (!move_data::fits(table, count, list_row_field::bytes, 4096) || !commands || commands > 65536)
 			return {};
 		catalog out;
 		out.character = character;
 		out.bank = bank;
 		for (u32 id = 0; id < count; ++id)
 		{
-			const u32 record = table + id * 60, command_id = half(record + 44), variants = half(record + 46);
+			const u32 record = table + id * list_row_field::bytes;
+			const u32 command_id = half(record + list_row_field::command), variants = half(record + list_row_field::variants);
 			if (command_id == 0xffff)
 			{
 				// A row without commands titles the moves after it, when it has a readable title; one without is skipped.
-				if (const auto title = text(word(record + 4), half); title && !title->empty())
+				if (const auto title = text(word(record + list_row_field::name), half); title && !title->empty())
 					out.headers.push_back({static_cast<u32>(out.entries.size()), *title});
 				continue;
 			}
@@ -147,38 +162,40 @@ namespace pbd::move_list
 			for (u32 variant = 0; variant <= variants; ++variant)
 				if (!read_command(bank, command_id + variant, word, half))
 					return {};
-			const auto name = text(word(record + 4), half), notation = text(word(record + 16), half);
+			const auto name = text(word(record + list_row_field::name), half), notation = text(word(record + list_row_field::notation), half);
 			if (!name || !notation)
 				return {};
-			const u32 conditions = half(record + 54), execution = half(record + 56);
+			const u32 conditions = half(record + list_row_field::conditions), execution = half(record + list_row_field::execution);
 			if (conditions > 0xffff || execution > 0xffff)
 				return {};
 			if (!name->empty())
 				out.entries.push_back({id, *name, *notation, command_id, variants, conditions, execution});
 		}
-		if (table != word(bank + 0x218) || count != word(bank + 0x21c) || commands != word(bank + 0x204))
+		if (table != word(bank + moveset_field::move_list) || count != word(bank + moveset_field::move_list_count) ||
+			commands != word(bank + moveset_field::command_ids + 4))
 			return {};
 		return out;
 	}
 	namespace detail
 	{
+		// Whether a reaction's timing is what its cancels say in spite of its properties. That was checked for these alone:
+		// a fighter holding an input acted on the frame the cancels give.
 		template <class Word, class Half>
-		inline bool timing_properties(u32 bank, u32 at, Word& word, Half& half)
+		bool keeps_timing(u32 bank, u32 at, Word word, Half half)
 		{
 			if (!at)
 				return true;
 			u32 previous = 0;
-			for (unsigned index = 0; index < 4; ++index, at += 8)
+			for (unsigned index = 0; index < 4; ++index, at += property_field::bytes)
 			{
-				if (!table_member(bank, 0x1c8, 8, at, 65536, word))
+				if (!move_data::contains(bank, move_data::properties, at, word))
 					return false;
-				const u32 frame = half(at), id = half(at + 2), value = word(at + 4);
+				const u32 frame = half(at + property_field::frame), id = half(at + property_field::id), value = word(at + property_field::value);
 				if (!frame)
 					return !id && !value;
 				if (frame <= previous)
 					return false;
 				previous = frame;
-				// These standing reaction records have matching held-input first-actionable observations.
 				if (!((id == 0x8066 && (frame == 10 || frame == 13) && value == 0x00010000) ||
 						(id == 0x814a && frame == 1 && value == 0x04020000) ||
 						(id == 0x814d && frame == 3 && value == 0x01100000)))
@@ -186,264 +203,172 @@ namespace pbd::move_list
 			}
 			return false;
 		}
-
-		// The command glyphs in order, as text or as the overlay's glyph tokens (notation_text, notation_glyphs).
-		inline void append_notation_text(std::string& out, char16_t code)
+		// Whether the cancel's extra word is the plain one.
+		template <class Word>
+		bool enters_plainly(u32 bank, u32 cancel, Word word)
 		{
-			if (code < 0x80)
-				out += static_cast<char>(code);
-			else if (code < 0x800)
-			{
-				out += static_cast<char>(0xc0 | (code >> 6));
-				out += static_cast<char>(0x80 | (code & 0x3f));
-			}
-			else if (code < 0xd800 || code > 0xdfff)
-			{
-				out += static_cast<char>(0xe0 | (code >> 12));
-				out += static_cast<char>(0x80 | ((code >> 6) & 0x3f));
-				out += static_cast<char>(0x80 | (code & 0x3f));
-			}
+			const u32 extra = word(cancel + cancel_field::extra);
+			return move_data::contains(bank, move_data::extras, extra, word) && word(extra) == move_data::plain_entry;
 		}
-
-		inline std::string notation(std::u16string_view glyphs, bool tokens)
+		// Whether a requirement list asks for nothing.
+		template <class Word, class Half>
+		bool asks_nothing(u32 bank, u32 list, Word word, Half half)
 		{
-			static constexpr std::array<const char*, 8> directions{"d/b", "d", "d/f", "b", "f", "u/b", "u", "u/f"};
-			static constexpr std::array<const char*, 8> held{"D/B", "D", "D/F", "B", "F", "U/B", "U", "U/F"};
-			// The overlay's arrow sprites for the same order, as a fighter facing right reads them (f is right).
-			static constexpr std::array<const char*, 8> arrows{"arrow_dl", "arrow_d", "arrow_dr", "arrow_l", "arrow_r", "arrow_ul", "arrow_u", "arrow_ur"};
-			std::string out;
-			enum class last
+			for (unsigned index = 0; index < 8; ++index, list += moveset_field::requirement_bytes)
 			{
-				other,
-				direction,
-				button
-			} previous = last::other;
-			for (const char16_t code : glyphs)
-			{
-				if (code >= 0xe000 && code <= 0xe00f)
-				{
-					if (previous != last::other)
-						out += ' ';
-					const bool hold = code >= 0xe008;
-					const u32 index = (code - 0xe000u) & 7u;
-					if (tokens)
-						out += std::string(hold ? "{held:" : "{") + arrows[index] + "}";
-					else
-						out += hold ? held[index] : directions[index];
-					previous = last::direction;
-				}
-				else if (code >= 0xe015 && code <= 0xe023)
-				{
-					if (previous == last::direction)
-						out += '+';
-					else if (previous == last::button)
-						out += ' ';
-					const u32 mask = code - 0xe014u;
-					if (tokens)
-						// The four-button cluster with the pressed ones lit, as the command history draws buttons.
-						out += "{cluster_" + std::to_string(mask) + "}";
-					else
-					{
-						bool first = true;
-						for (u32 button = 1; button <= 4; ++button)
-							if (mask & (1u << (button - 1)))
-							{
-								if (!first)
-									out += '+';
-								out += static_cast<char>('0' + button);
-								first = false;
-							}
-					}
-					previous = last::button;
-				}
-				else if (code >= 0xe000 && code <= 0xf8ff)
-					previous = last::other;
-				else
-				{
-					// The label's own text (commas, "+", letters): UTF-8, surrogates left out. A brace would read as a
-					// token, so it is left out of the tokens.
-					if (tokens && (code == '{' || code == '}'))
-						continue;
-					append_notation_text(out, code);
-					previous = last::other;
-				}
-			}
-			// One space between words, none at the ends or before a comma.
-			std::string tidy;
-			for (const char c : out)
-			{
-				if (c == ' ' && (tidy.empty() || tidy.back() == ' '))
-					continue;
-				if (c == ',' && !tidy.empty() && tidy.back() == ' ')
-					tidy.pop_back();
-				tidy += c;
-			}
-			while (!tidy.empty() && tidy.back() == ' ')
-				tidy.pop_back();
-			return tidy;
-		}
-	} // namespace detail
-	// A move list command's private-use glyphs as move notation in UTF-8, e.g. "d/f+1".
-	inline std::string notation_text(std::u16string_view glyphs)
-	{
-		return detail::notation(glyphs, false);
-	}
-	// The same command in the overlay's glyph tokens, e.g. "{arrow_dr}+{cluster_1}".
-	inline std::string notation_glyphs(std::u16string_view glyphs)
-	{
-		return detail::notation(glyphs, true);
-	}
-
-	// The move a fighter can act from again: standing (alias 0x8001) or crouching (alias 0x8002), or another alias of the
-	// same bank that resolves to one of their records. Floor, wall, airborne and throw states are not.
-	template <class Word>
-	bool neutral_target(u32 bank, u32 target, Word word)
-	{
-		if (target == 0x8001 || target == 0x8002)
-			return true;
-		if (target < 0x8000 || target >= 0x8030)
-			return false;
-		// Each alias resolves through its word in the bank's alias table.
-		constexpr u32 alias_table = 0xac;
-		const u32 index = word(bank + alias_table + (target - 0x8000) * 4);
-		return index == word(bank + alias_table + 4) || index == word(bank + alias_table + 8);
-	}
-
-	// The cursor at which a move's fighter can act again, following input-free transitions within its bank. Conditional
-	// and input commands are ignored; a non-neutral end, a long chain or malformed data gives nothing.
-	template <class Word, class Half>
-	std::optional<u32> actionable(u32 bank, u32 allocation, Word word, Half half)
-	{
-		if (bank < pbd::supported_game::data_block.begin || bank > 0x7ffffd00)
-			return {};
-		const auto unconditional = [&](u32 list)
-		{
-			for (unsigned index = 0; index < 8; ++index, list += 4)
-			{
-				if (!table_member(bank, 0x190, 4, list, 65536, word))
+				if (!move_data::contains(bank, move_data::requirements, list, word))
 					return false;
 				const u32 id = half(list);
-				if (id == 327)
+				if (id == move_data::requirement_end)
 					return true;
 				if (id != 0)
 					return false;
 			}
 			return false;
+		}
+
+		// The frame on which a move ends without input, and the target it leads to.
+		struct move_exit
+		{
+			u32 frame = 0, target = 0;
 		};
+		// The move's own end, or its first cancel that takes neither input nor a condition, whichever comes first.
+		template <class Word, class Half>
+		std::optional<move_exit> exit_without_input(u32 bank, u32 allocation, Word word, Half half)
+		{
+			const u32 length = half(allocation + move_field::length);
+			if (!length || length > 32767)
+				return {};
+			move_exit automatic;
+			u32 command = word(allocation + move_field::cancels);
+			for (unsigned index = 0; index < 512; ++index, command += cancel_field::bytes)
+			{
+				if (!move_data::is_cancel(bank, command, word))
+					return {};
+				const u32 input = word(command);
+				if (input == move_data::end_input)
+				{
+					const u32 first = half(command + cancel_field::first), end = first ? (std::min)(first, length) : length;
+					if (automatic.frame && automatic.frame < end)
+						return automatic;
+					return move_exit{end, half(command + cancel_field::target)};
+				}
+				if (input || half(command + cancel_field::option) != (move_data::option_taken | move_data::option_unread))
+					continue;
+				const u32 first = half(command + cancel_field::first);
+				if (!first || first > half(command + cancel_field::last) || (automatic.frame && automatic.frame <= first))
+					continue;
+				if (enters_plainly(bank, command, word) && asks_nothing(bank, word(command + cancel_field::requirements), word, half))
+					automatic = {first, half(command + cancel_field::target)};
+			}
+			return {};
+		}
+	} // namespace detail
+
+	// The cursor at which a move's fighter can act again, following input-free transitions within its bank. Conditional
+	// and input commands are ignored; an end other than standing or crouching, a long chain or malformed data gives nothing.
+	template <class Word, class Half>
+	std::optional<u32> actionable(u32 bank, u32 allocation, Word word, Half half)
+	{
+		if (!move_data::moveset_address(bank))
+			return {};
 		u32 total = 0;
 		for (unsigned depth = 0; depth < 4; ++depth)
 		{
-			if (!table_member(bank, 0x1e0, 0x4c, allocation, 8192, word))
+			if (!move_data::contains(bank, move_data::moves, allocation, word))
 				return {};
-			const u32 length = half(allocation + 0x24);
-			if (!length || length > 32767)
-				return {};
-			std::optional<u32> end;
-			u32 target = 0, automatic_first = 0, automatic_target = 0;
-			u32 command = word(allocation + 0x14);
-			for (unsigned index = 0; index < 512; ++index, command += 24)
-			{
-				if (!table_member(bank, 0x1b0, 24, command, 65536, word) && !table_member(bank, 0x1b8, 24, command, 65536, word))
-					return {};
-				const u32 input = word(command);
-				if (input == 0x80000000)
-				{
-					const u32 first = half(command + 16);
-					end = first ? (std::min)(first, length) : length;
-					target = half(command + 8);
-					break;
-				}
-				if (input || half(command + 22) != 0x41)
-					continue;
-				const u32 first = half(command + 16), last = half(command + 18), data = word(command + 12);
-				if (!first || first > last || (automatic_first && automatic_first <= first))
-					continue;
-				if (!table_member(bank, 0x1c0, 4, data, 4096, word) || word(data) != 0x80 || !unconditional(word(command + 4)))
-					continue;
-				automatic_first = first;
-				automatic_target = half(command + 8);
-			}
+			const auto end = detail::exit_without_input(bank, allocation, word, half);
 			if (!end)
 				return {};
-			if (automatic_first && automatic_first < *end)
-			{
-				end = automatic_first;
-				target = automatic_target;
-			}
-			total += *end;
+			total += end->frame;
 			if (total > 32767)
 				return {};
-			if (neutral_target(bank, target, word))
+			if (move_data::stance_of(bank, end->target, word))
 				return total;
-			if (target >= 0x8000 || target >= word(bank + 0x1e4))
+			if (end->target >= move_data::first_alias)
 				return {};
-			allocation = word(bank + 0x1e0) + target * 0x4c;
+			allocation = move_data::target_move(bank, end->target, word);
 		}
 		return {};
 	}
 
-	// Reads the loaded move bank only. Conditional reactions, aliases, special terminals and unqualified property
-	// records stay unavailable; no guest predicate is invoked and no guest state or random number is changed.
-	template <class Word, class Half>
-	pbd::practice::reference::result read_timing(std::uint32_t bank, std::uint32_t allocation, Word word, Half half)
+	namespace detail
 	{
-		pbd::practice::reference::result empty;
-		if (bank < pbd::supported_game::data_block.begin || bank > 0x7ffffd00)
-			return empty;
-		if (!table_member(bank, 0x1e0, 0x4c, allocation, 8192, word))
-			return empty;
-		const auto endpoint = [&](u32 record, bool reaction) -> pbd::practice::reference::terminal
+		// The last cancel of an attack, or of the standing reaction to one, when nothing before it makes the move's end
+		// depend on the fight; otherwise nothing.
+		template <class Word, class Half>
+		pbd::practice::reference::terminal read_terminal(u32 bank, u32 move, bool reaction, Word word, Half half)
 		{
-			if (!table_member(bank, 0x1e0, 0x4c, record, 8192, word) || (reaction && word(record + 0x10) != 0))
+			if (!move_data::contains(bank, move_data::moves, move, word) || (reaction && word(move + move_field::hit_level) != 0))
 				return {};
-			const u32 extra = word(record + 0x30);
-			if (reaction ? !detail::timing_properties(bank, extra, word, half) : extra != 0)
+			const u32 properties = word(move + move_field::properties);
+			if (reaction ? !keeps_timing(bank, properties, word, half) : properties != 0)
 				return {};
-			u32 command = word(record + 0x14);
-			for (unsigned index = 0; index < 256; ++index, command += 24)
+			// Ordinary standing reactions can contain early input tests, which show as cancels without input.
+			const auto input_test = [&](u32 command)
 			{
-				if (!table_member(bank, 0x1b0, 24, command, 65536, word) && !table_member(bank, 0x1b8, 24, command, 65536, word))
+				const u32 extra = word(command + cancel_field::extra), option = half(command + cancel_field::option);
+				if (!move_data::contains(bank, move_data::extras, extra, word))
+					return false;
+				const u32 entry = word(extra);
+				return (entry == move_data::plain_entry || entry == 0x2400) &&
+				       (option == move_data::option_unread || option == (move_data::option_taken | move_data::option_unread));
+			};
+			u32 command = word(move + move_field::cancels);
+			for (unsigned index = 0; index < 256; ++index, command += cancel_field::bytes)
+			{
+				if (!move_data::is_cancel(bank, command, word))
 					return {};
 				const u32 input = word(command);
-				if (half(command) >= 0x8000 && input != 0x80000000)
-					return {};
-				if (!reaction && input == 0)
-					return {};
-				const u32 data = word(command + 12);
-				if (input == 0x80000000)
+				if (input == move_data::end_input)
 				{
-					if (!table_member(bank, 0x1c0, 4, data, 4096, word) || word(data) != 0x80 || half(command + 22) != 0x50)
+					// The option word of an ordinary move's last cancel.
+					constexpr u32 plain_end = 0x50;
+					if (!enters_plainly(bank, command, word) || half(command + cancel_field::option) != plain_end)
 						return {};
-					const u32 first = half(command + 16), last = half(command + 18), length = half(record + 0x24);
+					const u32 first = half(command + cancel_field::first), last = half(command + cancel_field::last);
+					const u32 length = half(move + move_field::length);
 					if (!first || first > last || first > length || length > 32767)
 						return {};
-					return {first, last, half(command + 8), true};
+					return {first, last, half(command + cancel_field::target), true};
 				}
-				// Ordinary standing reactions can contain early input tests. Other script forms need their own timing proof.
-				if (reaction && (input != 0 || !table_member(bank, 0x1c0, 4, data, 4096, word) ||
-									(word(data) != 0x80 && word(data) != 0x2400) ||
-									(half(command + 22) != 1 && half(command + 22) != 0x41)))
+				if (half(command) >= move_data::cancel_end)
+					return {};
+				if (reaction ? input != 0 || !input_test(command) : input == 0)
 					return {};
 			}
 			return {};
-		};
-		const u32 first = half(allocation + 0x44), last = half(allocation + 0x46), length = half(allocation + 0x24);
-		const pbd::practice::reference::move attack{first, last, length,
-			pbd::practice::frames::attack_window(first, last, length), word(allocation + 0x30) == 0, endpoint(allocation, false)};
+		}
+	} // namespace detail
+
+	// Reads the loaded move bank only: no guest code is called, and no guest state or random number is changed. Reactions
+	// that depend on a condition, moves that do not end in an ordinary stance and properties with an unknown effect on the
+	// timing stay unavailable.
+	template <class Word, class Half>
+	pbd::practice::reference::result read_timing(u32 bank, u32 allocation, Word word, Half half)
+	{
+		if (!move_data::moveset_address(bank) || !move_data::contains(bank, move_data::moves, allocation, word))
+			return {};
+		const u32 first = half(allocation + move_field::attack_first), last = half(allocation + move_field::attack_last);
+		const u32 length = half(allocation + move_field::length);
+		const pbd::practice::reference::move attack{first, last, length, pbd::practice::frames::attack_window(first, last, length),
+			word(allocation + move_field::properties) == 0, detail::read_terminal(bank, allocation, false, word, half)};
 		pbd::practice::reference::terminal block, hit;
-		const u32 condition = word(allocation + 0x20);
-		if (table_member(bank, 0x198, 12, condition, 65536, word))
+		const u32 contact = word(allocation + move_field::contact_group);
+		if (move_data::contains(bank, move_data::contact_groups, contact, word))
 		{
-			const u32 requirement = word(condition), reaction = word(condition + 8);
-			if (table_member(bank, 0x190, 4, requirement, 65536, word) && half(requirement) == 327 && half(requirement + 2) == 0 &&
-				table_member(bank, 0x188, 0x50, reaction, 8192, word))
+			const u32 requirement = word(contact), record = word(contact + moveset_field::group_result);
+			const bool always = move_data::contains(bank, move_data::requirements, requirement, word) &&
+			                    half(requirement) == move_data::requirement_end && half(requirement + 2) == 0;
+			if (always && move_data::contains(bank, move_data::contact_records, record, word))
 			{
-				const u32 table = word(bank + 0x1e0), count = word(bank + 0x1e4);
-				const u32 block_id = half(reaction + 0x48), hit_id = half(reaction + 0x34);
-				if (block_id < count)
-					block = endpoint(table + block_id * 0x4c, true);
-				if (hit_id < count)
-					hit = endpoint(table + hit_id * 0x4c, true);
+				const auto reaction = [&](u32 number)
+				{
+					const u32 move = number < move_data::first_alias ? move_data::target_move(bank, number, word) : 0;
+					return move ? detail::read_terminal(bank, move, true, word, half) : pbd::practice::reference::terminal{};
+				};
+				block = reaction(half(record + moveset_field::record_block_move));
+				hit = reaction(half(record + moveset_field::record_hit_move));
 			}
 		}
 		auto out = pbd::practice::reference::calculate(attack, block, hit);

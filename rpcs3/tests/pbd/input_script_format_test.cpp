@@ -4,7 +4,7 @@
 #include <string>
 #include "Emu/PBD/core/session/pbd_fight_tape.h"
 
-PBD_TEST(InputScriptFormat, StoredHeaders)
+PBD_TEST(PbdInputScriptFormat, OnlyTheTwoStoredHeadersAreAccepted)
 {
 	using pbd::input_script::accepts_header;
 	pbd::test::check(accepts_header("pbd-tape-1"));
@@ -17,7 +17,7 @@ PBD_TEST(InputScriptFormat, StoredHeaders)
 		pbd::test::check(!accepts_header(value));
 }
 
-PBD_TEST(InputScriptFormat, PadScriptSuppliesOnlyItsOwnedPeerPort)
+PBD_TEST(PbdInputScriptFormat, PadScriptSuppliesOnlyItsOwnedPeerPort)
 {
 	using pbd::test::check;
 	check(!pbd::pad_input_script{}.supplies_only_port(0));
@@ -37,19 +37,19 @@ PBD_TEST(InputScriptFormat, PadScriptSuppliesOnlyItsOwnedPeerPort)
 	check(!both.supplies_only_port(0) && !both.supplies_only_port(1));
 }
 
-PBD_TEST(InputScriptFormat, LegacyReplayReadsCompleteOrderedInputs)
+PBD_TEST(PbdInputScriptFormat, LegacyReplayReadsCompleteOrderedInputs)
 {
 	using pbd::test::check;
 	for (const auto header : pbd::input_script::headers)
 	{
-		const auto parsed = pbd::input_script::parse_legacy(std::string(header) +
-															"\r\n# recorded changes\r\nsync 1 4294967295\r\nseg 1 0 65535 0\r\nseg 1 3 0 65535\r\nseg 4294967295 0 1 2\r\n");
+		const auto parsed = pbd::input_script::parse_legacy(
+			std::string(header) + "\r\n# recorded changes\r\nsync 1 4294967295\r\nseg 1 0 65535 0\r\nseg 1 3 0 65535\r\nseg 4294967295 0 1 2\r\n");
 		check(!parsed.error && parsed.sync.at(1) == 0xffffffffu && parsed.inputs.size() == 2);
 		check(parsed.inputs.at(1) == std::vector<std::array<std::uint32_t, 3>>{{0, 65535, 0}, {3, 0, 65535}});
 	}
 }
 
-PBD_TEST(InputScriptFormat, LegacyReplayRejectsMalformedOrUnorderedRows)
+PBD_TEST(PbdInputScriptFormat, LegacyReplayRejectsMalformedOrUnorderedRows)
 {
 	using pbd::test::check;
 	for (const auto row : {"seg 1", "seg 1 0 0", "sync 1", "sync 1 0 1", "unknown 1 0", "seg 4294967297 0 0 0",
@@ -63,7 +63,7 @@ PBD_TEST(InputScriptFormat, LegacyReplayRejectsMalformedOrUnorderedRows)
 	check(pbd::input_script::parse_legacy("pbd-tape-1\nsync 1 0\n").error);
 }
 
-PBD_TEST(InputScriptFormat, FightFramesRepeatWithoutConsumingPolls)
+PBD_TEST(PbdInputScriptFormat, FightFramesRepeatWithoutConsumingPolls)
 {
 	using pbd::test::check;
 	auto tape = pbd::pad_input_script::parse("DR2026-PAD-TAPE 1\r\nanchor fight\r\n# frame changes\r\n"
@@ -85,7 +85,7 @@ PBD_TEST(InputScriptFormat, FightFramesRepeatWithoutConsumingPolls)
 	check(tape.at_frame(1, 0)->sample.digital2 == 64);
 }
 
-PBD_TEST(InputScriptFormat, FightClockUsesRoundInitializerAndAppliedDelay)
+PBD_TEST(PbdInputScriptFormat, FightClockUsesRoundInitializerAndAppliedDelay)
 {
 	using pbd::test::check;
 	for (std::uint32_t delay = 0; delay <= 6; ++delay)
@@ -108,7 +108,7 @@ PBD_TEST(InputScriptFormat, FightClockUsesRoundInitializerAndAppliedDelay)
 	}
 }
 
-PBD_TEST(InputScriptFormat, FightClockIgnoresDifferentLoadLengthsAndRoundCounterResets)
+PBD_TEST(PbdInputScriptFormat, FightClockIgnoresDifferentLoadLengthsAndRoundCounterResets)
 {
 	using pbd::test::check;
 	pbd::fight_tape_clock left, right;
@@ -123,7 +123,7 @@ PBD_TEST(InputScriptFormat, FightClockIgnoresDifferentLoadLengthsAndRoundCounter
 	}
 }
 
-PBD_TEST(InputScriptFormat, FightAnchorRetainsStrictFormatAndBounds)
+PBD_TEST(PbdInputScriptFormat, FightAnchorRetainsStrictFormatAndBounds)
 {
 	using pbd::test::check;
 	const auto refuses = [](const std::string& text)
@@ -144,7 +144,7 @@ PBD_TEST(InputScriptFormat, FightAnchorRetainsStrictFormatAndBounds)
 			 "0 0 0 0 128 128 128 128\n0 0 0 0 128 128 128 128\n",
 			 "0 0 0 0 128 128 128 128\n0 10000001 0 0 128 128 128 128\n",
 			 "0 0 0 0 128 128 128 128\n1 0 0 0 128 128 128 128\n"})
-		check(refuses(header + row));
+		check(refuses(header + row), row);
 	check(refuses("DR2026-PAD-TAPE 1\n# misplaced anchor\nanchor fight\n0 0 0 0 128 128 128 128\n"));
 	check(refuses("DR2026-PAD-TAPE 1\nanchor fight extra\n0 0 0 0 128 128 128 128\n"));
 	check(refuses(header + std::string(pbd::pad_input_script::max_bytes, '#')));
@@ -156,7 +156,7 @@ PBD_TEST(InputScriptFormat, FightAnchorRetainsStrictFormatAndBounds)
 	check(limit.at_frame(0, 10000000)->final && !limit.at_frame(0, 10000001));
 }
 
-PBD_TEST(InputScriptFormat, FightFrameZeroNamesTheRecordedRoundInputOffset)
+PBD_TEST(PbdInputScriptFormat, FightFrameZeroNamesTheRecordedRoundInputOffset)
 {
 	using pbd::test::check;
 	constexpr std::uint32_t match_start = 20, round_initializer = 120;

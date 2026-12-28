@@ -1,7 +1,20 @@
 #include "stdafx.h"
 #include "pbd_practice_reset_internal.h"
+#include "Emu/PBD/emulator/game/pbd_guest_call.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
+#include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/util/pbd_bytes.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_native.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_position.h"
+#include "Emu/Cell/PPUThread.h"
+
+#include <atomic>
+#include <bit>
+#include <cmath>
 
 LOG_CHANNEL(pbd_reset_log, "PBD restart");
 
@@ -28,12 +41,13 @@ namespace pbd::game_lifecycle
 		}
 		bool read_position(u32 actor, actor_placement& out) noexcept
 		{
-			using pbd::practice::native::word;
+			using pbd::guest_memory::word;
 			// The title's position recovery uses this world-position pair. The base and previous-frame copies include animation
 			// displacement during ordinary play, so requiring all three to agree would reject a valid Remember or reset.
-			const u32 x = word(actor + 0x760), y = word(actor + 4), z = word(actor + 0x768), yaw = word(actor + 0x74);
+			const u32 x = word(actor + actor_field::world_x), y = word(actor + actor_field::base_y), z = word(actor + actor_field::world_z),
+					  yaw = word(actor + actor_field::yaw);
 			be_t<s16> facing{};
-			if (!vm::try_access(actor + 0x7a, &facing, sizeof(facing), false) ||
+			if (!vm::try_access(actor + actor_field::facing, &facing, sizeof(facing), false) ||
 				!std::isfinite(std::bit_cast<float>(yaw)))
 				return false;
 			// The recovery radius bounds corrupt values; it does not describe a stage's wall geometry.
@@ -44,16 +58,18 @@ namespace pbd::game_lifecycle
 		}
 		bool placement_replicas_match(u32 actor, const actor_placement& position) noexcept
 		{
-			using pbd::practice::native::word;
-			return word(actor) == static_cast<u32>(position.x) && word(actor + 0x14) == static_cast<u32>(position.x) &&
-			       word(actor + 8) == static_cast<u32>(position.z) && word(actor + 0x1c) == static_cast<u32>(position.z) &&
-			       word(actor + 0x20) == position.yaw_bits &&
-			       pbd::practice::native::halfword(actor + 0xe) == static_cast<u16>(position.facing);
+			using pbd::guest_memory::word;
+			return word(actor + actor_field::base_x) == static_cast<u32>(position.x) &&
+			       word(actor + actor_field::previous_x) == static_cast<u32>(position.x) &&
+			       word(actor + actor_field::base_z) == static_cast<u32>(position.z) &&
+			       word(actor + actor_field::previous_z) == static_cast<u32>(position.z) &&
+			       word(actor + actor_field::base_yaw) == position.yaw_bits &&
+			       pbd::guest_memory::halfword(actor + actor_field::base_facing) == static_cast<u16>(position.facing);
 		}
 		std::array<u32, 2> actors() noexcept
 		{
 			const auto owner = pbd::practice::native::inspect(false);
-			return owner.practice ? std::array<u32, 2>{0x10090040, 0x10090910} : std::array<u32, 2>{};
+			return owner.practice ? std::array<u32, 2>{game_address::actor(0), game_address::actor(1)} : std::array<u32, 2>{};
 		}
 		bool token_matches(const placement_token& token, const scope& lifetime) noexcept
 		{
@@ -69,17 +85,17 @@ namespace pbd::game_lifecycle
 		std::optional<std::array<actor_placement, 2>> read_centre_pair() noexcept
 		{
 			// Validate precisely the four guest words used below. Reject unmapped memory and other layouts.
-			if (!pbd::practice::native::body_matches(0x1b3a4, 0x178, "13a1f2f9a06fd0bf5b46db2df855e897517f5331ee0f63d83e6ef73e1b69edd7"))
+			if (!pbd::guest_code::body_matches(centre_placement, 0x178, "13a1f2f9a06fd0bf5b46db2df855e897517f5331ee0f63d83e6ef73e1b69edd7"))
 				return {};
-			constexpr std::array<u32, 4> addresses{0x468774, 0x46877c, 0x46876c, 0x468784};
+			const auto& addresses = game_address::centre_placement_constants;
 			constexpr auto expected = code_digest::parse("60dab090b8e7b4b3cad92e960e2ee33891a04427923678cd93f80bfd6a13fe1b");
 			std::array<u32, 4> values{};
 			std::array<std::uint8_t, 16> bytes{};
 			for (std::size_t i = 0; i < values.size(); ++i)
 			{
-				if (!pbd::guest_code::read_word(addresses[i], values[i]))
+				if (!pbd::guest_memory::read(addresses[i], values[i]))
 					return {};
-				code_digest::put_big_endian(bytes.data() + 4 * i, values[i]);
+				pbd::bytes::put_be32(bytes.data() + 4 * i, values[i]);
 			}
 			if (!code_digest::matches(bytes, expected))
 				return {};
@@ -112,27 +128,27 @@ namespace pbd::game_lifecycle
 		// The full reset only rebinds from the table the fighter already holds, so without this step a fighter would restart
 		// on whatever table and banks it held when the chord was pressed (during a throw, a knockdown or a style change). For
 		// a fighter already on its own table every write stores the value already there.
-		constexpr u32 own_table_entry = 0x2a92c, own_table_bind = 0x13cc8, own_table_banks = 0x13c34;
 		bool own_tables_qualified()
 		{
 			// One digest covers own_table_banks and own_table_bind, which follows it and ends by running it (0x94 + 0x64 bytes).
-			constexpr u32 entry = pbd::supported_game::toc - 0x7bdc;
-			return pbd::guest_code::matches({entry, entry + 4, entry + 8, entry + 12},
+			constexpr u32 slots = game_address::own_table_toc_slots;
+			return pbd::guest_code::matches({slots, slots + 4, slots + 8, slots + 12},
 					   code_digest::parse("53a1bd5416e1fe2fb324178e527ef2123621ee50b007b98878b6a32f972b5cb0")) &&
-			       pbd::practice::native::body_matches(own_table_entry, 0x20, "f6341edf08d10f03aeb59e5ecf87279c57c74de12bbc13c570429332b3bd2fe0") &&
-			       pbd::practice::native::body_matches(own_table_banks, 0xf8, "667a21a289ba8a43fcf863852830a9e49f370519cfafaf4b732805ff87e05c65");
+			       pbd::guest_code::body_matches(own_table_entry, 0x20, "f6341edf08d10f03aeb59e5ecf87279c57c74de12bbc13c570429332b3bd2fe0") &&
+			       pbd::guest_code::body_matches(own_table_banks, 0xf8, "667a21a289ba8a43fcf863852830a9e49f370519cfafaf4b732805ff87e05c65");
 		}
 		bool bind_own_tables(ppu_thread& ppu)
 		{
-			for (const u32 actor : {0x10090040u, 0x10090910u})
+			for (const u32 actor : {game_address::actor(0), game_address::actor(1)})
 			{
-				u32 table = 0;
+				const auto loaded = pbd::guest_call::call(ppu, own_table_entry, {actor});
+				const u32 table = loaded.r3;
 				std::array<u8, 0x270> header{};
-				if (!pbd::practice::native::preserved_call(ppu, own_table_entry, actor, 0, 0, nullptr, &table) ||
-					!table || (table & 3) || !vm::try_access(table, header.data(), header.size(), false) ||
-					!pbd::practice::native::preserved_call(ppu, own_table_bind, actor, table) ||
-					pbd::practice::native::word(actor + 0x50) != table || pbd::practice::native::word(actor + 0x54) != table ||
-					pbd::practice::native::word(actor + 0xbc) != table)
+				if (!loaded.done() || !table || (table & 3) || !vm::try_access(table, header.data(), header.size(), false) ||
+					!pbd::guest_call::call(ppu, own_table_bind, {actor, table}).done() ||
+					pbd::guest_memory::word(actor + actor_field::moveset) != table ||
+					pbd::guest_memory::word(actor + actor_field::moveset_slots[0]) != table ||
+					pbd::guest_memory::word(actor + actor_field::move_moveset) != table)
 					return false;
 			}
 			return true;
@@ -141,30 +157,32 @@ namespace pbd::game_lifecycle
 		// observed. Health, inputs, timers, RNG and animation state stay those of the full reset: the token holds placement only.
 		bool write_pair(const placement_token& destination, std::array<actor_placement, 2>& written) noexcept
 		{
-			if (destination.actors != std::array<u32, 2>{0x10090040, 0x10090910})
+			if (destination.actors != std::array<u32, 2>{game_address::actor(0), game_address::actor(1)})
 				return false;
-			constexpr std::array<u32, 10> offsets{0, 4, 8, 0x14, 0x1c, 0x20, 0x74, 0x760, 0x768, 0xe};
+			constexpr std::array<u32, 10> offsets{actor_field::base_x, actor_field::base_y, actor_field::base_z, actor_field::previous_x,
+				actor_field::previous_z, actor_field::base_yaw, actor_field::yaw, actor_field::world_x, actor_field::world_z,
+				actor_field::base_facing};
 			for (const u32 actor : destination.actors)
 			{
 				for (const u32 offset : offsets)
-					if (!vm::check_addr(actor + offset, vm::page_readable | vm::page_writable, offset == 0xe ? 2 : 4))
+					if (!vm::check_addr(actor + offset, vm::page_readable | vm::page_writable, offset == actor_field::base_facing ? 2 : 4))
 						return false;
-				if (!vm::check_addr(actor + 0x7a, vm::page_readable | vm::page_writable, 2))
+				if (!vm::check_addr(actor + actor_field::facing, vm::page_readable | vm::page_writable, 2))
 					return false;
 			}
 			for (u32 side = 0; side < 2; ++side)
 			{
 				const auto& position = destination.positions[side];
 				const u32 actor = destination.actors[side];
-				for (const u32 offset : {0u, 0x14u, 0x760u})
+				for (const u32 offset : {actor_field::base_x, actor_field::previous_x, actor_field::world_x})
 					vm::write32(actor + offset, static_cast<u32>(position.x));
-				for (const u32 offset : {8u, 0x1cu, 0x768u})
+				for (const u32 offset : {actor_field::base_z, actor_field::previous_z, actor_field::world_z})
 					vm::write32(actor + offset, static_cast<u32>(position.z));
-				vm::write32(actor + 4, 0);
-				vm::write16(actor + 0xe, static_cast<u16>(position.facing));
-				vm::write16(actor + 0x7a, static_cast<u16>(position.facing));
-				vm::write32(actor + 0x20, position.yaw_bits);
-				vm::write32(actor + 0x74, position.yaw_bits);
+				vm::write32(actor + actor_field::base_y, 0);
+				vm::write16(actor + actor_field::base_facing, static_cast<u16>(position.facing));
+				vm::write16(actor + actor_field::facing, static_cast<u16>(position.facing));
+				vm::write32(actor + actor_field::base_yaw, position.yaw_bits);
+				vm::write32(actor + actor_field::yaw, position.yaw_bits);
 				actor_placement observed;
 				if (!read_position(actor, observed) || !placement_replicas_match(actor, observed) ||
 					observed.x != position.x || observed.y != 0 || observed.z != position.z ||
@@ -174,35 +192,34 @@ namespace pbd::game_lifecycle
 			}
 			return true;
 		}
+		// Nothing was changed, and a throw's end or a resumed game can clear the refusal: the request may wait for that.
+		bool refuse_for_now(receipt& out, const char* reason) noexcept
+		{
+			out.reason = reason;
+			out.may_clear = true;
+			return false;
+		}
+		// Waiting cannot clear this one.
+		bool refuse_for_good(receipt& out, const char* reason) noexcept
+		{
+			out.reason = reason;
+			out.may_clear = false;
+			return false;
+		}
 		bool check_reset(ppu_thread& ppu, const practice_reset& command, receipt& out, pbd::practice::native::owner_view& owner)
 		{
 			if (!command.request_id)
-			{
-				out.reason = "missing_request";
-				return false;
-			}
+				return refuse_for_good(out, "missing_request");
 			if (!boundary_ready(ppu))
-			{
-				out.reason = "native_boundary_unavailable";
-				return false;
-			}
+				return refuse_for_now(out, "native_boundary_unavailable");
 			if (!same_scope(command.lifetime))
-			{
-				out.reason = "stale_scope";
-				return false;
-			}
+				return refuse_for_good(out, "stale_scope");
 			owner = pbd::practice::native::inspect(false);
 			if (!owner.practice || owner.pause_acknowledged)
-			{
-				out.reason = "native_pause_owned";
-				return false;
-			}
+				return refuse_for_now(out, "native_pause_owned");
 			if (command.target != placement::native_start && command.target != placement::remembered &&
 				command.target != placement::centre && command.target != placement::random && !wall_target(command.target))
-			{
-				out.reason = "placement_unqualified";
-				return false;
-			}
+				return refuse_for_good(out, "placement_unqualified");
 			return true;
 		}
 
@@ -212,41 +229,23 @@ namespace pbd::game_lifecycle
 			{
 				collision = read_collision(command.lifetime, nullptr, command.target == placement::random);
 				if (!collision)
-				{
-					out.reason = "wall_geometry_unavailable";
-					return false;
-				}
+					return refuse_for_now(out, "wall_geometry_unavailable");
 				if (command.target == placement::random)
 				{
 					if (!centre_basis_matches())
-					{
-						out.reason = "centre_basis_unavailable";
-						return false;
-					}
+						return refuse_for_now(out, "centre_basis_unavailable");
 					resolved.remembered = pbd::practice::random_destination(collision->geometry, command, actors());
 					if (!resolved.remembered)
-					{
-						out.reason = "random_position_unavailable";
-						return false;
-					}
+						return refuse_for_now(out, "random_position_unavailable");
 				}
 				else if (!pbd::practice::walls::place(collision->geometry, wall_position(command.target),
 							 wall_menu_clearance, wall_pair_separation))
-				{
-					out.reason = "wall_geometry_unavailable";
-					return false;
-				}
+					return refuse_for_now(out, "wall_geometry_unavailable");
 			}
 			if (command.target == placement::centre && !centre_basis_matches())
-			{
-				out.reason = "centre_basis_unavailable";
-				return false;
-			}
+				return refuse_for_now(out, "centre_basis_unavailable");
 			if (command.target == placement::remembered && (!command.remembered || !token_matches(*command.remembered, command.lifetime)))
-			{
-				out.reason = "stale_placement";
-				return false;
-			}
+				return refuse_for_good(out, "stale_placement");
 			return true;
 		}
 
@@ -254,51 +253,44 @@ namespace pbd::game_lifecycle
 		{
 			// The game's practice-mode setup sets pose one. Accept that pose and pose zero, but neither proves the fighter is neutral.
 			// Other configured poses are not accepted as a fresh-neutral Restart.
-			if (pbd::practice::native::word(owner.practice + 0x74) > 1 ||
-				pbd::practice::native::word(owner.practice + 0x3ec) != 0 || pbd::practice::native::word(owner.practice + 0x3f0) != 0)
-			{
-				out.reason = "pose_or_demo_active";
-				return false;
-			}
-			if (!pbd::practice::native::body_matches(reset_entry, 0x1054, "b45802ad8d90b3bc1584caf64ee76b678b3ec86468682391cb0d059c61e1e2ad") ||
-				!pbd::practice::native::body_matches(0x2d844, 0x3c, "76db74fc8b90658d3d0952c0620dec0d1bad13b284ef6c3461712400778c6494") ||
+			if (pbd::guest_memory::word(owner.practice + 0x74) > 1 ||
+				pbd::guest_memory::word(owner.practice + 0x3ec) != 0 || pbd::guest_memory::word(owner.practice + 0x3f0) != 0)
+				return refuse_for_now(out, "pose_or_demo_active");
+			if (!pbd::guest_code::body_matches(pbd::replay_memory::match_initialize_body) ||
+				!pbd::guest_code::body_matches(statistics_clear, 0x3c, "76db74fc8b90658d3d0952c0620dec0d1bad13b284ef6c3461712400778c6494") ||
 				!pbd::guest_code::matches({reset_phase, reset_phase - 4, reset_phase - 8, reset_phase - 12}, reset_phase_words) ||
 				!own_tables_qualified())
-			{
-				out.reason = "native_body_mismatch";
-				return false;
-			}
+				return refuse_for_good(out, "native_body_mismatch");
 			if (wall_target(command.target) &&
 				(!pbd::guest_code::matches({wall_phase, wall_phase - 4, wall_phase - 8, wall_phase - 12}, wall_phase_words) ||
-					!pbd::practice::native::body_matches(0x14c4c, 0x274, "830bf5635cd36f5cbbd5ede5f52524c9d84b7778a21320f9993a28fe4ff39b57") ||
-					!pbd::practice::native::body_matches(0x28c0f0, 0x1be4, "55f97cddef70356a92ddfb7639684f93566d0724872a28c8e62896f32e4f8f0a") ||
-					!pbd::practice::native::body_matches(0x28de50, 0x278, "c00f1d5358b36d5a7d8fcf965ab522e1eeb7c26561d95f125bf0babb069c1db8") ||
-					!pbd::practice::native::body_matches(0x28dcd4, 0xc0, "91512d9d1dcbeb2fc48e2f372b3974103158791aa752ba045b74f01d6c9e9b83")))
-			{
-				out.reason = "native_pose_body_mismatch";
-				return false;
-			}
+					!pbd::guest_code::body_matches(pose_code[0], 0x274, "830bf5635cd36f5cbbd5ede5f52524c9d84b7778a21320f9993a28fe4ff39b57") ||
+					!pbd::guest_code::body_matches(pose_code[1], 0x1be4, "55f97cddef70356a92ddfb7639684f93566d0724872a28c8e62896f32e4f8f0a") ||
+					!pbd::guest_code::body_matches(pose_code[2], 0x278, "c00f1d5358b36d5a7d8fcf965ab522e1eeb7c26561d95f125bf0babb069c1db8") ||
+					!pbd::guest_code::body_matches(pose_code[3], 0xc0, "91512d9d1dcbeb2fc48e2f372b3974103158791aa752ba045b74f01d6c9e9b83")))
+				return refuse_for_good(out, "native_pose_body_mismatch");
 			return true;
 		}
 
-		void dispatch_reset(ppu_thread& ppu, const practice_reset& command, const pbd::practice::native::owner_view& owner, const practice_reset& resolved, const std::optional<collision_view>& collision, receipt& out)
+		void dispatch_reset(ppu_thread& ppu, const practice_reset& command, const pbd::practice::native::owner_view& owner, const practice_reset& resolved,
+			const std::optional<collision_view>& collision, receipt& out)
 		{
-			constexpr std::array<u32, 8> option_offsets{0x6c, 0x70, 0x30, 0x3c, 0x14, 0x18, 0x74, 0x64};
-			std::array<u32, 8> options{};
+			using game_address::practice_option::committed;
+			using game_address::practice_option::saved_freestyle;
+			std::array<u32, committed.size()> options{};
 			for (u32 i = 0; i < options.size(); ++i)
-				options[i] = pbd::practice::native::word(owner.practice + option_offsets[i]);
-			out.counter_before = pbd::practice::native::word(0x1008f05c);
+				options[i] = pbd::guest_memory::word(owner.practice + committed[i]);
+			const u32 freestyle = pbd::guest_memory::word(owner.practice + saved_freestyle);
+			out.counter_before = pbd::guest_memory::word(game_address::battle_counter);
 			reset_scope claim(resolved, collision ? &*collision : nullptr);
 			// The title's own routine clears Practice's accumulated damage and command statistics, instead of carrying a prior
-			// combo across a position restart or patching its fields. It only zeroes those counters, and preserved_call
+			// combo across a position restart or patching its fields. It only zeroes those counters, and the call
 			// restores the thread's state either way, so a failed clear leaves the fight as it was: the reset is skipped and
 			// the caller may let the player try again.
-			constexpr u32 statistics_clear = 0x2d844;
 			out.statistics_attempted = true;
-			out.preserved = pbd::practice::native::preserved_call(ppu, statistics_clear, 0, 0);
+			out.preserved = pbd::guest_call::call(ppu, statistics_clear, {}).done();
 			if (!out.preserved)
 			{
-				out.reason = "native_statistics_reset_failed";
+				refuse_for_now(out, "native_statistics_reset_failed");
 				return;
 			}
 			// From here a failure can leave the full reset part-way through, so it is reported as attempted.
@@ -309,25 +301,28 @@ namespace pbd::game_lifecycle
 				out.reason = "native_own_tables_failed";
 				return;
 			}
-			out.preserved = pbd::practice::native::preserved_call(ppu, reset_entry, full_reset_kind, 0);
+			out.preserved = pbd::guest_call::call(ppu, reset_entry, {full_reset_kind}).done();
 			out.placement_phase = current_reset.phase_seen && current_reset.phase_ok;
 			out.applied_positions = current_reset.phase_positions;
 			out.provisional_placement = current_reset.provisional_ok;
 			out.phase_sides = current_reset.phase_sides;
-			out.readback = out.preserved && out.placement_phase && same_scope(command.lifetime) && actors() == std::array<u32, 2>{0x10090040, 0x10090910};
+			out.readback = out.preserved && out.placement_phase && same_scope(command.lifetime) &&
+			               actors() == std::array<u32, 2>{game_address::actor(0), game_address::actor(1)};
 			for (u32 i = 0; i < options.size(); ++i)
-				out.readback &= pbd::practice::native::word(owner.practice + option_offsets[i]) == options[i];
-			// The exact destination was read back at the placement phase. Native animation/controller initialization can
-			// subsequently displace its canonical samples; keep those real samples instead of inventing motionless actors.
+				out.readback &= pbd::guest_memory::word(owner.practice + committed[i]) == options[i];
+			out.readback &= pbd::guest_memory::word(owner.practice + saved_freestyle) == freestyle;
+			// The written spots were read back at the placement phase. The game's animation start can move the fighters a little
+			// afterwards, so this reads where they really stand.
 			for (u32 side = 0; side < 2; ++side)
-				out.readback &= read_position(side ? 0x10090910 : 0x10090040, out.positions[side]);
-			out.counter_after = pbd::practice::native::word(0x1008f05c);
+				out.readback &= read_position(game_address::actor(side), out.positions[side]);
+			out.counter_after = pbd::guest_memory::word(game_address::battle_counter);
 			out.completed = out.preserved && out.readback;
 			// Completion covers this native operation and placement only, not a fresh neutral state of the fighters.
 			out.reason = out.completed ? "native_complete_neutral_unqualified" : current_reset.placement_failure ? current_reset.placement_failure :
-			                                                                                         "native_reset_failed";
+			                                                                                                       "native_reset_failed";
 			if (current_reset.placement_failure)
-				pbd_reset_log.warning("Restart %u placement: %s (completed %s).", command.request_id, current_reset.placement_failure, out.completed ? "true" : "false");
+				pbd_reset_log.warning(
+					"Restart %u placement: %s (completed %s).", command.request_id, current_reset.placement_failure, out.completed ? "true" : "false");
 		}
 
 	} // namespace detail
@@ -351,8 +346,8 @@ namespace pbd::game_lifecycle
 		out.emulation_generation = owner.generation;
 		out.stage_generation = stage_generation;
 		out.pair_generation = pair_generation;
-		out.stage = pbd::practice::native::word(0x1008f088);
-		out.characters = {pbd::practice::native::word(0x10093f50), pbd::practice::native::word(0x10093f54)};
+		out.stage = pbd::guest_memory::word(pbd::supported_game::stage_address);
+		out.characters = {pbd::guest_memory::word(game_address::selected_rows[0]), pbd::guest_memory::word(game_address::selected_rows[1])};
 		return out;
 	}
 	bool placement_available(placement target, const scope& lifetime, const std::optional<placement_token>& remembered) noexcept
@@ -373,6 +368,10 @@ namespace pbd::game_lifecycle
 			}
 			catch (...)
 			{
+				// The choice shows as unavailable. The menu asks every frame, so only the first failure is logged.
+				static std::atomic<bool> logged{false};
+				if (!logged.exchange(true))
+					pbd_reset_log.warning("Wall placement check failed: %s", pbd::current_exception_text());
 				return false;
 			}
 		}
@@ -439,7 +438,7 @@ namespace pbd::game_lifecycle
 		}
 		catch (...)
 		{
-			out.reason = "native_reset_exception";
+			refuse_for_good(out, "native_reset_exception");
 		}
 		return out;
 	}

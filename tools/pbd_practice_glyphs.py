@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Rasterise the Practice UI glyph atlas and write it as a C++ header.
+"""Rasterise the Practice UI glyph atlas and write it as C++ source.
 
 The shapes follow the Practice UI design's vector masters (arrows, button clusters, controller glyphs), redrawn here
 with Pillow at 8x supersampling and box-filtered down, one atlas per output scale (x1, x1.5, x2, x3).
 The PNG bytes are compiled into the executable, so isolated Practice profiles need no icon files.
 
 Usage: python tools/pbd_practice_glyphs.py [--preview DIR]
-Writes rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas.h relative to the repository root.
+
+Writes pbd_glyph_atlas.h, pbd_glyph_atlas.cpp and one pbd_glyph_atlas_x*.h for each scale in
+rpcs3/Emu/RSX/Overlays/pbd. Run clang-format over them afterwards, as for every other source file.
+Needs Pillow; version 12.2.0 gives exactly the committed pictures.
 """
 
 import argparse
@@ -398,14 +401,14 @@ def scale_tag(scale):
     return f"{scale:g}".replace(".", "_")
 
 
-def write_header(name, lines):
+def write_source(name, lines):
     with open(os.path.join(os.path.dirname(OUT), name), "w", newline="\n") as f:
         f.write("\n".join(lines))
 
 
 def emit_scale(scale, result):
     width, height, png, uvs, _ = result
-    lines = ["#pragma once", "", '#include "pbd_glyph_atlas_types.h"', "", "namespace pbd_glyphs", "{"]
+    lines = ["#pragma once", "", '#include "pbd_glyph_atlas.h"', "", "namespace pbd::glyphs", "{"]
     tag = scale_tag(scale)
     lines.append(f"inline constexpr uv uvs_x{tag}[sprite_count] = {{")
     for u0, v0, u1, v1 in uvs:
@@ -417,8 +420,8 @@ def emit_scale(scale, result):
         lines.append("\t" + ",".join(str(b) for b in png[i:i + PNG_BYTES_PER_LINE]) + ",")
     lines += ["};", ""]
     lines.append("// clang-format on")
-    lines += ["} // namespace pbd_glyphs", ""]
-    write_header(f"pbd_glyph_atlas_x{tag}.h", lines)
+    lines += ["} // namespace pbd::glyphs", ""]
+    write_source(f"pbd_glyph_atlas_x{tag}.h", lines)
 
 
 def emit(results):
@@ -433,7 +436,7 @@ def emit(results):
         "#include <cstddef>",
         "#include <cstdint>",
         "",
-        "namespace pbd_glyphs",
+        "namespace pbd::glyphs",
         "{",
         "enum sprite : std::uint8_t",
         "{",
@@ -450,19 +453,19 @@ def emit(results):
     lines += ["};", ""]
     lines.append("struct uv { float u0, v0, u1, v1; };")
     lines.append("struct atlas { float scale; std::uint16_t width, height; const std::uint8_t* png; std::size_t png_size; const uv* uvs; };")
-    lines.append("")
-    write_header("pbd_glyph_atlas_types.h", lines + ["} // namespace pbd_glyphs", ""])
-    lines = ["#pragma once", ""]
+    lines.append(f"extern const std::array<atlas, {len(SCALES)}> atlases;")
+    write_source(os.path.basename(OUT), lines + ["} // namespace pbd::glyphs", ""])
+    lines = ['#include "stdafx.h"']
     for scale, result in zip(SCALES, results):
         emit_scale(scale, result)
         lines.append(f'#include "pbd_glyph_atlas_x{scale_tag(scale)}.h"')
-    lines += ["", "namespace pbd_glyphs", "{"]
-    lines.append(f"inline constexpr std::array<atlas, {len(SCALES)}> atlases{{{{")
+    lines += ["", "namespace pbd::glyphs", "{"]
+    lines.append(f"const std::array<atlas, {len(SCALES)}> atlases{{{{")
     for scale, (width, height, png, _, _) in zip(SCALES, results):
         tag = scale_tag(scale)
         lines.append(f"\t{{{scale:.1f}f, {width}, {height}, png_x{tag}, sizeof(png_x{tag}), uvs_x{tag}}},")
-    lines += ["}};", "} // namespace pbd_glyphs", ""]
-    write_header(os.path.basename(OUT), lines)
+    lines += ["}};", "} // namespace pbd::glyphs", ""]
+    write_source("pbd_glyph_atlas.cpp", lines)
 
 
 def main():

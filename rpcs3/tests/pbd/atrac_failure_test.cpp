@@ -1,9 +1,13 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
+#include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/session/pbd_atrac_failure.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
@@ -34,6 +38,23 @@ namespace
 	}
 } // namespace
 
+PBD_TEST(PbdAtracFailure, RestoringGameStateLeavesRejectedAudioUnitsAlone)
+{
+	using pbd::game_address::static_ranges;
+	using pbd::game_address::undo_deny;
+	const auto size = rejected_unit().unit_length;
+	for (const auto start : {0x400e2fd0u, 0x400e4550u, 0x400e62e0u})
+	{
+		const auto end = start + size;
+		for (const auto& [low, high] : static_ranges)
+			check(end <= low || start >= high);
+		check(std::any_of(undo_deny.begin(), undo_deny.end(), [&](const auto& range)
+			{
+				return range.first <= start && end <= range.second;
+			}));
+	}
+}
+
 PBD_TEST(PbdAtracFailure, RejectedUnitFixtureKeepsEveryByteAndContext)
 {
 	recorder r;
@@ -48,7 +69,6 @@ PBD_TEST(PbdAtracFailure, RejectedUnitFixtureKeepsEveryByteAndContext)
 	check(line.find("\"open_age_us\":875000") != std::string::npos);
 	check(line.find("\"ffmpeg_error\":-1094995529,\"ps3_error\":2153849473") != std::string::npos);
 	check(line.find("\"scene\":8,\"phase\":\"load\",\"tick\":129768,\"replay_pass\":0") != std::string::npos);
-	check(line.find("\"last_correction_tick\":null,\"correction_end_age_us\":null") != std::string::npos);
 	check(line.find("\"packet_complete\":true,\"sample_time\":\"after_send_error\",\"packet_hex\":") != std::string::npos);
 	const auto expected = rejected_unit().packet_hex;
 	check(expected.size() == 1376 && expected.starts_with("0001020304050607") && expected.ends_with("acadaeaf"));
@@ -182,64 +202,49 @@ PBD_TEST(PbdAtracFailure, AtsUnitAndMaximumPacketRemainSeparate)
 
 namespace
 {
-	struct failure_folder
+	std::string read(const std::filesystem::path& folder)
 	{
-		std::filesystem::path root = std::filesystem::temp_directory_path() /
-		                             ("pbd-atrac-failure-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-
-		failure_folder()
-		{
-			std::filesystem::create_directory(root);
-		}
-		~failure_folder()
-		{
-			std::error_code ignored;
-			std::filesystem::remove_all(root, ignored);
-		}
-		std::string read() const
-		{
-			std::ifstream in(root / file_name, std::ios::binary);
-			return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-		}
-	};
+		std::ifstream in(folder / file_name, std::ios::binary);
+		return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+	}
 } // namespace
 
 PBD_TEST(PbdAtracFailure, FileIsAbsentUntilRejectionAndKeepsFourExactJsonLinesPerGeneration)
 {
-	failure_folder folder;
+	const pbd::test::temporary_directory folder;
 	recorder r;
 	file_writer writer;
 	r.open(7, 1, 0);
 	r.close(7, 1);
-	check(!std::filesystem::exists(folder.root / file_name));
+	check(!std::filesystem::exists(folder.path / file_name));
 	std::string logged;
 	const auto sink = [&](const std::string& line)
 	{
 		logged += line + "\n";
-		check(writer.append(7, folder.root, line) == write_result::written);
+		check(writer.append(7, folder.path, line) == write_result::written);
 	};
 	for (unsigned command = 1; command <= 10; ++command)
 		r.record(7, 1, command, 100, rejected_unit, sink);
-	check(folder.read() == logged);
+	check(read(folder.path) == logged);
 	check(std::count(logged.begin(), logged.end(), '\n') == 4);
 	check(logged.starts_with("{\"type\":\"atrac_failure\",\"schema\":2,"));
 	check(logged.find("\"packet_hex\":\"" + rejected_unit().packet_hex + "\"") != std::string::npos);
 	check(logged.find("\"record\":4,\"limit\":4") != std::string::npos);
 	r.record(8, 1, 1, 100, rejected_unit, [&](const std::string& line)
 		{
-			check(writer.append(8, folder.root, line) == write_result::written);
+			check(writer.append(8, folder.path, line) == write_result::written);
 			logged += line + "\n";
 		});
-	check(folder.read() == logged && std::count(logged.begin(), logged.end(), '\n') == 5);
+	check(read(folder.path) == logged && std::count(logged.begin(), logged.end(), '\n') == 5);
 }
 
 PBD_TEST(PbdAtracFailure, FileWriteFailureIsReportedOnceAndNotRetriedWithinGeneration)
 {
-	failure_folder folder;
-	const auto absent = folder.root / "missing";
+	const pbd::test::temporary_directory folder;
+	const auto absent = folder.path / "missing";
 	file_writer writer;
 	check(writer.append(7, {}, "unused") == write_result::skipped);
-	check(!std::filesystem::exists(folder.root / file_name));
+	check(!std::filesystem::exists(folder.path / file_name));
 	check(writer.append(7, absent, "first") == write_result::failed);
 	std::filesystem::create_directory(absent);
 	check(writer.append(7, absent, "second") == write_result::skipped);
@@ -251,7 +256,7 @@ PBD_TEST(PbdAtracFailure, FileWriteFailureIsReportedOnceAndNotRetriedWithinGener
 
 PBD_TEST(PbdAtracFailure, ConcurrentFileWritesKeepCompleteBoundedRows)
 {
-	failure_folder folder;
+	const pbd::test::temporary_directory folder;
 	recorder r;
 	file_writer writer;
 	std::atomic<unsigned> writes{0};
@@ -261,14 +266,14 @@ PBD_TEST(PbdAtracFailure, ConcurrentFileWritesKeepCompleteBoundedRows)
 			{
 				r.record(1, i + 1, 1, 100, rejected_unit, [&](const std::string& line)
 					{
-						if (writer.append(1, folder.root, line) == write_result::written)
+						if (writer.append(1, folder.path, line) == write_result::written)
 							++writes;
 					});
 			});
 	for (auto& worker : workers)
 		worker.join();
 	check(writes == 4);
-	const auto text = folder.read();
+	const auto text = read(folder.path);
 	check(std::count(text.begin(), text.end(), '\n') == 4);
 	std::istringstream rows(text);
 	for (std::string line; std::getline(rows, line);)
@@ -280,13 +285,13 @@ PBD_TEST(PbdAtracFailure, ConcurrentFileWritesKeepCompleteBoundedRows)
 
 PBD_TEST(PbdAtracFailure, RunFolderMatchesPlayerCaptureAndExplicitProbePolicies)
 {
-	failure_folder folder;
-	const auto trace = folder.root / "tick-boundary.jsonl";
-	const auto pages = folder.root / "restore-pages.bin";
-	check(run_folder({}, {}, trace) == folder.root, "ordinary online capture has no probe output");
-	check(run_folder(pages, folder.root, {}) == folder.root, "Practice and explicit probes supply their directory");
+	const pbd::test::temporary_directory folder;
+	const auto trace = folder.path / "tick-boundary.jsonl";
+	const auto pages = folder.path / "restore-pages.bin";
+	check(run_folder({}, {}, trace) == folder.path, "ordinary online capture has no probe output");
+	check(run_folder(pages, folder.path, {}) == folder.path, "Practice and explicit probes supply their directory");
 	check(run_folder({}, {}, {}).empty());
 	check(run_folder({}, {}, "relative.jsonl").empty());
-	check(run_folder("relative.bin", folder.root, trace).empty());
+	check(run_folder("relative.bin", folder.path, trace).empty());
 	check(run_folder(pages, "relative", trace).empty());
 }

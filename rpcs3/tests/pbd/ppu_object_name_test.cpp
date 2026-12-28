@@ -1,5 +1,6 @@
 #include "pbd_test.h"
 
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
 
 #include <algorithm>
@@ -33,7 +34,7 @@ namespace
 	}
 } // namespace
 
-PBD_TEST(PbdPpuObjectName, HookTag)
+PBD_TEST(PbdPpuObjectName, EachSetOfHooksHasItsOwnTag)
 {
 	check(object_name::hook_tag({}, {}).empty());
 	const sites observed_sites{0x159f0, 0x264f30};
@@ -86,10 +87,10 @@ PBD_TEST(PbdPpuObjectName, RunsShareObjectsTheirDifferingHooksMiss)
 	check(tags(lobby_gate, lobby_hook_sites, lobby_skippable) != tags(lobby_gate, practice_hook_sites, practice_skippable));
 }
 
-PBD_TEST(PbdPpuObjectName, CopyLoops)
+PBD_TEST(PbdPpuObjectName, OnlyAKnownCopyLoopIsUnrolled)
 {
-	check(object_name::copy16_end(0x355c80) == 0x355c9c && object_name::copy16_end(0x355b4c) == 0x355b68);
-	check(object_name::copy16_end(0x355c84) == 0);
+	check(object_name::copy16_loop_at(0x355c80)->end == 0x355c9c && object_name::copy16_loop_at(0x355b4c)->end == 0x355b68);
+	check(!object_name::copy16_loop_at(0x355c84));
 	object_name::switches copy16;
 	copy16.copy16 = true;
 	// The function ends inside the loop's window: the translator still checks the window's words for probes.
@@ -135,7 +136,7 @@ PBD_TEST(PbdPpuObjectName, SameTagsMeanSameSitesInTheObject)
 	}
 }
 
-PBD_TEST(PbdPpuObjectName, Identity)
+PBD_TEST(PbdPpuObjectName, WhatChangesTheCodeChangesTheName)
 {
 	const sites observed_sites{0x159f0, 0x264f30};
 	const sites skippable{0x59000};

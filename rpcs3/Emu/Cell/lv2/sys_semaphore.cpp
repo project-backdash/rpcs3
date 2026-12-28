@@ -5,6 +5,7 @@
 #include "Emu/System.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/PBD/emulator/session/pbd_loader_observation.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 
 #include "Emu/Cell/ErrorCodes.h"
 #include "Emu/Cell/PPUThread.h"
@@ -122,10 +123,15 @@ error_code sys_semaphore_wait(ppu_thread& ppu, u32 sem_id, u64 timeout)
 
 	sys_semaphore.trace("sys_semaphore_wait(sem_id=0x%x, timeout=0x%llx)", sem_id, timeout);
 
-	// Only the archive reader and decoder wait sites contribute to the transition witness.
-	if (ppu.cia == 0x9ab4c || ppu.cia == 0x1ebaf4)
-		pbd::loader_observation::workers[ppu.cia == 0x1ebaf4].wait(static_cast<u64>(Emu.GetEmulationIdentifier()), sem_id,
+	// PBD: the game's archive reader and decoder threads come back to these two waits when their work is done. The
+	// frame is noted, so that the record of a difference between two players shows how far loading had come on each side.
+	const bool reader_waits = ppu.cia == pbd::supported_game::reader_semaphore_wait;
+	const bool decoder_waits = ppu.cia == pbd::supported_game::decoder_semaphore_wait;
+	if ((reader_waits || decoder_waits) && pbd::supported_title::running())
+	{
+		pbd::loader_observation::workers[decoder_waits].wait(static_cast<u64>(Emu.GetEmulationIdentifier()), sem_id,
 			pbd::fn_hook::current_tick.load(std::memory_order_relaxed));
+	}
 
 	const auto sem = idm::get<lv2_obj, lv2_sema>(sem_id, [&, notify = lv2_obj::notify_all_t()](lv2_sema& sema)
 	{

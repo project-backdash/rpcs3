@@ -2,6 +2,7 @@
 #include "Emu/PBD/core/replay/pbd_replay_carry_codec.h"
 #include "Emu/PBD/core/replay/pbd_replay_resource_reference.h"
 #include "Emu/PBD/core/replay/pbd_replay_result_reference.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 
 #include "pbd_test.h"
 
@@ -35,7 +36,7 @@ namespace
 	}
 } // namespace
 
-PBD_TEST(ReplayBankOffset, LeftoverCursorKeepsItsSlotOffsetWhenTheOpponentChanges)
+PBD_TEST(PbdReplayBankOffset, LeftoverCursorKeepsItsSlotOffsetWhenTheOpponentChanges)
 {
 	const auto cursor = left_slot + left_cursor_offset;
 	const auto before = rr::identify(rr::section_kind::samples16, left_samples, 3, cursor);
@@ -52,7 +53,7 @@ PBD_TEST(ReplayBankOffset, LeftoverCursorKeepsItsSlotOffsetWhenTheOpponentChange
 	check(resolve(*offset, moved, cursor_alignment) == cursor + 0x80);
 }
 
-PBD_TEST(ReplayBankOffset, CursorIntoAReplacedImageIsCarriedAsAnOffset)
+PBD_TEST(PbdReplayBankOffset, CursorIntoAReplacedImageIsCarriedAsAnOffset)
 {
 	const auto cursor = right_slot + right_cursor_offset;
 	const auto before = rr::identify(rr::section_kind::samples16, right_samples, 3, cursor);
@@ -64,7 +65,7 @@ PBD_TEST(ReplayBankOffset, CursorIntoAReplacedImageIsCarriedAsAnOffset)
 	check(!resolve(*offset, {{0, 0}, {left_slot, 3}}, cursor_alignment));
 }
 
-PBD_TEST(ReplayBankOffset, CursorAtTheEndOfTheSamplesIsAccepted)
+PBD_TEST(PbdReplayBankOffset, CursorAtTheEndOfTheSamplesIsAccepted)
 {
 	const auto end = other_samples.next;
 	check(!rr::identify(rr::section_kind::samples16, other_samples, 7, end));
@@ -74,7 +75,7 @@ PBD_TEST(ReplayBankOffset, CursorAtTheEndOfTheSamplesIsAccepted)
 	check(resolve(*offset, loaded, cursor_alignment) == end);
 }
 
-PBD_TEST(ReplayBankOffset, CursorInTheExecutableTableIgnoresTheBanks)
+PBD_TEST(PbdReplayBankOffset, CursorInTheExecutableTableIgnoresTheBanks)
 {
 	for (const auto cursor : {executable_table + 0x06, executable_table + 0x16, executable_table})
 	{
@@ -87,19 +88,19 @@ PBD_TEST(ReplayBankOffset, CursorInTheExecutableTableIgnoresTheBanks)
 	check(!valid({base_kind::executable, 0xc, 7}, cursor_alignment));
 }
 
-PBD_TEST(ReplayBankOffset, OwnSlotIsTriedAfterTheOpposingSlot)
+PBD_TEST(PbdReplayBankOffset, OwnSlotIsTriedAfterTheOpposingSlot)
 {
 	const auto left = identify(left_slot + left_cursor_offset, seen_from_left(5, 7), cursor_alignment);
 	check(same(left, {base_kind::own, left_cursor_offset, 5}));
 	const auto right = identify(right_slot + 0x1d08, seen_from_right(5, 7), cursor_alignment);
 	check(same(right, {base_kind::own, 0x1d08, 7}));
 	check(span({left_slot, 5, left_slot + max_bank_span}, {right_slot, 7, right_slot + max_bank_span}) ==
-		right_slot - left_slot);
+		  right_slot - left_slot);
 	check(span({right_slot, 7, right_slot + max_bank_span}, {left_slot, 5, left_slot + max_bank_span}) ==
-		max_bank_span);
+		  max_bank_span);
 }
 
-PBD_TEST(ReplayBankOffset, LoadedImageEndExcludesTheMotionArchive)
+PBD_TEST(PbdReplayBankOffset, LoadedImageEndExcludesTheMotionArchive)
 {
 	constexpr auto end = right_slot + 0x2246;
 	constexpr auto archive = right_slot + 0x2250;
@@ -113,7 +114,7 @@ PBD_TEST(ReplayBankOffset, LoadedImageEndExcludesTheMotionArchive)
 	check(span({right_slot, 6, right_slot + max_bank_span + 2}, loaded.own) == 0);
 }
 
-PBD_TEST(ReplayBankOffset, WordOutsideEveryBaseIsRefused)
+PBD_TEST(PbdReplayBankOffset, WordOutsideEveryBaseIsRefused)
 {
 	const auto loaded = seen_from_left(3, 2);
 	for (const std::uint32_t address : {0x19000000u, left_slot - 2, right_slot + max_bank_span, 0xfffffffeu, 0u})
@@ -128,36 +129,36 @@ PBD_TEST(ReplayBankOffset, WordOutsideEveryBaseIsRefused)
 	check(!valid({base_kind::opposing, 0, 0}, 8));
 }
 
-PBD_TEST(ReplayBankOffset, ResultBankOffsetRebuildsTheRetainedWord)
+PBD_TEST(PbdReplayBankOffset, ResultBankOffsetRebuildsTheRetainedWord)
 {
 	namespace result = pbd::replay_result;
 	const auto loaded = seen_from_right(5, 7);
 	constexpr auto within_payload = 0x100u;
-	constexpr auto address_offset = pbd::replay_memory::com_payload_offset + within_payload;
+	constexpr auto address_offset = pbd::moveset_field::payload + within_payload;
 	const auto offset = identify(left_slot + address_offset, loaded, result_alignment);
 	check(same(offset, {base_kind::opposing, address_offset, 5}));
-	const pbd::replay_carry::reaction_result_ref saved{4, offset->byte_offset, offset->bank_style, offset->base};
+	const pbd::replay_carry::reaction_result_ref saved{result::result_kind::bank_offset, offset->byte_offset, offset->bank_style, offset->base};
 	check(result::resolve_bank_offset(saved, loaded) == left_slot + address_offset);
-	check(!result::resolve_bank_offset({3, within_payload, 5}, loaded));
-	check(!result::resolve_bank_offset({4, address_offset + 2, 5, base_kind::opposing}, loaded));
-	check(!result::resolve_prefix({3, within_payload, 5, base_kind::own}, left_slot, left_records, 5));
+	check(!result::resolve_bank_offset({result::result_kind::data_prefix, within_payload, 5}, loaded));
+	check(!result::resolve_bank_offset({result::result_kind::bank_offset, address_offset + 2, 5, base_kind::opposing}, loaded));
+	check(!result::resolve_prefix({result::result_kind::data_prefix, within_payload, 5, base_kind::own}, left_slot, left_records, 5));
 }
 
-PBD_TEST(ReplayBankOffset, AlternateImageLeavesTheFixedSlotAddressable)
+PBD_TEST(PbdReplayBankOffset, AlternateImageLeavesTheFixedSlotAddressable)
 {
 	// A fixed resident slot is recognized only by the executable's named slot identity.
 	constexpr auto fixed = stock_slots[0];
-	constexpr auto cursor_offset = pbd::replay_memory::com_payload_offset + 0x40;
-	constexpr auto result_offset = pbd::replay_memory::com_payload_offset + 0x80;
+	constexpr auto cursor_offset = pbd::moveset_field::payload + 0x40;
+	constexpr auto result_offset = pbd::moveset_field::payload + 0x80;
 	constexpr auto cursor = fixed + cursor_offset, result = fixed + result_offset;
-	constexpr auto end = fixed + pbd::replay_memory::com_payload_offset + 0x200;
+	constexpr auto end = fixed + pbd::moveset_field::payload + 0x200;
 	banks loaded{{0x3a000000, 10, 0x3a004100}, {right_slot, 9, right_slot + 0x2210}};
 	check(!identify(cursor, loaded, cursor_alignment));
 	loaded.stock[0] = {fixed, 10, end};
 	const reference expected{base_kind::stock_left, cursor_offset, 10};
 	check(same(identify(cursor, loaded, cursor_alignment), expected));
 	check(resolve(expected, loaded, cursor_alignment) == cursor);
-	const pbd::replay_carry::reaction_result_ref saved{4, result_offset, 10, base_kind::stock_left};
+	const pbd::replay_carry::reaction_result_ref saved{pbd::replay_carry::result_kind::bank_offset, result_offset, 10, base_kind::stock_left};
 	check(pbd::replay_result::resolve_bank_offset(saved, loaded) == result);
 	loaded.opposing = loaded.stock[0];
 	check(resolve(expected, loaded, cursor_alignment) == cursor);
@@ -166,10 +167,10 @@ PBD_TEST(ReplayBankOffset, AlternateImageLeavesTheFixedSlotAddressable)
 	check(!resolve(expected, loaded, cursor_alignment));
 	loaded.stock[0] = {fixed + 0x10, 10, end};
 	check(!resolve(expected, loaded, cursor_alignment));
-	check(!valid({base_kind::stock_left, pbd::replay_memory::com_payload_offset - 2, 10}, cursor_alignment));
+	check(!valid({base_kind::stock_left, pbd::moveset_field::payload - 2, 10}, cursor_alignment));
 }
 
-PBD_TEST(ReplayBankOffset, AMirrorMatchKeepsAddressesFromThePairingBefore)
+PBD_TEST(PbdReplayBankOffset, AMirrorMatchKeepsAddressesFromThePairingBefore)
 {
 	namespace carry = pbd::replay_carry;
 	constexpr auto left = stock_slots[0], right = stock_slots[1];
@@ -186,10 +187,10 @@ PBD_TEST(ReplayBankOffset, AMirrorMatchKeepsAddressesFromThePairingBefore)
 	carry::game_values saved;
 	saved.reaction_cursor.emplace();
 	saved.reaction_result.emplace();
-	saved.reaction_cursor->ports[1] = {3, 0, kept->byte_offset, kept->bank_style, kept->base};
+	saved.reaction_cursor->ports[1] = {rr::section_kind::bank_offset, 0, kept->byte_offset, kept->bank_style, kept->base};
 	const auto member = identify(result, live, result_alignment);
 	check(same(member, {base_kind::stock_right, result - right, 12}), "The result kept from the pairing before was refused");
-	saved.reaction_result->ports[0] = {4, member->byte_offset, member->bank_style, member->base};
+	saved.reaction_result->ports[0] = {carry::result_kind::bank_offset, member->byte_offset, member->bank_style, member->base};
 	const auto read = carry::decode_game_values(carry::encode_game_values(saved));
 	check(read.value && read.value->reaction_cursor && read.value->reaction_result, "The recorded start did not read back");
 
@@ -204,12 +205,12 @@ PBD_TEST(ReplayBankOffset, AMirrorMatchKeepsAddressesFromThePairingBefore)
 	check(!resolve({port.base, port.byte_offset, port.bank_style}, fresh, cursor_alignment), "Another style's start resolved");
 }
 
-PBD_TEST(ReplayBankOffset, AMirrorMatchStillRefusesAnAddressOutsideTheUnusedSlot)
+PBD_TEST(PbdReplayBankOffset, AMirrorMatchStillRefusesAnAddressOutsideTheUnusedSlot)
 {
 	constexpr auto left = stock_slots[0], right = stock_slots[1];
 	constexpr bank shared{left, 12, left + 0x5200};
 	const banks live{shared, shared, {shared, unused_right_slot(shared, shared)}};
-	check(identify(right + pbd::replay_memory::com_payload_offset, live, cursor_alignment).has_value(),
+	check(identify(right + pbd::moveset_field::payload, live, cursor_alignment).has_value(),
 		"The unused slot was not described");
 	for (const std::uint32_t address : {0x76bd9af8u, left + 0x5200, right + 0x20, right + max_bank_span, right + 0x1c47})
 		check(!identify(address, live, cursor_alignment), "An address outside both slots was accepted");
@@ -220,7 +221,7 @@ PBD_TEST(ReplayBankOffset, AMirrorMatchStillRefusesAnAddressOutsideTheUnusedSlot
 	check(!unused_right_slot(shared, alternate).base && !unused_right_slot({}, {}).base, "Another bank counted as a mirror match");
 }
 
-PBD_TEST(ReplayBankOffset, BaseNamesRoundTrip)
+PBD_TEST(PbdReplayBankOffset, EachBaseReadsBackByItsName)
 {
 	for (const auto base : {base_kind::opposing, base_kind::own, base_kind::stock_left, base_kind::stock_right,
 			 base_kind::executable})

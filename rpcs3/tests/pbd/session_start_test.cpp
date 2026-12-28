@@ -11,31 +11,31 @@ using pbd::test::check;
 PBD_TEST(PbdSessionStart, OnlineEntryCounterIsOnlyAWitnessAfterTheVerifiedStart)
 {
 	using namespace pbd::session_start;
-	::pbd::test::check(entry_counter_recovery(true, false, true));
-	::pbd::test::check(!entry_counter_recovery(true, false, false));
-	::pbd::test::check(!entry_counter_recovery(false, false, true));
-	::pbd::test::check(entry_counter_recovery(false, true, true));
+	pbd::test::check(entry_counter_recovery(true, false, true));
+	pbd::test::check(!entry_counter_recovery(true, false, false));
+	pbd::test::check(!entry_counter_recovery(false, false, true));
+	pbd::test::check(entry_counter_recovery(false, true, true));
 	for (const std::uint32_t actual : {0u, 7u, 0x7fffffffu, 0xffffffffu})
 	{
 		const auto offset = counter_offset(actual, 122, 56443);
-		::pbd::test::check(122u + 56443u + static_cast<std::uint32_t>(offset) == actual);
+		pbd::test::check(122u + 56443u + static_cast<std::uint32_t>(offset) == actual);
 	}
 }
 
 PBD_TEST(PbdSessionStart, InputCounterCanRestartTwiceInOneBoundary)
 {
 	using pbd::session_start::input_counter_restarted;
-	::pbd::test::check(input_counter_restarted(0, 0, true));
-	::pbd::test::check(input_counter_restarted(10, 0, true));
-	::pbd::test::check(input_counter_restarted(10, 1, true));
-	::pbd::test::check(input_counter_restarted(10, 0, false));
-	::pbd::test::check(!input_counter_restarted(0, 1, true));
-	::pbd::test::check(!input_counter_restarted(10, 11, true));
-	::pbd::test::check(!input_counter_restarted(10, 10, false));
-	::pbd::test::check(!input_counter_restarted(10, 7, true));
+	pbd::test::check(input_counter_restarted(0, 0, true));
+	pbd::test::check(input_counter_restarted(10, 0, true));
+	pbd::test::check(input_counter_restarted(10, 1, true));
+	pbd::test::check(input_counter_restarted(10, 0, false));
+	pbd::test::check(!input_counter_restarted(0, 1, true));
+	pbd::test::check(!input_counter_restarted(10, 11, true));
+	pbd::test::check(!input_counter_restarted(10, 10, false));
+	pbd::test::check(!input_counter_restarted(10, 7, true));
 }
 
-PBD_TEST(PbdSessionStart, PresentationButtons)
+PBD_TEST(PbdSessionStart, StartReachesOnlyThePresentations)
 {
 	for (const auto scene : {16u, 17u})
 	{
@@ -56,7 +56,7 @@ PBD_TEST(PbdSessionStart, PresentationButtons)
 		"An upcoming intro accepts Start independently of the completed update's counter");
 }
 
-PBD_TEST(PbdSessionStart, RoundReplayButtons)
+PBD_TEST(PbdSessionStart, AFreshStartSkipsTheRoundReplay)
 {
 	bool suppressed = start::filter(0x0800, {17, 8, true}, false).suppressed;
 	check(start::filter(0x0800, {17, 9, true}, suppressed).word == 0,
@@ -72,7 +72,7 @@ PBD_TEST(PbdSessionStart, RoundReplayButtons)
 		"An unreadable round replay phase cannot permit Start");
 }
 
-PBD_TEST(PbdSessionStart, ReleaseAndPorts)
+PBD_TEST(PbdSessionStart, AHeldStartIsKeptBackUntilItsReleaseOnEachPort)
 {
 	std::array<bool, 2> suppressed{};
 	const auto apply = [&](unsigned port, std::uint16_t word, const start::phase& next)
@@ -91,7 +91,7 @@ PBD_TEST(PbdSessionStart, ReleaseAndPorts)
 	check(apply(0, 0x0800, {17, 2, true}) == 0x0800, "A fresh later intro Start is permitted");
 }
 
-PBD_TEST(PbdSessionStart, UnknownAndReexecution)
+PBD_TEST(PbdSessionStart, AnUnknownSceneKeepsOnlyStartBack)
 {
 	for (const auto scene : {0u, 3u, 8u, 12u, 44u, ~0u})
 		check(start::filter(0x0800, {scene, 1, true}, false).suppressed, "An unrelated scene cannot open Start");
@@ -99,15 +99,15 @@ PBD_TEST(PbdSessionStart, UnknownAndReexecution)
 	for (unsigned word = 0; word <= 0xffff; ++word)
 	{
 		const auto first = start::filter(static_cast<std::uint16_t>(word), {17, 5, true}, false);
-		check(first.word == (word & ~static_cast<unsigned>(start::start_button)), "Fight filtering preserves every unrelated input bit");
+		check(first.word == (word & ~static_cast<unsigned>(pbd::pad_bits::start)), "Fight filtering preserves every unrelated input bit");
 	}
 }
 
-PBD_TEST(PbdSessionStart, ConfirmedDecisions)
+PBD_TEST(PbdSessionStart, AConfirmedDecisionIsLoggedWithItsBoundary)
 {
-	using pbd::json::detail::boolean;
-	using pbd::json::detail::json_parser;
-	using pbd::json::detail::number32;
+	using pbd::json::boolean;
+	using pbd::json::json_parser;
+	using pbd::json::number32;
 	std::uint32_t boundary = 0, port = 0, pending = 0;
 	bool masked = false, verified = false, confirmed = false;
 	start::confirmed_input value{42, 1, 0x0800, 0x0800, {17, 10, true}};
@@ -150,9 +150,9 @@ PBD_TEST(PbdSessionStart, ConfirmedDecisions)
 
 PBD_TEST(PbdSessionStart, ConfirmedDecisionsNameTheInputCounterAtTheirBoundary)
 {
-	using pbd::json::detail::boolean;
-	using pbd::json::detail::json_parser;
-	using pbd::json::detail::number32;
+	using pbd::json::boolean;
+	using pbd::json::json_parser;
+	using pbd::json::number32;
 	std::uint32_t scene = 0, counter = 0, after = 0, pending = 0;
 	bool restarted = true, masked = true;
 	// The press one boundary before the round's counter restart, and the boundary the restart landed in.

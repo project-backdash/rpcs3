@@ -2,6 +2,7 @@
 
 // Compare recorded replay frames and the terminal score with native playback.
 
+#include "Emu/PBD/core/peer/pbd_confirmed_hash.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 
 #include <array>
@@ -12,8 +13,8 @@ namespace pbd::replay_difference
 	enum class kind : std::uint8_t
 	{
 		none,
-		coordinate, // the frame's segment, scene, counter or hash mask
-		hash,       // one of the combat hashes the mask covers
+		coordinate, // the frame's segment, scene or counter, or its hash mask in an exact comparison
+		hash,       // one of the combat hashes both masks cover
 	};
 
 	struct difference
@@ -27,18 +28,29 @@ namespace pbd::replay_difference
 		}
 	};
 
-	// The first way a played frame differs from its recorded facts: its coordinates first, then each combat hash the
-	// mask covers, in region order. A template, so this header needs no sync-facts type.
+	// Whether both sides read the region; a marker stands for one that could not be read.
+	constexpr bool both_read(std::uint64_t recorded, std::uint64_t played) noexcept
+	{
+		return recorded != pbd::confirmed_hash::unread_region && played != pbd::confirmed_hash::unread_region;
+	}
+
+	// The first way a played frame differs from its recorded facts: its coordinates first, then each combat hash that both
+	// masks cover, in region order. The mask says which regions were hashed, nothing about the fight. A region that was not
+	// read is not compared, unless `exact` asks for every hash. A
+	// template, so this header needs no sync-facts type.
 	template <typename Facts>
 	difference find(const Facts& expected, std::uint32_t segment, std::uint32_t scene, std::uint32_t counter,
-		std::uint32_t mask, const std::array<std::uint64_t, 3>& combat) noexcept
+		std::uint32_t mask, const std::array<std::uint64_t, 3>& combat, bool exact = false) noexcept
 	{
 		if (expected.segment != segment || expected.scene != scene || expected.counter != counter ||
-			expected.mask != mask)
+			(exact && expected.mask != mask))
 			return {kind::coordinate};
 		for (std::uint32_t region = 0; region < 3; ++region)
-			if ((mask & (1u << region)) && expected.combat[region] != combat[region])
+		{
+			const bool read = both_read(expected.combat[region], combat[region]);
+			if ((expected.mask & mask & (1u << region)) && (read ? expected.combat[region] != combat[region] : exact))
 				return {kind::hash, region};
+		}
 		return {};
 	}
 
@@ -46,29 +58,11 @@ namespace pbd::replay_difference
 	// behind.
 	inline constexpr std::uint32_t background_region = 1;
 
-	// Whether playback goes on through a difference only the background hash sees; `exact` holds every hash to the
-	// recording.
-	template <typename Facts>
-	bool plays_on(const difference& found, const Facts& expected, std::uint32_t mask,
-		const std::array<std::uint64_t, 3>& combat, bool exact) noexcept
-	{
-		if (exact || found.what != kind::hash || found.region != background_region)
-			return false;
-		for (std::uint32_t region = background_region + 1; region < 3; ++region)
-			if ((mask & (1u << region)) && expected.combat[region] != combat[region])
-				return false;
-		return true;
-	}
-
 	// Saved playback has already accepted these inputs and read this boundary. A differing digest doesn't establish
-	// that the match looked different. A round restore, unlike watching, still requires its previous verification.
-	template <typename Facts>
-	bool saved_watch_plays_on(const difference& found, const Facts& expected, std::uint32_t mask,
-		const std::array<std::uint64_t, 3>& combat, bool exact, bool validating_round) noexcept
+	// that the match looked different.
+	constexpr bool saved_watch_plays_on(const difference& found, bool exact) noexcept
 	{
-		if (!exact && !validating_round && found.what == kind::hash)
-			return true;
-		return plays_on(found, expected, mask, combat, exact);
+		return !exact && found.what == kind::hash;
 	}
 
 	// PBD_REPLAY_EXACT asks for exact playback only when it is exactly "1".
@@ -96,14 +90,16 @@ namespace pbd::replay_difference
 	{
 		const char* refusal = nullptr;
 		bool differs = false;
+		bool unread = false; // the observed score says nothing
 	};
 	// The final update has no following recorded input whose pre-state could check its result. If the game finished with
-	// a readable but different score, a saved watch can report what happened without refusing its result.
+	// a readable but different score, a saved watch can report what happened without refusing its result. It has shown the
+	// whole game, so a score it cannot read ends it too.
 	inline score_outcome final_score_outcome(const std::array<std::uint32_t, 2>& expected,
 		const std::array<std::uint32_t, 2>& observed, bool readable, bool exact) noexcept
 	{
 		if (!readable)
-			return {"native_replay_final_score_unavailable", false};
+			return exact ? score_outcome{"native_replay_final_score_unavailable", false, true} : score_outcome{nullptr, false, true};
 		if (observed == expected)
 			return {};
 		return exact ? score_outcome{"native_replay_final_score_mismatch", false} : score_outcome{nullptr, true};

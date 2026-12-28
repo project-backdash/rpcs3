@@ -32,6 +32,7 @@
 #include "Emu/emu_callbacks.h"
 #include "Emu/vfs_config.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "util/init_mutex.hpp"
 #include "util/console.h"
 #include "qt_video_source.h"
@@ -603,9 +604,10 @@ void gui_application::InitializeConnects()
 
 std::unique_ptr<gs_frame> gui_application::get_gs_frame()
 {
-	// PBD: the game window is the product's window, so its taskbar, title bar and Alt+Tab icon is the Project Backdash
-	// app icon (the exe's own icon, embedded as :/rpcs3.ico) rather than the disc's artwork, also with --no-gui.
-	const QIcon app_icon(QStringLiteral(":/rpcs3.ico"));
+	// Load AppIcon
+	// PBD: the supported title's window shows the executable's own icon (:/rpcs3.ico) in the taskbar, the title bar and
+	// Alt+Tab, not the disc's own icon, also with --no-gui.
+	const QIcon app_icon = pbd::supported_title::running() ? QIcon(QStringLiteral(":/rpcs3.ico")) : gui::utils::get_app_icon_from_path(Emu.GetBoot(), Emu.GetTitleID());
 
 	if (m_game_window)
 	{
@@ -1148,8 +1150,14 @@ void gui_application::create_callbacks()
 
 void gui_application::StartPlaytime(bool start_playtime = true)
 {
-	// Game-only mode has no playtime view. Its keyboard input queue must not wait on statistics-file flushes.
-	if (!start_playtime || !m_show_gui || (m_game_window && m_game_window->hosted_by_launcher()))
+	if (!start_playtime)
+	{
+		return;
+	}
+
+	// PBD: game-only mode has no playtime view, and the supported title's keyboard input must not wait for the statistics file
+	// to be written.
+	if (pbd::supported_title::running() && (!m_show_gui || (m_game_window && m_game_window->hosted_by_launcher())))
 	{
 		return;
 	}

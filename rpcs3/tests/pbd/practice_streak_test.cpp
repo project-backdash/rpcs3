@@ -66,7 +66,7 @@ namespace
 
 } // namespace
 
-PBD_TEST(PbdPracticeStreak, Wavedash)
+PBD_TEST(PbdPracticeStreak, CrouchDashesCountAsOneWavedashWithItsPace)
 {
 	for (const auto side : {movement::screen_side::left, movement::screen_side::right})
 	{
@@ -106,7 +106,7 @@ PBD_TEST(PbdPracticeStreak, Wavedash)
 	}
 }
 
-PBD_TEST(PbdPracticeStreak, BackdashCancel)
+PBD_TEST(PbdPracticeStreak, BackdashCancelsCountWithTheirPaceAndTiming)
 {
 	for (const auto side : {movement::screen_side::left, movement::screen_side::right})
 	{
@@ -166,7 +166,7 @@ PBD_TEST(PbdPracticeStreak, BackdashCancel)
 	}
 }
 
-PBD_TEST(PbdPracticeStreak, SingleCancel)
+PBD_TEST(PbdPracticeStreak, OneBackdashCancelIsShownRightAway)
 {
 	for (const auto side : {movement::screen_side::left, movement::screen_side::right})
 	{
@@ -195,7 +195,7 @@ PBD_TEST(PbdPracticeStreak, SingleCancel)
 		"one grade a frame: Perfect, Great, Good, Fair, then Slow");
 }
 
-PBD_TEST(PbdPracticeStreak, NothingElse)
+PBD_TEST(PbdPracticeStreak, NoOtherMovementIsAStreak)
 {
 	// Walking, jumping and the dummy's other movements are no streak.
 	const auto side = movement::screen_side::left;

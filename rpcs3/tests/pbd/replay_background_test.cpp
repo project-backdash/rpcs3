@@ -10,15 +10,16 @@ namespace
 {
 	json background_record()
 	{
-		return json::object({{"backgroundCharacters", json::object({{"schema", json::string("pbd-background-characters-1")}, {"count", json::number(1)},
-														  {"characters", json::array({json::object({{"kind", json::number(7)},
-																			 {"words", json::array({json::number(0x80000000), json::number(0xffffffff), json::number(2),
-																						   json::number(3), json::number(4), json::number(5), json::number(6), json::number(7)})},
-																			 {"quiet", json::number(0x10203040)}})})}})}});
+		return json::object({{"backgroundCharacters",
+			json::object({{"schema", json::string("pbd-background-characters-1")}, {"count", json::number(1)},
+				{"characters", json::array({json::object({{"kind", json::number(7)},
+								   {"words", json::array({json::number(0x80000000), json::number(0xffffffff), json::number(2), json::number(3), json::number(4),
+												 json::number(5), json::number(6), json::number(7)})},
+								   {"quiet", json::number(0x10203040)}})})}})}});
 	}
 } // namespace
 
-PBD_TEST(PbdReplayBackground, RecordedWordsRoundTrip)
+PBD_TEST(PbdReplayBackground, RecordedWordsReadBackAsWritten)
 {
 	const auto original = background_record();
 	const auto read = decode_game_values(original);
@@ -27,14 +28,14 @@ PBD_TEST(PbdReplayBackground, RecordedWordsRoundTrip)
 	const auto* background = encoded.find("backgroundCharacters");
 	check(background, "Background character words were discarded");
 	check(codec::integer(codec::field(*background, "count")) == 1 &&
-			  pbd::set_channel::detail::is(background->find("schema"), "pbd-background-characters-1"),
+			  pbd::json::is(background->find("schema"), "pbd-background-characters-1"),
 		"Background schema changed");
-	check(pbd::set_channel::detail::serialize(codec::field(*background, "characters")) ==
-			  pbd::set_channel::detail::serialize(codec::field(*original.find("backgroundCharacters"), "characters")),
+	check(pbd::json::serialize(codec::field(*background, "characters")) ==
+			  pbd::json::serialize(codec::field(*original.find("backgroundCharacters"), "characters")),
 		"Background character words changed");
 }
 
-PBD_TEST(PbdReplayBackground, OldRecordUnchanged)
+PBD_TEST(PbdReplayBackground, AnOlderRecordWithoutTheCharactersStaysAsItIs)
 {
 	const auto old = decode_game_values(json::object());
 	check(old.value && encode_game_values(*old.value).fields.empty(), "Absent background state invented");
@@ -110,7 +111,7 @@ namespace
 	};
 } // namespace
 
-PBD_TEST(PbdReplayBackground, CaptureApplyRoundTrip)
+PBD_TEST(PbdReplayBackground, CapturedCharactersAreRestoredWordForWord)
 {
 	namespace mem = pbd::replay_memory;
 	memory source;
@@ -205,7 +206,7 @@ PBD_TEST(PbdReplayBackground, FreshPlacementAndPopulationBounds)
 	check(capture_background(state.reader(), out) == background_refusal::count, "Unbounded population accepted");
 }
 
-PBD_TEST(PbdReplayBackground, AccessAndReadbackRefuse)
+PBD_TEST(PbdReplayBackground, AFailedReadOrWriteBackIsRefused)
 {
 	namespace mem = pbd::replay_memory;
 	memory state;
@@ -222,7 +223,7 @@ PBD_TEST(PbdReplayBackground, AccessAndReadbackRefuse)
 	check(restore_background(saved, state.reader(), state.writer()) == background_refusal::readback, "Bad write readback accepted");
 }
 
-PBD_TEST(PbdReplayBackground, MalformedRecordsRefuse)
+PBD_TEST(PbdReplayBackground, AMalformedRecordIsRefused)
 {
 	const auto original = background_record();
 	for (const auto name : {"count", "characters", "schema"})
@@ -235,7 +236,8 @@ PBD_TEST(PbdReplayBackground, MalformedRecordsRefuse)
 			});
 		check(!decode_game_values(malformed).value, "Incomplete block accepted");
 	}
-	for (const auto value : {json::number(2), json::number(pbd::replay_memory::background_limit + 1), json::string("1")})
+	const auto too_many = pbd::replay_memory::background_limit + 1;
+	for (const auto& value : {json::number(2), json::number(too_many), json::string("1")})
 	{
 		auto malformed = original;
 		for (auto& [name, item] : malformed.fields[0].second.fields)

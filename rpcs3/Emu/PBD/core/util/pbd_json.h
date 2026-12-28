@@ -1,9 +1,10 @@
 #pragma once
 
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -11,17 +12,26 @@
 
 namespace pbd::json
 {
+	inline constexpr char lower_hex_digits[] = "0123456789abcdef";
 	// Bytes as two lowercase hex digits each, the form the replay files give byte fields.
-	inline std::string lower_hex(std::span<const std::uint8_t> bytes)
+	std::string lower_hex(std::span<const std::uint8_t> bytes);
+	// An unsigned number as two such digits for each byte of its type, the highest first.
+	template <typename T>
+		requires(std::is_unsigned_v<T> && !std::is_same_v<T, bool>)
+	constexpr std::array<char, 2 * sizeof(T)> fixed_hex(T value) noexcept
 	{
-		constexpr char digits[] = "0123456789abcdef";
-		std::string out(2 * bytes.size(), '0');
-		for (std::size_t at = 0; at < bytes.size(); ++at)
-		{
-			out[2 * at] = digits[bytes[at] >> 4];
-			out[2 * at + 1] = digits[bytes[at] & 15];
-		}
+		std::array<char, 2 * sizeof(T)> out{};
+		for (std::size_t at = out.size(); at; value = static_cast<T>(value >> 4))
+			out[--at] = lower_hex_digits[value & 15];
 		return out;
+	}
+	// The value of one hex digit in either case, or -1.
+	template <typename Char>
+	constexpr int hex_digit(Char c) noexcept
+	{
+		return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+		                                    c >= 'A' && c <= 'F'     ? c - 'A' + 10 :
+		                                                               -1;
 	}
 	namespace hex_detail
 	{
@@ -46,85 +56,83 @@ namespace pbd::json
 	} // namespace hex_detail
 	// Reads `out` back from exactly that form. Any other text, the same bytes in capitals included, is refused and
 	// leaves `out` as it was, so a byte field has one spelling. The wide form reads an environment value on Windows.
-	inline bool parse_lower_hex(std::string_view text, std::span<std::uint8_t> out) noexcept
-	{
-		return hex_detail::parse_lower_hex(text, out);
-	}
-	inline bool parse_lower_hex(std::wstring_view text, std::span<std::uint8_t> out) noexcept
-	{
-		return hex_detail::parse_lower_hex(text, out);
-	}
+	bool parse_lower_hex(std::string_view text, std::span<std::uint8_t> out) noexcept;
+	bool parse_lower_hex(std::wstring_view text, std::span<std::uint8_t> out) noexcept;
+	// Whether text spells a SHA-256 in that form.
+	bool is_sha256(std::string_view text) noexcept;
 	// The JSON string for text: quotes and backslashes are escaped, control bytes (below 0x20) become hex escapes, and
 	// every other byte (DEL, '/', UTF-8) is copied as it is, so valid UTF-8 text stays valid.
-	inline std::string quoted(std::string_view text)
-	{
-		std::string out = "\"";
-		constexpr char digits[] = "0123456789abcdef";
-		for (const char byte : text)
-		{
-			const auto c = static_cast<unsigned char>(byte);
-			if (c == '"' || c == '\\')
-			{
-				out += '\\';
-				out += static_cast<char>(c);
-			}
-			else if (c < 0x20)
-			{
-				out += "\\u00";
-				out += digits[c >> 4];
-				out += digits[c & 0xf];
-			}
-			else
-				out += static_cast<char>(c);
-		}
-		out += '"';
-		return out;
-	}
-	inline std::string nullable_quoted(const char* text)
-	{
-		return text ? quoted(text) : "null";
-	}
+	std::string quoted(std::string_view text);
+	std::string nullable_quoted(const char* text);
 
 	// One JSON object, written field by field in call order. An integer prints as fmt's %u or %d print a value of the
-	// same type, and fixed() as printf's %.Nf, so a record keeps its bytes when it moves here from a format string.
+	// same type, hex() as fmt's "%08x" prints a u32 and "%016x" a u64, and fixed() as printf's %.Nf, so a record keeps
+	// its bytes when it moves here from a format string.
 	class object_writer
 	{
 	public:
-		object_writer& boolean(std::string_view name, bool value)
+		object_writer();
+		object_writer& boolean(std::string_view name, bool value);
+		// A boolean, or null when there is none.
+		object_writer& boolean(std::string_view name, std::optional<bool> value)
 		{
-			key(name) += value ? "true" : "false";
-			return *this;
+			return value ? boolean(name, *value) : null(name);
 		}
 		template <typename T>
 			requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
 		object_writer& integer(std::string_view name, T value)
 		{
-			char digits[24];
-			const auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
-			key(name).append(digits, end);
+			append_integer(key(name), value);
 			return *this;
 		}
-		object_writer& string(std::string_view name, std::string_view text)
+		// An integer, or null when there is none.
+		template <typename T>
+			requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
+		object_writer& integer(std::string_view name, std::optional<T> value)
 		{
-			key(name) += quoted(text);
+			return value ? integer(name, *value) : null(name);
+		}
+		template <typename Range>
+		object_writer& integer_array(std::string_view name, const Range& values)
+		{
+			auto& out = key(name) += '[';
+			for (const auto value : values)
+			{
+				if (out.back() != '[')
+					out += ',';
+				append_integer(out, value);
+			}
+			out += ']';
 			return *this;
 		}
+		// An unsigned integer as a quoted string of lowercase hex digits, two for each byte of its type.
+		template <typename T>
+			requires(std::is_unsigned_v<T> && !std::is_same_v<T, bool>)
+		object_writer& hex(std::string_view name, T value)
+		{
+			append_hex(key(name), value);
+			return *this;
+		}
+		template <typename Range>
+		object_writer& hex_array(std::string_view name, const Range& values)
+		{
+			auto& out = key(name) += '[';
+			for (const auto value : values)
+			{
+				if (out.back() != '[')
+					out += ',';
+				append_hex(out, value);
+			}
+			out += ']';
+			return *this;
+		}
+		object_writer& string(std::string_view name, std::string_view text);
+		object_writer& null(std::string_view name);
 		// Text that is already JSON: a nested object, an array, null.
-		object_writer& value(std::string_view name, std::string_view json)
-		{
-			key(name) += json;
-			return *this;
-		}
-		object_writer& fixed(std::string_view name, double value, int digits)
-		{
-			auto& out = key(name);
-			const auto size = static_cast<std::size_t>(std::snprintf(nullptr, 0, "%.*f", digits, value));
-			const auto at = out.size();
-			out.resize(at + size + 1);
-			std::snprintf(out.data() + at, size + 1, "%.*f", digits, value);
-			out.resize(at + size);
-			return *this;
-		}
+		object_writer& value(std::string_view name, std::string_view json);
+		// Every field of another object, after the ones written so far, so records can share a group of fields.
+		object_writer& fields(const object_writer& other);
+		object_writer& fixed(std::string_view name, double value, int digits);
 		std::string text() const
 		{
 			return m_text + '}';
@@ -137,14 +145,22 @@ namespace pbd::json
 
 	private:
 		std::string m_text = "{";
-		std::string& key(std::string_view name)
+		std::string& key(std::string_view name);
+		template <typename T>
+			requires(std::is_integral_v<T> && !std::is_same_v<T, bool>)
+		static void append_integer(std::string& out, T value)
 		{
-			if (m_text.size() > 1)
-				m_text += ',';
-			m_text += '"';
-			m_text += name;
-			m_text += "\":";
-			return m_text;
+			char digits[24];
+			out.append(digits, std::to_chars(digits, digits + sizeof(digits), value).ptr);
+		}
+		template <typename T>
+			requires(std::is_unsigned_v<T> && !std::is_same_v<T, bool>)
+		static void append_hex(std::string& out, T value)
+		{
+			const auto digits = fixed_hex(value);
+			out += '"';
+			out.append(digits.data(), digits.size());
+			out += '"';
 		}
 	};
 } // namespace pbd::json

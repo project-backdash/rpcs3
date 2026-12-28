@@ -15,7 +15,7 @@ namespace
 		{
 			std::array<std::uint8_t, 16> bytes{};
 			for (std::size_t i = 0; i < stand_in.size(); ++i)
-				pbd::code_digest::put_big_endian(bytes.data() + 4 * i, stand_in[i]);
+				pbd::bytes::put_be32(bytes.data() + 4 * i, stand_in[i]);
 			return pbd::code_digest::site<4>{mem::projection_code.addresses, pbd::code_digest::of(bytes)};
 		}();
 		return code;
@@ -44,7 +44,10 @@ namespace
 		}
 		bool restore(const std::optional<stage_projection>& saved)
 		{
-			return restore_projection(saved, [&](auto address, auto& out) { return read(address, out); },
+			return restore_projection(saved, [&](auto address, auto& out)
+				{
+					return read(address, out);
+				},
 				[&](auto address, auto value)
 				{
 					writes.emplace_back(address, value);
@@ -57,12 +60,16 @@ namespace
 	};
 } // namespace
 
-PBD_TEST(ReplayCarry, ProjectionRestoresOnlyRecordedWord)
+PBD_TEST(PbdReplayProjection, ProjectionRestoresOnlyRecordedWord)
 {
 	memory live, fresh;
 	live.words[mem::projection_distance] = 0x4520b7f6;
 	stage_projection saved;
-	check(capture_projection([&](auto address, auto& out) { return live.read(address, out); }, saved, test_code()),
+	check(capture_projection([&](auto address, auto& out)
+			  {
+				  return live.read(address, out);
+			  },
+			  saved, test_code()),
 		"History capture failed");
 	check(saved.distance_bits == 0x4520b7f6, "History capture changed the bits");
 	const auto before = fresh.words;
@@ -73,7 +80,7 @@ PBD_TEST(ReplayCarry, ProjectionRestoresOnlyRecordedWord)
 		check(fresh.words[address] == (address == mem::projection_distance ? saved.distance_bits : value), "Unrelated state changed");
 }
 
-PBD_TEST(ReplayCarry, LegacyProjectionDoesNoIO)
+PBD_TEST(PbdReplayProjection, AnOlderFilesMissingHistoryTouchesNoMemory)
 {
 	memory old;
 	old.words.clear();
@@ -81,16 +88,16 @@ PBD_TEST(ReplayCarry, LegacyProjectionDoesNoIO)
 	check(old.reads == 0 && old.writes.empty(), "Old absent history touched memory");
 }
 
-PBD_TEST(ReplayCarry, LegacyProjectionUsesEquivalentCameraDistance)
+PBD_TEST(PbdReplayProjection, LegacyProjectionUsesEquivalentCameraDistance)
 {
 	memory stock;
-	stock.words[mem::toc - 0x6cb0] = 0x3c0efa35;
-	stock.words[mem::toc - 0x6ce4] = 0x3faaaaab;
-	stock.words[mem::toc - 0x6c34] = 0x3f7fa89f;
-	stock.words[mem::toc - 0x6c38] = 0x3f892492;
-	stock.words[mem::toc - 0x6c3c] = 0x3fa49249;
-	stock.words[mem::toc - 0x6efc] = 0x43480000;
-	stock.words[mem::toc - 0x6cb4] = 0x3f000000;
+	stock.words[mem::projection_radians] = 0x3c0efa35;
+	stock.words[mem::projection_wide_aspect] = 0x3faaaaab;
+	stock.words[mem::projection_wide_scale] = 0x3f7fa89f;
+	stock.words[mem::projection_scales[0]] = 0x3f892492;
+	stock.words[mem::projection_scales[1]] = 0x3fa49249;
+	stock.words[mem::projection_minimum] = 0x43480000;
+	stock.words[mem::projection_width_factor] = 0x3f000000;
 	const std::map<std::uint32_t, std::uint32_t> tangents{
 		{0x3ebf8c95, 0x3ec9042b}, {0x3e9f9fd1, 0x3ea5015d},
 		{0x3ea69540, 0x3eacb898}, {0x3ea6953f, 0x3eacb897}, {0x3e8ad1b5, 0x3e8e52ea}};
@@ -104,7 +111,10 @@ PBD_TEST(ReplayCarry, LegacyProjectionUsesEquivalentCameraDistance)
 	};
 	const auto projection = [&]
 	{
-		return match_start_projection(old, [&](auto address, auto& value) { return stock.read(address, value); },
+		return match_start_projection(old, [&](auto address, auto& value)
+			{
+				return stock.read(address, value);
+			},
 			[&](float angle) -> std::optional<float>
 			{
 				const auto it = tangents.find(std::bit_cast<std::uint32_t>(angle));
@@ -134,14 +144,18 @@ PBD_TEST(ReplayCarry, LegacyProjectionUsesEquivalentCameraDistance)
 	check(projection() == old.projection && stock.reads == reads, "Recorded history lost precedence");
 }
 
-PBD_TEST(ReplayCarry, ProjectionCapturePublishesOnlyWholeValidHistory)
+PBD_TEST(PbdReplayProjection, ProjectionCapturePublishesOnlyWholeValidHistory)
 {
 	for (const auto bits : {0u, 0x80000000u, 0xc3480000u, 0x7f800000u, 0x7fc00000u})
 	{
 		memory invalid;
 		invalid.words[mem::projection_distance] = bits;
 		stage_projection out{0x4520b7f6};
-		check(!capture_projection([&](auto address, auto& word) { return invalid.read(address, word); }, out, test_code()) &&
+		check(!capture_projection([&](auto address, auto& word)
+				  {
+					  return invalid.read(address, word);
+				  },
+				  out, test_code()) &&
 				  out.distance_bits == 0x4520b7f6,
 			"Invalid sample published partial history");
 	}
@@ -150,13 +164,17 @@ PBD_TEST(ReplayCarry, ProjectionCapturePublishesOnlyWholeValidHistory)
 		memory valid;
 		valid.words[mem::projection_distance] = bits;
 		stage_projection out;
-		check(capture_projection([&](auto address, auto& word) { return valid.read(address, word); }, out, test_code()) &&
+		check(capture_projection([&](auto address, auto& word)
+				  {
+					  return valid.read(address, word);
+				  },
+				  out, test_code()) &&
 				  out.distance_bits == bits && valid.restore(out),
 			"Positive finite sample changed");
 	}
 }
 
-PBD_TEST(ReplayCarry, ProjectionRefusesUnverifiedMemoryBeforeWriting)
+PBD_TEST(PbdReplayProjection, ProjectionRefusesUnverifiedMemoryBeforeWriting)
 {
 	const stage_projection saved{0x4520b7f6};
 	for (const auto address : {mem::projection_distance_toc_slot, mem::projection_code.addresses[0],
@@ -180,7 +198,7 @@ PBD_TEST(ReplayCarry, ProjectionRefusesUnverifiedMemoryBeforeWriting)
 	}
 }
 
-PBD_TEST(ReplayCarry, ProjectionRequiresWriteAndReadback)
+PBD_TEST(PbdReplayProjection, ProjectionRequiresWriteAndReadback)
 {
 	for (const bool writable : {false, true})
 	{

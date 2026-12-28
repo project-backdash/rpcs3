@@ -5,7 +5,7 @@
 
 using namespace pbd::replay_resource;
 
-PBD_TEST(ReplayResource, Relocation)
+PBD_TEST(PbdReplayResourceReference, AReferenceFollowsItsSectionWhereverItIsLoaded)
 {
 	const catalog source_samples{0x216cace0, 1190, 0x216cb62c};
 	const auto left = identify(section_kind::samples16, source_samples, 31, 0x216cacf8);
@@ -47,29 +47,30 @@ PBD_TEST(ReplayResource, Relocation)
 	pbd::test::check(!resolve({section_kind::none, 0, 2, 0}, {}, 0));
 	pbd::test::check(!resolve({section_kind::none, 0, 0, 16}, {}, 16));
 	namespace rr = pbd::replay_result;
-	const pbd::replay_carry::reaction_result_ref group{1, 21, 31}, entry{2, 28, 16};
+	using kind = rr::result_kind;
+	const pbd::replay_carry::reaction_result_ref group{kind::command_group, 21, 31}, entry{kind::record_entry, 28, 16};
 	const catalog groups{0x216c92a0, 410, 0x216ca5d8};
 	pbd::test::check(rr::resolve_word(group, groups, 31) == 0x216c93a4u);
 	pbd::test::check(rr::resolve_word(entry, source_records, 16) == 0x2163dd4cu);
 	pbd::test::check(rr::resolve_word(group, {0x32000000, 410, 0x32001338}, 31) == 0x32000104u);
 	pbd::test::check(rr::resolve_word(entry, relocated_records, 16) == 0x330008d0u);
 	pbd::test::check(!rr::resolve_word(group, groups, 16));
-	pbd::test::check(!rr::resolve_word({1, 410, 31}, groups, 31));
-	pbd::test::check(!rr::resolve_word({2, 223, 16}, source_records, 16));
-	pbd::test::check(!rr::valid_catalog(1, {0xfffffff0, 2, 8}));
-	pbd::test::check(!rr::valid_catalog(1, {0x1002, 2, 0x101a}));
-	pbd::test::check(!rr::valid_catalog(99, groups));
+	pbd::test::check(!rr::resolve_word({kind::command_group, 410, 31}, groups, 31));
+	pbd::test::check(!rr::resolve_word({kind::record_entry, 223, 16}, source_records, 16));
+	pbd::test::check(!rr::valid_catalog(kind::command_group, {0xfffffff0, 2, 8}));
+	pbd::test::check(!rr::valid_catalog(kind::command_group, {0x1002, 2, 0x101a}));
+	pbd::test::check(!rr::valid_catalog(static_cast<kind>(99), groups));
 	pbd::test::check(rr::resolve_word({}, {}, 99) == 0u);
-	pbd::test::check(!rr::resolve_word({0, 1, 0}, {}, 0));
-	pbd::test::check(!rr::resolve_word({0, 0, 31}, {}, 31));
-	const pbd::replay_carry::reaction_result_ref prefix{3, 0xbbe8, 16};
+	pbd::test::check(!rr::resolve_word({kind::none, 1, 0}, {}, 0));
+	pbd::test::check(!rr::resolve_word({kind::none, 0, 31}, {}, 31));
+	const pbd::replay_carry::reaction_result_ref prefix{kind::data_prefix, 0xbbe8, 16};
 	pbd::test::check(rr::resolve_prefix(prefix, 0x2162df00, source_records, 16) == 0x21639d5cu);
 	pbd::test::check(rr::resolve_prefix(prefix, 0x33000000, {0x3300f57c, 223, 0x33013b2c}, 16) == 0x3300be5cu);
 	pbd::test::check(!rr::resolve_prefix(prefix, 0x2162df00, source_records, 23));
-	pbd::test::check(!rr::resolve_prefix({3, 0xbbe9, 16}, 0x2162df00, source_records, 16));
-	pbd::test::check(!rr::resolve_prefix({3, 0xf308, 16}, 0x2162df00, source_records, 16));
-	pbd::test::check(rr::resolve_prefix({3, 0xf304, 16}, 0x2162df00, source_records, 16) == source_records.start - 4);
-	pbd::test::check(!rr::resolve_prefix({3, 0xfffffffc, 16}, 0x2162df00, source_records, 16));
+	pbd::test::check(!rr::resolve_prefix({kind::data_prefix, 0xbbe9, 16}, 0x2162df00, source_records, 16));
+	pbd::test::check(!rr::resolve_prefix({kind::data_prefix, 0xf308, 16}, 0x2162df00, source_records, 16));
+	pbd::test::check(rr::resolve_prefix({kind::data_prefix, 0xf304, 16}, 0x2162df00, source_records, 16) == source_records.start - 4);
+	pbd::test::check(!rr::resolve_prefix({kind::data_prefix, 0xfffffffc, 16}, 0x2162df00, source_records, 16));
 	pbd::test::check(!rr::resolve_prefix(prefix, 0xfffffff0, source_records, 16));
 	pbd::test::check(!rr::resolve_prefix(group, 0x2162df00, source_records, 16));
 }

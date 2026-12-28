@@ -1,14 +1,11 @@
 #pragma once
 
-#include "Emu/PBD/core/game/pbd_supported_game.h"
-#include "Emu/PBD/core/display/pbd_display_shape.h"
+#include "Emu/PBD/core/game/pbd_code_digest.h"
 
 // The probe part of a game object's name, shared by the namer (PPUThread.cpp) and the translator.
 // Why an object names only its own probes: docs/design/ppu-object-names.md.
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
@@ -32,28 +29,31 @@ namespace pbd::ppu_import
 	inline constexpr auto update_latch = "__dr2026_update_latch";
 	inline constexpr auto function_probe = "__dr2026_fn_probe";
 	inline constexpr auto read_timebase = "__dr2026_get_tb";
-}
+} // namespace pbd::ppu_import
 
 namespace pbd::ppu_object_name
 {
 	using address = std::uint32_t;
 
-	// JIT copy16 emits an unrolled fast path for these guest copy loops (PPUTranslator.cpp). `end` closes the seven words
-	// the translator checks for probes before it unrolls a loop, and is where execution continues after the unrolled loop.
+	// JIT copy16 emits an unrolled fast path for these guest copy loops of seven words (PPUTranslator.cpp). The translator
+	// unrolls one only when its words have the digest `code` and hold no probe. `end` is where execution continues after it.
 	struct copy_loop
 	{
 		address head;
 		address end;
+		pbd::code_digest::digest code;
 	};
-	inline constexpr copy_loop copy16_loops[] = {{0x355c80, 0x355c9c}, {0x355b4c, 0x355b68}};
+	inline constexpr copy_loop copy16_loops[] = {
+		{0x355c80, 0x355c9c, pbd::code_digest::parse("a478793d3ee6ecb86fb5900e133ce65020eeb2c19aed684913161dc2ce087fb0")},
+		{0x355b4c, 0x355b68, pbd::code_digest::parse("d21fba2fd538b067c956550e60696cc4ae6c61d9d885793d77b8b5f038028606")}};
 
-	// Where execution continues after the unrolled copy loop starting at `head`; 0 when no loop starts there.
-	constexpr address copy16_end(address head) noexcept
+	// The copy loop starting at `head`, or null.
+	constexpr const copy_loop* copy16_loop_at(address head) noexcept
 	{
 		for (const auto& loop : copy16_loops)
 			if (loop.head == head)
-				return loop.end;
-		return 0;
+				return &loop;
+		return nullptr;
 	}
 
 	// The run's switches that shape every game object's code.
@@ -121,37 +121,7 @@ namespace pbd::ppu_object_name
 
 	// "fn<hash>-" for a probe set, empty for none. The two leading words name the emitted probe shape: a tri-state answer
 	// and a fatal branch before the instruction.
-	inline std::string hook_tag(std::span<const address> observed_sites, std::span<const address> skippable)
-	{
-		if (observed_sites.empty() && skippable.empty())
-			return {};
-		std::uint64_t h = 0xcbf29ce484222325ull;
-		const auto mix = [&h](address value)
-		{
-			for (int i = 0; i < 4; i++)
-			{
-				h ^= (value >> (8 * i)) & 0xff;
-				h *= 0x100000001b3ull;
-			}
-		};
-		mix(0x50524203u);
-		mix(0x50524200u);
-		// Only this probe reloads its return value after the callback. Other game and firmware objects keep their names.
-		if (hook_lists{observed_sites, skippable}.has_probe_at(pbd::supported_game::gpu_load_probe))
-			mix(0x47505501u);
-		// The display-shape probes reload the register they replace (pbd_display_shape.h).
-		for (const address site : {pbd::display_shape::camera_first_flag, pbd::display_shape::camera_second_flag, pbd::display_shape::hud_x_scale_site})
-			if (hook_lists{observed_sites, skippable}.has_probe_at(site))
-				mix(0x44535201u);
-		for (address site : observed_sites)
-			mix(site);
-		mix(0x534b5000u);
-		for (address site : skippable)
-			mix(site);
-		char text[16];
-		std::snprintf(text, sizeof(text), "fn%08x-", static_cast<std::uint32_t>(h ^ (h >> 32)));
-		return text;
-	}
+	std::string hook_tag(std::span<const address> observed_sites, std::span<const address> skippable);
 
 	namespace detail
 	{
@@ -203,35 +173,13 @@ namespace pbd::ppu_object_name
 	}
 
 	// The tag every game object of a run carries before its own probe tags.
-	inline std::string run_tags(const switches& run)
-	{
-		return run.input ? "input1-" : "";
-	}
+	std::string run_tags(const switches& run);
 
 	// An object's own tags: the probes it reaches, and "cp16a-" when it holds an unrolled copy loop.
-	inline std::string object_tags(const object_hooks& hooks)
-	{
-		return hook_tag(hooks.observed_sites, hooks.skippable) + (hooks.copy16 ? "cp16a-" : "");
-	}
+	std::string object_tags(const object_hooks& hooks);
 
 	// The first hit an object's name does not list, so two objects with different code never share a name.
-	inline std::optional<hook_hit> first_unnamed(std::span<const hook_hit> hits, const object_hooks& hooks, bool input)
-	{
-		for (const hook_hit& hit : hits)
-		{
-			bool named = false;
-			switch (hit.kind)
-			{
-			case hit_kind::observe: named = hooks.sites().observes(hit.site); break;
-			case hit_kind::skippable: named = hooks.sites().has_skip_path(hit.site); break;
-			case hit_kind::input: named = input; break;
-			case hit_kind::copy_loop: named = hooks.copy16 && copy16_end(hit.site) != 0; break;
-			}
-			if (!named)
-				return hit;
-		}
-		return std::nullopt;
-	}
+	std::optional<hook_hit> first_unnamed(std::span<const hook_hit> hits, const object_hooks& hooks, bool input);
 
 	// Bump with any change to how the executable is split into functions and objects, so a launcher comparing
 	// identities prepares again.
@@ -239,12 +187,7 @@ namespace pbd::ppu_object_name
 
 	// Everything a game object's name takes from the build and run besides code, settings and CPU; equal identities
 	// name every object alike.
-	inline std::string identity(std::string_view prefix, const switches& run, const hook_lists& lists)
-	{
-		const std::string split = "split" + std::to_string(split_revision) + "-";
-		const std::string hooks = hook_tag(lists.observed_sites, lists.skippable) + (run.copy16 ? "cp16a-" : "");
-		return std::string(prefix) + split + run_tags(run) + hooks;
-	}
+	std::string identity(std::string_view prefix, const switches& run, const hook_lists& lists);
 
 	// The start of every object name: the name and ABI revisions and the ppu_thread layout the generated code bakes in.
 	std::string build_prefix();

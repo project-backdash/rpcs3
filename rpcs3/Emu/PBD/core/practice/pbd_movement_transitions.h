@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/practice/pbd_movement_recovery.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 namespace pbd::practice::movement
 {
@@ -19,18 +20,17 @@ namespace pbd::practice::movement
 		                                                                              "Crouch Dash";
 	}
 
-	inline constexpr std::uint16_t direction_bits = pad_up | pad_right | pad_down | pad_left;
 	// Whether `next` presses a direction `held` already holds. On consecutive frames the two are one held input, not two
 	// presses: a sidestep's u into a take's u+4 is a jump, the Wavedash End's f into f+3 a single f.
 	inline constexpr bool joins(std::uint16_t held, std::uint16_t next) noexcept
 	{
-		return (held & next & direction_bits) != 0;
+		return (held & next & pad_bits::directions) != 0;
 	}
 	// Whether a take's first input holds down with the movement's direction; then the hand-over puts no neutral between
 	// them, so the game reads the recorded command and not a crouch dash attack.
 	inline constexpr bool rolls_into(std::uint16_t way, std::uint16_t next) noexcept
 	{
-		return (next & pad_down) && (next & way & (forward | back));
+		return (next & pad_bits::down) && (next & way & (forward | back));
 	}
 
 	// How a dash loop ends when it flows into an action: straight into the move, or after enough neutral that the game
@@ -70,41 +70,8 @@ namespace pbd::practice::movement
 	};
 	// A release takes the last frame of the tap or of the Wavedash End's forward / back, so the take still starts on the
 	// frame it would have; a one-frame End has none to give up, so its release is added and the take starts a frame later.
-	inline flow_plan plan_flow(const input_sequence& movement, std::span<const std::uint16_t> take, screen_side side,
-		wavedash_end end = wavedash_end::crouch_dash, dash_end dash = dash_end::into_move) noexcept
-	{
-		flow_plan plan;
-		plan.at = movement.flow_at;
-		while (plan.first < take.size() && take[plan.first] == 0)
-			++plan.first;
-		const std::uint16_t first = plan.first < take.size() ? take[plan.first] : std::uint16_t{0};
-		if (movement.tap && plan.at > 1 && joins(sequence_word(movement, movement.frames[plan.at - 1], side), play_word(first, side)))
-		{
-			--plan.at;
-			plan.release_frames = 1;
-		}
-		if (movement.dash_way)
-		{
-			if (dash == dash_end::stop_first)
-				plan.neutral_frames = dash_stop_neutral_frames;
-			else if (rolls_into(movement.dash_way, first))
-				while (plan.at > movement.loop_start + 1 && movement.frames[plan.at - 1] == 0)
-					--plan.at;
-			return plan;
-		}
-		plan.neutral_frames = movement.flow_neutral_frames;
-		if (!plan.neutral_frames || end == wavedash_end::crouch_dash)
-			return plan;
-		plan.lead_word = end == wavedash_end::forward ? forward : back;
-		plan.lead_frames = movement.flow_return_frames;
-		if (joins(plan.lead_word, first) && !rolls_into(plan.lead_word, first))
-		{
-			if (plan.lead_frames > 1)
-				--plan.lead_frames;
-			plan.release_frames = 1;
-		}
-		return plan;
-	}
+	flow_plan plan_flow(const input_sequence& movement, std::span<const std::uint16_t> take, screen_side side,
+		wavedash_end end = wavedash_end::crouch_dash, dash_end dash = dash_end::into_move) noexcept;
 
 	// Whether the dummy is back after a contact: the rest reading shows it back on a stance after leaving rest; a
 	// reading that never left rest waits recovery_min_frames.
@@ -113,14 +80,11 @@ namespace pbd::practice::movement
 		return rest.value_or(false) && (left || waited >= recovery_min_frames);
 	}
 
-	// The game's Dummy Action values: 0 Standing ... 9 Quick Roll Back, 10 Controller, which takes the dummy's input from its
-	// port.
-	inline constexpr std::uint32_t dummy_action_standing = 0, dummy_action_controller = 10;
 	// The Dummy Action that drives the dummy while playback hands it to the game to get up (movement_pause): the player's
 	// own, or Standing in place of Controller, whose neutral port word would leave the dummy lying.
 	inline constexpr std::uint32_t getup_action(std::uint32_t chosen) noexcept
 	{
-		return chosen == dummy_action_controller ? dummy_action_standing : chosen;
+		return chosen == dummy_action::controller ? dummy_action::standing : chosen;
 	}
 
 	// During recovery playback hands the dummy back to the game's Dummy Action, which can get it up; a new hit restarts
@@ -136,28 +100,7 @@ namespace pbd::practice::movement
 		std::uint32_t waited = 0;
 
 		// One frame that really ran: whether the dummy's health dropped on it and the rest reading after it.
-		void observe(bool hit, std::optional<bool> rest) noexcept
-		{
-			capped = false;
-			if (hit)
-			{
-				active = true;
-				left = rest == false;
-				waited = 0;
-				return;
-			}
-			if (!active)
-				return;
-			++waited;
-			left = left || rest == false;
-			if (back_at_rest(rest, left, waited))
-				active = false;
-			else if (waited >= settle_cap_frames)
-			{
-				active = false;
-				capped = true;
-			}
-		}
+		void observe(bool hit, std::optional<bool> rest) noexcept;
 		void reset() noexcept
 		{
 			*this = {};
@@ -193,36 +136,6 @@ namespace pbd::practice::movement
 
 		// One frame that ran: health drop, rest reading, facing and the game's free-next reading. Returns contact,
 		// ready or dropped.
-		event observe(bool hit, std::optional<bool> rest, facing now, bool contacted = false, bool free_next = false) noexcept
-		{
-			const bool left_rest = previous_rest == true && rest == false;
-			previous_rest = rest;
-			if (hit || left_rest || contacted)
-			{
-				const bool first = !pending;
-				series_hit = (!first && series_hit) || hit;
-				left = (!first && left) || rest == false;
-				pending = true;
-				waited = 0;
-				return first ? event::contact : event::none;
-			}
-			if (!pending)
-				return event::none;
-			++waited;
-			left = left || rest == false;
-			const bool recovered = free_next || (rest ? back_at_rest(rest, left, waited) : waited >= settle_fallback_frames);
-			if (recovered && !faces_away(now))
-			{
-				pending = false;
-				return event::ready;
-			}
-			if (waited >= settle_cap_frames)
-			{
-				pending = false;
-				return event::dropped;
-			}
-			return event::none;
-		}
+		event observe(bool hit, std::optional<bool> rest, facing now, bool contacted = false, bool free_next = false) noexcept;
 	};
-
 } // namespace pbd::practice::movement

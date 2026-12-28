@@ -14,19 +14,21 @@ namespace room_fixture
 		const float dx = b.x - a.x, dz = b.z - a.z;
 		const float length = std::hypot(dx, dz);
 		return polygon{{{{a.x, -300.f, a.z, 1.f}, {a.x, 820.f, a.z, 1.f},
-			{b.x, 820.f, b.z, 1.f}, {b.x, -300.f, b.z, 1.f}}}, {-dz / length, 0.f, dx / length, 0.f}, true};
+						   {b.x, 820.f, b.z, 1.f}, {b.x, -300.f, b.z, 1.f}}},
+			{-dz / length, 0.f, dx / length, 0.f}, true};
 	}
 
 	inline polygon tile(float left, float bottom, float right, float top)
 	{
 		return polygon{{{{left, 0.f, bottom, 1.f}, {right, 0.f, bottom, 1.f},
-			{right, 0.f, top, 1.f}, {left, 0.f, top, 1.f}}}, {0.f, 1.f, 0.f, 0.f}, true};
+						   {right, 0.f, top, 1.f}, {left, 0.f, top, 1.f}}},
+			{0.f, 1.f, 0.f, 0.f}, true};
 	}
 
 	inline const auto octagon_room = []
 	{
 		constexpr float r = 7800.f, k = 3200.f;
-		constexpr std::array<point, 8> corners{{{-k,-r}, {k,-r}, {r,-k}, {r,k}, {k,r}, {-k,r}, {-r,k}, {-r,-k}}};
+		constexpr std::array<point, 8> corners{{{-k, -r}, {k, -r}, {r, -k}, {r, k}, {k, r}, {-k, r}, {-r, k}, {-r, -k}}};
 		std::vector<polygon> room;
 		for (std::size_t i = 0; i < corners.size(); ++i)
 		{
@@ -50,9 +52,9 @@ namespace room_fixture
 		// The east seam misses by four units. A shallow inward bend on the north side
 		// makes its two panels non-collinear without turning either face away from the centre.
 		constexpr point bend{2300.f, r - 180.f};
-		return std::array{wall({-k,-r}, {k,-r}), wall({r,-k}, {r,-2000.f}),
-			wall({r,-1996.f}, {r,k}), wall({k,r}, bend), wall(bend, {-k,r}),
-			wall({-r,k}, {-r,-k}), tile(-r,-r,r,r)};
+		return std::array{wall({-k, -r}, {k, -r}), wall({r, -k}, {r, -2000.f}),
+			wall({r, -1996.f}, {r, k}), wall({k, r}, bend), wall(bend, {-k, r}),
+			wall({-r, k}, {-r, -k}), tile(-r, -r, r, r)};
 	}();
 
 	inline const auto tiled_floor = []

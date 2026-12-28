@@ -12,43 +12,50 @@ static events at(lifecycle& capture, u32 boundary, phase p, u32 left = 0, u32 ri
 	return capture.observe({boundary, p, true, false, result, left, right, outcome});
 }
 
-static void round_lifecycle_recording()
+// A match of one round, up to its fight.
+static void play_to_fight(lifecycle& capture)
 {
-	{
-		lifecycle capture;
-		check(capture.begin(2, 1000, 400, 3, true).values[0].type == kind::clean_start);
-		check(at(capture, 1000, phase::loading).count == 0);
-		check(at(capture, 1010, phase::vs).values[0].boundary == 1010);
-		check(at(capture, 1011, phase::vs).count == 0);
-		check(at(capture, 1100, phase::character_intro).values[0].type == kind::intro);
-		u32 boundary = 1500;
-		u32 left = 0, right = 0;
-		for (u32 round = 1; round <= 4; ++round)
-		{
-			const auto start = at(capture, boundary, phase::round_intro);
-			check(start.count == 1 && start.values[0].type == kind::round_start && start.values[0].round == round);
-			const u32 fight = boundary + round * 7; // Native transitions can have different intro lengths.
-			const auto fighting = at(capture, fight, phase::fight);
-			check(fighting.count == 1 && fighting.values[0].type == kind::round_fight && fighting.values[0].boundary == fight);
-			check(at(capture, fight + 1, phase::fight).count == 0);
-			if (round == 2)
-				++right;
-			else
-				++left;
-			const auto ended = at(capture, fight + 2, phase::round_result, left, right, true);
-			check(ended.count == 1 && ended.values[0].boundary == fight + 1 && ended.values[0].type == kind::round_end);
-			boundary = fight + 100;
-		}
-		const auto end = at(capture, boundary, phase::match_end, 3, 1, true, winner::left);
-		check(end.count == 1 && end.values[0].type == kind::match_end && capture.complete());
-		check(end.values[0].score_left == 3 && end.values[0].score_right == 1);
-	}
+	capture.begin(1, 0, 0, 1, true);
+	at(capture, 0, phase::vs);
+	at(capture, 1, phase::character_intro);
+	at(capture, 2, phase::round_intro);
+	at(capture, 3, phase::fight);
 }
 
-// Rounds stand 1-2 when a double K.O. raises both counts in one update, to 2-3 (the score a lobby set refused at boundary
-// 22327 with outcome none while the game showed the round result). The right side alone has the three rounds to win: an end
-// naming it is the result, and the same end read as a draw, a left win or no winner is refused.
-static void drawn_round_at_match_point()
+PBD_TEST(PbdMatchRecording, EveryRoundAndTheResultAreRecorded)
+{
+	lifecycle capture;
+	check(capture.begin(2, 1000, 400, 3, true).values[0].type == kind::clean_start);
+	check(at(capture, 1000, phase::loading).count == 0);
+	check(at(capture, 1010, phase::vs).values[0].boundary == 1010);
+	check(at(capture, 1011, phase::vs).count == 0);
+	check(at(capture, 1100, phase::character_intro).values[0].type == kind::intro);
+	u32 boundary = 1500;
+	u32 left = 0, right = 0;
+	for (u32 round = 1; round <= 4; ++round)
+	{
+		const auto start = at(capture, boundary, phase::round_intro);
+		check(start.count == 1 && start.values[0].type == kind::round_start && start.values[0].round == round);
+		const u32 fight = boundary + round * 7; // Native transitions can have different intro lengths.
+		const auto fighting = at(capture, fight, phase::fight);
+		check(fighting.count == 1 && fighting.values[0].type == kind::round_fight && fighting.values[0].boundary == fight);
+		check(at(capture, fight + 1, phase::fight).count == 0);
+		if (round == 2)
+			++right;
+		else
+			++left;
+		const auto ended = at(capture, fight + 2, phase::round_result, left, right, true);
+		check(ended.count == 1 && ended.values[0].boundary == fight + 1 && ended.values[0].type == kind::round_end);
+		boundary = fight + 100;
+	}
+	const auto end = at(capture, boundary, phase::match_end, 3, 1, true, winner::left);
+	check(end.count == 1 && end.values[0].type == kind::match_end && capture.complete());
+	check(end.values[0].score_left == 3 && end.values[0].score_right == 1);
+}
+
+// Rounds stand 1-2 when a double K.O. raises both counts in one update, to 2-3. The right side alone has the three rounds
+// to win: an end naming it is the result, and the same end read as a draw, a left win or no winner is refused.
+PBD_TEST(PbdMatchRecording, ADoubleKnockoutAtMatchPointNamesTheSideWithTheRoundsToWin)
 {
 	for (const winner claimed : {winner::right, winner::draw, winner::left, winner::none})
 	{
@@ -74,68 +81,123 @@ static void drawn_round_at_match_point()
 	}
 }
 
-PBD_TEST(PbdMatchRecording, Checks)
+PBD_TEST(PbdMatchRecording, ScenesAndPendingStatesNameThePhase)
 {
-	{
-		check(classify(8, 999, false).value == phase::vs);
-		check(classify(17, 1, false).value == phase::character_intro);
-		check(classify(17, 2, false).value == phase::character_intro);
-		check(classify(17, 4, false).value == phase::round_intro);
-		check(classify(17, 5, false).value == phase::fight);
-		check(classify(17, 6, false).value == phase::round_result);
-		check(classify(16, 0, true).value == phase::round_result);
-		check(!classify(17, 39, false).verified);
-	}
-	round_lifecycle_recording();
+	check(classify(8, 999, false).value == phase::vs);
+	check(classify(17, 1, false).value == phase::character_intro);
+	check(classify(17, 2, false).value == phase::character_intro);
+	check(classify(17, 4, false).value == phase::round_intro);
+	check(classify(17, 5, false).value == phase::fight);
+	check(classify(17, 6, false).value == phase::round_result);
+	check(classify(16, 0, true).value == phase::round_result);
+	check(!classify(17, 39, false).verified);
+}
+
+PBD_TEST(PbdMatchRecording, AMissingLoadPhaseOrRoundIsRefused)
+{
+	lifecycle capture;
+	check(capture.begin(1, 0, 0, 3, false).refused == refusal::clean_load_missing);
+	capture.begin(1, 0, 0, 3, true);
+	check(capture.observe({0, phase::vs, false}).refused == refusal::phase_unverified);
+	capture.begin(1, 0, 0, 3, true);
+	at(capture, 0, phase::vs);
+	at(capture, 1, phase::character_intro);
+	check(at(capture, 2, phase::fight).refused == refusal::round_order);
+	check(!capture.complete());
+}
+
+PBD_TEST(PbdMatchRecording, AnUnknownPhaseIsRefused)
+{
+	lifecycle capture;
+	capture.begin(1, 0, 0, 1, true);
+	check(at(capture, 0, static_cast<phase>(255)).refused == refusal::phase_unverified);
+}
+
+PBD_TEST(PbdMatchRecording, AMatchMayEndAtTheLastTick)
+{
+	lifecycle capture;
+	play_to_fight(capture);
+	at(capture, 4, phase::round_result, 1, 0, true);
+	check(at(capture, max_ticks, phase::match_end, 1, 0, true, winner::left).count == 1);
+	check(capture.complete());
+}
+
+PBD_TEST(PbdMatchRecording, AReplayedBoundaryIsIgnoredAndADoubleKnockoutDrawsTheMatch)
+{
+	lifecycle capture;
+	play_to_fight(capture);
+	const auto ignored = capture.observe({1, phase::vs, true, true});
+	check(ignored.count == 0 && capture.active());
+	// A drawn round raises both counts in one update; both at the rounds to win is a drawn match.
+	const auto result = at(capture, 4, phase::round_result, 1, 1, true);
+	check(result.count == 1 && result.refused == refusal::none);
+	check(at(capture, 5, phase::match_end, 1, 1, true, winner::draw).count == 1);
+	check(capture.complete());
+}
+
+PBD_TEST(PbdMatchRecording, AClosedRoundWithoutAResultIsRefused)
+{
+	lifecycle capture;
+	play_to_fight(capture);
+	// A closed round that raised neither count has no result.
+	check(at(capture, 4, phase::round_result, 0, 0, true).refused == refusal::outcome_invalid);
+	check(!capture.complete());
+}
+
+PBD_TEST(PbdMatchRecording, ARoundResultThatCannotBeReadAtFirstIsTakenFromALaterUpdate)
+{
+	lifecycle capture;
+	play_to_fight(capture);
+	const auto unread = at(capture, 4, phase::round_result);
+	check(unread.refused == refusal::none && unread.count == 0 && capture.active() && capture.may_be_decided() && !capture.round_wins());
+	const auto read = at(capture, 5, phase::round_result, 1, 0, true);
+	check(read.count == 1 && read.values[0].type == kind::round_end && read.values[0].round == 1 && read.values[0].boundary == 3 &&
+		  capture.match_decided() && !capture.round_lost());
+	check(at(capture, 6, phase::match_end, 1, 0, true, winner::left).count == 1 && capture.complete());
+}
+
+PBD_TEST(PbdMatchRecording, AnUnreadRoundIsScoredAtTheNextRoundAndTwoAtOnceLoseOneRow)
+{
+	for (const bool through_next_round : {false, true})
 	{
 		lifecycle capture;
-		check(capture.begin(1, 0, 0, 3, false).refused == refusal::clean_load_missing);
 		capture.begin(1, 0, 0, 3, true);
-		check(capture.observe({0, phase::vs, false}).refused == refusal::phase_unverified);
-		capture.begin(1, 0, 0, 3, true);
-		at(capture, 0, phase::vs);
-		at(capture, 1, phase::character_intro);
-		check(at(capture, 2, phase::fight).refused == refusal::round_order);
-		check(!capture.complete());
-	}
-	{
-		lifecycle capture;
-		capture.begin(1, 0, 0, 1, true);
-		check(at(capture, 0, static_cast<phase>(255)).refused == refusal::phase_unverified);
-		capture.begin(1, 0, 0, 1, true);
 		at(capture, 0, phase::vs);
 		at(capture, 1, phase::character_intro);
 		at(capture, 2, phase::round_intro);
 		at(capture, 3, phase::fight);
-		at(capture, 4, phase::round_result, 1, 0, true);
-		check(at(capture, max_ticks, phase::match_end, 1, 0, true, winner::left).count == 1);
-		check(capture.complete());
+		check(at(capture, 4, phase::round_result).refused == refusal::none);
+		if (!through_next_round)
+		{
+			const auto next = at(capture, 5, phase::round_intro, 0, 1, true);
+			check(next.count == 2 && next.values[0].type == kind::round_end && next.values[0].round == 1 && next.values[1].round == 2);
+			continue;
+		}
+		check(at(capture, 5, phase::round_intro).count == 1);
+		check(at(capture, 6, phase::fight).count == 1);
+		const auto both = at(capture, 7, phase::round_result, 1, 1, true);
+		check(both.refused == refusal::none && both.count == 1 && both.values[0].round == 2 && capture.round_lost());
 	}
+}
+
+PBD_TEST(PbdMatchRecording, TheConfirmedRoundsDecideAMatchWhoseEndCannotBeReadAndAContradictionIsRefused)
+{
+	for (const int variant : {0, 1, 2, 3, 4})
 	{
 		lifecycle capture;
-		capture.begin(1, 0, 0, 1, true);
-		at(capture, 0, phase::vs);
-		at(capture, 1, phase::character_intro);
-		at(capture, 2, phase::round_intro);
-		at(capture, 3, phase::fight);
-		const auto ignored = capture.observe({1, phase::vs, true, true});
-		check(ignored.count == 0 && capture.active());
-		// A drawn round raises both counts in one update; both at the rounds to win is a drawn match.
-		const auto result = at(capture, 4, phase::round_result, 1, 1, true);
-		check(result.count == 1 && result.refused == refusal::none);
-		check(at(capture, 5, phase::match_end, 1, 1, true, winner::draw).count == 1);
-		check(capture.complete());
+		play_to_fight(capture);
+		at(capture, 4, phase::round_result, 1, 0, variant != 4);
+		// Unread; unread with a winner that disagrees; a read score that disagrees; a round that never was read.
+		const auto end = variant == 0 ? at(capture, 5, phase::match_end) :
+		                 variant == 1 ? at(capture, 5, phase::match_end, 0, 0, false, winner::left) :
+		                 variant == 2 ? at(capture, 5, phase::match_end, 0, 0, false, winner::right) :
+		                 variant == 3 ? at(capture, 5, phase::match_end, 0, 1, true, winner::right) :
+		                                at(capture, 5, phase::match_end, 0, 0, false, winner::left);
+		if (variant < 2)
+			check(capture.complete() && end.values[0].outcome == winner::left && end.values[0].score_left == 1);
+		else
+			check(!capture.complete() && end.refused == (variant == 2    ? refusal::outcome_invalid :
+															variant == 3 ? refusal::score_invalid :
+																		   refusal::result_unverified));
 	}
-	{
-		lifecycle capture;
-		capture.begin(1, 0, 0, 1, true);
-		at(capture, 0, phase::vs);
-		at(capture, 1, phase::character_intro);
-		at(capture, 2, phase::round_intro);
-		at(capture, 3, phase::fight);
-		// A closed round that raised neither count has no result.
-		check(at(capture, 4, phase::round_result, 0, 0, true).refused == refusal::outcome_invalid);
-		check(!capture.complete());
-	}
-	drawn_round_at_match_point();
 }

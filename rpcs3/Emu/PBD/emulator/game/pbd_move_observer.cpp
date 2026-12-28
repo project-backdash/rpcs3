@@ -24,6 +24,14 @@ namespace pbd::move_observer
 {
 	bool g_armed = false;
 
+	bool write_result(const std::string& path, const trace_result& result)
+	{
+		const std::string text = fmt::format("{\"records\":%u,\"confirmed\":%u,\"failed\":%s,\"closed\":%s}\n", result.records,
+			result.confirmed, result.failed ? "true" : "false", result.closed ? "true" : "false");
+		fs::pending_file out(path);
+		return out.file && out.file.write_checked(text.data(), text.size()) == text.size() && out.commit(true, true);
+	}
+
 	namespace
 	{
 		namespace tr = pbd::tick_rows;
@@ -33,6 +41,9 @@ namespace pbd::move_observer
 		constexpr std::size_t ring_rows = 1u << 13;
 		constexpr std::size_t batch_rows = 1024;
 		constexpr auto write_period = std::chrono::milliseconds(100);
+		// The result says how far the rows reach. A game that ends without closing its trace loses the rows after the last
+		// one, so once a second is often enough.
+		constexpr auto result_period = std::chrono::seconds(1);
 
 		bool read(u32 address, void* out, u32 size)
 		{
@@ -48,7 +59,8 @@ namespace pbd::move_observer
 			std::string result_path;
 			std::vector<row> batch = std::vector<row>(batch_rows);
 			u64 written = 0;
-			u32 reported_confirmed = ~0u;
+			u32 confirmed = 0, reported_confirmed = 0;
+			std::chrono::steady_clock::time_point next_result{};
 			bool write_failed = false;
 			// A row the game thread could not read; set there, read here.
 			std::atomic<bool> read_failed{false};
@@ -63,36 +75,33 @@ namespace pbd::move_observer
 				constexpr u32 width = tr::words * sizeof(u32), version = tr::format_version;
 				result_path = path + ".result.json";
 				output.open(path, fs::write_new + fs::isfile);
-				return output && output.write(magic, 8) == 8 && output.write(&width, 4) == 4 && output.write(&version, 4) == 4 &&
-				       write_result(0, false);
+				return output.write_checked(magic, 8) == 8 && output.write_checked(&width, 4) == 4 && output.write_checked(&version, 4) == 4 &&
+				       report(false);
 			}
 
 			// `confirmed` was read before the rows below it were written, so the file holds every row it names.
-			bool write_result(u32 confirmed, bool closed)
+			bool report(bool closed)
 			{
-				const bool failed = write_failed || read_failed || game.rows().lost();
-				const std::string text = fmt::format("{\"records\":%u,\"confirmed\":%u,\"failed\":%s,\"closed\":%s}\n", written,
-					confirmed, failed ? "true" : "false", closed ? "true" : "false");
-				fs::file result(result_path, fs::rewrite);
-				return result && result.write(text.data(), text.size()) == text.size();
+				return write_result(result_path, {written, confirmed, write_failed || read_failed || game.rows().lost(), closed});
 			}
 
 			void drain()
 			{
-				const u32 confirmed = game.rows().confirmed();
+				confirmed = game.rows().confirmed();
 				for (std::size_t n; (n = game.rows().drain(batch.data(), batch.size())) != 0;)
 				{
 					for (std::size_t i = 0; i < n; ++i)
 						batch[i][0] = static_cast<u32>(written + i);
-					if (output.write(batch.data(), n * sizeof(row)) != n * sizeof(row))
+					if (output.write_checked(batch.data(), n * sizeof(row)) != n * sizeof(row))
 						write_failed = true;
 					written += n;
 				}
-				if (confirmed != reported_confirmed)
+				if (const auto now = std::chrono::steady_clock::now(); confirmed != reported_confirmed && now >= next_result)
 				{
-					reported_confirmed = confirmed;
-					if (!write_result(confirmed, false))
-						write_failed = true;
+					next_result = now + result_period;
+					// Refused while a reader keeps the last one open. The next says more, and the rows are not harmed.
+					if (report(false))
+						reported_confirmed = confirmed;
 				}
 			}
 
@@ -126,42 +135,12 @@ namespace pbd::move_observer
 			if (c->writer.joinable())
 				c->writer.join();
 			c->drain();
-			c->output.sync();
+			if (!c->output.sync_checked())
+				c->write_failed = true;
 			c->output.close();
-			if (!c->write_result(c->reported_confirmed == ~0u ? 0 : c->reported_confirmed, true))
+			if (!c->report(true))
 				pbd_move_log.error("Move trace: could not write its result.");
 			delete c;
-		}
-
-		// The row of `tick`, which has just run: both fighters' actors and movesets and the match facts, read and copied.
-		row sample_row(capture& c, u32 tick) noexcept
-		{
-			std::array<std::array<u32, tr::fighter_words>, 2> fighters{};
-			for (u32 side = 0; side < 2; ++side)
-			{
-				std::array<u8, tr::actor_bytes> actor{};
-				std::array<u8, tr::moveset_header_bytes> own{}, running{};
-				if (!read(pbd::replay_memory::actors + side * pbd::replay_memory::actor_stride, actor.data(), tr::actor_bytes))
-				{
-					c.read_failed = true;
-					continue;
-				}
-				const u32 own_set = tr::be32(actor.data(), 0x50), move_set = tr::be32(actor.data(), 0xbc);
-				const bool own_read = own_set && read(own_set, own.data(), tr::moveset_header_bytes);
-				const bool running_read = move_set && read(move_set, running.data(), tr::moveset_header_bytes);
-				fighters[side] = tr::fighter(actor.data(), own_read ? own.data() : nullptr, running_read ? running.data() : nullptr);
-			}
-			std::array<u8, 12> facts_bytes{};
-			std::array<u32, tr::fact_words> facts{~0u, ~0u, ~0u, ~0u, ~0u};
-			if (read(tr::ground_distance, facts_bytes.data(), 8))
-			{
-				facts[4] = tr::be32(facts_bytes.data(), 0);
-				facts[0] = tr::be32(facts_bytes.data(), 4);
-			}
-			if (read(tr::phase, facts_bytes.data(), 12))
-				for (u32 i = 0; i < 3; ++i)
-					facts[1 + i] = tr::be32(facts_bytes.data(), 4 * i);
-			return tr::make(tick, facts, fighters);
 		}
 	} // namespace
 
@@ -197,8 +176,7 @@ namespace pbd::move_observer
 		}
 		try
 		{
-			const auto utf8 = (*g_folder / *name).u8string();
-			const std::string path(utf8.begin(), utf8.end());
+			const auto path = pbd::env::to_utf8(*g_folder / *name);
 			auto c = std::make_unique<capture>();
 			if (!c->open(path))
 			{
@@ -224,7 +202,10 @@ namespace pbd::move_observer
 			return;
 		g_capture->game.boundary(tick, [](u32 ran)
 			{
-				return sample_row(*g_capture, ran);
+				const auto row = tr::sample(ran, read);
+				if (!row.complete)
+					g_capture->read_failed = true;
+				return row.values;
 			});
 	}
 

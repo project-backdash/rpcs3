@@ -6,7 +6,7 @@ using pbd::practice::advantage_tone;
 using pbd::practice::advantage_tone_of;
 using pbd::test::check;
 
-PBD_TEST(PbdAdvantageTone, NumericBoundaries)
+PBD_TEST(PbdAdvantageTone, AnAdvantagesColourFollowsItsFrames)
 {
 	check(advantage_tone_of("+1") == advantage_tone::green);
 	check(advantage_tone_of("0") == advantage_tone::plain);

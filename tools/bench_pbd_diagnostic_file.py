@@ -43,6 +43,8 @@ int main()
         if (a < 0 || b < 0) return 2;
         if (pass) { raw.push_back(a); bounded.push_back(b); }
     }
+    // Each pass writes every row once to each sink, including the warmup.
+    if (counter::bytes != 2 * 9 * rows * row.size()) return 3;
     std::sort(raw.begin(), raw.end());
     std::sort(bounded.begin(), bounded.end());
     std::cout << "rows_per_sample=" << rows << " row_bytes=" << row.size()
@@ -71,8 +73,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pbd-diagnostic-bench-", dir=ROOT) as temp:
         source, binary = Path(temp) / "bench.cpp", Path(temp) / "bench.exe"
         source.write_text(SOURCE, encoding="utf-8")
+        pbd = ROOT / "rpcs3/Emu/PBD"
         done = subprocess.run([compiler, "/nologo", "/O2", "/EHsc", "/std:c++20", f"/I{ROOT / 'rpcs3'}",
-                               str(source), f"/Fe:{binary}"], cwd=temp, env=env, capture_output=True, text=True)
+                               str(source), str(pbd / "platform/pbd_environment.cpp"),
+                               str(pbd / "core/session/pbd_environment_snapshot.cpp"),
+                               str(pbd / "core/session/pbd_diagnostic_budget.cpp"), f"/Fe:{binary}"], cwd=temp, env=env,
+                              capture_output=True, text=True, timeout=90)
         if done.returncode:
             raise RuntimeError(done.stdout + done.stderr)
         result = subprocess.run([str(binary)], cwd=temp, capture_output=True, text=True, check=True, timeout=30)

@@ -19,6 +19,7 @@ namespace pbd::versus
 	// Offline cellPad reads share one director, sampled at most once per 10 ms; other reads reuse its output.
 	// Unsupported titles and ports return no override.
 	port_word at_read(u32 port) noexcept;
-	// Consumes a local direct-load request only at the authenticated main frame boundary.
+	// Loads the rematch the players asked for, on the game's main thread at its frame boundary. The caller stops the game when
+	// this returns false.
 	bool frame_boundary(ppu_thread& owner, u32 address) noexcept;
 } // namespace pbd::versus

@@ -1,25 +1,27 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_steps.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 
+namespace movement = pbd::practice::movement;
+
 // Sample both fighters after controls; advancing dummy frames teach the resting stance, and move changes enter the capture.
-void pbd::session_runtime::practice_steps::practice_read_moves(u32 index)
+void pbd::session_runtime::dummy_move_reader::read_moves(u32 index)
 {
-	namespace movement = pbd::practice::movement;
-	practice.dummy.rest.reset();
-	u32 p1_link = 0, p2_link = 0;
-	const bool paired = engine.session.in_match && read_word(game_address::actor(0) + pbd::replay_memory::actor_opponent, p1_link) && p1_link == game_address::actor(1) &&
-	                    read_word(game_address::actor(1) + pbd::replay_memory::actor_opponent, p2_link) && p2_link == game_address::actor(0);
+	dummy.rest.reset();
+	const bool paired = in_match && fighters_linked();
 	for (u32 side = 0; side < 2; ++side)
 	{
-		auto& sample = practice.movement.moves[side];
+		auto& sample = movement.moves[side];
 		sample.reset();
 		if (!paired)
 			continue;
 		const u32 actor = side ? game_address::actor(1) : game_address::actor(0);
 		u32 moveset = 0, table = 0, count = 0, entry = 0, other = 0;
-		if (!read_word(actor + 0x50, moveset) || !moveset || !read_word(moveset + 0x1e0, table) || !read_word(moveset + 0x1e4, count) ||
-			!read_word(actor + 0xc0, entry) || !read_word(actor + 0xc4, other))
+		if (!read_word(actor + actor_field::moveset, moveset) || !moveset || !read_word(moveset + moveset_field::moves, table) ||
+			!read_word(moveset + moveset_field::move_count, count) ||
+			!read_word(actor + actor_field::move_entry, entry) || !read_word(actor + actor_field::move, other))
 			continue;
 		const auto current = movement::move_index(table, count, entry);
 		if (!current)
@@ -28,44 +30,89 @@ void pbd::session_runtime::practice_steps::practice_read_moves(u32 index)
 		sample = practice_move_sample{*current, movement::move_index(table, count, other).value_or(0xffffffffu),
 			((u64{moveset} << 32) | table) ^ (u64{count} << 16)};
 	}
-	const auto& dummy = practice.movement.moves[1];
-	if (dummy && dummy->identity != practice.movement.rest.identity)
+	const auto& dummy_sample = movement.moves[1];
+	if (dummy_sample && dummy_sample->identity != movement.rest.identity)
 	{
-		practice.movement.rest.reset(dummy->identity);
-		practice.dummy.caps = 0;
-		practice.dummy.facing.caps = 0;
-		practice.dummy.facing.proven = false;
+		movement.rest.reset(dummy_sample->identity);
+		dummy.caps = 0;
+		dummy.facing_caps = 0;
+		dummy.facing_proven = false;
 	}
-	read_dummy_facing(paired);
-	learn_dummy_rest(index, dummy);
-	if (!practice.inputs.active())
+	dummy.read_facing(paired);
+	learn_dummy_rest(index, dummy_sample);
+	if (!inputs.active())
 		return;
 	for (u32 side = 0; side < 2; ++side)
 	{
-		const auto& sample = practice.movement.moves[side];
+		const auto& sample = movement.moves[side];
 		const auto seen = sample ? std::optional<std::pair<u32, u32>>(std::pair<u32, u32>{sample->entry, sample->other}) : std::nullopt;
-		if (seen == practice.movement.moves_logged[side])
+		if (seen == movement.moves_logged[side])
 			continue;
-		practice.movement.moves_logged[side] = seen;
-		const auto number = [](std::optional<u32> value)
+		movement.moves_logged[side] = seen;
+		const auto known = [](std::optional<u32> value)
 		{
-			return value && *value != 0xffffffffu ? std::to_string(*value) : std::string("null");
+			return value && *value != 0xffffffffu ? value : std::nullopt;
 		};
-		const std::string rest = side == 0 ? std::string() : fmt::format(",\"rest\":%s%s", practice.dummy.rest ? json_bool(*practice.dummy.rest) : "null", practice_facing_json());
-		practice.inputs.append(fmt::format("{\"type\":\"move\",\"frame\":%u,\"boundary\":%u,\"port\":%u,\"move\":%s,\"move_c4\":%s%s}\n",
-			practice.input_frame, index, side + 1, number(seen ? std::optional<u32>(seen->first) : std::nullopt),
-			number(seen ? std::optional<u32>(seen->second) : std::nullopt), rest));
+		pbd::json::object_writer row;
+		row.string("type", "move")
+			.integer("frame", input_frame)
+			.integer("boundary", index)
+			.integer("port", side + 1)
+			.integer("move", known(seen ? std::optional<u32>(seen->first) : std::nullopt))
+			.integer("move_c4", known(seen ? std::optional<u32>(seen->second) : std::nullopt));
+		if (side != 0)
+			row.boolean("rest", dummy.rest)
+				.fields(dummy.facing_fields());
+		inputs.append(row.line());
 	}
 }
 
-void pbd::session_runtime::practice_steps::read_dummy_facing(bool paired)
+void pbd::session_runtime::dummy_move_reader::learn_dummy_rest(u32 index, const std::optional<practice_move_sample>& sample)
 {
-	namespace movement = pbd::practice::movement;
+	// Neutral port input teaches only an unhurt stance. A game-driven dummy teaches after the bounded get-up wait,
+	// so a knockdown held on one move entry cannot become a resting stance.
+	if (frame_advanced)
+	{
+		if (dummy.hit)
+		{
+			dummy.since_hit = 0;
+			dummy.recovering = true;
+		}
+		else if (dummy.since_hit < movement::settle_cap_frames)
+			++dummy.since_hit;
+	}
+	const u32 driver = dummy.driver;
+	const bool game_driven = driver < pbd::practice::dummy_action::controller;
+	const bool contact = contacts.watching && contacts.tracker.pending;
+	const bool hurt = dummy.hit || movement.pause.active || dummy.recovering || contact;
+	const bool port_watched = driver == pbd::practice::dummy_action::controller &&
+	                          ((route.controlled && !route.getup) || contacts.watching);
+	const auto teach = game_driven ?
+	                       (dummy.since_hit >= movement::settle_cap_frames && !contact ? movement::teacher::game : movement::teacher::none) :
+	                   port_watched && !hurt ? movement::teacher::port :
+	                                           movement::teacher::none;
+	if (frame_advanced && (game_driven || port_watched) &&
+		movement.rest.observe(sample ? std::optional<u32>(sample->entry) : std::nullopt,
+			game_driven || completed.words[1] == 0, teach))
+		dummy.log(practice_row("dummy_rest_learned", index)
+				.integer("move", sample->entry)
+				.integer("entries", static_cast<u32>(movement.rest.count))
+				.boolean("game", game_driven)
+				.line());
+	// Once the reading is in use an unreadable sample is not rest, so a thrown fighter's foreign moves never end a gate
+	// early; caps still bound the wait.
+	if (movement.rest.learned() && dummy.caps < settle_distrust_caps)
+		dummy.rest = sample && movement.rest.resting(sample->entry, hurt);
+	if (dummy.rest != false)
+		dummy.recovering = false;
+}
+
+void pbd::session_runtime::practice_dummy::read_facing(bool paired)
+{
 	// The dummy's facing toward P1 from its yaw and both world positions; an insane float leaves it unknown.
-	constexpr u32 yaw = 0x74, facing_16 = 0x7a, world_x = 0x760, world_z = 0x768;
-	practice.dummy.facing.verdict = movement::facing::unknown;
-	practice.dummy.facing.error.reset();
-	practice.dummy.facing.error16.reset();
+	facing.verdict = movement::facing::unknown;
+	facing.error.reset();
+	facing.error16.reset();
 	if (paired)
 	{
 		const auto coordinate = [&](u32 address) -> std::optional<float>
@@ -76,71 +123,36 @@ void pbd::session_runtime::practice_steps::read_dummy_facing(bool paired)
 			const float value = std::bit_cast<float>(bits);
 			return std::isfinite(value) && std::abs(value) <= 7000000.f ? std::optional<float>(value) : std::nullopt;
 		};
-		const auto x = coordinate(game_address::actor(1) + world_x), z = coordinate(game_address::actor(1) + world_z);
-		const auto p1_x = coordinate(game_address::actor(0) + world_x), p1_z = coordinate(game_address::actor(0) + world_z);
+		const auto x = coordinate(game_address::actor(1) + actor_field::world_x), z = coordinate(game_address::actor(1) + actor_field::world_z);
+		const auto p1_x = coordinate(game_address::actor(0) + actor_field::world_x), p1_z = coordinate(game_address::actor(0) + actor_field::world_z);
 		u32 yaw_bits = 0;
 		be_t<s16> facing16{};
 		if (x && z && p1_x && p1_z)
 		{
-			if (read_word(game_address::actor(1) + yaw, yaw_bits))
-				practice.dummy.facing.error = movement::facing_error_degrees(std::bit_cast<float>(yaw_bits), *x, *z, *p1_x, *p1_z);
-			if (vm::try_access(game_address::actor(1) + facing_16, &facing16, sizeof(facing16), false))
-				practice.dummy.facing.error16 = movement::facing_error_degrees(movement::facing16_yaw(static_cast<s16>(facing16)), *x, *z, *p1_x, *p1_z);
+			if (read_word(game_address::actor(1) + actor_field::yaw, yaw_bits))
+				facing.error = movement::facing_error_degrees(std::bit_cast<float>(yaw_bits), *x, *z, *p1_x, *p1_z);
+			if (vm::try_access(game_address::actor(1) + actor_field::facing, &facing16, sizeof(facing16), false))
+				facing.error16 = movement::facing_error_degrees(movement::facing16_yaw(static_cast<s16>(facing16)), *x, *z, *p1_x, *p1_z);
 		}
-		if (practice.dummy.facing.caps < rollback_engine::settle_distrust_caps)
-			practice.dummy.facing.verdict = movement::facing_verdict(practice.dummy.facing.error ?
-																		 practice.dummy.facing.error :
-																		 practice.dummy.facing.error16);
+		if (facing_caps < settle_distrust_caps)
+			facing.verdict = movement::facing_verdict(facing.error ? facing.error : facing.error16);
 	}
 }
 
-void pbd::session_runtime::practice_steps::learn_dummy_rest(u32 index, const std::optional<practice_move_sample>& dummy)
+// The facing verdict and the yaw/16-bit facing errors toward P1, in degrees, as fields the dummy's rows share.
+pbd::json::object_writer pbd::session_runtime::practice_dummy::facing_fields() const
 {
-	namespace movement = pbd::practice::movement;
-	// Neutral port input teaches only an unhurt stance. A game-driven dummy teaches after the bounded get-up wait,
-	// so a knockdown held on one move entry cannot become a resting stance.
-	if (practice.frame_advanced)
+	const bool set_aside = facing_caps >= settle_distrust_caps;
+	pbd::json::object_writer fields;
+	const auto degrees = [&fields](std::string_view name, std::optional<float> value)
 	{
-		if (practice.dummy.hit)
-		{
-			practice.dummy.since_hit = 0;
-			practice.dummy.recovering = true;
-		}
-		else if (practice.dummy.since_hit < movement::settle_cap_frames)
-			++practice.dummy.since_hit;
-	}
-	const u32 driver = practice.dummy.driver;
-	const bool game_driven = driver < movement::dummy_action_controller;
-	const bool contact = practice.contact.watching && practice.contact.tracker.pending;
-	const bool hurt = practice.dummy.hit || practice.movement.pause.active || practice.dummy.recovering || contact;
-	const bool port_watched = driver == movement::dummy_action_controller &&
-	                          ((practice.native.route.controlled && !practice.native.route.getup) || practice.contact.watching);
-	const auto teach = game_driven ?
-	                       (practice.dummy.since_hit >= movement::settle_cap_frames && !contact ? movement::teacher::game : movement::teacher::none) :
-	                   port_watched && !hurt ? movement::teacher::port :
-	                                           movement::teacher::none;
-	if (practice.frame_advanced && (game_driven || port_watched) &&
-		practice.movement.rest.observe(dummy ? std::optional<u32>(dummy->entry) : std::nullopt,
-			game_driven || practice.history_words[1] == 0, teach))
-		practice_dummy_log(fmt::format("{\"type\":\"dummy_rest_learned\",\"boundary\":%u,\"move\":%u,\"entries\":%u,\"game\":%s}\n",
-			index, dummy->entry, static_cast<u32>(practice.movement.rest.count), json_bool(game_driven)));
-	// Once the reading is in use an unreadable sample is not rest, so a thrown fighter's foreign moves never end a gate
-	// early; caps still bound the wait.
-	if (practice.movement.rest.learned() && practice.dummy.caps < rollback_engine::settle_distrust_caps)
-		practice.dummy.rest = dummy && practice.movement.rest.resting(dummy->entry, hurt);
-	if (practice.dummy.rest != false)
-		practice.dummy.recovering = false;
-}
-
-// The facing verdict and the yaw/16-bit facing errors toward P1, in degrees.
-std::string pbd::session_runtime::practice_steps::practice_facing_json()
-{
-	const auto degrees = [](std::optional<float> value)
-	{
-		return value ? fmt::format("%.1f", static_cast<double>(*value)) : std::string("null");
+		if (value)
+			fields.fixed(name, *value, 1);
+		else
+			fields.null(name);
 	};
-	const bool set_aside = practice.dummy.facing.caps >= rollback_engine::settle_distrust_caps;
-	return fmt::format(",\"facing\":\"%s\",\"yaw_error\":%s,\"facing16_error\":%s",
-		set_aside ? "set_aside" : pbd::practice::movement::facing_text(practice.dummy.facing.verdict),
-		degrees(practice.dummy.facing.error), degrees(practice.dummy.facing.error16));
+	fields.string("facing", set_aside ? "set_aside" : pbd::practice::movement::facing_text(facing.verdict));
+	degrees("yaw_error", facing.error);
+	degrees("facing16_error", facing.error16);
+	return fields;
 }

@@ -2,7 +2,6 @@
 #include "RSXDisplayEngine.h"
 #include "RSXDisplayOutput.h"
 #include "RSXPowerMgmt.h"
-#include "Emu/PBD/emulator/session/pbd_ordinary_metrics.h"
 #include "Emu/PBD/emulator/display/pbd_frame_presentation.h"
 #include "Emu/PBD/core/replay/pbd_replay_pacing.h"
 #include "Emu/PBD/emulator/display/pbd_present_pacing.h"
@@ -117,7 +116,6 @@ namespace rsx
 	void display_engine::handle_emu_flip(u32 buffer)
 	{
 		m_pump->pbd_publish_debug_state();
-		::pbd::ordinary_metrics::scope measure_request(4, "guest_flip_request");
 		if (m_queued_flip.in_progress)
 		{
 			// Rescursion not allowed!
@@ -143,7 +141,7 @@ namespace rsx
 		case frame_limit_type::_50: limit = 50.; break;
 		case frame_limit_type::_60: limit = 60.; break;
 		case frame_limit_type::_120: limit = 120.; break;
-		case frame_limit_type::display_rate: limit = ::pbd::display_rate::frame_limit(cached_refresh_rate()); break;
+		case frame_limit_type::display_rate: limit = pbd::display_rate::frame_limit(cached_refresh_rate()); break;
 		case frame_limit_type::_auto: limit = static_cast<double>(g_cfg.video.vblank_rate); break;
 		case frame_limit_type::_ps3: limit = 0.; break;
 		case frame_limit_type::infinite: limit = 0.; break;
@@ -222,9 +220,9 @@ namespace rsx
 
 		last_guest_flip_timestamp = get_system_time() - 1000000;
 		flip_status = CELL_GCM_DISPLAY_FLIP_STATUS_DONE;
-		if (::pbd::frame_presentation::queue_tags_enabled())
-			::pbd::frame_presentation::tag_trace::get().token_state("guest_completion_delivered", m_queued_flip.pbd_token,
-				int_flip_index + ::pbd::frame_presentation::flip_base.load(std::memory_order_acquire));
+		if (pbd::frame_presentation::queue_tags_enabled())
+			pbd::frame_presentation::tag_trace::get().token_state("guest_completion_delivered", m_queued_flip.pbd_token,
+				int_flip_index + pbd::frame_presentation::flip_base.load(std::memory_order_acquire));
 
 		m_queued_flip.in_progress = false;
 
@@ -260,7 +258,7 @@ namespace rsx
 		}
 	}
 
-	display_flip_info_t& display_engine::queue_frame(const context* ctx, u32 buffer, const ::pbd::frame_presentation::frame_tag_queue::record& token)
+	display_flip_info_t& display_engine::queue_frame(const context* ctx, u32 buffer, const pbd::frame_presentation::frame_tag_queue::record& token)
 	{
 		m_queued_flip.stats = ctx->stats;
 		m_queued_flip.push(buffer, token);
@@ -314,7 +312,6 @@ namespace rsx
 
 	void display_engine::post_vblank_event(u64 post_event_time)
 	{
-		::pbd::ordinary_metrics::producer("vblank_post_attempt", 0, static_cast<u64>(m_pump->isHLE), post_event_time);
 		vblank_count++;
 
 		if (m_pump->isHLE)
@@ -422,14 +419,14 @@ namespace rsx
 						}
 
 						post_vblank_event(post_event_time);
-						::pbd::present_pacing::period_us.store(static_cast<u32>(vblank_period / vblank_rate), std::memory_order_relaxed);
-						::pbd::present_pacing::vblank_us.store(post_event_time, std::memory_order_release);
+						pbd::present_pacing::period_us.store(static_cast<u32>(vblank_period / vblank_rate), std::memory_order_relaxed);
+						pbd::present_pacing::vblank_us.store(post_event_time, std::memory_order_release);
 						m_pump->pbd_pacing.scheduled.fetch_add(1, std::memory_order_relaxed);
 
 						// PBD time sync: move the scheduled grid by one bounded step per vblank (see pbd_replay_pacing.h).
 						if (const s64 pending = m_pump->pbd_pacing.slew_us.load(std::memory_order_acquire))
 						{
-							const s64 step = std::clamp<s64>(pending, -::pbd::replay_pacing::slew_step_us, ::pbd::replay_pacing::slew_step_us);
+							const s64 step = std::clamp<s64>(pending, -pbd::replay_pacing::slew_step_us, pbd::replay_pacing::slew_step_us);
 							start_time += static_cast<u64>(step);
 							m_pump->pbd_pacing.slew_us.fetch_sub(step, std::memory_order_acq_rel);
 							m_pump->pbd_pacing.slewed_us.fetch_add(step, std::memory_order_relaxed);
@@ -485,7 +482,7 @@ namespace rsx
 				if (!m_frame_limit_logged.exchange(true))
 				{
 					perf_log.notice("PBD frame limiter: mode Display, display cap %.6f fps (reported refresh %.6f Hz, source %s; second frame limit %.6f fps, playback frame limit %u fps)",
-						::pbd::display_rate::frame_limit(result), result, refresh.source, g_cfg.video.second_frame_limit.get(),
+						pbd::display_rate::frame_limit(result), result, refresh.source, g_cfg.video.second_frame_limit.get(),
 						m_pump->pbd_pacing.player_rate.load(std::memory_order_acquire));
 				}
 				break;

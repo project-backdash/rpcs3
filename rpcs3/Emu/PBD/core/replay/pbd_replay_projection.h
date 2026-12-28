@@ -2,6 +2,7 @@
 
 #include "Emu/PBD/core/game/pbd_code_digest.h"
 #include "Emu/PBD/core/replay/pbd_replay_carry_types.h"
+#include "Emu/PBD/core/util/pbd_bytes.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -23,9 +24,7 @@ namespace pbd::replay_carry
 		// viewport and guest tangent as the projection distance, with the angle's multiplications reversed.
 		const auto word = [&](std::size_t offset)
 		{
-			const auto& bytes = carry.camera->bytes;
-			return std::uint32_t{bytes[offset]} << 24 | std::uint32_t{bytes[offset + 1]} << 16 |
-			       std::uint32_t{bytes[offset + 2]} << 8 | std::uint32_t{bytes[offset + 3]};
+			return bytes::be32(carry.camera->bytes.data() + offset);
 		};
 		const auto matrix_distance = word(0xd0);
 		const auto view_fov = word(0x1b4), distance_fov = word(0x3a4), aspect = word(0x274);
@@ -36,10 +35,10 @@ namespace pbd::replay_carry
 
 		namespace mem = replay_memory;
 		std::uint32_t radians{}, mode_threshold{}, wide_multiplier{}, scales[2]{}, minimum{}, width_factor{};
-		if (!read(mem::toc - 0x6cb0, radians) || !read(mem::toc - 0x6ce4, mode_threshold) ||
-			!read(mem::toc - 0x6c34, wide_multiplier) || !read(mem::toc - 0x6c38, scales[0]) ||
-			!read(mem::toc - 0x6c3c, scales[1]) || !read(mem::toc - 0x6efc, minimum) ||
-			!read(mem::toc - 0x6cb4, width_factor) || !valid_projection_distance(width_factor) ||
+		if (!read(mem::projection_radians, radians) || !read(mem::projection_wide_aspect, mode_threshold) ||
+			!read(mem::projection_wide_scale, wide_multiplier) || !read(mem::projection_scales[0], scales[0]) ||
+			!read(mem::projection_scales[1], scales[1]) || !read(mem::projection_minimum, minimum) ||
+			!read(mem::projection_width_factor, width_factor) || !valid_projection_distance(width_factor) ||
 			!valid_projection_distance(radians) || !valid_projection_distance(mode_threshold) ||
 			!valid_projection_distance(wide_multiplier) || !valid_projection_distance(minimum))
 			return {};

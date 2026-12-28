@@ -9,9 +9,7 @@
 #include "rpcs3qt/gs_frame.h"
 #include "Emu/Io/interception.h"
 #include "Emu/Io/mouse_config.h"
-#include "Emu/PBD/core/practice/pbd_practice_presentation.h"
-#include "Emu/PBD/core/practice/pbd_practice_mouse.h"
-#include "Emu/PBD/core/display/pbd_settings_runtime.h"
+#include "Input/pbd_menu_input.h"
 
 mouse_config g_cfg_mouse;
 
@@ -106,9 +104,7 @@ bool basic_mouse_handler::eventFilter(QObject* target, QEvent* ev)
 		const bool pointer_event = ev->type() == QEvent::MouseMove || ev->type() == QEvent::MouseButtonPress ||
 		                           ev->type() == QEvent::MouseButtonRelease || ev->type() == QEvent::MouseButtonDblClick ||
 		                           ev->type() == QEvent::Wheel || ev->type() == QEvent::Leave;
-		if (pointer_event && ((pbd::practice::requested() && (pbd::practice::input_claim().load(std::memory_order_acquire) ||
-																 pbd::practice::mouse::captured_buttons().load(std::memory_order_acquire))) ||
-								 pbd::settings_menu::pointer_owned()))
+		if (pointer_event && pbd::menu_input::owns_pointer())
 		{
 			// The game keeps a neutral mouse while the Practice window or the in-game Settings menu receives its own pointer events.
 			if (ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseButtonRelease)

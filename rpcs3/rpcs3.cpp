@@ -84,6 +84,12 @@ DYNAMIC_IMPORT("ntdll.dll", NtSetTimerResolution, NTSTATUS(ULONG DesiredResoluti
 #include <regex>
 
 #include "util/sysinfo.hpp"
+#include "Input/pbd_controller_backend.h"
+#include "util/pbd_install_argument.h"
+#include "util/pbd_clips.h"
+#include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
+#include "Emu/PBD/core/game/pbd_features.h"
+#include "Emu/PBD/core/util/pbd_host.h"
 
 // Let's initialize the locale first
 static const bool s_init_locale = []()
@@ -573,13 +579,6 @@ void run_platform_sanity_checks()
 	WIN32_module_verifier::run();
 #endif
 }
-
-#include "Input/pbd_controller_backend.h"
-#include "util/pbd_install_argument.h"
-#include "util/pbd_clips.h"
-#include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
-#include "Emu/PBD/core/game/pbd_features.h"
-#include "Emu/PBD/core/util/pbd_host.h"
 
 static QString install_path(const wchar_t* option, const QString& fallback)
 {
@@ -1499,26 +1498,26 @@ int run_rpcs3(int argc, char** argv)
 
 		// Postpone startup to main event loop
 		Emu.CallFromMainThread([path = std::move(spath), rpcs3_argv = std::move(rpcs3_argv), config_path = std::move(config_path)]() mutable
+		{
+			Emu.argv = std::move(rpcs3_argv);
+			Emu.SetForceBoot(true);
+
+			const cfg_mode config_mode = config_path.empty() ? cfg_mode::custom : cfg_mode::config_override;
+
+			const auto error = Emu.BootGame(path, "", false, config_mode, config_path);
+			// STOP that arrived during boot ends the run here, and is no boot error.
+			if (answer_boot_stop())
+				return;
+			if (error != game_boot_result::no_errors)
 			{
-				Emu.argv = std::move(rpcs3_argv);
-				Emu.SetForceBoot(true);
+				sys_log.error("Booting '%s' with cli argument failed: reason: %s", path, error);
 
-				const cfg_mode config_mode = config_path.empty() ? cfg_mode::custom : cfg_mode::config_override;
-
-				const auto error = Emu.BootGame(path, "", false, config_mode, config_path);
-				// STOP that arrived during boot ends the run here, and is no boot error.
-				if (answer_boot_stop())
-					return;
-				if (error != game_boot_result::no_errors)
+				if (g_headless || s_no_gui)
 				{
-					sys_log.error("Booting '%s' with cli argument failed: reason: %s", path, error);
-
-					if (g_headless || s_no_gui)
-					{
-						report_fatal_error(fmt::format("Booting '%s' failed!\n\nReason: %s", path, error));
-					}
+					report_fatal_error(fmt::format("Booting '%s' failed!\n\nReason: %s", path, error));
 				}
-			});
+			}
+		});
 	}
 	else if (g_headless || s_no_gui)
 	{
@@ -1539,9 +1538,9 @@ int run_rpcs3(int argc, char** argv)
 	else if (g_cfg.misc.start_big_picture_mode || parser.isSet(arg_big_picture))
 	{
 		Emu.CallFromMainThread([]()
-			{
-				Emu.BootBigPictureMode();
-			});
+		{
+			Emu.BootBigPictureMode();
+		});
 	}
 
 	// run event loop (maybe only needed for the gui application)

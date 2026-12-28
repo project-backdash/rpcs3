@@ -1,6 +1,7 @@
 #pragma once
 
-#include "Emu/PBD/core/practice/pbd_practice_frames.h"
+#include "Emu/PBD/core/practice/pbd_move_data.h"
+#include "Emu/PBD/core/practice/pbd_practice_frame_calculator.h"
 
 namespace pbd::practice::reference
 {
@@ -23,10 +24,10 @@ namespace pbd::practice::reference
 	};
 	inline bool standing(terminal value)
 	{
-		return value.plain && value.target == 0x8001 && value.first && value.first <= value.last && value.first <= 32767;
+		return value.plain && value.target == move_data::standing && value.first && value.first <= value.last && value.first <= 32767;
 	}
 	// Reference advantage assumes the first active frame connects, ordinary standing reactions and forward timing.
-	// Recovery counts the frames after the final active frame. Observed contact timing is kept in frames::result.
+	// Recovery counts the frames after the final active frame. What a contact led to is kept in frames::calculated.
 	inline result calculate(move attack, terminal block = {}, terminal hit = {})
 	{
 		result out;

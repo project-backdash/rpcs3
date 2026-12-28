@@ -1,6 +1,11 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 
+#include "Emu/PBD/emulator/practice/pbd_practice_set_editor.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_sets.h"
+
+#include <future>
+#include <utility>
+#include <vector>
 
 using pbd::test::check;
 using namespace pbd::practice_store;
@@ -8,16 +13,6 @@ using namespace pbd::practice_store;
 namespace
 {
 	constexpr auto saved_at = "2000-01-02T03:04:05.006Z";
-	struct directory
-	{
-		std::filesystem::path root = std::filesystem::temp_directory_path() /
-		                             ("pbd-practice-sets-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-		~directory()
-		{
-			std::error_code ec;
-			std::filesystem::remove_all(root, ec);
-		}
-	};
 	struct release_gate
 	{
 		std::promise<void>& release;
@@ -43,9 +38,7 @@ namespace
 			each.words = {0, 0x8000, 0x8040, 0x4000, 0};
 			each.leading_neutral = each.trailing_neutral = 1;
 			each.frequency = i + 1;
-			each.interval = i;
 			each.trim = i != 1;
-			each.enabled = i != 2;
 		}
 		return out;
 	}
@@ -53,80 +46,80 @@ namespace
 
 PBD_TEST(PbdPracticeSets, SaveLoadOverwriteAndTenPositions)
 {
-	directory dir;
+	const pbd::test::temporary_directory dir;
 	writer files;
 	recording_sets sets;
 	const auto first = three_actions();
-	check(sets.submit(files, dir.root, 1, first, saved_at));
+	check(sets.submit(files, dir.path, 1, first, saved_at));
 	check(sets.pending(13));
 	check(!sets.find(13, 1));
-	check(!sets.submit(files, dir.root, 2, first, saved_at));
+	check(!sets.submit(files, dir.path, 2, first, saved_at));
 	files.wait_idle();
 	const auto result = sets.poll();
 	check(result.size() == 1 && result[0].saved && result[0].position == 1);
 	check(!sets.pending(13));
 	check(sets.find(13, 1)->content == first);
 	check(action_count(first) == 3);
-	check(load_set(dir.root, 13, 1).value.content == first);
-	check(set_path(dir.root, 13, 1) == dir.root / "recordings" / "13" / "set-2.json");
+	check(load_set(dir.path, 13, 1).value.content == first);
+	check(set_path(dir.path, 13, 1) == dir.path / "recordings" / "13" / "set-2.json");
 	auto replacement = first;
 	replacement.actions.slots[0].words[1] = 0x2000;
-	check(sets.submit(files, dir.root, 1, replacement, "2001-02-03T04:05:06Z"));
+	check(sets.submit(files, dir.path, 1, replacement, "2001-02-03T04:05:06Z"));
 	files.wait_idle();
 	check(sets.poll()[0].saved);
-	check(load_set(dir.root, 13, 1).value.content == replacement);
-	check(load_set(dir.root, 13, 1).value.saved_at == "2001-02-03T04:05:06Z");
+	check(load_set(dir.path, 13, 1).value.content == replacement);
+	check(load_set(dir.path, 13, 1).value.saved_at == "2001-02-03T04:05:06Z");
 	for (u32 position = 0; position < recording_set_count; ++position)
 	{
-		check(sets.submit(files, dir.root, position, first, saved_at));
+		check(sets.submit(files, dir.path, position, first, saved_at));
 		files.wait_idle();
 		check(sets.poll()[0].saved);
 	}
 	recording_sets fresh;
-	fresh.read(dir.root);
+	fresh.read(dir.path);
 	for (u32 position = 0; position < recording_set_count; ++position)
 		check(fresh.find(13, position)->content == first);
 }
 
 PBD_TEST(PbdPracticeSets, FailedSaveKeepsOldSetAndUnsavedChanges)
 {
-	directory dir;
+	const pbd::test::temporary_directory dir;
 	writer files;
 	recording_sets sets;
 	const auto first = three_actions();
-	check(sets.submit(files, dir.root, 1, first, saved_at));
+	check(sets.submit(files, dir.path, 1, first, saved_at));
 	files.wait_idle();
 	check(sets.poll()[0].saved);
 	auto edited = first;
-	edited.actions.slots[0].enabled = false;
+	edited.actions.slots[0].trim = false;
 	writer failing([](const auto&, const auto&)
 		{
 			return false;
 		});
-	check(sets.submit(failing, dir.root, 1, edited, saved_at));
+	check(sets.submit(failing, dir.path, 1, edited, saved_at));
 	failing.wait_idle();
 	check(!sets.poll()[0].saved);
 	check(sets.find(13, 1)->content == first);
 	check(sets.changed(edited));
-	check(load_set(dir.root, 13, 1).value.content == first);
+	check(load_set(dir.path, 13, 1).value.content == first);
 }
 
 PBD_TEST(PbdPracticeSets, NamesSurviveRelaunchOverwriteAndFailedWrites)
 {
-	directory dir;
+	const pbd::test::temporary_directory dir;
 	writer files;
 	recording_sets sets;
 	auto content = three_actions();
 	content.actions.slots[7].moves = {11, 12};
 	content.actions.slots[7].frequency = 4;
 	check(action_count(content) == 4);
-	check(sets.submit(files, dir.root, 3, content, saved_at, "Low parry drills 2"));
+	check(sets.submit(files, dir.path, 3, content, saved_at, "Low parry drills 2"));
 	files.wait_idle();
 	check(sets.poll()[0].saved);
 	check(set_name(sets.find(13, 3), 3) == "Low parry drills 2");
 	check(set_name(nullptr, 0) == "Set 1");
 	recording_sets reopened;
-	reopened.read(dir.root);
+	reopened.read(dir.path);
 	check(reopened.find(13, 3)->name == "Low parry drills 2");
 	check(reopened.select(13, 3) == content);
 	check(!reopened.find(12, 3));
@@ -134,15 +127,15 @@ PBD_TEST(PbdPracticeSets, NamesSurviveRelaunchOverwriteAndFailedWrites)
 		{
 			return false;
 		});
-	check(reopened.submit(failing, dir.root, 3, content, saved_at, "Replacement"));
+	check(reopened.submit(failing, dir.path, 3, content, saved_at, "Replacement"));
 	failing.wait_idle();
 	check(!reopened.poll()[0].saved);
 	check(set_name(reopened.find(13, 3), 3) == "Low parry drills 2");
-	check(load_set(dir.root, 13, 3).value.name == "Low parry drills 2");
-	check(reopened.submit(files, dir.root, 3, content, saved_at, "Punish drills"));
+	check(load_set(dir.path, 13, 3).value.name == "Low parry drills 2");
+	check(reopened.submit(files, dir.path, 3, content, saved_at, "Punish drills"));
 	files.wait_idle();
 	check(reopened.poll()[0].saved);
-	check(load_set(dir.root, 13, 3).value.name == "Punish drills");
+	check(load_set(dir.path, 13, 3).value.name == "Punish drills");
 }
 
 PBD_TEST(PbdPracticeSets, NamesAreOptionalForOldSetsAndValidatedForNewOnes)
@@ -158,24 +151,24 @@ PBD_TEST(PbdPracticeSets, NamesAreOptionalForOldSetsAndValidatedForNewOnes)
 		const auto parsed = parse_set(serialize_set({content, saved_at, name}), 13);
 		check(parsed.value && parsed.value->name == name && parsed.value->content == content);
 	}
-	directory dir;
+	const pbd::test::temporary_directory dir;
 	writer files;
 	recording_sets sets;
 	for (const auto& name : std::vector<std::string>{" ", " leading", "trailing ", "bad\nname", "bad\tname", "\xC0\xAF", std::string(33, 'x')})
 	{
 		check(!valid_set_name(name));
-		check(!sets.submit(files, dir.root, 0, content, saved_at, name));
+		check(!sets.submit(files, dir.path, 0, content, saved_at, name));
 	}
 	auto malformed = serialize_set({content, saved_at, "Valid"});
 	malformed.replace(malformed.find("\"name\":\"Valid\""), 14, "\"name\":\" \"");
 	check(parse_set(malformed, 13).error == "bad_set_name");
-	check(!std::filesystem::exists(set_path(dir.root, 13, 0)) && !sets.find(13, 0));
+	check(!std::filesystem::exists(set_path(dir.path, 13, 0)) && !sets.find(13, 0));
 }
 
 PBD_TEST(PbdPracticeSets, NameEntryOffersOnlyWorkingOptionsAndCanBackOut)
 {
-	recording_name_editor editor{13, 3};
-	using result = recording_name_editor::result;
+	pbd::practice::recording_name_editor editor{13, 3};
+	using result = pbd::practice::recording_name_editor::result;
 	check(editor.choices().size() == 12 && !editor.choices()[0].enabled && !editor.choices()[8].enabled);
 	check(editor.choose(0) == result::editing);
 	check(editor.choose(1) == result::editing && editor.group == 1 && editor.focus == 1);
@@ -208,13 +201,13 @@ PBD_TEST(PbdPracticeSets, NameEntryOffersOnlyWorkingOptionsAndCanBackOut)
 
 PBD_TEST(PbdPracticeSets, ChangesCompareWithSavedOrLoadedContentPerCharacter)
 {
-	directory dir;
+	const pbd::test::temporary_directory dir;
 	writer files;
 	recording_sets sets;
 	auto live = three_actions();
 	check(sets.changed(live));
 	check(!sets.changed({empty_recordings(12), {}}));
-	check(sets.submit(files, dir.root, 1, live, saved_at));
+	check(sets.submit(files, dir.path, 1, live, saved_at));
 	files.wait_idle();
 	check(sets.poll()[0].saved);
 	check(!sets.changed(live));
@@ -226,7 +219,7 @@ PBD_TEST(PbdPracticeSets, ChangesCompareWithSavedOrLoadedContentPerCharacter)
 	check(!sets.select(12, 1));
 	check(sets.changed(three_actions(12)));
 	recording_sets reopened;
-	reopened.read(dir.root);
+	reopened.read(dir.path);
 	reopened.begin_character(*loaded);
 	check(!reopened.changed(*loaded));
 	check(reopened.changed(live));
@@ -254,11 +247,11 @@ PBD_TEST(PbdPracticeSets, UnsavedInitialContentStaysDirtyAfterClearingOrChanging
 
 PBD_TEST(PbdPracticeSets, PendingWritesPreserveTheOldSetAndLaterEdits)
 {
-	directory dir;
+	const pbd::test::temporary_directory dir;
 	writer initial;
 	recording_sets sets;
 	const auto original = three_actions();
-	check(sets.submit(initial, dir.root, 1, original, saved_at));
+	check(sets.submit(initial, dir.path, 1, original, saved_at));
 	initial.wait_idle();
 	check(sets.poll()[0].saved);
 	std::promise<void> started, release;
@@ -274,13 +267,13 @@ PBD_TEST(PbdPracticeSets, PendingWritesPreserveTheOldSetAndLaterEdits)
 	release_gate gate{release};
 	auto captured = original;
 	captured.actions.slots[0].frequency = 5;
-	check(sets.submit(blocked, dir.root, 1, captured, saved_at));
+	check(sets.submit(blocked, dir.path, 1, captured, saved_at));
 	started.get_future().wait();
 	check(sets.poll().empty());
 	check(sets.find(13, 1)->content == original);
 	check(!sets.select(13, 1));
-	check(!sets.submit(blocked, dir.root, 2, original, saved_at));
-	check(sets.submit(blocked, dir.root, 1, three_actions(14), saved_at));
+	check(!sets.submit(blocked, dir.path, 2, original, saved_at));
+	check(sets.submit(blocked, dir.path, 1, three_actions(14), saved_at));
 	auto edited = captured;
 	edited.actions.slots[0].words[1] = 0x2000;
 	check(sets.changed(edited));
@@ -291,19 +284,19 @@ PBD_TEST(PbdPracticeSets, PendingWritesPreserveTheOldSetAndLaterEdits)
 	check(sets.find(13, 1)->content == captured);
 	check(sets.find(14, 1)->content == three_actions(14));
 	check(!sets.changed(captured) && sets.changed(edited));
-	check(load_set(dir.root, 13, 1).value.content == captured);
+	check(load_set(dir.path, 13, 1).value.content == captured);
 }
 
 PBD_TEST(PbdPracticeSets, UnknownSchemaAndOversizedFilesAreKeptAside)
 {
-	directory dir;
-	const auto path = set_path(dir.root, 13, 1);
+	const pbd::test::temporary_directory dir;
+	const auto path = set_path(dir.path, 13, 1);
 	check(commit_text(path, "{\"schema\":\"pbd-practice-recordings-999\"}"));
-	const auto unknown = load_set(dir.root, 13, 1);
+	const auto unknown = load_set(dir.path, 13, 1);
 	check(unknown.state == load_state::set_aside && unknown.error == "bad_schema");
 	check(!std::filesystem::exists(path));
 	check(commit_text(path, std::string(max_set_bytes + 1, ' ')));
-	const auto oversized = load_set(dir.root, 13, 1);
+	const auto oversized = load_set(dir.path, 13, 1);
 	check(oversized.state == load_state::set_aside && oversized.error == "file_too_large");
 	u32 aside = 0;
 	for (const auto& entry : std::filesystem::directory_iterator(path.parent_path()))
@@ -313,20 +306,20 @@ PBD_TEST(PbdPracticeSets, UnknownSchemaAndOversizedFilesAreKeptAside)
 
 PBD_TEST(PbdPracticeSets, RefusesInvalidPositionsDatesAndWrites)
 {
-	directory dir;
+	const pbd::test::temporary_directory dir;
 	writer files;
 	recording_sets sets;
 	const auto valid = three_actions();
-	check(!sets.submit(files, dir.root, 10, valid, saved_at));
-	check(!sets.submit(files, dir.root, 1, three_actions(base_characters), saved_at));
-	check(!sets.submit(files, dir.root, 1, valid, "untrusted\ntext"));
-	check(load_set(dir.root, 13, 10).error == "bad_set_position");
+	check(!sets.submit(files, dir.path, 10, valid, saved_at));
+	check(!sets.submit(files, dir.path, 1, three_actions(character_count), saved_at));
+	check(!sets.submit(files, dir.path, 1, valid, "untrusted\ntext"));
+	check(load_set(dir.path, 13, 10).error == "bad_set_position");
 	check(!valid_saved_at("2000-01-02T03:04:05.abcZ"));
 	check(!valid_saved_at("2000-02-30T03:04:05Z"));
 	check(!valid_saved_at("2000-01-02T24:04:05Z"));
 	auto bad = valid;
 	bad.actions.slots[0].words.resize(max_take_words + 1);
-	check(!sets.submit(files, dir.root, 1, bad, saved_at));
+	check(!sets.submit(files, dir.path, 1, bad, saved_at));
 	bad = valid;
 	bad.actions.slots[0].name = "bad\nname";
 	check(!valid_content(bad));
@@ -347,9 +340,9 @@ PBD_TEST(PbdPracticeSets, RefusesInvalidPositionsDatesAndWrites)
 		check(!valid_content(bad));
 	}
 	// A failed rename must remain a failure even when removing its temporary file succeeds.
-	std::filesystem::create_directories(dir.root / "occupied.json");
-	check(!commit_text(dir.root / "occupied.json", "{}"));
-	check(!std::filesystem::exists(dir.root / "recordings") && !sets.find(13, 1));
+	std::filesystem::create_directories(dir.path / "occupied.json");
+	check(!commit_text(dir.path / "occupied.json", "{}"));
+	check(!std::filesystem::exists(dir.path / "recordings") && !sets.find(13, 1));
 }
 
 PBD_TEST(PbdPracticeSets, FullLengthSequencesKeepSideRelativeWordsAndPlayback)
@@ -371,22 +364,22 @@ PBD_TEST(PbdPracticeSets, SavedSetBytesKeepTheAutosaveSchema)
 	constexpr std::string_view golden =
 		"{\"schema\":\"pbd-practice-recordings-1\",\"character\":13,\"savedAt\":\"2000-01-02T03:04:05Z\","
 		"\"playback\":{\"interval\":3},\"slots\":["
-		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,\"enabled\":true,"
-		"\"name\":\"Slot 1\",\"frequency\":1,\"interval\":1},"
-		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,\"enabled\":true,"
-		"\"name\":\"Slot 2\",\"frequency\":1,\"interval\":1},"
-		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,\"enabled\":true,"
-		"\"name\":\"Slot 3\",\"frequency\":1,\"interval\":1},"
-		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,\"enabled\":true,"
-		"\"name\":\"Slot 4\",\"frequency\":1,\"interval\":1},"
-		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,\"enabled\":true,"
-		"\"name\":\"Slot 5\",\"frequency\":1,\"interval\":1},"
-		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,\"enabled\":true,"
-		"\"name\":\"Slot 6\",\"frequency\":1,\"interval\":1},"
-		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,\"enabled\":true,"
-		"\"name\":\"Slot 7\",\"frequency\":1,\"interval\":1},"
-		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,\"enabled\":true,"
-		"\"name\":\"Slot 8\",\"frequency\":1,\"interval\":1}],"
+		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,"
+		"\"name\":\"Slot 1\",\"frequency\":1},"
+		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,"
+		"\"name\":\"Slot 2\",\"frequency\":1},"
+		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,"
+		"\"name\":\"Slot 3\",\"frequency\":1},"
+		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,"
+		"\"name\":\"Slot 4\",\"frequency\":1},"
+		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,"
+		"\"name\":\"Slot 5\",\"frequency\":1},"
+		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,"
+		"\"name\":\"Slot 6\",\"frequency\":1},"
+		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,"
+		"\"name\":\"Slot 7\",\"frequency\":1},"
+		"{\"words\":\"\",\"leadingNeutral\":0,\"trailingNeutral\":0,\"stopChord\":0,\"trim\":true,"
+		"\"name\":\"Slot 8\",\"frequency\":1}],"
 		"\"defense\":{\"movement\":0,\"wavedashSpeed\":3,\"wavedashEnd\":0,\"dashEnd\":0}}\n";
 	const set_content empty{empty_recordings(13), {}};
 	check(serialize_set({empty, "2000-01-02T03:04:05Z"}) == golden);

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 // Throw escapes: presses go through the dummy's Controller port after the break window opens, without writing game
 // memory.
@@ -26,9 +27,9 @@ namespace pbd::practice
 
 	constexpr std::uint16_t throw_escape_word(std::uint32_t wanted) noexcept
 	{
-		return wanted == 1 ? 0x0080 : wanted == 2 ? 0x0010 :
-		                          wanted == 3     ? 0x0090 :
-		                                            0;
+		return wanted == 1 ? pad_bits::square : wanted == 2 ? pad_bits::triangle :
+		                                    wanted == 3     ? pad_bits::square | pad_bits::triangle :
+		                                                      0;
 	}
 
 	// Random consumes one caller-supplied host word per throw.

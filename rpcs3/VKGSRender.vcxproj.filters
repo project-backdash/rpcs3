@@ -29,6 +29,9 @@
     <ClCompile Include="Emu\RSX\VK\VKVertexBuffers.cpp" />
     <ClCompile Include="Emu\RSX\VK\VKVertexProgram.cpp" />
     <ClCompile Include="Emu\RSX\VK\VulkanAPI.cpp" />
+    <ClCompile Include="Emu\RSX\VK\pbd_black_probe.cpp" />
+    <ClCompile Include="Emu\RSX\VK\pbd_frame_readback.cpp" />
+    <ClCompile Include="Emu\RSX\VK\pbd_present.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\chip_class.cpp">
       <Filter>vkutils</Filter>
     </ClCompile>
@@ -209,6 +212,7 @@
       <Filter>vkutils</Filter>
     </ClInclude>
     <ClInclude Include="Emu\RSX\VK\VKProcTable.h" />
+    <ClInclude Include="Emu\RSX\VK\pbd_frame_readback.h" />
     <ClInclude Include="Emu\RSX\VK\vkutils\ex.h">
       <Filter>vkutils</Filter>
     </ClInclude>

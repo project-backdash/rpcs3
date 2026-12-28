@@ -1,17 +1,14 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 #include "Utilities/File.h"
 
-#include <chrono>
-#include <filesystem>
 #include <fstream>
 
 using pbd::test::check;
 
 PBD_TEST(PbdFile, FailedDiagnosticWriteReturnsWithoutEndingTheSession)
 {
-	const auto root = std::filesystem::temp_directory_path() / ("pbd-write-failure-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-	std::filesystem::create_directory(root);
-	const auto path = (root / "record.txt").string();
+	const pbd::test::temporary_directory directory;
+	const auto path = (directory.path / "record.txt").string();
 	{
 		std::ofstream out(path);
 		out << "retained";
@@ -30,5 +27,11 @@ PBD_TEST(PbdFile, FailedDiagnosticWriteReturnsWithoutEndingTheSession)
 	input >> text;
 	input.close();
 	check(text == "retained");
-	std::filesystem::remove_all(root);
+}
+
+// A name that starts with U+FF04 is the emulator's own, not the game's; Loader/TAR.cpp leaves those files out of a savestate.
+PBD_TEST(PbdFile, PendingFileNameHasTheHostMark)
+{
+	const std::string mark = "\xEF\xBC\x84";
+	check(fs::generate_neighboring_path("data/config.yml", 0).starts_with("data/" + mark + "config.yml."));
 }

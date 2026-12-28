@@ -4,10 +4,12 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
+#include "Emu/PBD/platform/pbd_os_handle.h"
 #elif defined(__linux__)
 #include "linux/pbd_peer_key_transport.h"
 #include <cerrno>
 #include <climits>
+#include <cstring>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -20,41 +22,33 @@ namespace pbd::peer_key_pipe
 	{
 		return platform::query(platform::service::key_delivery) == platform::availability::available;
 	}
-#ifdef _WIN32
+
 	std::optional<descriptor> inherited_descriptor()
 	{
-		const auto path = configuration::current().find_wide("PBD_PEER_AUTH_PIPE");
-		const auto secret = configuration::current().find_wide("PBD_PEER_AUTH_NONCE");
-		const auto set_id = configuration::current().find_wide("PBD_PEER_AUTH_SET_ID");
+		const auto path = configuration::current().find_native("PBD_PEER_AUTH_PIPE");
+		const auto secret = configuration::current().find_native("PBD_PEER_AUTH_NONCE");
+		const auto set_id = configuration::current().find_native("PBD_PEER_AUTH_SET_ID");
 		if (!path || !secret || !set_id)
 			return {};
-		const std::wstring_view pipe(path), hex(secret), id(set_id);
-		constexpr std::wstring_view prefix = L"\\\\.\\pipe\\pbd-peer-key-";
-		if (!pipe.starts_with(prefix) || pipe.size() != prefix.size() + 36 || hex.size() != 64 || id.empty() || id.size() > 64)
+		const native_view pipe(path);
+#ifdef _WIN32
+		constexpr native_view directory = L"\\\\.\\pipe\\";
+		if (!pipe.starts_with(directory) || !names_key_pipe(pipe.substr(directory.size())))
 			return {};
-		descriptor result{std::wstring(pipe), {}, {}};
-		if (!pbd::json::parse_lower_hex(hex, result.child_nonce))
+#elif defined(__linux__)
+		constexpr native_view extension = ".sock";
+		if (!pipe.ends_with(extension) || pipe.size() >= sizeof(sockaddr_un{}.sun_path) ||
+			!names_key_pipe(pipe.substr(0, pipe.size() - extension.size()).substr(pipe.find_last_of('/') + 1)))
 			return {};
-		for (const auto c : id)
-		{
-			if (c < 0x21 || c > 0x7e)
-				return {};
-			result.initial_set_id += static_cast<char>(c);
-		}
-		return result;
+#else
+		return {};
+#endif
+		return read_descriptor(pipe, secret, set_id);
 	}
 
+#ifdef _WIN32
 	namespace detail
 	{
-		struct handle
-		{
-			HANDLE value;
-			~handle()
-			{
-				if (value != INVALID_HANDLE_VALUE && value)
-					::CloseHandle(value);
-			}
-		};
 		using clock = std::chrono::steady_clock;
 		inline bool transfer(HANDLE pipe, std::span<std::uint8_t> bytes, bool writing, clock::time_point deadline)
 		{
@@ -63,7 +57,7 @@ namespace pbd::peer_key_pipe
 				const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
 				if (remaining <= 0)
 					return false;
-				handle event{::CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+				os_handle event{::CreateEventW(nullptr, TRUE, FALSE, nullptr)};
 				if (!event.value)
 					return false;
 				OVERLAPPED operation{};
@@ -93,7 +87,6 @@ namespace pbd::peer_key_pipe
 		}
 	} // namespace detail
 
-	// The key is consumed directly into the epoch state; no caller or file receives its printable representation.
 	bool install(peer_auth::state& state, const descriptor& pipe, std::uint32_t role,
 		std::uint32_t transport_tag, std::string_view set_id)
 	{
@@ -103,34 +96,82 @@ namespace pbd::peer_key_pipe
 		const auto deadline = detail::clock::now() + std::chrono::seconds(2);
 		if (!::WaitNamedPipeW(pipe.path.c_str(), 1000))
 			return false;
-		detail::handle connection{::CreateFileW(pipe.path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+		os_handle connection{::CreateFileW(pipe.path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
 			OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr)};
-		if (connection.value == INVALID_HANDLE_VALUE || !detail::transfer(connection.value, *bytes, true, deadline))
+		if (connection.value == INVALID_HANDLE_VALUE)
 			return false;
-		response_bytes response{};
-		const bool complete = detail::transfer(connection.value, response, false, deadline);
-		auto secret = complete ? read_response(response) : std::nullopt;
-		mbedtls_zeroize(response.data(), response.size());
-		if (!secret)
-			return false;
-		const bool installed = state.install(*secret, role);
-		mbedtls_zeroize(secret->data(), secret->size());
-		if (!installed)
-			return false;
-		ack_bytes ack{};
-		std::copy(magic.begin(), magic.end(), ack.begin());
-		peer_auth::detail::store(std::span(ack), 8, std::uint32_t{1});
-		peer_auth::detail::store(std::span(ack), 12, std::uint32_t{2});
-		return complete_install(state, detail::transfer(connection.value, ack, true, deadline));
+		return exchange(state, *bytes, role, [&](std::span<std::uint8_t> part, bool writing)
+			{
+				return detail::transfer(connection.value, part, writing, deadline);
+			});
 	}
 
 #elif defined(__linux__)
-#include "linux/pbd_peer_key_pipe.inc"
-#else
-	std::optional<descriptor> inherited_descriptor()
+	namespace detail
 	{
-		return {};
+		bool ready(int pipe, short events, clock::time_point deadline)
+		{
+			for (;;)
+			{
+				const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
+				if (remaining <= 0)
+					return false;
+				pollfd wait{pipe, events, 0};
+				const int result = ::poll(&wait, 1, static_cast<int>(std::min<std::chrono::milliseconds::rep>(remaining, INT_MAX)));
+				if (result < 0 && errno == EINTR)
+					continue;
+				return result > 0 && (wait.revents & events);
+			}
+		}
+
+		bool transfer(int pipe, std::span<std::uint8_t> bytes, bool writing, clock::time_point deadline)
+		{
+			while (!bytes.empty())
+			{
+				if (!ready(pipe, writing ? POLLOUT : POLLIN, deadline))
+					return false;
+				const auto done = writing ? ::send(pipe, bytes.data(), bytes.size(), MSG_NOSIGNAL | MSG_DONTWAIT) :
+				                            ::recv(pipe, bytes.data(), bytes.size(), MSG_DONTWAIT);
+				if (done < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+					continue;
+				if (done <= 0)
+					return false;
+				bytes = bytes.subspan(static_cast<std::size_t>(done));
+			}
+			return true;
+		}
+	} // namespace detail
+
+	bool install(peer_auth::state& state, const descriptor& pipe, std::uint32_t role,
+		std::uint32_t transport_tag, std::string_view set_id)
+	{
+		auto bytes = request(role, transport_tag, set_id, pipe.child_nonce);
+		if (!bytes || pipe.path.empty() || pipe.path.size() >= sizeof(sockaddr_un{}.sun_path) ||
+			pipe.path.find('\0') != std::string::npos)
+			return false;
+		const auto deadline = detail::clock::now() + std::chrono::seconds(2);
+		os_handle connection{::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)};
+		if (connection.value < 0)
+			return false;
+		sockaddr_un address{};
+		address.sun_family = AF_UNIX;
+		std::memcpy(address.sun_path, pipe.path.c_str(), pipe.path.size() + 1);
+		if (::connect(connection.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) < 0)
+		{
+			if (errno != EINPROGRESS || !detail::ready(connection.value, POLLOUT, deadline))
+				return false;
+			int error = 0;
+			socklen_t length = sizeof(error);
+			if (::getsockopt(connection.value, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error)
+				return false;
+		}
+		// The inherited endpoint already contains the launcher's runtime directory and UUID.
+		return exchange(state, *bytes, role, [&](std::span<std::uint8_t> part, bool writing)
+			{
+				return detail::transfer(connection.value, part, writing, deadline);
+			});
 	}
+#else
 	bool install(peer_auth::state&, const descriptor&, std::uint32_t, std::uint32_t, std::string_view)
 	{
 		return false;

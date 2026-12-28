@@ -1,7 +1,7 @@
 #include "stdafx.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
-#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/emulator/customs/pbd_custom_catalogue_native.h"
 
 #include "Utilities/bin_patch.h"
@@ -2133,15 +2133,6 @@ void ppu_unload_prx(const lv2_prx& prx)
 	}
 }
 
-// PBD: ppu_load_exec checks the probe configuration and uses PBD's memory layout only for the supported title
-// (pbd::supported_game::title_id); every other title gets no probe sites and upstream's layout. The HLE slot pin in
-// initialize_modules applies to every title. Emulator::Load reads the title id from PARAM.SFO before it loads the
-// executable, so it is known here.
-static bool pbd_supported_title()
-{
-	return Emu.GetTitleID() == pbd::supported_game::title_id;
-}
-
 bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::string& elf_path, utils::serial* ar)
 {
 	if (elf != elf_error::ok)
@@ -2165,11 +2156,9 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 		}
 	}
 
-	const bool pbd_title = pbd_supported_title();
-
 	// PBD: the supported title's probe sites are checked against this executable's code before anything is mapped, and a
 	// bad configuration stops the launch. Other titles get no probe sites (pbd::fn_hook::observe_at), so nothing is checked.
-	if (!virtual_load && pbd_title)
+	if (!virtual_load && pbd::supported_title::running())
 	{
 		std::vector<std::pair<u32, u32>> code_ranges;
 		for (const auto& prog : elf.progs)
@@ -2180,15 +2169,14 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			ppu_loader.error("PBD probe configuration rejected; refusing guest launch");
 			pbd::fn_hook::reject_configuration_launch();
 		}
-		pbd::custom_catalogue::load_at_boot(elf, elf_path);
-		pbd::custom_catalogue::prepare_at_setup(elf, elf_path, ar != nullptr);
+		pbd::custom_catalogue::load_at_boot(elf);
 	}
 
 	// PBD: upstream gives an executable built with an SDK older than 2.00, as the supported title is, a PPU private area
 	// below vm::main, which moves the firmware modules, user memory, RSX context and thread stacks. The rollback spans
 	// (pbd_replay_capture.h) and every guest address in a boot state or replay assume one main area holding the low
 	// segments and every module, so the supported title gets that layout. Every other title keeps upstream's layout.
-	const bool pbd_single_main_area = pbd_title;
+	const bool pbd_single_main_area = pbd::supported_title::running();
 
 	// Process information
 	u32 sdk_version = SYS_PROCESS_PARAM_SDK_VERSION_UNKNOWN;

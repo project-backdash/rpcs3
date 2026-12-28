@@ -216,6 +216,7 @@ error_code sys_memory_allocate(cpu_thread& cpu, u64 size, u64 flags, vm::ptr<u32
 			vm::lock_sudo(addr, static_cast<u32>(size));
 			cpu.check_state();
 			*alloc_addr = addr;
+			// PBD: a direct boot goes on once the title movie has given back the memory it takes here.
 			pbd::boot_request::memory_allocated(cpu, addr, static_cast<u32>(size));
 			return CELL_OK;
 		}

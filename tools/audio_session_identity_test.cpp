@@ -1,11 +1,16 @@
 #define NOMINMAX
-#include "../rpcs3/Emu/Audio/WindowsAudioSessionIdentity.h"
+#include "Emu/PBD/platform/windows/pbd_audio_session_identity.h"
 #include <audioclient.h>
+#include <audiopolicy.h>
+#include <mmdeviceapi.h>
+#include <wrl/client.h>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 using Microsoft::WRL::ComPtr;
 

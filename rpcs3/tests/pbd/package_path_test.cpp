@@ -1,7 +1,7 @@
 #include "pbd_test.h"
 #include "Crypto/package_path.h"
 
-PBD_TEST(PbdPackagePath, UnicodeAndContainment)
+PBD_TEST(PbdPackagePath, APackagesFilesStayInItsFolder)
 {
 	using pbd::test::check;
 	const std::string base = "parent/\xd8\xaa\xd8\xac\xd8\xb1\xd8\xa8\xd8\xa9\xe4\xb8\xad\xe6\x96\x87/game/";

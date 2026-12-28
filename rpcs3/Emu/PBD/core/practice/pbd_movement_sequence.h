@@ -14,13 +14,12 @@
 #include <span>
 #include <string>
 #include <vector>
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 namespace pbd::practice::movement
 {
-	// Directions in the canonical pad word the game reads (the bits the command history and the wall-restart chords use).
-	inline constexpr std::uint16_t pad_up = 0x1000, pad_right = 0x2000, pad_down = 0x4000, pad_left = 0x8000;
 	// Opponent-relative words reuse the screen bits of a dummy standing on the left: Right is toward the opponent.
-	inline constexpr std::uint16_t forward = pad_right, back = pad_left, down = pad_down, up = pad_up;
+	inline constexpr std::uint16_t forward = pad_bits::right, back = pad_bits::left, down = pad_bits::down, up = pad_bits::up;
 
 	enum class screen_side : std::uint8_t
 	{
@@ -34,8 +33,8 @@ namespace pbd::practice::movement
 	{
 		if (side == screen_side::left)
 			return word;
-		const auto mirrored = static_cast<std::uint16_t>(((word & pad_left) ? pad_right : 0) | ((word & pad_right) ? pad_left : 0));
-		return static_cast<std::uint16_t>((word & ~(pad_left | pad_right)) | mirrored);
+		const auto mirrored = static_cast<std::uint16_t>(((word & pad_bits::left) ? pad_bits::right : 0) | ((word & pad_bits::right) ? pad_bits::left : 0));
+		return static_cast<std::uint16_t>((word & ~(pad_bits::left | pad_bits::right)) | mirrored);
 	}
 
 	// Swaps Left and Right (diagonals follow, since Up and Down are untouched): a screen word recorded on one side becomes the
@@ -58,13 +57,13 @@ namespace pbd::practice::movement
 
 	// The dummy's own left and right for sideways presets: Up and Down swap meaning with the side it stands on, and
 	// lateral() swaps them for the right side.
-	inline constexpr std::uint16_t own_left = pad_up, own_right = pad_down;
+	inline constexpr std::uint16_t own_left = pad_bits::up, own_right = pad_bits::down;
 	inline std::uint16_t lateral(std::uint16_t word, screen_side side) noexcept
 	{
 		if (side == screen_side::left)
 			return word;
-		const auto swapped = static_cast<std::uint16_t>(((word & pad_up) ? pad_down : 0) | ((word & pad_down) ? pad_up : 0));
-		return static_cast<std::uint16_t>((word & ~(pad_up | pad_down)) | swapped);
+		const auto swapped = static_cast<std::uint16_t>(((word & pad_bits::up) ? pad_bits::down : 0) | ((word & pad_bits::down) ? pad_bits::up : 0));
+		return static_cast<std::uint16_t>((word & ~(pad_bits::up | pad_bits::down)) | swapped);
 	}
 
 	// Menu order of "Movement Between Actions"; Neutral is the default and every preset fits the option list.
@@ -118,12 +117,6 @@ namespace pbd::practice::movement
 		return static_cast<std::uint32_t>(kind) < technique_count;
 	}
 
-	// The presets whose Up and Down are the dummy's own left and right (lateral()) rather than the stick's.
-	inline constexpr bool is_sideways(preset kind) noexcept
-	{
-		return kind == preset::sidestep_left || kind == preset::sidestep_right || kind == preset::sidewalk_left || kind == preset::sidewalk_right;
-	}
-
 	// Continuous movements run until an action is due and restart after recovery; one-shot movements play once before
 	// each action and not at all without one.
 	inline constexpr bool is_one_shot(preset kind) noexcept
@@ -169,7 +162,6 @@ namespace pbd::practice::movement
 	// Wavedash speed in crouch dashes per second, 2 to 8. Where 60 / speed is not whole, passes differ by one rest
 	// frame so the average is exact.
 	inline constexpr std::uint32_t min_wavedash_speed = 2, max_wavedash_speed = 8, default_wavedash_speed = 3;
-	inline constexpr std::uint32_t wavedash_speed_count = max_wavedash_speed - min_wavedash_speed + 1;
 	inline constexpr std::size_t max_wavedash_passes = 7;
 	struct wavedash_rhythm
 	{

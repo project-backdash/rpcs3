@@ -81,7 +81,7 @@ protected:
 	u32 num_ldd_pad = 0;
 
 private:
-	// PROJECT BACKDASH: its controllers, the match sides, controller takeover and a watcher's controllers; null when unused.
+	// PBD: its controllers, the match sides, controller takeover and a watcher's controllers; null when unused.
 	std::unique_ptr<pbd::pads::controller_ports> m_pbd_ports;
 	pbd::pads::match_sides m_pbd_match;
 	std::unique_ptr<pbd::pads::takeover_watch> m_pbd_takeover;

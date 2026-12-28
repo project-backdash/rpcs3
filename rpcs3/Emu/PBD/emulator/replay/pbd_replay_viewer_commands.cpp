@@ -1,34 +1,19 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/emulator/replay/pbd_replay_session.h"
+#include "Emu/PBD/core/display/pbd_settings_launcher.h"
 #include "Emu/PBD/core/replay/pbd_replay_control_buttons.h"
 #include "Emu/PBD/core/replay/pbd_replay_rewind.h"
 #include "Emu/PBD/core/input/pbd_controller_display.h"
 #include "Emu/PBD/core/input/pbd_controller_settings.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
+#include "Emu/PBD/core/display/pbd_settings_signals.h"
 #include <fstream>
 
 void pbd::session_runtime::replay_steps::viewer_action(u16 pad)
 {
-	if (playback.replay.viewer_bookmarked == 1)
-	{
-		std::ifstream reply(playback.replay.bookmark_reply, std::ios::binary);
-		std::array<char, 257> bytes{};
-		reply.read(bytes.data(), bytes.size());
-		const auto size = reply.gcount();
-		if (size > 0 && size < static_cast<std::streamsize>(bytes.size()))
-		{
-			const auto parsed = pbd::json::detail::json_parser(std::string_view(bytes.data(), static_cast<usz>(size)), 8).parse();
-			u32 request = 0;
-			if (parsed.value && pbd::json::detail::number32(parsed.value->find("requestId"), 1, UINT32_MAX, request) && request == playback.replay.bookmark_request)
-			{
-				if (const auto* ok = parsed.value->find("ok"); ok && ok->kind == pbd::json::json_kind::boolean)
-					playback.replay.viewer_bookmarked = ok->truth ? 2 : 3;
-			}
-		}
-		if (playback.replay.viewer_bookmarked == 1 && now_ms() - playback.replay.bookmark_requested_at > 10000)
-			playback.replay.viewer_bookmarked = 3;
-	}
+	read_bookmark_reply();
 	if (engine.session.in_match && engine.direct_match.enabled() && !engine.direct_match.live_inputs())
 		pbd::replay_viewer::include_recorded_rounds(playback.replay.viewer_rounds, engine.session.matches,
 			[&](u32 round)
@@ -47,7 +32,7 @@ void pbd::session_runtime::replay_steps::viewer_action(u16 pad)
 		}
 	}
 	const pbd::replay_viewer::context context{playback.replay.paused, engine.session.in_match, playback.replay.speed, playback.takeover.phase,
-		round_count, fighting_now, now_ms(), round_focus, pbd::controllers::settings::clicks_with_actions(), playback.replay.hud};
+		round_count, fighting_now, pbd::steady_ms(), round_focus, pbd::controllers::settings::clicks_with_actions(), playback.replay.hud};
 	const auto pointer = pbd::replay_viewer::pointer_ui.take(playback.replay.viewer.menu, playback.takeover.phase, engine.session.matches);
 	// A click owns this host word before a mapped mouse button could start a taken fighter or confirm a new prompt.
 	const auto action = pointer == pbd::replay_viewer::pointer_none ? playback.replay.viewer.poll(pad, context) :
@@ -105,13 +90,6 @@ void pbd::session_runtime::replay_steps::viewer_action(u16 pad)
 		break;
 	}
 	case command::take_over: take_over(static_cast<u32>(action.value)); break;
-	case command::arm:
-		if (engine.direct_match.enabled())
-			start_takeover(playback.takeover.port);
-		else
-			arm_takeover(playback.takeover.port);
-		break;
-	case command::cancel_arm: cancel_arm_prompt(); break;
 	case command::start_take: start_takeover(playback.takeover.port); break;
 	case command::retry: try_again(); break;
 	case command::return_replay: return_to_replay(); break;
@@ -124,20 +102,43 @@ void pbd::session_runtime::replay_steps::viewer_action(u16 pad)
 	playback.takeover.choice = playback.replay.viewer.take_choice;
 }
 
+// Whether the launcher has saved the bookmark it was asked for. Opening its reply takes time on the game's thread, so it
+// is looked for ten times a second.
+void pbd::session_runtime::replay_steps::read_bookmark_reply()
+{
+	using pbd::replay_viewer::bookmark_state;
+	auto& replay = playback.replay;
+	const auto now = pbd::steady_ms();
+	if (replay.viewer_bookmarked != bookmark_state::saving || now < replay.bookmark_next_look)
+		return;
+	replay.bookmark_next_look = now + 100;
+	std::ifstream reply(replay.bookmark_reply, std::ios::binary);
+	std::array<char, 257> bytes{};
+	reply.read(bytes.data(), bytes.size());
+	const auto size = reply.gcount();
+	if (size > 0 && size < static_cast<std::streamsize>(bytes.size()))
+	{
+		const auto parsed = pbd::json::json_parser(std::string_view(bytes.data(), static_cast<usz>(size)), 8).parse();
+		u32 request = 0;
+		if (parsed.value && pbd::json::number32(parsed.value->find("requestId"), 1, UINT32_MAX, request) && request == replay.bookmark_request)
+		{
+			if (const auto* ok = parsed.value->find("ok"); ok && ok->kind == pbd::json::json_kind::boolean)
+				replay.viewer_bookmarked = ok->truth ? bookmark_state::saved : bookmark_state::failed;
+		}
+	}
+	constexpr u64 longest_wait = 10000;
+	if (replay.viewer_bookmarked == bookmark_state::saving && now - replay.bookmark_requested_at > longest_wait)
+		replay.viewer_bookmarked = bookmark_state::failed;
+}
+
 void pbd::session_runtime::replay_steps::bookmark_situation()
 {
-	if (playback.replay.viewer_bookmarked == 1 || playback.replay.viewer_bookmarked == 2)
+	using pbd::replay_viewer::bookmark_state;
+	if (playback.replay.viewer_bookmarked == bookmark_state::saving || playback.replay.viewer_bookmarked == bookmark_state::saved)
 		return;
-	const auto request = ++playback.replay.bookmark_request;
-	const auto text = fmt::format("{\"type\":\"save_situation\",\"requestId\":%u,\"match\":%u,\"frame\":%u,\"side\":%u,\"seconds\":10,\"practice_ready\":false}\n",
-		request, playback.takeover.match, playback.takeover.start_frame, playback.takeover.port);
-	playback.replay.bookmark_requested_at = now_ms();
-	playback.replay.viewer_bookmarked = playback.replay.control_file.write(text.data(), text.size()) == text.size() ? 1 : 3;
-	if (playback.replay.viewer_event_file)
-	{
-		const auto event = fmt::format("{\"type\":\"replay_situation\",\"schema\":1,\"match\":%u,\"frame\":%u,\"side\":%u,\"seconds\":10,\"practice_ready\":false}\n",
-			playback.takeover.match, playback.takeover.start_frame, playback.takeover.port);
-		if (playback.replay.viewer_event_file.size() + event.size() <= 65536)
-			playback.replay.viewer_event_file.write_checked(event.data(), event.size());
-	}
+	const auto text = pbd::replay_viewer::bookmark_request(++playback.replay.bookmark_request, playback.takeover.match,
+		playback.takeover.start_frame, playback.takeover.port, playback.takeover.frames / 60);
+	playback.replay.bookmark_requested_at = playback.replay.bookmark_next_look = pbd::steady_ms();
+	const bool asked = playback.replay.control_file.write(text.data(), text.size()) == text.size();
+	playback.replay.viewer_bookmarked = asked ? bookmark_state::saving : bookmark_state::failed;
 }

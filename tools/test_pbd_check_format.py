@@ -24,5 +24,20 @@ class FormatterFailure(unittest.TestCase):
             self.inspect(1, "test.cpp:3:2: warning: code should be clang-formatted\nclang-format: error: bad configuration")
 
 
+class ChangedLines(unittest.TestCase):
+    def test_a_line_that_reads_as_upstreams_again_is_not_checked(self):
+        diffs = {"rev": "@@ -3,2 +3,4 @@\n@@ -20 +22 @@\n@@ -30,2 +31,0 @@\n", checker.BASE: "@@ -4 +4,2 @@\n@@ -40,0 +41,3 @@\n"}
+        checked = []
+
+        def inspect(_program, _root, _paths, lines):
+            checked.extend(lines)
+            return [("test.cpp", 4, 1), ("test.cpp", 22, 1)]
+
+        with patch.object(checker, "git", side_effect=lambda _root, *args: diffs[args[2]]), \
+             patch.object(checker, "cpp_files", return_value=["test.cpp"]), patch.object(checker, "findings", side_effect=inspect):
+            self.assertEqual(checker.check_changed("clang-format", ".", "rev"), (1, [("test.cpp", 4, 1)]))
+        self.assertEqual(checked, ["--lines=4:5"])
+
+
 if __name__ == "__main__":
     unittest.main()

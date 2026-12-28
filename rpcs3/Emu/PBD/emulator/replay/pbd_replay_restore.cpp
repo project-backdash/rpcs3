@@ -5,7 +5,6 @@
 #include "Emu/PBD/core/replay/pbd_replay_game_file.h"
 
 #include <algorithm>
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
 
 namespace pbd::replay_restore
 {
@@ -15,50 +14,30 @@ namespace pbd::replay_restore
 		using pbd::replay_game_file::hex;
 		using pbd::replay_game_file::integer;
 		using pbd::replay_game_file::kind;
-	} // namespace
 
-	bool round_styles_bound(u32 ordinal) noexcept
-	{
-		try
+		// Whether the thread's local storage has room for the C library's generator and the twister is where the game keeps it.
+		bool generators_in_place(const ppu_thread& owner)
 		{
-			for (u32 side = 0; side < 2; ++side)
-			{
-				const u32 actor = side ? game_address::actor(1) : game_address::actor(0);
-				be_t<u16> character{}, style{};
-				if (!vm::try_access(actor + pbd::replay_memory::actor_fighter, &character, sizeof(character), false) ||
-					!vm::try_access(actor + pbd::replay_memory::actor_style, &style, sizeof(style), false))
-					return false;
-				if (u16{character} != 0x12)
-					continue;
-				// The style-copying fighter's style is generated per round, so its resources are bound between rounds
-				// before the kind 6 initializer.
-				u8 expected = 0;
-				if ((ordinal <= 8 && !vm::try_access(game_address::generated_styles + 9 * side + ordinal, &expected, 1, false)) ||
-					u16{style} != expected)
-					return false;
-			}
-			return true;
+			const u64 tls = owner.gpr[13];
+			return tls >= supported_game::random_tls::seed_before_r13 && tls <= 0xffff6000u &&
+			       required_word(game_address::mt_index_toc_slot) == game_address::mt_index &&
+			       required_word(game_address::mt_state_toc_slot) == game_address::mt_state;
 		}
-		catch (...)
-		{
-			return false;
-		}
-	}
+	} // namespace
 
 	generators::generators(ppu_thread& owner)
 	{
 		const u32 tls = static_cast<u32>(owner.gpr[13]);
-		std::array<be_t<u32>, 624> again{};
-		if (owner.gpr[13] > 0xffffffffu || tls < 0x7000 || tls > 0xffff6000u ||
-			word(pbd::supported_game::toc - 0x7028) != game_address::mt_index || word(pbd::supported_game::toc - 0x702c) != game_address::mt_state ||
-			!vm::try_access(tls - 0x7000, libc.data(), 4, false) ||
-			!vm::try_access(tls + 0x9094, libc.data() + 4, 136, false))
+		std::array<be_t<u32>, game_address::mt_words> again{};
+		if (!generators_in_place(owner) ||
+			!vm::try_access(tls - supported_game::random_tls::seed_before_r13, libc.data(), 4, false) ||
+			!vm::try_access(tls + supported_game::random_tls::flag_after_r13, libc.data() + 4, supported_game::random_tls::state_bytes, false))
 			throw std::runtime_error("round_libc_context");
-		flow = {word(game_address::flow_random[0]), word(game_address::flow_random[1])};
-		mt_index = word(game_address::mt_index);
-		if (mt_index > 624 || !vm::try_access(game_address::mt_state, mt.data(), sizeof(mt), false) ||
+		flow = {required_word(game_address::flow_random[0]), required_word(game_address::flow_random[1])};
+		mt_index = required_word(game_address::mt_index);
+		if (mt_index > game_address::mt_words || !vm::try_access(game_address::mt_state, mt.data(), sizeof(mt), false) ||
 			!vm::try_access(game_address::mt_state, again.data(), sizeof(again), false) || mt != again ||
-			mt_index != word(game_address::mt_index) ||
+			mt_index != required_word(game_address::mt_index) ||
 			!vm::try_access(game_address::network_seed, network.data(), sizeof(network), false) ||
 			!vm::try_access(game_address::generated_styles, styles.data(), sizeof(styles), false) ||
 			!vm::try_access(game_address::character_unlocks, eligibility.data(), sizeof(eligibility), false))
@@ -71,13 +50,13 @@ namespace pbd::replay_restore
 		const auto& lcg = field(value, "flowLcg");
 		const auto& twister = field(value, "mt");
 		const auto& words = field(twister, "words");
-		if (lcg.kind != kind::array || lcg.items.size() != 2 || words.kind != kind::array || words.items.size() != 624)
+		if (lcg.kind != kind::array || lcg.items.size() != 2 || words.kind != kind::array || words.items.size() != game_address::mt_words)
 			throw std::invalid_argument("generator_extent");
 		for (usz i = 0; i < 2; ++i)
 			flow[i] = integer(lcg.items[i]);
-		for (usz i = 0; i < 624; ++i)
+		for (usz i = 0; i < game_address::mt_words; ++i)
 			mt[i] = integer(words.items[i]);
-		mt_index = integer(twister, "index", 624);
+		mt_index = integer(twister, "index", game_address::mt_words);
 		const auto& net = field(value, "network");
 		network = {integer(net, "matchSeedLcg"), integer(net, "state"), integer(net, "count")};
 		const auto& moku = field(value, "mokujin");
@@ -88,19 +67,20 @@ namespace pbd::replay_restore
 	bool generators::apply(ppu_thread& owner, bool preserve_ambient) const
 	{
 		const u32 tls = static_cast<u32>(owner.gpr[13]);
-		if (owner.gpr[13] > 0xffffffffu || tls < 0x7000 || tls > 0xffff6000u ||
-			word(pbd::supported_game::toc - 0x7028) != game_address::mt_index || word(pbd::supported_game::toc - 0x702c) != game_address::mt_state)
+		if (!generators_in_place(owner))
 			return false;
 		// Only each generator's fixed extent is written, never a wider image of guest memory. The style table is never
 		// written: the stock producer generates it from the context before it runs.
 		std::array<u8, 4> seed{};
-		std::array<u8, 136> tail{};
+		std::array<u8, supported_game::random_tls::state_bytes> tail{};
 		std::copy_n(libc.begin(), 4, seed.begin());
-		std::copy_n(libc.begin() + 4, 136, tail.begin());
-		return store(tls - 0x7000, seed) && store(tls + 0x9094, tail) &&
-		       store_word(game_address::flow_random[0], flow[0]) && store_word(game_address::flow_random[1], flow[1]) &&
-		       (preserve_ambient || (store(game_address::mt_state, mt) && store_word(game_address::mt_index, mt_index))) && store(game_address::network_seed, network) &&
-		       store(game_address::character_unlocks, eligibility);
+		std::copy_n(libc.begin() + 4, tail.size(), tail.begin());
+		const bool simulation_stored = store(tls - supported_game::random_tls::seed_before_r13, seed) &&
+		                               store(tls + supported_game::random_tls::flag_after_r13, tail) &&
+		                               store_word(game_address::flow_random[0], flow[0]) && store_word(game_address::flow_random[1], flow[1]);
+		const bool twister_stored = simulation_stored &&
+		                            (preserve_ambient || (store(game_address::mt_state, mt) && store_word(game_address::mt_index, mt_index)));
+		return twister_stored && store(game_address::network_seed, network) && store(game_address::character_unlocks, eligibility);
 	}
 
 	bool generators::style_readback() const

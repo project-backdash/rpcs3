@@ -6,5 +6,6 @@
 // or fields an older emulator would refuse.
 namespace pbd::features
 {
-	inline constexpr std::string_view answer = R"({"schema":"pbd-features-1","features":["rank-stakes-1","ranked-notices-1","opponent-results-1","character-ranks-1","watch-fast-forward-1","watch-turn-1","watch-turn-confirm-1","watch-view-1"]})";
+	inline constexpr std::string_view answer =
+		R"({"schema":"pbd-features-1","features":["rank-stakes-1","ranked-notices-1","opponent-results-1","character-ranks-1","watch-fast-forward-1","watch-turn-1","watch-turn-confirm-1","watch-view-1"]})";
 } // namespace pbd::features

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Emu/PBD/core/practice/pbd_move_catalog.h"
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
 
 namespace pbd::move_list
 {
@@ -43,7 +42,10 @@ namespace pbd::move_list
 		}
 
 	private:
-		static constexpr u32 end_input = 0x80000000;
+		// The extra word of a cancel that, when it is taken, leaves by the part's end command instead.
+		static constexpr u32 leaves_by_end = 0x3fff;
+		// The execute cursor that stands for the part's last one.
+		static constexpr u32 last_cursor = 0xff;
 		static constexpr std::size_t max_parts = 8, max_entries = 512;
 		// How a transition was made: by a picked command, by the end command on the last cursor, or by a command of the end
 		// target run inside the end command's window. The last never keeps the cursor.
@@ -53,15 +55,14 @@ namespace pbd::move_list
 			natural,
 			chain
 		};
-		// A command that can be picked: option 0x40 set and 0x02 clear (others only run their side effects).
-		// plain, free and escape say what its requirements allow (see requirements).
+		// A command that can be picked. plain, free and escape say what its requirements allow (see requirements).
 		struct entry
 		{
 			u32 input = 0, data = 0;
 			std::uint16_t target = 0, first = 0, last = 0, execute = 0;
 			bool plain = false, free = false, escape = false;
 		};
-		// A part's pickable commands in list order, groups (0x8005 .. 0x8006) expanded in place, and its end command.
+		// A part's pickable commands in list order, groups expanded in place, and its end command.
 		struct part
 		{
 			u32 at = 0, length = 0, flags = 0;
@@ -106,18 +107,14 @@ namespace pbd::move_list
 		Word word;
 		Half half;
 
-		// Flags that can guard: 0x1000 set, with neither 0x4000 (falling or lying) nor 0x8000 (airborne).
 		static bool guards(u32 flags)
 		{
-			return (flags & 0x1000) && !(flags & 0xc000);
+			namespace frames = pbd::practice::frames;
+			return (flags & frames::guarding_flag) && !(flags & (frames::falling_flag | frames::airborne_flag));
 		}
-		static bool down_bits(u32 flags)
+		static bool knocked_down(u32 flags)
 		{
-			return (flags & 0x6000) == 0x6000;
-		}
-		static bool floor_alias(u32 target)
-		{
-			return (target >= 0x8004 && target <= 0x800e) || target == 0x8017;
+			return pbd::practice::frames::knocked_down(flags);
 		}
 		static void note(reading& out, u32 at)
 		{
@@ -131,50 +128,30 @@ namespace pbd::move_list
 		}
 		bool is_part(u32 at) const
 		{
-			return table_member(bank, 0x1e0, 0x4c, at, 8192, word);
-		}
-		bool is_command(u32 at) const
-		{
-			return table_member(bank, 0x1b0, 24, at, 65536, word) || table_member(bank, 0x1b8, 24, at, 65536, word);
+			return move_data::contains(bank, move_data::moves, at, word);
 		}
 		bool attack(u32 at) const
 		{
-			return pbd::practice::frames::attack_window(half(at + 0x44), half(at + 0x46), half(at + 0x24));
+			return pbd::practice::frames::attack_window(half(at + move_field::attack_first), half(at + move_field::attack_last), half(at + move_field::length));
 		}
-		// A target's move record: a move of the bank, or an alias resolved through the bank's alias table.
 		u32 record(u32 target) const
 		{
-			if (target >= 0x8030)
-				return 0;
-			if (target >= 0x8000)
-				target = word(bank + 0xac + (target - 0x8000) * 4);
-			const u32 count = word(bank + 0x1e4);
-			if (target >= count || count > 8192)
-				return 0;
-			const u32 at = word(bank + 0x1e0) + target * 0x4c;
-			return is_part(at) ? at : 0;
+			return move_data::target_move(bank, target, word);
 		}
-		// The stance a neutral target names: standing (0x8001), crouching (0x8002), or another alias of their records.
+		// The stance a target returns the fighter to, if it is standing or crouching.
 		std::optional<state> neutral(u32 target) const
 		{
-			if (target == 0x8001)
-				return state::stand;
-			if (target == 0x8002)
-				return state::crouch;
-			if (target < 0x8000 || target >= 0x8030)
+			const u32 stance = move_data::stance_of(bank, target, word);
+			if (!stance)
 				return {};
-			const u32 index = word(bank + 0xac + (target - 0x8000) * 4);
-			if (index == word(bank + 0xac + 4))
-				return state::stand;
-			if (index == word(bank + 0xac + 8))
-				return state::crouch;
-			return {};
+			return stance == move_data::standing ? state::stand : state::crouch;
 		}
+		// How the fighter stands in the part at `at`.
 		state standing(u32 at) const
 		{
-			if (at == record(0x8001))
+			if (at == record(move_data::standing))
 				return state::stand;
-			if (at == record(0x8002))
+			if (at == record(move_data::crouching))
 				return state::crouch;
 			return state::stance;
 		}
@@ -182,12 +159,12 @@ namespace pbd::move_list
 		void requirements(u32 list, entry& out) const
 		{
 			bool plain = true, free = true, escape = true;
-			for (unsigned index = 0; index < 16; ++index, list += 4)
+			for (unsigned index = 0; index < 16; ++index, list += moveset_field::requirement_bytes)
 			{
-				if (!table_member(bank, 0x190, 4, list, 65536, word))
+				if (!move_data::contains(bank, move_data::requirements, list, word))
 					break;
 				const u32 id = half(list);
-				if (id == 327)
+				if (id == move_data::requirement_end)
 				{
 					out.plain = plain;
 					out.free = free;
@@ -197,6 +174,7 @@ namespace pbd::move_list
 				if (id == 0)
 					continue;
 				free = false;
+				// These three ask what the move's contact was.
 				plain = plain && ((id == 42 && outcome == contact::hit) || (id == 43 && outcome == contact::block) ||
 									 (id == 44 && outcome == contact::unavailable));
 				escape = escape && (id >= 0x8000 || (id >= 113 && id <= 116));
@@ -207,14 +185,14 @@ namespace pbd::move_list
 		{
 			entry out;
 			out.input = input;
-			const u32 data = word(command + 12);
-			out.data = table_member(bank, 0x1c0, 4, data, 4096, word) ? word(data) : 0x80;
-			out.target = static_cast<std::uint16_t>(half(command + 8));
-			out.first = static_cast<std::uint16_t>(half(command + 16));
-			out.last = static_cast<std::uint16_t>(half(command + 18));
-			out.execute = static_cast<std::uint16_t>(half(command + 20));
-			if (input != end_input)
-				requirements(word(command + 4), out);
+			const u32 data = word(command + cancel_field::extra);
+			out.data = move_data::contains(bank, move_data::extras, data, word) ? word(data) : move_data::plain_entry;
+			out.target = static_cast<std::uint16_t>(half(command + cancel_field::target));
+			out.first = static_cast<std::uint16_t>(half(command + cancel_field::first));
+			out.last = static_cast<std::uint16_t>(half(command + cancel_field::last));
+			out.execute = static_cast<std::uint16_t>(half(command + cancel_field::start));
+			if (input != move_data::end_input)
+				requirements(word(command + cancel_field::requirements), out);
 			return out;
 		}
 		bool load(u32 at, part& out) const
@@ -223,71 +201,50 @@ namespace pbd::move_list
 			if (!is_part(at))
 				return false;
 			out.at = at;
-			out.length = half(at + 0x24);
-			out.flags = word(at + 0x0c);
+			out.length = half(at + move_field::length);
+			out.flags = word(at + move_field::flags);
 			out.attack = attack(at);
 			if (!out.length || out.length > 32767)
 				return false;
-			u32 command = word(at + 0x14), resume = 0;
-			for (unsigned index = 0; index < 1024; ++index)
-			{
-				if (!is_command(command))
-					return false;
-				const u32 input = word(command), head = input >> 16;
-				if (input == end_input)
-				{
-					if (resume)
-						return false;
-					out.end = read_entry(command, input);
-					return true;
-				}
-				if (head == 0x8005 && !resume)
-				{
-					resume = command + 24;
-					command = word(bank + 0x1b8) + half(command + 8) * 24;
-					continue;
-				}
-				if (head == 0x8006)
-				{
-					if (!resume)
-						return false;
-					command = resume;
-					resume = 0;
-					continue;
-				}
-				if ((half(command + 22) & 0x42) == 0x40 && (!input || head < 0x8000))
+			const u32 last = move_data::walk_cancels(bank, at, word, half, [&](u32 command, u32 input)
 				{
 					if (out.entries.size() == max_entries)
-						return false;
+						return true;
 					out.entries.push_back(read_entry(command, input));
-				}
-				command += 24;
-			}
-			return false;
+					return false;
+				});
+			if (!last)
+				return false;
+			out.end = read_entry(last, move_data::end_input);
+			return true;
 		}
-		// An input that makes its fighter free: one that always holds, into an attack or a neutral alias, and not the 0x3FFF
-		// form (whose pick becomes the end command).
+		// An input that makes its fighter free: one that asks for nothing else and leads into an attack or to standing or
+		// crouching.
 		bool action(const entry& command) const
 		{
-			if (!command.input || !command.free || command.data == 0x3fff)
+			if (!command.input || !command.free || command.data == leaves_by_end)
 				return false;
 			if (neutral(command.target))
 				return true;
-			const u32 at = command.target < 0x8000 ? record(command.target) : 0;
+			const u32 at = command.target < move_data::first_alias ? record(command.target) : 0;
 			return at && attack(at);
 		}
-		// The cursor a command taken on `taken` executes on: its execute cursor (0xFF: the part's last), not before the
-		// cursor it was taken on and at the latest on the part's last cursor.
+		static u32 execute_cursor(const entry& command, u32 length)
+		{
+			return command.execute == last_cursor ? length : command.execute;
+		}
+		// The cursor a command taken on `taken` executes on: its execute cursor, not before the cursor it was taken on and
+		// at the latest on the part's last cursor.
 		static u32 executes(const entry& command, u32 taken, u32 length)
 		{
-			const u32 execute = command.execute == 0xff ? length : command.execute;
-			return (std::min)((std::max)(taken, execute), length);
+			return (std::min)((std::max)(taken, execute_cursor(command, length)), length);
 		}
 		// The first cursor a transition's target shows, from the low 14 bits of its extra word, clamped to the target's
 		// length.
 		entered_at entry_cursor(u32 target_at, u32 data, u32 cursor, u32 execute, via how) const
 		{
-			const u32 length = (std::max)(half(target_at + 0x24), 1u), first = half(target_at + 0x44), last = half(target_at + 0x46);
+			const u32 length = (std::max)(half(target_at + move_field::length), 1u);
+			const u32 first = half(target_at + move_field::attack_first), last = half(target_at + move_field::attack_last);
 			u32 value = data & 0x3fff;
 			const u32 low = value & 0x3f;
 			const bool short_form = low >= 2 && low <= 4;
@@ -306,7 +263,8 @@ namespace pbd::move_list
 		// adjusted for its target, so only this step remains for it.
 		entered_at prepared_cursor(u32 target_at, u32 value, u32 cursor, u32 execute, via how) const
 		{
-			const u32 length = (std::max)(half(target_at + 0x24), 1u), first = half(target_at + 0x44), last = half(target_at + 0x46);
+			const u32 length = (std::max)(half(target_at + move_field::length), 1u);
+			const u32 first = half(target_at + move_field::attack_first), last = half(target_at + move_field::attack_last);
 			entered_at out;
 			switch (value & 0x3c00)
 			{
@@ -326,21 +284,25 @@ namespace pbd::move_list
 			out.cursor = (std::clamp)(out.cursor, 1u, length);
 			return out;
 		}
-		// The first cursor from `from` on at which a 0x8073 property of the part sets flags (its value's high half) that can
-		// guard, or, with `down`, flags with both down bits.
+		// The first cursor from `from` on at which a property of the part sets flags that can guard, or, with `down`, those
+		// of a knockdown.
 		std::optional<u32> property_flags(u32 at, u32 from, bool down) const
 		{
+			// The property whose value holds the flags in its high half.
+			constexpr u32 sets_flags = 0x8073;
 			std::optional<u32> found;
-			u32 property = word(at + 0x30);
-			for (unsigned index = 0; property && index < 16; ++index, property += 8)
+			u32 property = word(at + move_field::properties);
+			for (unsigned index = 0; property && index < 16; ++index, property += property_field::bytes)
 			{
-				if (!table_member(bank, 0x1c8, 8, property, 65536, word))
+				if (!move_data::contains(bank, move_data::properties, property, word))
 					break;
-				const u32 frame = half(property);
+				const u32 frame = half(property + property_field::frame);
 				if (!frame || frame > 32767)
 					break;
-				const u32 flags = word(property + 4) >> 16;
-				if (half(property + 2) == 0x8073 && (down ? down_bits(flags) : guards(flags)) && frame >= from && (!found || frame < *found))
+				if (half(property + property_field::id) != sets_flags || frame < from || (found && *found <= frame))
+					continue;
+				const u32 flags = word(property + property_field::value) >> 16;
+				if (down ? knocked_down(flags) : guards(flags))
 					found = frame;
 			}
 			return found;
@@ -352,14 +314,14 @@ namespace pbd::move_list
 			const u32 at = record(end.target);
 			if (!at || !load(at, target))
 				return {};
-			const bool floor = floor_alias(end.target);
+			const bool floor = move_data::is_floor_alias(end.target);
 			for (const entry& command : target.entries)
 			{
 				if (command.first > 1 || command.last < 1)
 					continue;
 				if (command.input)
 				{
-					if (floor ? command.escape && command.data != 0x3fff : !target.attack && action(command))
+					if (floor ? command.escape && command.data != leaves_by_end : !target.attack && action(command))
 					{
 						course out;
 						out.is = floor ? course::kind::down : course::kind::free;
@@ -371,7 +333,7 @@ namespace pbd::move_list
 				}
 				if (!command.plain)
 					continue;
-				if (command.data == 0x3fff)
+				if (command.data == leaves_by_end)
 					return {};
 				course out;
 				out.is = course::kind::hand_over;
@@ -480,7 +442,7 @@ namespace pbd::move_list
 	std::optional<pbd::practice::frames::readiness_reading> readiness(u32 bank, u32 allocation, u32 cursor,
 		pbd::practice::frames::contact outcome, Word word, Half half, bool reaction = false)
 	{
-		if (bank < pbd::supported_game::data_block.begin || bank > 0x7ffffd00)
+		if (!move_data::moveset_address(bank))
 			return {};
 		return readiness_walk<Word, Half>(bank, outcome, reaction, word, half).committed(allocation, cursor);
 	}
@@ -488,7 +450,7 @@ namespace pbd::move_list
 	std::optional<queued_reading> queued_readiness(u32 bank, u32 allocation, u32 execute, u32 parameter,
 		pbd::practice::frames::contact outcome, Word word, Half half)
 	{
-		if (bank < pbd::supported_game::data_block.begin || bank > 0x7ffffd00)
+		if (!move_data::moveset_address(bank))
 			return {};
 		return readiness_walk<Word, Half>(bank, outcome, false, word, half).queued(allocation, execute, parameter);
 	}

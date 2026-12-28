@@ -1,6 +1,10 @@
 #pragma once
 
+#include "pbd_function_hook_experiments.h"
 #include "pbd_function_hook_state.h"
+#include "Emu/Cell/PPUThread.h"
+
+#include <optional>
 
 namespace pbd::fn_hook::detail
 {
@@ -9,22 +13,13 @@ namespace pbd::fn_hook::detail
 		random_state& c;
 		ppu_thread& ppu;
 		u32 address;
-		bool replay, skip;
-		u32 task, task_slot;
+		bool replay;
 
-		void inspect_mt();
-		void inspect_keyed_replay();
-		void draw_diagnostics();
-		void random_audit();
-		void seed_mobs();
-		void seed_stage();
-		void reseed_match();
-		void random_fence();
-		void restore_random();
-		void keyed_draw(u32 caller, u32 r13);
-		bool read_audit_tls(u32 r13, std::array<u8, 137>& out);
-		void close_audit(const random_state::audit_frame& f, bool matched, u32 r13);
-		void restore_random_fence(u32 base);
+		void inspect_mt();   // random_core::twister
+		void seed_mobs();    // session_policy::stage_check_end
+		void seed_stage();   // session_policy::stage_check_start
+		void reseed_match(); // session_policy::reseed_hook
+		void leave_out_reseed(u32& count, const char* what);
 	};
 
 	struct hook_event
@@ -33,23 +28,34 @@ namespace pbd::fn_hook::detail
 		ppu_thread& ppu;
 		u32 address;
 		bool replay = false, skip = false, can_skip = false;
-		u32 task = 0, task_slot = 0;
-		std::optional<hook_action> admit();
-		void trace_render();
-		std::optional<hook_action> owner_entry();
-		void player_draw_gate();
-		void effects_draw_gate();
-		void fight_gate();
-		void camera_gate();
-		void skip_unless();
-		std::optional<hook_action> character_policy();
-		std::optional<hook_action> vs_gate();
-		void task_dispatch();
-		void skip_guard();
-		void wait_resources();
-		void session_exit_gate();
-		void clear_exit_gate();
-		void early_flush();
+
 		hook_action run();
+
+		// The handlers in the order run() calls them, with the address each acts at. config::configure_observed_sites and
+		// configure_skippable put the same names into the probe lists. The sites of display_shape and of loader_observation
+		// have no handler here: event() answers the first alone and reads the second before it calls run().
+		std::optional<hook_action> admit();        // the four steps below, for every guest thread
+		std::optional<hook_action> setup_save();   // supported_game::boundary_pc
+		bool frame_boundaries();                   // supported_game::boundary_pc
+		void observe_screens();                    // practice::native::frame_site, rank_screens::after_*
+		std::optional<hook_action> enter_replay(); // replay_memory::match_initialize, style_producer, resource_handoff; a boot request's own
+		void trace_render();                       // game_code::set_flip, flip_tail, present_end
+		// voice_actions: game_code::voice_probes, for every guest thread
+		// Every address; ends the event for all but the main thread. Then game_lifecycle::reset_phase and wall_phase,
+		// custom_editor::profile_draws and select_rank_update, and the draws that practice::paint names.
+		std::optional<hook_action> owner_entry();
+		// throw_break::input_hook_sites and supported_game::gpu_load_probe go to the rollback session
+		void player_draw_gate();                       // session_policy::player_draw
+		void camera_gate();                            // session_policy::stage_camera_draw
+		void fight_gate();                             // the replay policy's fight_skips
+		std::optional<hook_action> character_policy(); // character_rule::availability_check, saved_fighter_reader
+		std::optional<hook_action> vs_gate();          // game_code::readiness_test
+		// random_event's handlers stand among these. The steps of hook_experiments do too, which do nothing in a player build.
+		void session_exit_gate(); // session_policy::slot_step_start, second_slot_step_start
+		void clear_exit_gate();   // session_policy::slot_step_end, second_slot_step_end
+		void early_flush();       // game_code::flip_tail
+
+		// Ends the event and the thread with it.
+		hook_action refuse() noexcept;
 	};
 } // namespace pbd::fn_hook::detail

@@ -1,5 +1,6 @@
 #include "pbd_test.h"
 #ifdef __linux__
+#include "Emu/PBD/core/replay/pbd_replay_control_buttons.h"
 #include "Emu/PBD/platform/linux/pbd_keyboard.h"
 #include "Emu/PBD/platform/qt/pbd_game_host_keys.h"
 
@@ -7,7 +8,10 @@ PBD_TEST(PbdLinuxKeyboard, FullscreenOverridesTheWindowRecordingShortcut)
 {
 	using pbd::test::check;
 	int toggles = 0;
-	auto toggle = [&] { ++toggles; };
+	auto toggle = [&]
+	{
+		++toggles;
+	};
 	QKeyEvent shortcut(QEvent::ShortcutOverride, Qt::Key_F11, Qt::NoModifier);
 	shortcut.ignore();
 	check(pbd::game_host::fullscreen_event(&shortcut, toggle));
@@ -44,6 +48,27 @@ PBD_TEST(PbdLinuxKeyboard, FocusLossAndReleaseClearHeldInput)
 	check(!pbd::linux_keyboard::pressed("A"));
 }
 
+PBD_TEST(PbdLinuxKeyboard, TheReplayKeysReachTheReplay)
+{
+	using pbd::test::check;
+	using namespace pbd::replay_controls;
+	namespace pad_bits = pbd::pad_bits;
+	const auto word_of = [](Qt::Key key)
+	{
+		QKeyEvent down(QEvent::KeyPress, key, Qt::NoModifier), up(QEvent::KeyRelease, key, Qt::NoModifier);
+		pbd::linux_keyboard::observe(&down);
+		const auto word = keyboard_word();
+		pbd::linux_keyboard::observe(&up);
+		return word;
+	};
+	check(word_of(Qt::Key_Return) == pad_bits::start && word_of(Qt::Key_Space) == pad_bits::start);
+	check(word_of(Qt::Key_Right) == pad_bits::right && word_of(Qt::Key_Left) == pad_bits::left);
+	check(word_of(Qt::Key_BracketRight) == pad_bits::r1 && word_of(Qt::Key_BracketLeft) == pad_bits::l1);
+	check(word_of(Qt::Key_Period) == pad_bits::r2 && word_of(Qt::Key_Comma) == pad_bits::l2);
+	check(word_of(Qt::Key_Up) == hud_button && word_of(Qt::Key_Down) == pad_bits::down);
+	check(word_of(Qt::Key_A) == 0 && keyboard_word() == 0);
+}
+
 PBD_TEST(PbdLinuxKeyboard, PositionBindingsKeepTheScanAcrossAChangedSymbol)
 {
 	using pbd::test::check;
@@ -62,6 +87,7 @@ PBD_TEST(PbdLinuxKeyboard, PositionBindingsKeepTheScanAcrossAChangedSymbol)
 	QKeyEvent up(QEvent::KeyRelease, Qt::Key_2, Qt::NoModifier, scan, 0, 0);
 	pbd::linux_keyboard::observe(&up);
 	check(!pbd::linux_keyboard::pressed("Scan:3:e9"));
+	check(!pbd::linux_keyboard::pressed("É"), "a release that names another character still lets the key go");
 	QEvent lost(QEvent::FocusOut);
 	pbd::linux_keyboard::observe(&lost);
 }

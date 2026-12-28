@@ -9,8 +9,9 @@
 #include "util/media_utils.h"
 
 #include "cellAtracXdec.h"
-#include "Emu/PBD/core/session/pbd_atrac_failure.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/session/pbd_atrac_failure.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/System.h"
 #include <chrono>
@@ -33,8 +34,11 @@ namespace
 			std::chrono::steady_clock::now().time_since_epoch()).count());
 	}
 
+	// PBD: a session keeps the packets of the game's sound that FFmpeg rejects (pbd_atrac_failure.h).
 	void record_atrac_failure(const AtracXdecContext& context, int err) noexcept
 	{
+		if (!pbd::supported_title::running())
+			return;
 		const auto& decoder = context.decoder;
 		const u64 generation = static_cast<u64>(Emu.GetEmulationIdentifier());
 		atrac_failures.record(generation, vm::get_addr(&context), context.cmd_counter, atrac_wall_us(), [&]
@@ -45,7 +49,7 @@ namespace
 				sample.packet_length = decoder.packet->size;
 				sample.ats_bytes = context.atracx_param.au_includes_ats_hdr_flg == CELL_ADEC_ATRACX_ATS_HDR_INC ? sizeof(AtracXdecAtsHeader) : 0;
 				sample.ffmpeg_error = err;
-				// Exceptional FFmpeg failures throw before a guest notification; null distinguishes them from the mapped error.
+				// The decoder throws on these four, so the game never gets an error of its own; the record leaves it empty.
 				if (err != AVERROR(EAGAIN) && err != averror_eof && err != AVERROR(EINVAL) && err != AVERROR(ENOMEM))
 					sample.ps3_error = CELL_ADEC_ERROR_ATX_NON_FATAL;
 				sample.tick = pbd::fn_hook::current_tick.load(std::memory_order_relaxed);
@@ -54,9 +58,9 @@ namespace
 				sample.channels = decoder.nch_in;
 				sample.ffmpeg_version = avcodec_version();
 				be_t<u32> scene{};
-				if (Emu.GetTitleID() == pbd::supported_game::title_id && vm::try_access(pbd::supported_game::scene_address, &scene, sizeof(scene), false))
+				if (vm::try_access(pbd::supported_game::scene_address, &scene, sizeof(scene), false))
 					sample.scene = scene;
-				// The packet FFmpeg rejected, from the decoder's own buffer; the access unit in guest memory is not read again.
+				// From the decoder's own buffer: the game may already have overwritten its copy.
 				if (decoder.packet->size > 0 && sample.packet_length <= pbd::atrac_failure::max_packet_bytes)
 					sample.packet_hex = pbd::atrac_failure::hex({decoder.packet->data, sample.packet_length});
 				return sample;
@@ -64,7 +68,7 @@ namespace
 			[generation](const std::string& line)
 			{
 				cellAtracXdec.error("PBD ATRAC failure: %s", line);
-				// Resolved only after a claimed rejection; the normal decode path never reads the environment or the disk.
+				// Looked up here, so that a packet that decodes never costs a look at the environment or the disk.
 				const auto folder = pbd::atrac_failure::run_folder();
 				if (atrac_failure_file.append(generation, folder, line) == pbd::atrac_failure::write_result::failed)
 					cellAtracXdec.error("Could not append atrac-failure.jsonl in the run folder; file recording is disabled for this generation.");
@@ -832,14 +836,12 @@ error_code _CellAdecCoreOpOpenExt_atracx(ppu_thread& ppu, vm::ptr<AtracXdecConte
 	write_to_ptr_unsafe(handle.get_ptr(), AtracXdecContext(notifyAuDone, notifyAuDoneArg, notifyPcmOut, notifyPcmOutArg, notifyError, notifyErrorArg, notifySeqDone, notifySeqDoneArg,
 		vm::bptr<u8>::make(handle.addr() + utils::align(static_cast<u32>(sizeof(AtracXdecContext)), 0x80) + ATXDEC_SPURS_STRUCTS_SIZE)));
 
-	// Record the lifecycle once, without allocating or changing the guest context's layout.
-	try
+	if (pbd::supported_title::running())
 	{
+		// PBD: a rejected packet is recorded with the age of its decoder.
 		atrac_failures.open(static_cast<u64>(Emu.GetEmulationIdentifier()), handle.addr(), atrac_wall_us());
 	}
-	catch (...)
-	{
-	}
+
 	const vm::var<sys_mutex_attribute_t> mutex_attr{{ SYS_SYNC_PRIORITY, SYS_SYNC_NOT_RECURSIVE, SYS_SYNC_NOT_PROCESS_SHARED, SYS_SYNC_NOT_ADAPTIVE, 0, 0, 0, { "_atd001"_u64 } }};
 	const vm::var<sys_cond_attribute_t> cond_attr{{ SYS_SYNC_NOT_PROCESS_SHARED, 0, 0, { "_atd002"_u64 } }};
 
@@ -914,13 +916,11 @@ error_code _CellAdecCoreOpClose_atracx(ppu_thread& ppu, vm::ptr<AtracXdecContext
 	ret = ret ? ret : lv2_syscall<sys_mutex_destroy>(ppu, handle->run_thread_mutex);
 	ret = ret ? ret : lv2_syscall<sys_mutex_destroy>(ppu, handle->output_mutex);
 
-	try
+	if (pbd::supported_title::running())
 	{
 		atrac_failures.close(static_cast<u64>(Emu.GetEmulationIdentifier()), handle.addr());
 	}
-	catch (...)
-	{
-	}
+
 	return ret != CELL_OK ? static_cast<error_code>(CELL_ADEC_ERROR_FATAL) : CELL_OK;
 }
 

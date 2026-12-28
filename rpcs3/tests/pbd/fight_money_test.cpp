@@ -17,7 +17,8 @@ namespace
 	struct memory
 	{
 		std::array<std::vector<u8>, 3> data;
-		u32 unreadable = 0, unwritable = 0, failed_write = 0, reads = 0, writes = 0;
+		u32 unreadable = 0, unwritable = 0, failed_write = 0, torn_write = 0, reads = 0, writes = 0;
+		bool putting_back = false;
 		memory()
 		{
 			for (auto& save : data)
@@ -43,9 +44,9 @@ namespace
 					return data[i].data() + address - saves[i];
 			return nullptr;
 		}
-		result grant(bool pinned = true)
+		result apply(bool pinned = true)
 		{
-			return maximise(pinned, [&](u32 address, std::span<u8> bytes)
+			return write_balances(pinned, [&](u32 address, std::span<u8> bytes)
 				{
 					++reads;
 					const auto* source = at(address, bytes.size());
@@ -61,10 +62,18 @@ namespace
 				[&](u32 address, std::span<const u8> bytes)
 				{
 					++writes;
-					check(bytes.size() == 4 && std::equal(bytes.begin(), bytes.end(), maximum_bytes.begin()),
-						"every write is exactly the game's four-byte maximum");
+					check(bytes.size() == 4 && (std::equal(bytes.begin(), bytes.end(), limit_bytes.begin()) || putting_back),
+						"every write is exactly the game's four-byte limit");
 					if (address == failed_write)
 						return false;
+					if (address == torn_write)
+					{
+						// Only the first half arrives, once.
+						torn_write = 0;
+						putting_back = true;
+						std::memcpy(at(address, bytes.size()), bytes.data(), 2);
+						return false;
+					}
 					std::memcpy(at(address, bytes.size()), bytes.data(), bytes.size());
 					return true;
 				});
@@ -74,20 +83,20 @@ namespace
 
 PBD_TEST(PbdFightMoney, NewAndExistingProfilesChangeOnlyTheirMoney)
 {
-	for (const u32 amount : {0u, 27000u, maximum - 1, maximum})
+	for (const u32 amount : {0u, 27000u, balance_limit - 1, balance_limit})
 	{
 		memory m;
 		for (auto& save : m.data)
 			memory::put(save, money_offset, amount);
 		auto expected = m.data;
 		for (auto& save : expected)
-			memory::put(save, money_offset, maximum);
-		const auto result = m.grant();
+			memory::put(save, money_offset, balance_limit);
+		const auto result = m.apply();
 		check(result.state == status::applied && result.profiles == 3);
 		check(m.data == expected, "progress, records, name, looks and all other save bytes stay identical");
-		check(result.writes == (amount == maximum ? 0u : 3u));
+		check(result.writes == (amount == balance_limit ? 0u : 3u));
 		const auto writes = m.writes;
-		check(m.grant().state == status::applied && m.writes == writes, "an already maximum save needs no write");
+		check(m.apply().state == status::applied && m.writes == writes, "a save already at the limit needs no write");
 	}
 }
 
@@ -96,9 +105,9 @@ PBD_TEST(PbdFightMoney, NoSaveYetWaitsAndEmptySideCopiesStayEmpty)
 	memory m;
 	for (auto& save : m.data)
 		std::fill(save.begin(), save.end(), 0);
-	check(m.grant().state == status::waiting && m.writes == 0);
+	check(m.apply().state == status::waiting && m.writes == 0);
 	m.data[0] = memory{}.data[0];
-	const auto result = m.grant();
+	const auto result = m.apply();
 	check(result.state == status::applied && result.profiles == 1 && result.writes == 1);
 	check(std::all_of(m.data[1].begin(), m.data[1].end(), [](u8 byte)
 		{
@@ -110,14 +119,14 @@ PBD_TEST(PbdFightMoney, NoSaveYetWaitsAndEmptySideCopiesStayEmpty)
 PBD_TEST(PbdFightMoney, UnsupportedOrMalformedDataNeverWrites)
 {
 	memory other;
-	check(other.grant(false).state == status::refused && other.reads == 0 && other.writes == 0);
+	check(other.apply(false).state == status::refused && other.reads == 0 && other.writes == 0);
 	for (std::size_t side = 0; side < saves.size(); ++side)
 		for (const u32 offset : {0u, profile_offset, profile_offset + 4, money_offset})
 		{
 			memory m;
 			memory::put(m.data[side], offset, 0xffffffff);
 			const auto before = m.data;
-			check(m.grant().state == status::refused && m.writes == 0 && m.data == before);
+			check(m.apply().state == status::refused && m.writes == 0 && m.data == before);
 		}
 }
 
@@ -127,19 +136,36 @@ PBD_TEST(PbdFightMoney, ReadAndWritePreflightFailuresNeverWrite)
 	{
 		memory missing;
 		missing.unreadable = base + profile_offset;
-		check(missing.grant().state == status::refused && missing.writes == 0);
+		check(missing.apply().state == status::refused && missing.writes == 0);
 		memory protected_save;
 		protected_save.unwritable = base + money_offset;
-		check(protected_save.grant().state == status::refused && protected_save.writes == 0);
+		check(protected_save.apply().state == status::refused && protected_save.writes == 0);
 	}
 	memory failed;
 	failed.failed_write = saves[0] + money_offset;
-	check(failed.grant().state == status::refused && failed.writes == 1);
+	failed.putting_back = true;
+	check(failed.apply().state == status::refused);
+}
+
+PBD_TEST(PbdFightMoney, AHalfWrittenWordGetsItsOldValueBack)
+{
+	memory m;
+	for (auto& save : m.data)
+		memory::put(save, money_offset, 27000);
+	const auto before = m.data;
+	m.torn_write = saves[0] + money_offset;
+	check(m.apply().state == status::refused && m.data == before);
+}
+
+PBD_TEST(PbdFightMoney, OnlyASaveThatIsNotThereYetIsLookedForAgain)
+{
+	check(!settled(status::waiting));
+	check(settled(status::applied) && settled(status::refused));
 }
 
 PBD_TEST(PbdFightMoney, MoneyIsOutsideReplayStaticPages)
 {
-	check(maximum == 0x3b9ac9ff && money_offset == 0x408);
+	check(balance_limit == 0x3b9ac9ff && money_offset == 0x408);
 	check(saves[0] + money_offset == 0x10684d68);
 	check(saves[1] + money_offset == 0x1054b278 && saves[2] + money_offset == 0x1058e428);
 	for (const u32 save : saves)
@@ -151,11 +177,11 @@ PBD_TEST(PbdFightMoney, MoneyIsOutsideReplayStaticPages)
 PBD_TEST(PbdFightMoney, CustomizeSpendingRestoresTheProtectedSaveExactly)
 {
 	memory m;
-	check(m.grant().state == status::applied);
+	check(m.apply().state == status::applied);
 	const auto protected_save = m.data;
 	for (auto& save : m.data)
-		memory::put(save, money_offset, maximum - 100000);
-	check(m.grant().state == status::applied);
+		memory::put(save, money_offset, balance_limit - 100000);
+	check(m.apply().state == status::applied);
 	check(m.data == protected_save, "an aura purchase leaves the editor's entire protected save identical");
 }
 
@@ -174,7 +200,7 @@ PBD_TEST(PbdFightMoney, TheStockCardMoneyMirrorNeverEntersTheSavedOrSharedLook)
 		return pbd::custom_wire::pack(*look);
 	};
 	const auto before = encoded();
-	std::copy(maximum_bytes.begin(), maximum_bytes.end(), card.begin() + 0x114);
+	std::copy(limit_bytes.begin(), limit_bytes.end(), card.begin() + 0x114);
 	check(encoded() == before, "the stock card's money mirror cannot alter the 12 saved, replayed or shared look bytes");
 }
 
@@ -185,7 +211,7 @@ namespace
 	{
 		std::array<u8, card_stride> card{};
 		u32 side = 0, reads = 0, writes = 0, card_writes = 0;
-		bool unreadable = false, failed_write = false;
+		bool unreadable = false, failed_write = false, torn_write = false, putting_back = false;
 		card_memory()
 		{
 			for (u32 i = 0; i < card.size(); ++i)
@@ -203,7 +229,7 @@ namespace
 		}
 		bool fill()
 		{
-			return fill_card(side, [&](u32 address, std::span<u8> bytes)
+			return write_card(side, [&](u32 address, std::span<u8> bytes)
 				{
 					++reads;
 					check(address == card_money(side) && bytes.size() == 4, "only the card's balance is read");
@@ -215,10 +241,18 @@ namespace
 				[&](u32 address, std::span<const u8> bytes)
 				{
 					++writes;
-					check(address == card_money(side) && bytes.size() == 4 && std::equal(bytes.begin(), bytes.end(), maximum_bytes.begin()),
-						"the only write is the four-byte maximum at the card's balance");
+					check(address == card_money(side) && bytes.size() == 4 &&
+							  (std::equal(bytes.begin(), bytes.end(), limit_bytes.begin()) || putting_back),
+						"the only write is the four-byte limit at the card's balance");
 					if (failed_write)
 						return false;
+					if (torn_write)
+					{
+						torn_write = false;
+						putting_back = true;
+						std::memcpy(card.data() + card_money_offset, limit_bytes.data(), 2);
+						return false;
+					}
 					std::memcpy(card.data() + card_money_offset, bytes.data(), 4);
 					return true;
 				},
@@ -229,7 +263,7 @@ namespace
 
 // The character select's item shop entry spends the player card's own balance, not the profile's. The stock select
 // confirm copies the profile's balance into the card; the costume editor opens the shop on a card that never passed that
-// confirm, so the shop showed 0 G while every profile held the maximum.
+// confirm, so the shop showed 0 G while every profile held the limit.
 PBD_TEST(PbdFightMoney, ACardThatNeverPassedTheSelectConfirmGetsTheMaximum)
 {
 	check(card_money(0) == 0x106c9a48 && card_money(1) == 0x106c9c3c);
@@ -238,11 +272,11 @@ PBD_TEST(PbdFightMoney, ACardThatNeverPassedTheSelectConfirmGetsTheMaximum)
 		card_memory m;
 		m.side = side;
 		auto expected = m.card;
-		std::copy(maximum_bytes.begin(), maximum_bytes.end(), expected.begin() + card_money_offset);
+		std::copy(limit_bytes.begin(), limit_bytes.end(), expected.begin() + card_money_offset);
 		check(m.amount() == 0);
-		check(m.fill() && m.amount() == maximum && m.card_writes == 1);
+		check(m.fill() && m.amount() == balance_limit && m.card_writes == 1);
 		check(m.card == expected, "the look, name, rank and every other card byte stay identical");
-		check(m.fill() && m.writes == 1 && m.card_writes == 1, "a card already at the maximum needs no write");
+		check(m.fill() && m.writes == 1 && m.card_writes == 1, "a card already at the limit needs no write");
 	}
 }
 
@@ -251,8 +285,8 @@ PBD_TEST(PbdFightMoney, WhatTheSelectShopSpendsFromTheCardIsGivenBack)
 	card_memory m;
 	check(m.fill());
 	// An aura colour roll takes 30000 from the card; an item takes its price.
-	m.set(maximum - 30000);
-	check(m.fill() && m.amount() == maximum && m.card_writes == 2);
+	m.set(balance_limit - 30000);
+	check(m.fill() && m.amount() == balance_limit && m.card_writes == 2);
 }
 
 PBD_TEST(PbdFightMoney, ACardBalanceThatCannotBeReadOrWrittenIsReported)
@@ -262,5 +296,10 @@ PBD_TEST(PbdFightMoney, ACardBalanceThatCannotBeReadOrWrittenIsReported)
 	check(!unread.fill() && unread.writes == 0 && unread.card_writes == 0);
 	card_memory unwritten;
 	unwritten.failed_write = true;
+	unwritten.putting_back = true;
 	check(!unwritten.fill() && unwritten.amount() == 0 && unwritten.card_writes == 0);
+	card_memory torn;
+	torn.set(27000);
+	torn.torn_write = true;
+	check(!torn.fill() && torn.amount() == 27000 && torn.card_writes == 0);
 }

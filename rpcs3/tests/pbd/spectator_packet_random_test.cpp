@@ -1,10 +1,12 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/rollback/pbd_update_script.h"
-#include "Emu/PBD/core/match/pbd_spectator_channel_input.h"
+#include "Emu/PBD/core/match/pbd_spectator_local_channel.h"
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -54,33 +56,11 @@ namespace
 
 	struct directories
 	{
-		std::filesystem::path parent = std::filesystem::canonical(std::filesystem::temp_directory_path());
-		std::filesystem::path root;
-
-		directories()
-		{
-			for (unsigned i = 0; i < 1024; ++i)
-			{
-				root = parent / ("pbd-packet-random-" + std::to_string(i));
-				if (std::filesystem::create_directory(root))
-					return;
-			}
-			pbd::test::fail("no unused test directory", __FILE__, __LINE__);
-		}
-
-		~directories()
-		{
-			const auto resolved = std::filesystem::canonical(root);
-			if (resolved.parent_path() == parent && resolved.filename().string().starts_with("pbd-packet-random-"))
-			{
-				std::error_code error;
-				std::filesystem::remove_all(resolved, error);
-			}
-		}
+		const pbd::test::temporary_directory root;
 
 		std::filesystem::path make(unsigned index) const
 		{
-			const auto path = root / std::to_string(index);
+			const auto path = root.path / std::to_string(index);
 			check(std::filesystem::create_directory(path));
 			return path;
 		}
@@ -130,7 +110,7 @@ namespace
 	}
 } // namespace
 
-PBD_TEST(PbdSpectatorRandom, TruncatedGeneratedPacketsNeverExposeAFrame)
+PBD_TEST(PbdSpectatorPacketRandom, TruncatedGeneratedPacketsNeverExposeAFrame)
 {
 	directories folders;
 	generator random(0x50424439);
@@ -147,7 +127,7 @@ PBD_TEST(PbdSpectatorRandom, TruncatedGeneratedPacketsNeverExposeAFrame)
 	}
 }
 
-PBD_TEST(PbdSpectatorRandom, MutatedPacketsCannotExposeOutOfRangeSyncFacts)
+PBD_TEST(PbdSpectatorPacketRandom, MutatedPacketsCannotExposeOutOfRangeSyncFacts)
 {
 	directories folders;
 	generator random(0x5042443a);
@@ -165,7 +145,9 @@ PBD_TEST(PbdSpectatorRandom, MutatedPacketsCannotExposeOutOfRangeSyncFacts)
 			std::copy(hash.begin(), hash.end(), bytes.begin() + 64);
 		}
 		write(path / "spectator-input-1.bin", bytes.data(), bytes.size());
-		if (channel.poll_input(payload_hash))
+		const bool taken = channel.poll_input(payload_hash);
+		check(i || taken, "the unchanged packet was refused");
+		if (taken)
 		{
 			const auto accepted = channel.reserve();
 			check(accepted && accepted->boundary <= maximum_boundary && accepted->segment <= 255);

@@ -17,6 +17,19 @@ class PadHandlerBase;
 
 namespace pbd::pads
 {
+	// The handlers of the controllers a player is likely to hold. The multimedia joystick handler is left out: it lists
+	// XInput pads a second time and reports off-centre resting axes.
+	inline constexpr std::array player_handlers{
+#ifdef _WIN32
+		pad_handler::xinput,
+#endif
+		pad_handler::ds4,
+		pad_handler::dualsense,
+#ifdef HAVE_SDL3
+		pad_handler::sdl,
+#endif
+	};
+
 	// Controller takeover (Emu/PBD/core/input/pbd_controller_takeover.h), in Practice, replays and spectating only: a button press
 	// on another pad hands it Player 1. The other pads are polled through handler instances of its own, since the pad
 	// thread's handlers belong to their own threads.

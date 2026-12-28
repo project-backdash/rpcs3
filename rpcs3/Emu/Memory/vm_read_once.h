@@ -20,14 +20,14 @@ namespace vm
 		Readable readable, Copy copy)
 	{
 		const std::uint64_t used = bits.load();
-		const auto slot = std::countr_one(used);
+		const auto slot = static_cast<unsigned>(std::countr_one(used));
 		if (slot >= 63 || !bits.compare_and_swap_test(used, used | (used + 1)))
 			return read_result::lock_busy;
 		struct release_slot
 		{
 			Bits& bits;
 			Ranges& ranges;
-			int slot;
+			unsigned slot;
 			~release_slot()
 			{
 				ranges[slot].release(0);

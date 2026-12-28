@@ -1,10 +1,12 @@
 # Builds Release x64 of this repository with the dependencies that setup-dependencies.ps1 restores. -CheckOnly checks
 # the source, the dependencies and the toolchain, prints what the build would use, and builds nothing.
+# -ReleaseBuild refuses source with local changes; other builds of such source only play against each other.
 param(
     [ValidateRange(1, 32)]
     [int]$Jobs = 4,
     [string]$VulkanSdk,
     [string]$VisualStudioPath,
+    [switch]$ReleaseBuild,
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -36,6 +38,12 @@ function Assert-File([string]$path, [string]$description) {
     }
 }
 
+# A release is built from its commit alone. Other builds say what differs and go on.
+function Assert-ReleaseInput([string]$problem) {
+    if ($ReleaseBuild) { throw $problem }
+    Write-Warning $problem
+}
+
 # The log folder keeps the exact source a build used, uncommitted and untracked files included.
 function Save-UntrackedSource([string]$logDirectory) {
     $files = @(& git -C $source -c core.quotepath=false ls-files --others --exclude-standard)
@@ -64,10 +72,17 @@ $commit = (& git -C $source rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the repository HEAD' }
 & git -C $source merge-base --is-ancestor $lock.rpcs3_commit HEAD
 if ($LASTEXITCODE -ne 0) {
+    if ((& git -C $source rev-parse --is-shallow-repository) -eq 'true') {
+        throw "This is a shallow clone without RPCS3 commit $($lock.rpcs3_commit). Run git fetch --unshallow first"
+    }
     throw "Expected RPCS3 base $($lock.rpcs3_commit); found unrelated HEAD $commit"
 }
 . (Join-Path $PSScriptRoot 'dependency-definitions.ps1')
-Assert-PbdDependencyDefinitions $source $lock
+try {
+    Assert-PbdDependencyDefinitions $source $lock
+} catch {
+    Assert-ReleaseInput "$_"
+}
 $qtFiles = @('bin\moc.exe', 'bin\uic.exe', 'bin\windeployqt.exe', 'include\QtCore\qglobal.h', 'lib\Qt6Core.lib',
     'lib\Qt6Multimedia.lib', 'lib\Qt6Svg.lib')
 foreach ($relative in $qtFiles) {
@@ -82,9 +97,13 @@ $submodules = @(& git -C $source submodule status)
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the submodule state' }
 # LLVM comes prebuilt, and FAudio and Feral GameMode are not part of the Windows build, so those may stay uninitialized.
 $optional = '3rdparty/(llvm/llvm|FAudio|feralinteractive/feralinteractive)(\s|$)'
-$invalidSubmodules = @($submodules | Where-Object { $_ -match '^[+U]' -or ($_ -match '^-' -and $_ -notmatch $optional) })
-if ($invalidSubmodules.Count -gt 0) {
-    throw "Missing or mismatched submodules; ${setupHint}:`n$($invalidSubmodules -join "`n")"
+$missingSubmodules = @($submodules | Where-Object { $_ -match '^U' -or ($_ -match '^-' -and $_ -notmatch $optional) })
+if ($missingSubmodules.Count -gt 0) {
+    throw "Missing submodules; ${setupHint}:`n$($missingSubmodules -join "`n")"
+}
+$changedSubmodules = @($submodules | Where-Object { $_ -match '^\+' })
+if ($changedSubmodules.Count -gt 0) {
+    Assert-ReleaseInput "Submodules at other commits; to restore them ${setupHint}:`n$($changedSubmodules -join "`n")"
 }
 
 if (-not $VisualStudioPath) {
@@ -147,6 +166,7 @@ try {
         configuration = 'Release'
         platform = 'x64'
         diagnostic_build = $false
+        release_build = $ReleaseBuild.IsPresent
         parallel_projects = $Jobs
         ninja_jobs_per_project = 1
     }
@@ -160,7 +180,9 @@ try {
     New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
     $preflight | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $logDirectory 'environment.json')
     $sourcePatch = Join-Path $logDirectory 'source.patch'
-    & git -C $source diff HEAD --binary | Set-Content -Encoding UTF8 -LiteralPath $sourcePatch
+    # Git writes the file itself: PowerShell's pipe would change its encoding and line ends.
+    & git -C $source diff HEAD --binary "--output=$sourcePatch"
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot save the local changes' }
     Save-UntrackedSource $logDirectory
     # Some upstream projects call plain ninja, which otherwise ignores MSBuild's
     # parallelism limit. Cap those invocations without changing upstream files.
@@ -178,7 +200,7 @@ try {
         (Join-Path $source 'rpcs3.sln'),
         '/nologo', '/nr:false', "/m:$Jobs", '/v:minimal', '/clp:ErrorsOnly;Summary',
         '/p:Configuration=Release', '/p:Platform=x64', '/p:PreferredToolArchitecture=x64',
-        '/p:PbdDiagnosticBuild=false',
+        '/p:PbdDiagnosticBuild=false', "/p:PbdReleaseBuild=$ReleaseBuild",
         "/p:CL_MPCount=$Jobs", '/p:UseMultiToolTask=true',
         "/p:MultiProcMaxCount=$Jobs", '/p:EnforceProcessCountAcrossBuilds=true',
         ('/p:CustomAfterMicrosoftCommonTargets=' + $parallelTargets),

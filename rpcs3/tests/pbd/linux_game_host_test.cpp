@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "test_switches.h"
 #include "rpcs3qt/pbd_game_host.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 
@@ -32,6 +33,10 @@ namespace
 				host->shutdown();
 			return QWindow::event(value);
 		}
+		int size_observers() const
+		{
+			return receivers(SIGNAL(widthChanged(int)));
+		}
 	};
 
 	QGuiApplication& application()
@@ -43,15 +48,15 @@ namespace
 		return app;
 	}
 
-	struct environment
+	// The switch with which the launcher names itself and its control socket.
+	std::string launcher_at(const QString& endpoint)
 	{
-		QByteArray previous = qgetenv("PBD_GAME_HOST");
-		bool existed = qEnvironmentVariableIsSet("PBD_GAME_HOST");
-		~environment()
-		{
-			pbd::env::set_utf8("PBD_GAME_HOST", existed ? previous.toStdString() : std::string());
-		}
-	};
+		return QJsonDocument(QJsonObject{
+								 {"schema", "pbd-game-host-1"}, {"pid", static_cast<qint64>(::getppid())}, {"token", 12345},
+								 {"controlSocket", endpoint}, {"displayMode", "windowed"}})
+		    .toJson(QJsonDocument::Compact)
+		    .toStdString();
+	}
 
 	void exchange(const std::string& endpoint, std::string_view command,
 		std::promise<void>* replied = nullptr, std::shared_future<void> acknowledge = {})
@@ -59,7 +64,11 @@ namespace
 		struct connection
 		{
 			int value = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-			~connection() { if (value >= 0) ::close(value); }
+			~connection()
+			{
+				if (value >= 0)
+					::close(value);
+			}
 		} socket;
 		pbd::test::check(socket.value >= 0);
 		timeval timeout{1, 0};
@@ -80,7 +89,7 @@ namespace
 			pbd::test::check(acknowledge.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
 		pbd::test::check(::send(socket.value, "ACK\n", 4, MSG_NOSIGNAL) == 4);
 	}
-}
+} // namespace
 
 PBD_TEST(PbdLinuxGameHost, LoadingFlipPreservesTheLatestAuthenticatedOwner)
 {
@@ -89,12 +98,7 @@ PBD_TEST(PbdLinuxGameHost, LoadingFlipPreservesTheLatestAuthenticatedOwner)
 	QTemporaryDir directory;
 	check(directory.isValid());
 	const auto endpoint = directory.path() + "/game-{pid}.sock";
-	environment restore;
-	pbd::env::set_utf8("PBD_GAME_HOST", QJsonDocument(QJsonObject{
-														  {"schema", "pbd-game-host-1"}, {"pid", static_cast<qint64>(::getppid())}, {"token", 12345},
-														  {"controlSocket", endpoint}, {"displayMode", "windowed"}})
-											.toJson(QJsonDocument::Compact)
-											.toStdString());
+	const pbd::test::test_switches launcher{{"PBD_GAME_HOST", launcher_at(endpoint)}};
 	game_window game;
 	game.create();
 	pbd::game_host::window host(game);
@@ -103,7 +107,10 @@ PBD_TEST(PbdLinuxGameHost, LoadingFlipPreservesTheLatestAuthenticatedOwner)
 	const auto channel = QString(endpoint).replace("{pid}", QString::number(::getpid())).toStdString();
 	const auto request = [&](std::string_view command)
 	{
-		auto sent = std::async(std::launch::async, [&] { exchange(channel, command); });
+		auto sent = std::async(std::launch::async, [&]
+			{
+				exchange(channel, command);
+			});
 		sent.get();
 		QCoreApplication::sendPostedEvents();
 		QCoreApplication::processEvents();
@@ -131,6 +138,26 @@ PBD_TEST(PbdLinuxGameHost, LoadingFlipPreservesTheLatestAuthenticatedOwner)
 	game.host = nullptr;
 }
 
+PBD_TEST(PbdLinuxGameHost, MovingBetweenScreensAddsNoObservers)
+{
+	using pbd::test::check;
+	(void)application();
+	QTemporaryDir directory;
+	check(directory.isValid());
+	const pbd::test::test_switches launcher{{"PBD_GAME_HOST", launcher_at(directory.path() + "/game-{pid}.sock")}};
+	game_window game;
+	game.create();
+	pbd::game_host::window host(game);
+	game.host = &host;
+	const int before = game.size_observers();
+	check(host.managed() && before > 0);
+	for (int i = 0; i < 3; ++i)
+		game.screenChanged(game.screen());
+	check(game.size_observers() == before);
+	host.shutdown();
+	game.host = nullptr;
+}
+
 PBD_TEST(PbdLinuxGameHost, CloseWaitsForTheClientsAcknowledgementBeforeStoppingItsChannel)
 {
 	using pbd::test::check;
@@ -138,12 +165,7 @@ PBD_TEST(PbdLinuxGameHost, CloseWaitsForTheClientsAcknowledgementBeforeStoppingI
 	QTemporaryDir directory;
 	check(directory.isValid());
 	const auto endpoint = directory.path() + "/game-{pid}.sock";
-	environment restore;
-	pbd::env::set_utf8("PBD_GAME_HOST", QJsonDocument(QJsonObject{
-														  {"schema", "pbd-game-host-1"}, {"pid", static_cast<qint64>(::getppid())}, {"token", 12345},
-														  {"controlSocket", endpoint}, {"displayMode", "windowed"}})
-											.toJson(QJsonDocument::Compact)
-											.toStdString());
+	const pbd::test::test_switches launcher{{"PBD_GAME_HOST", launcher_at(endpoint)}};
 	game_window game;
 	game.create();
 	pbd::game_host::window host(game);
@@ -153,7 +175,10 @@ PBD_TEST(PbdLinuxGameHost, CloseWaitsForTheClientsAcknowledgementBeforeStoppingI
 	std::promise<void> replied, release;
 	auto response = replied.get_future();
 	auto acknowledgement = release.get_future().share();
-	auto client = std::async(std::launch::async, [&] { exchange(channel, "close", &replied, acknowledgement); });
+	auto client = std::async(std::launch::async, [&]
+		{
+			exchange(channel, "close", &replied, acknowledgement);
+		});
 	const bool answered = response.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
 	QCoreApplication::sendPostedEvents();
 	QCoreApplication::processEvents();

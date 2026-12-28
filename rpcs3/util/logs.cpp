@@ -80,8 +80,8 @@ namespace logs
 	constexpr u64 s_log_size = 32 * 1024 * 1024;
 	static_assert(s_log_size * s_log_size > s_log_size && (s_log_size & (s_log_size - 1)) == 0); // Assert on an overflowing value
 
-	// A player run charges profile logs to the same budget as its run-directory diagnostics. Other emulator uses
-	// retain their normal log allowance; both paths report failed writes instead of invoking the fatal file checks.
+	// PBD: in a run the launcher starts, the log shares one size limit with the other records of that run
+	// (pbd_diagnostic_file.h). Any other run keeps RPCS3's own limit. In both, a write that fails ends the log and not the process.
 	class output_file
 	{
 		fs::file regular;
@@ -779,6 +779,9 @@ void logs::file_writer::sync()
 	{
 		return;
 	}
+
+	// flush() closes the files too when a write fails
+	std::lock_guard lock(m_m);
 
 	// Ensure written to disk
 	if (m_fout)

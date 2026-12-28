@@ -1,16 +1,25 @@
-#include "pbd_test.h"
+#include "pbd_test_directory.h"
+#include "test_ppu.h"
+#include "test_switches.h"
 
 #include "Emu/PBD/core/game/pbd_function_hook_config.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 #include "Emu/PBD/core/session/pbd_session_policy.h"
-#include "Emu/PBD/core/session/pbd_voice_health.h"
 #include "Emu/PBD/emulator/game/pbd_function_hook_state.h"
 #include "Emu/PBD/emulator/game/pbd_function_hook_event.h"
 #include "Emu/PBD/emulator/match/pbd_rank_screens.h"
+#include "Emu/PBD/emulator/replay/pbd_direct_match.h"
+#include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
+#include "Emu/Cell/PPUThread.h"
+#include "Emu/System.h"
+#include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <map>
+#include <thread>
 
 using pbd::test::check;
 
@@ -38,23 +47,17 @@ PBD_TEST(PbdHookConfigurationDeathTest, MalformedSettingsUseControlledLaunchRefu
 	struct setting
 	{
 		const wchar_t* gates;
-		const wchar_t* unless;
 		int exit_code;
 		const wchar_t* slots = L"";
-		const wchar_t* rng_offset = L"";
 	};
-	for (const auto& value : {setting{L"", L"", 0}, setting{L"unknown", L"", 78},
-			 setting{L"player_draw,effects_draw,stage_camera", L"0x2649a8:0x469dbc", 0}, setting{L"", L"0x2649a8", 78},
-			 setting{L"", L"", 0, L"0,0x8; fffc", L"0xffffffff"}, setting{L"", L"", 78, L"0,2,8"},
-			 setting{L"", L"", 78, L"10000"}, setting{L"", L"", 78, L"8junk"},
-			 setting{L"", L"", 78, L"", L"100000000"}, setting{L"", L"", 78, L"", L"0xjunk"}})
+	for (const auto& value : {setting{L"", 0}, setting{L"unknown", 78}, setting{L"player_draw,effects_draw,stage_camera", 0},
+			 setting{L"", 0, L"0,0x8; fffc"}, setting{L"", 78, L"0,2,8"}, setting{L"", 78, L"10000"}, setting{L"", 78, L"8junk"}})
 	{
 		if (inherited.empty())
 			std::filesystem::remove(directory / "boot-refusal.json");
 		EXPECT_EXIT(
 			{
-				if (!pbd::env::set_wide("PBD_FN_SKIP_GATE", value.gates) || !pbd::env::set_wide("PBD_FN_SKIP_UNLESS", value.unless) ||
-					!pbd::env::set_wide("PBD_FN_DISPATCH_SLOTS", value.slots) || !pbd::env::set_wide("PBD_FN_RNG_OFFSET", value.rng_offset) ||
+				if (!pbd::env::set_wide("PBD_FN_SKIP_GATE", value.gates) || !pbd::env::set_wide("PBD_FN_DISPATCH_SLOTS", value.slots) ||
 					!pbd::env::set_wide("PBD_ORDINARY_OUTPUT", directory.c_str()))
 					std::_Exit(1);
 				if (!pbd::fn_hook::validate_configuration({{0x10000, 0x400000}}))
@@ -71,10 +74,10 @@ PBD_TEST(PbdHookConfigurationDeathTest, MalformedSettingsUseControlledLaunchRefu
 		}
 		std::ifstream refusal(directory / "boot-refusal.json");
 		const std::string text{std::istreambuf_iterator<char>(refusal), {}};
-		const auto decoded = pbd::json::detail::json_parser(text).parse();
+		const auto decoded = pbd::json::json_parser(text).parse();
 		check(decoded.value);
 		std::uint32_t exit_code = 0;
-		check(pbd::json::detail::number32(decoded.value->find("exit_code"), 0, 0xffffffffu, exit_code) && exit_code == 78);
+		check(pbd::json::number32(decoded.value->find("exit_code"), 0, 0xffffffffu, exit_code) && exit_code == 78);
 		const auto* reason = decoded.value->find("reason");
 		check(reason && reason->text == "probe_configuration_rejected");
 	}
@@ -84,25 +87,15 @@ PBD_TEST(PbdHookConfigurationDeathTest, MalformedSettingsUseControlledLaunchRefu
 #ifdef _WIN32
 namespace
 {
-	// A test's switches, each put back when the test ends, and the configuration errors and supplied addresses that
-	// constructing a probe configuration adds to.
-	struct hook_environment
+	// A test's switches, and the configuration errors and supplied addresses that constructing a probe configuration adds to.
+	struct hook_environment : pbd::test::test_switches
 	{
-		std::vector<std::pair<std::string, std::wstring>> saved;
 		std::vector<std::string> errors = pbd::fn_hook::detail::configuration_errors;
 		std::vector<std::pair<std::string, std::vector<u32>>> addresses = pbd::fn_hook::detail::supplied_addresses;
 		~hook_environment()
 		{
-			for (auto entry = saved.rbegin(); entry != saved.rend(); ++entry)
-				pbd::env::set_wide(entry->first, entry->second.c_str());
 			pbd::fn_hook::detail::configuration_errors = std::move(errors);
 			pbd::fn_hook::detail::supplied_addresses = std::move(addresses);
-		}
-		void set(const char* name, const wchar_t* value)
-		{
-			const auto previous = pbd::env::find_wide(name);
-			saved.emplace_back(name, previous ? previous : L"");
-			check(pbd::env::set_wide(name, value));
 		}
 	};
 } // namespace
@@ -111,10 +104,9 @@ PBD_TEST(PbdHookConfiguration, DirectReplayRetainsRequiredCameraUpdates)
 {
 	using namespace pbd::fn_hook::detail;
 	hook_environment environment;
-	environment.set("PBD_SESSION_POLICY", L"direct-v1");
-	for (const char* name : {"PBD_FN_SKIP", "PBD_FN_SKIPPABLE", "PBD_FN_SKIP_GATE", "PBD_TEST_STAGE_CAMERA_FORCE",
-			 "PBD_SET_CHANNEL", "PBD_MATCH_STANDBY_CHANNEL", "PBD_PREPARE_FOR"})
-		environment.set(name, L"");
+	environment.set("PBD_SESSION_POLICY", "direct-v1");
+	for (const char* name : {"PBD_FN_SKIP", "PBD_FN_SKIPPABLE", "PBD_FN_SKIP_GATE", "PBD_SET_CHANNEL", "PBD_MATCH_STANDBY_CHANNEL", "PBD_PREPARE_FOR"})
+		environment.set(name, "");
 
 	Emu.SetTestMode();
 	vm::init();
@@ -129,19 +121,12 @@ PBD_TEST(PbdHookConfiguration, DirectReplayRetainsRequiredCameraUpdates)
 	constexpr u32 stage_base = 0x10080000, stage = 0x1008f088;
 	check(vm::map(base, size, vm::block_size_64k));
 	check(vm::map(stage_base, size, vm::block_size_64k));
-	struct construction_id
-	{
-		u32 previous = std::exchange(id_manager::g_id, ppu_thread::id_base);
-		~construction_id()
-		{
-			id_manager::g_id = previous;
-		}
-	} identity;
-	ppu_thread owner(ppu_thread_params{}, "camera-gate-test", 100);
+	const auto thread = pbd::test::make_ppu("camera-gate-test");
+	auto& owner = *thread;
 
 	// Cold, held and preparation launches use the real configuration without diagnostic skip or gate switches.
-	for (const auto& [name, value] : {std::pair{"PBD_SET_CHANNEL", L""}, {"PBD_SET_CHANNEL", L"set"},
-			 {"PBD_MATCH_STANDBY_CHANNEL", L"standby"}, {"PBD_PREPARE_FOR", L"lobby"}})
+	for (const auto& [name, value] : {std::pair{"PBD_SET_CHANNEL", ""}, {"PBD_SET_CHANNEL", "set"},
+			 {"PBD_MATCH_STANDBY_CHANNEL", "standby"}, {"PBD_PREPARE_FOR", "lobby"}})
 	{
 		environment.set(name, value);
 		config configured;
@@ -174,7 +159,7 @@ PBD_TEST(PbdHookConfiguration, DirectReplayRetainsRequiredCameraUpdates)
 		check(!live.skip);
 		check(vm::dealloc(stage_base) == size);
 		check(vm::dealloc(base) == size);
-		environment.set(name, L"");
+		environment.set(name, "");
 	}
 }
 
@@ -184,7 +169,7 @@ PBD_TEST(PbdHookConfiguration, MidSetWatchPreparationEmitsTheWatchersHooks)
 	hook_environment environment;
 	// A replay's saved game or its held watcher would request a direct match in every run below.
 	for (const char* name : {"PBD_REPLAY_V2_GAME", "PBD_TEST_REPLAY_V2_DIRECT_GAME", "PBD_REPLAY_STANDBY"})
-		environment.set(name, L"");
+		environment.set(name, "");
 	struct emitted
 	{
 		std::vector<u32> observed_sites, skippable;
@@ -196,11 +181,11 @@ PBD_TEST(PbdHookConfiguration, MidSetWatchPreparationEmitsTheWatchersHooks)
 	// joins a set after its first game starts with PBD_SPECTATOR_NATIVE_2=1, any other with 0.
 	const auto run = [&](bool mid_set, bool preparation)
 	{
-		environment.set("PBD_SPECTATOR_NATIVE_2", mid_set ? L"1" : L"0");
-		environment.set("PBD_SPECTATOR_CHANNEL", preparation ? L"" : channel.c_str());
-		environment.set("PBD_PREPARE_FOR", preparation ? L"watch" : L"");
+		environment.set("PBD_SPECTATOR_NATIVE_2", mid_set ? "1" : "0");
+		environment.set("PBD_SPECTATOR_CHANNEL", preparation ? std::string() : pbd::env::to_utf8(channel));
+		environment.set("PBD_PREPARE_FOR", preparation ? "watch" : "");
 		const config configured;
-		return emitted{configured.observed_sites, configured.skippable, configured.tag, pbd_direct_match::requested()};
+		return emitted{configured.observed_sites, configured.skippable, configured.tag, pbd::direct_match::requested()};
 	};
 	const auto watcher = run(true, false), from_start = run(false, false);
 	check(watcher.direct_match && watcher.observed_sites != from_start.observed_sites,
@@ -218,23 +203,23 @@ PBD_TEST(PbdHookConfiguration, ReportsOnlyAfterAllThreadsHaveJoined)
 	// The process owns a single probe capture. Give this test a fresh one and inspect the files a player gets.
 	const auto verify = []
 	{
-		const auto directory = std::filesystem::temp_directory_path() /
-		                       ("pbd-shutdown-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-		check(std::filesystem::create_directory(directory));
-		struct cleanup
-		{
-			std::filesystem::path directory;
-			~cleanup() { std::filesystem::remove_all(directory); }
-		} saved{directory};
+		const pbd::test::temporary_directory scratch;
+		const auto& directory = scratch.path;
 		const auto path = directory / "fn-probe-summary.json";
 		check(pbd::env::set_wide("PBD_ORDINARY_OUTPUT", directory.c_str()));
-		auto& config = pbd::fn_hook::detail::cfg();
-		config.observed_sites = {0x15a88};
+		pbd::fn_hook::detail::cfg().observed_sites = {0x15a88};
+		auto& probe = pbd::fn_hook::detail::recorded.probe;
 		pbd::rollback_session session;
-		std::thread invalidation([&] { session.invalidate(); });
+		std::thread invalidation([&]
+			{
+				session.invalidate();
+			});
 		invalidation.join();
 		check(!std::filesystem::exists(path));
-		std::thread stopping([&] { session = thread_state::aborting; });
+		std::thread stopping([&]
+			{
+				session = thread_state::aborting;
+			});
 		stopping.join();
 		check(!std::filesystem::exists(path));
 		session = thread_state::finished;
@@ -244,10 +229,10 @@ PBD_TEST(PbdHookConfiguration, ReportsOnlyAfterAllThreadsHaveJoined)
 		std::thread late_calls([&]
 			{
 				for (int i = 0; i < 123; ++i)
-					config.probe.note_foreign();
+					probe.note_foreign();
 			});
 		late_calls.join();
-		check(config.probe.foreign_calls() == 123);
+		check(probe.foreign_calls() == 123);
 		check(!std::filesystem::exists(path));
 		session = thread_state::destroying_context;
 		const auto read_summary = [&]
@@ -257,14 +242,14 @@ PBD_TEST(PbdHookConfiguration, ReportsOnlyAfterAllThreadsHaveJoined)
 			return std::string{std::istreambuf_iterator<char>(summary), {}};
 		};
 		const auto text = read_summary();
-		const auto decoded = pbd::json::detail::json_parser(text).parse();
+		const auto decoded = pbd::json::json_parser(text).parse();
 		check(decoded.value);
 		std::uint32_t calls = 0, foreign = 0;
-		check(pbd::json::detail::number32(decoded.value->find("calls"), 0, 0xffffffffu, calls) && calls == config.probe.calls());
-		check(pbd::json::detail::number32(decoded.value->find("foreign"), 0, 0xffffffffu, foreign) && foreign == 123);
+		check(pbd::json::number32(decoded.value->find("calls"), 0, 0xffffffffu, calls) && calls == probe.calls());
+		check(pbd::json::number32(decoded.value->find("foreign"), 0, 0xffffffffu, foreign) && foreign == 123);
 		for (int i = 123; i < 456; ++i)
-			config.probe.note_foreign();
-		check(config.probe.foreign_calls() == 456);
+			probe.note_foreign();
+		check(probe.foreign_calls() == 456);
 		session = thread_state::destroying_context;
 		check(read_summary() == text);
 	};
@@ -275,39 +260,10 @@ PBD_TEST(PbdHookConfiguration, ReportsOnlyAfterAllThreadsHaveJoined)
 		},
 		::testing::ExitedWithCode(0), "");
 }
+
 #endif
 
-PBD_TEST(PbdVoiceHealth, DetectsSustainedAllocationLossWithoutClaimLock)
-{
-	pbd::voice_health::monitor health;
-	health.observe(true, 0);
-	for (unsigned i = 0; i < 8; ++i)
-		health.observe(false, i * 1000000u);
-	check(health.successes == 1 && health.failures == 8 && health.exhausted == 1);
-	health.observe(false, 8000000);
-	check(health.exhausted == 1);
-	health.observe(true, 9000000);
-	check(health.streak == 0);
-	for (unsigned i = 0; i < 8; ++i)
-		health.observe(false, 10000000u + i * 1000000u);
-	check(health.exhausted == 2 && health.max_streak == 9);
-}
-
-PBD_TEST(PbdVoiceHealth, BriefSaturationAndSuccessfulAllocationsDoNotReportExhaustion)
-{
-	pbd::voice_health::monitor health;
-	for (unsigned i = 0; i < 1000; ++i)
-	{
-		health.observe(false, i * 10000u);
-		health.observe(true, i * 10000u);
-	}
-	check(health.exhausted == 0 && health.max_streak == 1);
-	for (unsigned i = 0; i < 8; ++i)
-		health.observe(false, 10000000u + i);
-	check(health.exhausted == 0);
-}
-
-PBD_TEST(PbdHookConfiguration, UnboundWatcherSeed)
+PBD_TEST(PbdHookConfiguration, AHeldWatcherMayWaitForItsStageSeed)
 {
 	using pbd::fn_hook::stage_sync_seed_missing;
 	const auto channel = (std::filesystem::temp_directory_path() / "pbd-spectator-start").string();
@@ -345,7 +301,7 @@ PBD_TEST(PbdHookConfiguration, UnboundWatcherSeed)
 	check(!missing(true));
 }
 
-PBD_TEST(PbdHookConfiguration, UnboundMatchSeed)
+PBD_TEST(PbdHookConfiguration, AHeldMatchMayWaitForItsStageSeed)
 {
 	const auto channel = (std::filesystem::temp_directory_path() / "pbd-match-start").string();
 	std::map<std::string_view, std::string_view> request{
@@ -388,27 +344,10 @@ PBD_TEST(PbdHookConfiguration, UnboundMatchSeed)
 #ifdef _WIN32
 PBD_TEST(PbdHookConfiguration, UnboundStandbyPathsRetainNativeText)
 {
-	struct restore_environment
-	{
-		std::vector<std::pair<std::string, std::wstring>> saved;
-		~restore_environment()
-		{
-			for (const auto& [name, value] : saved)
-				pbd::env::set_wide(name, value.c_str());
-		}
-		void set(const char* name, const wchar_t* value)
-		{
-			const auto previous = pbd::env::find_wide(name);
-			saved.emplace_back(name, previous ? previous : L"");
-			check(pbd::env::set_wide(name, value));
-		}
-	} environment;
 	const auto channel = std::filesystem::temp_directory_path() / L"pbd-\u00dcbung-\u65e5\u672c";
-	environment.set("PBD_SESSION", L"1");
-	environment.set("PBD_PREPARE_FOR", L"lobby");
-	environment.set("PBD_SPECTATOR_STANDBY", L"0");
-	environment.set("PBD_MATCH_STANDBY_CHANNEL", channel.c_str());
-	environment.set("PBD_SPECTATOR_CHANNEL", channel.c_str());
+	const auto native = pbd::env::to_utf8(channel);
+	pbd::test::test_switches environment{{"PBD_SESSION", "1"}, {"PBD_PREPARE_FOR", "lobby"}, {"PBD_SPECTATOR_STANDBY", "0"},
+		{"PBD_MATCH_STANDBY_CHANNEL", native}, {"PBD_SPECTATOR_CHANNEL", native}};
 	const auto read_switch = [](const char* name)
 	{
 		check(std::string_view(name) != "PBD_MATCH_STANDBY_CHANNEL" && std::string_view(name) != "PBD_SPECTATOR_CHANNEL");
@@ -420,15 +359,14 @@ PBD_TEST(PbdHookConfiguration, UnboundStandbyPathsRetainNativeText)
 		return pbd::fn_hook::stage_sync_seed_missing(false, read_switch, pbd::env::path);
 	};
 	check(pbd::env::path("PBD_MATCH_STANDBY_CHANNEL") == channel && !missing());
-	check(pbd::env::set_wide("PBD_PREPARE_FOR", L""));
-	check(pbd::env::set_wide("PBD_SPECTATOR_STANDBY", L"1"));
+	environment.set({{"PBD_PREPARE_FOR", ""}, {"PBD_SPECTATOR_STANDBY", "1"}});
 	check(pbd::env::path("PBD_SPECTATOR_CHANNEL") == channel && !missing());
-	check(pbd::env::set_wide("PBD_SPECTATOR_CHANNEL", L"relative-\u00dcbung"));
+	environment.set("PBD_SPECTATOR_CHANNEL", pbd::env::to_utf8(L"relative-\u00dcbung"));
 	check(missing());
 }
 #endif
 
-PBD_TEST(PbdHookConfiguration, Checks)
+PBD_TEST(PbdHookConfiguration, HookAddressesAreReadStrictly)
 {
 	using namespace pbd::fn_hook;
 	const auto valid = parse_hook_addresses("probes", "0x15a88,0x52298; 0xcb96c\n0x3afc3c 0x15a88");
@@ -438,14 +376,20 @@ PBD_TEST(PbdHookConfiguration, Checks)
 		const auto bad = parse_hook_addresses("probes", std::string("0x15a88,") + token + ",0xcb96c");
 		check(bad.errors.size() == 1 && bad.values.size() == 2);
 	}
-	const auto original = parse_hook_addresses("probes", "0x15a88,336536,833900,3865660,951708,420176,1187300,951752,951924,420628,420664,420796,420928,421076,1450500");
+	const auto original =
+		parse_hook_addresses("probes", "0x15a88,336536,833900,3865660,951708,420176,1187300,951752,951924,420628,420664,420796,420928,421076,1450500");
 	check(original.errors.size() == 14 && original.values.size() == 1);
+	check(parse_hook_addresses("probes", "").errors.empty());
+}
+
+PBD_TEST(PbdHookConfiguration, AHookAddressIsAnInstructionInsideACodeRange)
+{
+	using namespace pbd::fn_hook;
 	const std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges{{0x10000, 0x400000}, {0x500000, 0x501000}};
 	check(address_in_code(0x10000, ranges) && address_in_code(0x3ffffc, ranges));
 	check(!address_in_code(0, ranges) && !address_in_code(0x400000, ranges));
 	check(!address_in_code(0x10001, ranges) && !address_in_code(0xfffffffc, ranges));
 	check(!address_in_code(0x4ffffc, ranges) && address_in_code(0x500ffc, ranges));
-	check(parse_hook_addresses("probes", "").errors.empty());
 }
 
 PBD_TEST(PbdHookConfiguration, NamedSessionPolicyRejectsUnknownModes)
@@ -454,7 +398,7 @@ PBD_TEST(PbdHookConfiguration, NamedSessionPolicyRejectsUnknownModes)
 	check(parse("") == mode::diagnostic);
 	check(parse("direct-v1") == mode::direct);
 	for (const auto name : {"direct", "direct-v2", "Direct-v1", " direct-v1", "direct-v1 "})
-		check(parse(name) == mode::invalid);
+		check(parse(name) == mode::invalid, name);
 }
 
 PBD_TEST(PbdHookConfiguration, HeldMatchBindsTheSameSeedAsAColdPeerBeforeStageLoading)
@@ -513,19 +457,16 @@ PBD_TEST(PbdHookConfiguration, ReturnedGameBindsItsNextSetLikeAFreshGame)
 		detail::voice_state& voice;
 		detail::random_state saved = target;
 		u32 tick = current_tick.load(), pass = current_pass.load(), ready = gate_ready_tick.load(), hold = gate_hold.load();
-		u32 spectator = spectator_vs_init_gate.load(), active = draw_statistics_active.load(), segment = keyed_segment.load();
+		u32 spectator = spectator_vs_init_gate.load(), segment = current_segment.load();
 		u32 detaches = thread_detaches.load();
-		u64 in_replay = keyed_in_replay.load();
 		bool rematch = rematch_vs_init_gate.load();
 		std::vector<u32> controllers = stage_controllers;
-		std::map<u32, u32> counts = keyed_counts;
-		std::map<std::pair<u32, u32>, std::pair<u32, u64>> draws = draw_statistics;
 		u32 activity = voice.activity.load(), owner = voice.owner.load(), foreign = voice.foreign_active;
 		u64 sequence = voice.foreign_sequence;
-		std::vector<detail::voice_state::marker> events = voice.foreign_events;
+		detail::voice_state::claim_event last = voice.foreign_last;
 		pbd::voice_health::monitor health = voice.health;
 		pbd::rank_stakes::game_values armed = pbd::rank_screens::armed();
-		u32 gate_node = detail::cfg().gate_node;
+		u32 gate_node = running.gate_node;
 		~restore()
 		{
 			target = std::move(saved);
@@ -534,34 +475,23 @@ PBD_TEST(PbdHookConfiguration, ReturnedGameBindsItsNextSetLikeAFreshGame)
 			gate_ready_tick = ready;
 			gate_hold = hold;
 			spectator_vs_init_gate = spectator;
-			draw_statistics_active = active;
-			keyed_segment = segment;
+			current_segment = segment;
 			thread_detaches = detaches;
-			keyed_in_replay = in_replay;
 			rematch_vs_init_gate = rematch;
 			stage_controllers = std::move(controllers);
-			keyed_counts = std::move(counts);
-			draw_statistics = std::move(draws);
 			voice.activity = activity;
 			voice.owner = owner;
 			voice.foreign_active = foreign;
 			voice.foreign_sequence = sequence;
-			voice.foreign_events = std::move(events);
+			voice.foreign_last = last;
 			voice.health = health;
 			pbd::rank_screens::arm(armed, {0u, 0u});
-			detail::cfg().gate_node = gate_node;
+			running.gate_node = gate_node;
 		}
 	} saved{state, voice};
 	// Settings read at process start.
 	state = {};
-	state.rng_repair = 0x9dc04;
-	state.rng_exit = 0x9dc80;
-	state.rng_offset = 0x6000;
-	state.fence = {{0x9dc04, 0x9dc80}};
 	state.stage_sync = true;
-	state.draw_diagnostics = true;
-	state.keyed_draws = true;
-	state.rng_audit = {0x15a88};
 	// Populate per-game state, including an outstanding voice claim, before the resident reset.
 	current_tick = current_pass = 0;
 	stage_controllers.clear();
@@ -576,38 +506,137 @@ PBD_TEST(PbdHookConfiguration, ReturnedGameBindsItsNextSetLikeAFreshGame)
 	gate_hold = 1;
 	spectator_vs_init_gate = 2;
 	rematch_vs_init_gate = true;
-	draw_statistics_active = 0;
-	keyed_segment = 12;
-	keyed_counts = {{0x121de4, 3}};
-	keyed_in_replay = 1;
+	current_segment = 12;
 	thread_detaches = 4;
-	draw_statistics = {{{0x3afc3c, 0x121de4}, {6, 0x1234}}};
 	voice.activity = 1;
 	voice.owner = 0x01000003;
 	voice.foreign_active = 1;
 	voice.foreign_sequence = 9;
-	voice.foreign_events = {{9, 0x01000003, 12936, 0, 1, 2}};
+	voice.foreign_last = {0x01000003, 12936, 0, 2, true};
 	voice.health.observe(false, 0);
 	// Armed rank screens and an exit-gate node belong to the stopped guest.
 	pbd::rank_screens::arm({{2, 1}, {-1, 6}}, {5u, 7u});
-	detail::cfg().gate_node = 0x10a00000;
+	running.gate_node = 0x10a00000;
 	check(!bind_match_seed(next));
 
 	check(reset_for_next_game());
-	check(state.rng_repair == 0x9dc04 && state.rng_exit == 0x9dc80 && state.rng_offset == 0x6000);
-	check(state.fence == std::vector<std::pair<u32, u32>>{{0x9dc04, 0x9dc80}} && state.rng_audit == std::vector<u32>{0x15a88});
-	check(state.stage_sync && state.draw_diagnostics && state.keyed_draws);
+	check(state.stage_sync);
 	check(!state.match_seed_set && !state.direct_match_epoch_applied && !state.epoch.match_seeds && !state.epoch.mobs.count());
 	check(!current_tick && !current_pass && !gate_ready_tick && !gate_hold && !spectator_vs_init_gate && !rematch_vs_init_gate);
-	check(stage_controllers.empty() && keyed_counts.empty() && draw_statistics.empty() && draw_statistics_active == 1);
-	check(!keyed_segment && !keyed_in_replay && !thread_detaches);
-	check(!voice.activity && !voice.owner && !voice.foreign_active && !voice.foreign_sequence && voice.foreign_events.empty());
+	check(stage_controllers.empty());
+	check(!current_segment && !thread_detaches);
+	check(!voice.activity && !voice.owner && !voice.foreign_active && !voice.foreign_sequence && !voice.foreign_last.thread);
 	check(!voice.health.failures && !voice.health.streak);
 	// Reset leaves rank screens unarmed and drops the old guest's exit-gate node.
-	check(pbd::rank_screens::armed() == pbd::rank_stakes::game_values{} && !detail::cfg().gate_node);
+	check(pbd::rank_screens::armed() == pbd::rank_stakes::game_values{} && !running.gate_node);
 	// The next seed starts from the same epoch as a fresh peer.
 	check(bind_match_seed(next) && state.match_seed_base == next);
 	check(pbd::stage_sync::screen_seed(state.match_seed_base, state.epoch.match_seeds) == pbd::stage_sync::screen_seed(next, 0));
+}
+
+PBD_TEST(PbdHookConfiguration, AStopDuringAVoiceWaitIsNoVoiceFault)
+{
+	using namespace pbd::fn_hook;
+	Emu.SetTestMode();
+	const auto thread = pbd::test::make_ppu("voice-stop-test");
+	auto& owner = *thread;
+	auto& voice = detail::voice_runtime();
+	struct restore
+	{
+		detail::voice_state& voice;
+		bool lock = voice.lock;
+		u64 timeout_us = voice.timeout_us;
+		u32 activity = voice.activity.load(), claimer = voice.owner.load();
+		~restore()
+		{
+			voice.lock = lock;
+			voice.timeout_us = timeout_us;
+			voice.activity = activity;
+			voice.owner = claimer;
+		}
+	} saved{voice};
+	// A thread of the game holds the claim for longer than this test runs.
+	voice.lock = true;
+	voice.timeout_us = 60'000'000;
+	voice.activity = 1;
+	voice.owner = owner.id + 1;
+	owner.state += cpu_flag::exit;
+	const auto faults = voice.faults.load();
+	check(!voice_restore_begin(owner) && voice.activity.load() == 1, "a restore goes on during a stop");
+	detail::voice_enter(owner);
+	detail::voice_leave(owner);
+	check(voice.faults.load() == faults, "a stop is reported as a voice fault");
+	check(voice.activity.load() == 1 && voice.owner.load() == owner.id + 1, "the claim of the other thread changed");
+}
+
+PBD_TEST(PbdHookConfiguration, AReseedInAReexecutedFrameIsLeftOutAndCounted)
+{
+	using namespace pbd::fn_hook::detail;
+	namespace game = pbd::supported_game;
+	Emu.SetTestMode();
+	vm::init();
+	struct close_memory
+	{
+		~close_memory()
+		{
+			vm::close();
+		}
+	} memory;
+	constexpr u32 scene_page = 0x10080000, thread_data = 0x10060000, r13 = thread_data + 0x8000;
+	constexpr u32 seed_at = r13 - game::random_tls::seed_before_r13;
+	check(vm::map(scene_page, 0x10000, vm::block_size_64k) && vm::map(thread_data, 0x20000, vm::block_size_64k));
+	check(vm::falloc(scene_page, 0x10000) && vm::falloc(thread_data, 0x20000));
+	struct restore
+	{
+		std::vector<u32> controllers = std::exchange(pbd::fn_hook::stage_controllers, {});
+		~restore()
+		{
+			pbd::fn_hook::stage_controllers = std::move(controllers);
+		}
+	} saved;
+	const auto thread = pbd::test::make_ppu("reseed-test");
+	auto& owner = *thread;
+	owner.gpr[13] = r13;
+	random_state state;
+	state.stage_sync = state.match_seed_set = true;
+	state.match_seed_base = 1060522137u;
+	constexpr std::array<u32, 3> reseeds{pbd::session_policy::stage_check_end, pbd::session_policy::stage_check_start, pbd::session_policy::reseed_hook};
+	const auto probe = [&](u32 address, bool replay)
+	{
+		random_event event{state, owner, address, replay};
+		event.seed_mobs();
+		event.seed_stage();
+		event.reseed_match();
+	};
+	const auto counts = [&]
+	{
+		return std::array{state.replayed_mob_seeds, state.replayed_stage_seeds, state.replayed_match_seeds};
+	};
+	vm::write32(seed_at, 0x1234u);
+	vm::write32(game::frame_counter, 77u);
+
+	// A fight creates controllers and starts rounds in re-executed frames too; none of that is a reseed.
+	vm::write32(game::scene_address, game::scene::round_play);
+	owner.gpr[26] = 5;
+	for (const u32 address : reseeds)
+		probe(address, true);
+	check(counts() == std::array{0u, 0u, 0u});
+
+	vm::write32(game::scene_address, game::scene::pre_battle_load);
+	owner.gpr[26] = 2;
+	for (const u32 address : reseeds)
+		probe(address, true);
+	check(counts() == std::array{1u, 1u, 1u}, "Each reseed a re-executed frame comes to is counted by its kind");
+	check(vm::read32(seed_at) == 0x1234u && vm::read32(game::frame_counter) == 77u);
+	check(!state.epoch.match_seeds && !state.epoch.mobs.count() && pbd::fn_hook::stage_controllers.empty());
+
+	probe(reseeds[0], false);
+	check(vm::read32(seed_at) == pbd::stage_sync::mob_batch_seed(state.match_seed_base, 0, 1));
+	probe(reseeds[1], false);
+	check(vm::read32(seed_at) == pbd::stage_sync::screen_seed(state.match_seed_base, 0));
+	probe(reseeds[2], false);
+	check(vm::read32(game::frame_counter) != 77u && state.epoch.match_seeds == 1);
+	check(counts() == std::array{1u, 1u, 1u}, "A live reseed is not counted");
 }
 
 PBD_TEST(PbdHookConfiguration, DirectModeSnapshotsTheLaunchPolicy)

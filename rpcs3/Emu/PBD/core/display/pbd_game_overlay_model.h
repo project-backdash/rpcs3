@@ -3,31 +3,15 @@
 // Host-owned in-game menus for Practice, replay and lobby flows. The owner thread validates the launcher's command file
 // and publishes an immutable copy for the overlay; no guest state crosses this interface.
 
-#include "Emu/PBD/core/util/pbd_env.h"
-#include "Emu/PBD/core/game/pbd_game_profile.h"
-
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <charconv>
 #include <cstdint>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
 
 namespace pbd::game_overlay
 {
-	inline bool hold_live(std::uint64_t now_ns, std::uint64_t polled_ns) noexcept
-	{
-		return polled_ns && now_ns >= polled_ns && now_ns - polled_ns <= 1'000'000'000ull;
-	}
+	bool hold_live(std::uint64_t now_ns, std::uint64_t polled_ns) noexcept;
 
 	// Native Practice pages carry up to fifteen rows; launcher files keep their own eight-row PBD-MENU-1 limit.
 	inline constexpr std::size_t max_rows = 15;
@@ -100,7 +84,7 @@ namespace pbd::game_overlay
 		bool present = false;
 		std::uint64_t deadline_ms = 0;
 		std::uint32_t total_ms = 0;
-		std::string title, detail;
+		std::string title{}, detail{};
 		bool ready = false; // the other player has answered
 		bool operator==(const countdown&) const = default;
 	};
@@ -111,13 +95,7 @@ namespace pbd::game_overlay
 		float share = 0.f;         // the part of the countdown left, 0..1
 	};
 
-	inline countdown_view countdown_at(const countdown& value, std::uint64_t now_ms) noexcept
-	{
-		const std::uint64_t remaining = value.deadline_ms > now_ms ? value.deadline_ms - now_ms : 0;
-		const std::uint64_t seconds = std::min<std::uint64_t>(99, (remaining + 999) / 1000);
-		const float share = value.total_ms ? std::clamp(static_cast<float>(remaining) / static_cast<float>(value.total_ms), 0.f, 1.f) : 0.f;
-		return {static_cast<std::uint32_t>(seconds), share};
-	}
+	countdown_view countdown_at(const countdown& value, std::uint64_t now_ms) noexcept;
 
 	// One game of the set in play order (game=), for Set complete's list: 'L' or 'R' won it, 'D' was a draw played again.
 	struct game_line
@@ -138,7 +116,7 @@ namespace pbd::game_overlay
 		attained,
 		same
 	};
-	inline constexpr std::uint32_t max_rank_index = 34, max_rating = 99999;
+	inline constexpr std::uint32_t max_rating = 99999;
 	inline constexpr std::int32_t max_rating_change = 9999;
 	struct rank_result
 	{
@@ -166,7 +144,6 @@ namespace pbd::game_overlay
 
 	// Set complete's placement count (placing=): the rated sets this player had before the set, after it and the character's
 	// total. `after` exceeds `before` by one once the lobby has rated the set, which plays the counter's flip once.
-	inline constexpr std::uint32_t max_placement_total = 10;
 	struct placing
 	{
 		bool present = false;
@@ -280,14 +257,7 @@ namespace pbd::game_overlay
 		lobby,
 		practice
 	};
-	inline menu_draw choose_draw(const snapshot& panel, bool practice_menu, std::uint64_t practice_generation) noexcept
-	{
-		if (!panel.visible)
-			return menu_draw::hidden;
-		if (panel.practice)
-			return practice_menu && practice_generation == panel.generation ? menu_draw::practice : menu_draw::hidden;
-		return panel.generation ? menu_draw::lobby : menu_draw::hidden;
-	}
+	menu_draw choose_draw(const snapshot& panel, bool practice_menu, std::uint64_t practice_generation) noexcept;
 
 	struct parse_result
 	{
@@ -297,38 +267,8 @@ namespace pbd::game_overlay
 
 	// The loading cover over the game while the lobby's selection or direct load runs. It draws the set's own words (the game
 	// and both players' cards, pbd::set_notices); a caller with words of its own (Practice's start) sets the title and line.
-	inline snapshot selection_card(snapshot base)
-	{
-		base.generation = base.generation ? base.generation : 1;
-		base.visible = true;
-		base.selection_transition = true;
-		base.close_on_action = false;
-		base.kind = panel_kind::prompt;
-		base.row_count = 0;
-		base.selected = 0;
-		base.title.clear();
-		base.subtitle.clear();
-		// The card replaces a between-games panel: everything else drawn on that panel belongs to it.
-		base.score = {};
-		base.fighters = {};
-		base.you = 0;
-		base.timer = {};
-		base.chosen.reset();
-		base.status.clear();
-		base.question = {};
-		base.base_count = 0;
-		base.game_count = 0;
-		base.next = {};
-		base.rank = {};
-		base.placement = {};
-		base.rival.clear();
-		base.link = {};
-		base.countdown_row.reset();
-		base.card = {};
-		base.ping = {};
-		base.placement_pill = false;
-		return base;
-	}
+	// It replaces a between-games panel, so nothing else of that panel stays.
+	snapshot selection_card(const snapshot& base);
 
 	// Holds this PC's controller until every button is released, so the press that answered a panel never reaches the
 	// game. With a second PC it applies once, to the accepted sample.
@@ -341,25 +281,14 @@ namespace pbd::game_overlay
 
 	// One read of this PC's controller word `pad` by the shared panel (at a fresh boundary, and on every poll while a panel holds
 	// one). The read that finds every button up ends the hold but navigates nothing, so the next press is a fresh edge.
-	inline claim_read read_claim(bool ignore_until_release, std::uint16_t pad, bool visible, bool selector_owns) noexcept
-	{
-		const bool held = ignore_until_release && pad != 0;
-		const bool panel = visible && !selector_owns;
-		return {held, !selector_owns && (visible || held), panel && !ignore_until_release};
-	}
+	claim_read read_claim(bool ignore_until_release, std::uint16_t pad, bool visible, bool selector_owns) noexcept;
 
 	// Whether a newly read panel takes this PC's controller. With a second PC a hidden panel that replaces a shown one
 	// does too, because the press that chose may still be down when it arrives.
-	inline bool takes_controller(bool was_visible, bool visible, bool peer) noexcept
-	{
-		return visible || (peer && was_visible);
-	}
+	bool takes_controller(bool was_visible, bool visible, bool peer) noexcept;
 
 	// The buttons the claim has seen down after one read; they leave only through this PC's accepted samples.
-	inline std::uint16_t hold_buttons(std::uint16_t buttons, std::uint16_t pad, const claim_read& read) noexcept
-	{
-		return read.claimed || read.ignore_until_release ? static_cast<std::uint16_t>(buttons | pad) : buttons;
-	}
+	std::uint16_t hold_buttons(std::uint16_t buttons, std::uint16_t pad, const claim_read& read) noexcept;
 
 	struct input_result
 	{
@@ -367,56 +296,24 @@ namespace pbd::game_overlay
 		std::uint16_t buttons = 0; // the claim's buttons no sample has shown released yet
 	};
 
-	// The word this PC admits for its own port when a second PC runs it: neutral while claimed, the selector's word in
-	// a hidden selection, and held buttons kept out until a sample shows them released.
-	inline input_result accept_local_sample(std::uint16_t sample, std::uint16_t physical, bool claimed, bool holding, bool selector_owns,
-		std::uint16_t buttons) noexcept
-	{
-		if (!claimed && !holding)
-			buttons = static_cast<std::uint16_t>(buttons & physical);
-		if (selector_owns)
-			return {sample, buttons};
-		if (claimed)
-			return {0, buttons};
-		return {static_cast<std::uint16_t>(sample & ~buttons), buttons};
-	}
+	// The input this PC sends for its own player when a second PC runs it too: nothing pressed while a menu has the controller
+	// (`claimed`), the selector's word in a hidden selection, and held buttons kept out until a sample shows them released.
+	input_result accept_local_sample(std::uint16_t sample, std::uint16_t physical, bool claimed, bool holding, bool selector_owns,
+		std::uint16_t buttons) noexcept;
 
 	// The same, with the in-game Settings menu also holding this controller.
-	inline input_result accept_local_sample(std::uint16_t sample, std::uint16_t physical, bool claimed, bool holding, bool selector_owns,
-		std::uint16_t buttons, bool menu) noexcept
-	{
-		if (menu)
-			buttons = static_cast<std::uint16_t>(buttons | physical);
-		return accept_local_sample(sample, physical, claimed || menu, holding, selector_owns, buttons);
-	}
+	input_result accept_local_sample(std::uint16_t sample, std::uint16_t physical, bool claimed, bool holding, bool selector_owns,
+		std::uint16_t buttons, bool menu) noexcept;
 
 	// Republishing the same rows keeps the highlight and current button edges.
 	// A different panel takes the controller until every button is released.
-	inline bool continues(const snapshot& shown, const snapshot& next) noexcept
-	{
-		if (!shown.visible || !next.visible || shown.selection_transition || next.selection_transition || shown.kind != next.kind ||
-			shown.row_count != next.row_count || shown.row_count > max_rows)
-			return false;
-		for (std::uint32_t i = 0; i < shown.row_count; i++)
-			if (shown.rows[i].label != next.rows[i].label || shown.rows[i].enabled != next.rows[i].enabled)
-				return false;
-		return true;
-	}
+	bool continues(const snapshot& shown, const snapshot& next) noexcept;
 
 	// The highlight of a newly read panel: the player's (shown.selected) for a continuing panel whose file repeats the previous
 	// file's selected= (shown_file_selected), otherwise the file's own.
-	inline std::uint32_t republished_highlight(const snapshot& shown, std::uint32_t shown_file_selected, const snapshot& next) noexcept
-	{
-		if (continues(shown, next) && next.selected == shown_file_selected && shown.selected < next.row_count && next.rows[shown.selected].enabled)
-			return shown.selected;
-		return next.selected;
-	}
+	std::uint32_t republished_highlight(const snapshot& shown, std::uint32_t shown_file_selected, const snapshot& next) noexcept;
 
 	// Whether the claim blanks the ports where the session writes their words. Only where no other PC executes this PC's input (`local_only`, Practice);
 	// with a peer the claim is already in the frozen sample, and the owned port executes that word unchanged.
-	inline bool blanks_executed_port(bool claimed, bool peer, bool local_only) noexcept
-	{
-		return claimed && local_only && !peer;
-	}
-
+	bool blanks_executed_port(bool claimed, bool peer, bool local_only) noexcept;
 } // namespace pbd::game_overlay

@@ -7,25 +7,24 @@
 #include "util/v128.hpp"
 
 // BIND_FUNC macro "converts" any appropriate HLE function to ppu_intrp_func_t, binding it to PPU thread context.
-#define BIND_FUNC(func, ...) (static_cast<ppu_intrp_func_t>([](ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_intrp_func*) { \
-	pbd::ordinary_metrics::hle_scope measured_hle(ppu, #func);                                                                       \
-	const auto old_f = ppu.current_function;                                                                                         \
-	if (!old_f)                                                                                                                      \
-		ppu.last_function = #func;                                                                                                   \
-	ppu.current_function = #func;                                                                                                    \
-	ppu.cia = vm::get_addr(this_op);                                                                                                 \
-	std::memcpy(ppu.syscall_args, ppu.gpr + 3, sizeof(ppu.syscall_args));                                                            \
-	ppu_func_detail::do_call(ppu, func);                                                                                             \
-	static_cast<void>(ppu.test_stopped());                                                                                           \
-	auto& history = ppu.syscall_history.data[ppu.syscall_history.index++ % ppu.syscall_history.data.size()];                         \
-	history.cia = ppu.cia;                                                                                                           \
-	history.func_name = ppu.current_function;                                                                                        \
-	history.error = ppu.gpr[3];                                                                                                      \
-	if (ppu.syscall_history.count_debug_arguments)                                                                                   \
-		std::copy_n(ppu.syscall_args, std::size(history.args), history.args.data());                                                 \
-	ppu.current_function = old_f;                                                                                                    \
-	ppu.cia += 4;                                                                                                                    \
-	__VA_ARGS__;                                                                                                                     \
+// PBD: measured_hle times the call in the diagnostic build and is empty in every other.
+#define BIND_FUNC(func, ...) (static_cast<ppu_intrp_func_t>([](ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_intrp_func*) {\
+	pbd::ordinary_metrics::hle_scope measured_hle(ppu, #func);\
+	const auto old_f = ppu.current_function;\
+	if (!old_f) ppu.last_function = #func;\
+	ppu.current_function = #func;\
+	ppu.cia = vm::get_addr(this_op); \
+	std::memcpy(ppu.syscall_args, ppu.gpr + 3, sizeof(ppu.syscall_args)); \
+	ppu_func_detail::do_call(ppu, func);\
+	static_cast<void>(ppu.test_stopped());\
+	auto& history = ppu.syscall_history.data[ppu.syscall_history.index++ % ppu.syscall_history.data.size()];\
+	history.cia = ppu.cia;\
+	history.func_name = ppu.current_function;\
+	history.error = ppu.gpr[3];\
+	if (ppu.syscall_history.count_debug_arguments) std::copy_n(ppu.syscall_args, std::size(history.args), history.args.data());\
+	ppu.current_function = old_f;\
+	ppu.cia += 4;\
+	__VA_ARGS__;\
 }))
 
 struct ppu_va_args_t
@@ -286,12 +285,8 @@ public:
 		return registered<T, Func>::index = add_function(func, key, &registered<T, Func>::index);
 	}
 
-	// PBD: slots are assigned in static-init registration order,
-	// which follows the linker's object pull order and moves with unrelated code changes; savestates keep raw slot addresses.
-	// pbd_pin_order() (called once at boot, before any slot is used) reassigns every keyed function to the slot the pinned table
-	// (pbd_hle_pinned_order.inc, generated from a build whose order matches the project's savestates) gives it. Returns the old->new
-	// permutation so other stored copies of indices can be updated. In a diagnostic build, PBD_HLE_ORDER_DUMP=<file> writes
-	// "index<TAB>key" lines.
+	// PBD: gives every function the slot that checkpoints know it by, once at boot and before any slot is used. Returns the
+	// new slot of each old one, for the other stored copies of slot numbers. See pbd_hle_slots.h.
 	static std::vector<u32> pbd_pin_order();
 
 	// Get function index

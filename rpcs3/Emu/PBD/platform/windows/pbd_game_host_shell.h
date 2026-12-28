@@ -6,6 +6,14 @@
 
 namespace pbd::game_host
 {
+	// Where the hosted game draws. A game in the launcher window can move over it, and stays there; no other change happens.
+	enum class window_mode
+	{
+		in_launcher,   // a child of the launcher's window
+		over_launcher, // a top-level window the launcher owns and that follows it: windowed mode, or a missing picture
+		separate       // a Steam launch's own top-level window, without an owner
+	};
+
 	constexpr bool qt_shell_required(const char* contract, const char* quiet)
 	{
 		return (contract && *contract) || (quiet && std::string_view(quiet) == "1");
@@ -18,9 +26,9 @@ namespace pbd::game_host
 
 	// Owned render surfaces and the hidden input window never represent the app in the shell. Ownership alone can let
 	// the shell choose the last active popup as the launcher's representative; the tool style excludes it explicitly.
-	constexpr DWORD surface_ex_style(bool external_overlay)
+	constexpr DWORD surface_ex_style(window_mode mode)
 	{
-		return external_overlay ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW;
+		return mode == window_mode::separate ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW;
 	}
 
 	inline bool exclude_from_shell(HWND window)

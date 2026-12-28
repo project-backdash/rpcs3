@@ -197,7 +197,8 @@ namespace pbd::stall_metrics
 		bool sample_cpu = true;
 
 	public:
-		explicit scope(const char* site, std::uint64_t bytes = 0, std::uint64_t detail = 0, bool enabled = true, std::uint64_t minimum_ns = 0, sampling samples = sampling::cpu) noexcept;
+		explicit scope(const char* site, std::uint64_t bytes = 0, std::uint64_t detail = 0, bool enabled = true, std::uint64_t minimum_ns = 0,
+			sampling samples = sampling::cpu) noexcept;
 		~scope();
 		void finish() noexcept;
 		scope(const scope&) = delete;

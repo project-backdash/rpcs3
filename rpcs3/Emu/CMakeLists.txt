@@ -68,7 +68,11 @@ target_sources(rpcs3_emu PRIVATE
     ../util/emu_utils.cpp
     ../util/media_utils.cpp
     ../util/video_provider.cpp
-    ../util/pbd_clips.cpp
+    PBD/platform/display/pbd_clip_saver.cpp
+    PBD/platform/display/pbd_clip_sound.cpp
+    PBD/platform/display/pbd_clip_writer.cpp
+    PBD/platform/display/pbd_clips.cpp
+    PBD/platform/display/pbd_presentation_journal.cpp
     ../util/logs.cpp
     ../util/yaml.cpp
     ../util/vm_native.cpp
@@ -208,15 +212,24 @@ if(WIN32)
     target_sources(rpcs3_emu PRIVATE
         Audio/XAudio2/XAudio2Backend.cpp
         Audio/XAudio2/xaudio2_enumerator.cpp
+        PBD/platform/windows/pbd_audio_session_identity.cpp
+        PBD/platform/windows/pbd_clip_frames.cpp
+        PBD/platform/windows/pbd_clip_video_encoder.cpp
     )
     target_compile_definitions(rpcs3_emu PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00)
     target_link_libraries(rpcs3_emu PRIVATE pdh bcrypt dbghelp)
 endif()
 
-# The rollback session's diagnostic extension
+# The rollback session's diagnostic extension, the function hooks' experiments, the random pad input, the exact frame
+# captures and the records of a boot
 if(PBD_DIAGNOSTIC_BUILD)
     target_sources(rpcs3_emu PRIVATE
+        PBD/emulator/display/pbd_exact_frame_capture.cpp
+        PBD/emulator/game/pbd_function_hook_experiments.cpp
+        PBD/emulator/input/pbd_pad_synth.cpp
+        PBD/emulator/replay/pbd_replay_script.cpp
         PBD/emulator/rollback/pbd_diagnostic_session.cpp
+        PBD/emulator/session/pbd_boot_records.cpp
     )
 endif()
 
@@ -231,39 +244,73 @@ target_sources(rpcs3_emu PRIVATE
     Cell/PPUModule.cpp
     Cell/PPUThread.cpp
     PBD/emulator/game/pbd_ppu_object_name.cpp
-    PBD/platform/pbd_owner_timeline.cpp
+    PBD/emulator/game/pbd_guest_call.cpp
+    PBD/platform/pbd_host_metrics.cpp
     PBD/emulator/game/pbd_fn_hook.cpp
     PBD/emulator/rollback/pbd_rollback_session.cpp
     PBD/emulator/session/pbd_session_setup.cpp
+    PBD/emulator/session/pbd_memory_wait.cpp
+    PBD/emulator/session/pbd_session_options.cpp
+    PBD/emulator/session/pbd_session_record_writer.cpp
+    PBD/emulator/session/pbd_session_wait_modal.cpp
+    PBD/emulator/rollback/pbd_checkpoint_capture.cpp
+    PBD/emulator/rollback/pbd_checkpoint_memory.cpp
+    PBD/emulator/rollback/pbd_checkpoint_restore.cpp
     PBD/emulator/rollback/pbd_checkpoint_setup.cpp
     PBD/emulator/rollback/pbd_boundary_completion.cpp
     PBD/emulator/rollback/pbd_boundary_dispatch.cpp
+    PBD/emulator/rollback/pbd_confirmed_rows.cpp
+    PBD/emulator/rollback/pbd_row_records.cpp
     PBD/emulator/rollback/pbd_correction_execution.cpp
     PBD/emulator/rollback/pbd_correction_memory.cpp
     PBD/emulator/practice/pbd_dummy_contact_observation.cpp
     PBD/emulator/practice/pbd_dummy_native_route.cpp
     PBD/emulator/session/pbd_exit_gate.cpp
+    PBD/emulator/session/pbd_agreement_wait.cpp
+    PBD/emulator/session/pbd_match_summary_file.cpp
+    PBD/emulator/session/pbd_end_codes.cpp
+    PBD/emulator/session/pbd_host_entropy.cpp
+    PBD/emulator/session/pbd_freeze_records.cpp
+    PBD/emulator/session/pbd_freeze_readers.cpp
+    PBD/emulator/session/pbd_segment_barrier.cpp
+    PBD/emulator/session/pbd_session_start_sync.cpp
+    PBD/emulator/input/pbd_first_run_report.cpp
     PBD/emulator/input/pbd_input_selection.cpp
+    PBD/emulator/input/pbd_local_input.cpp
+    PBD/emulator/display/pbd_overlay_controls.cpp
+    PBD/emulator/display/pbd_present_identity.cpp
+    PBD/emulator/display/pbd_present_pacing.cpp
+    PBD/emulator/display/pbd_frame_presentation.cpp
+    PBD/emulator/input/pbd_scripted_pad.cpp
+    PBD/emulator/input/pbd_input_live.cpp
     PBD/emulator/match/pbd_lobby_start.cpp
+    PBD/emulator/peer/pbd_peer_boundary_steps.cpp
     PBD/emulator/peer/pbd_peer_timing.cpp
+    PBD/emulator/peer/pbd_state_comparison.cpp
     PBD/emulator/practice/pbd_practice_boundary_commands.cpp
     PBD/emulator/practice/pbd_practice_frame_observation.cpp
     PBD/emulator/practice/pbd_practice_lesson_boundary.cpp
     PBD/emulator/practice/pbd_practice_menu_navigation.cpp
     PBD/emulator/practice/pbd_practice_move_observation.cpp
     PBD/emulator/practice/pbd_practice_opening.cpp
+    PBD/emulator/practice/pbd_practice_start.cpp
     PBD/emulator/customs/pbd_custom_catalogue_native.cpp
     PBD/emulator/customs/pbd_custom_editor.cpp
     PBD/emulator/customs/pbd_custom_photo.cpp
-    PBD/emulator/practice/pbd_practice_option_commands.cpp
+    PBD/emulator/customs/pbd_practice_costume.cpp
+    PBD/emulator/customs/pbd_worn_picture.cpp
+    PBD/emulator/practice/pbd_practice_defense_settings.cpp
+    PBD/emulator/practice/pbd_practice_offense_settings.cpp
+    PBD/emulator/practice/pbd_practice_settings.cpp
     PBD/emulator/practice/pbd_practice_pad_actions.cpp
     PBD/emulator/practice/pbd_practice_restart.cpp
     PBD/emulator/replay/pbd_replay_control_boundary.cpp
     PBD/emulator/replay/pbd_replay_viewer_commands.cpp
-    PBD/emulator/rollback/pbd_segment_barrier.cpp
     PBD/emulator/rollback/pbd_tick_checkpoint.cpp
     PBD/emulator/rollback/pbd_tick_entry.cpp
+    PBD/emulator/rollback/pbd_match_observation.cpp
     PBD/emulator/rollback/pbd_tick_input.cpp
+    PBD/emulator/rollback/pbd_throw_break_steps.cpp
     PBD/emulator/rollback/pbd_tick_state.cpp
     PBD/emulator/session/pbd_session_practice_setup.cpp
     PBD/emulator/game/pbd_fighter_side.cpp
@@ -273,60 +320,247 @@ target_sources(rpcs3_emu PRIVATE
     PBD/emulator/practice/pbd_practice_reset.cpp
     PBD/emulator/replay/pbd_replay_native.cpp
     PBD/emulator/session/pbd_boot_dispatch.cpp
-    PBD/emulator/replay/pbd_direct_replay_configuration.cpp
-    PBD/emulator/replay/pbd_direct_replay_input.cpp
-    PBD/emulator/replay/pbd_direct_replay_rounds.cpp
+    PBD/emulator/replay/pbd_direct_match_carry.cpp
+    PBD/emulator/replay/pbd_direct_match_configuration.cpp
+    PBD/emulator/replay/pbd_replay_file_source.cpp
+    PBD/emulator/replay/pbd_direct_match_input.cpp
+    PBD/emulator/replay/pbd_direct_match_state.cpp
     PBD/emulator/game/pbd_function_hook_configuration.cpp
     PBD/emulator/game/pbd_function_hook_dispatch.cpp
+    PBD/emulator/game/pbd_function_hook_game.cpp
     PBD/emulator/game/pbd_function_hook_gates.cpp
     PBD/emulator/game/pbd_move_observer.cpp
     PBD/emulator/game/pbd_function_hook_random.cpp
     PBD/emulator/game/pbd_function_hook_report.cpp
+    PBD/emulator/game/pbd_function_hook_setup_save.cpp
     PBD/emulator/game/pbd_function_hook_voice.cpp
+    PBD/emulator/game/pbd_hle_slots.cpp
     PBD/emulator/practice/pbd_practice_menu_builder.cpp
     PBD/emulator/practice/pbd_practice_menu_rows.cpp
     PBD/emulator/rollback/pbd_rollback_session_capture.cpp
+    PBD/emulator/rollback/pbd_write_capture.cpp
     PBD/emulator/rollback/pbd_rollback_session_configure.cpp
-    PBD/emulator/rollback/pbd_rollback_session_configure_link.cpp
+    PBD/emulator/session/pbd_held_game.cpp
+    PBD/emulator/session/pbd_launcher_files.cpp
     PBD/emulator/rollback/pbd_rollback_session_correction.cpp
-    PBD/emulator/rollback/pbd_rollback_session_lobby.cpp
+    PBD/emulator/rollback/pbd_phase_input.cpp
+    PBD/emulator/match/pbd_lobby_session.cpp
+    PBD/emulator/match/pbd_lobby_command_steps.cpp
     PBD/emulator/match/pbd_session_profiles.cpp
     PBD/emulator/match/pbd_spectator_session.cpp
+    PBD/emulator/match/pbd_spectator_standby.cpp
+    PBD/emulator/match/pbd_spectator_boundary_steps.cpp
+    PBD/emulator/peer/pbd_peer_configuration.cpp
+    PBD/emulator/peer/pbd_input_readiness.cpp
+    PBD/emulator/peer/pbd_peer_poll.cpp
+    PBD/emulator/peer/pbd_peer_receiver.cpp
+    PBD/emulator/peer/pbd_peer_session.cpp
     PBD/emulator/peer/pbd_peer_match.cpp
-    PBD/emulator/practice/pbd_practice_session.cpp
+    PBD/emulator/practice/pbd_practice_slots.cpp
+    PBD/emulator/practice/pbd_practice_sides.cpp
+    PBD/emulator/practice/pbd_practice_input_capture.cpp
+    PBD/emulator/practice/pbd_practice_saved_settings.cpp
     PBD/emulator/practice/pbd_practice_control_steps.cpp
+    PBD/emulator/practice/pbd_practice_panel.cpp
     PBD/emulator/practice/pbd_practice_dummy.cpp
+    PBD/emulator/practice/pbd_practice_dummy_journal.cpp
+    PBD/emulator/practice/pbd_dummy_cycle.cpp
+    PBD/emulator/practice/pbd_dummy_move_runtime.cpp
     PBD/emulator/practice/pbd_practice_menu_choices.cpp
     PBD/emulator/practice/pbd_practice_pad.cpp
     PBD/emulator/practice/pbd_practice_publish.cpp
-    PBD/emulator/rollback/pbd_rollback_session_replay.cpp
-    PBD/emulator/rollback/pbd_rollback_session_rewind.cpp
+    PBD/emulator/replay/pbd_replay_session_controls.cpp
+    PBD/emulator/replay/pbd_replay_session_rewind.cpp
     PBD/emulator/rollback/pbd_rollback_session_rows.cpp
     PBD/emulator/rollback/pbd_rollback_session_run.cpp
-    PBD/emulator/rollback/pbd_rollback_session_run_steps.cpp
-    PBD/emulator/rollback/pbd_rollback_session_takeover.cpp
+    PBD/emulator/replay/pbd_replay_session_takeover.cpp
+    PBD/emulator/replay/pbd_takeover_restore_steps.cpp
     PBD/emulator/rollback/pbd_rollback_session_tick.cpp
     PBD/emulator/rollback/pbd_rollback_session_tick_record.cpp
+    PBD/emulator/rollback/pbd_tick_history.cpp
+    PBD/emulator/rollback/pbd_correction_state.cpp
+    PBD/emulator/rollback/pbd_battle_clock.cpp
     PBD/emulator/practice/pbd_practice_native.cpp
     PBD/emulator/practice/pbd_practice_paint.cpp
+    PBD/emulator/practice/pbd_practice_pause.cpp
     PBD/emulator/practice/pbd_practice_position.cpp
+    PBD/emulator/practice/pbd_practice_set_editor.cpp
+    PBD/emulator/practice/pbd_practice_set_menu.cpp
     PBD/emulator/practice/pbd_practice_sets.cpp
     PBD/emulator/practice/pbd_practice_commands.cpp
     PBD/emulator/match/pbd_hidden_selection.cpp
     PBD/emulator/match/pbd_versus_native.cpp
+    PBD/emulator/match/pbd_versus.cpp
+    PBD/emulator/match/pbd_versus_model.cpp
     PBD/emulator/session/pbd_sound_options.cpp
     PBD/emulator/session/pbd_boot_request.cpp
     PBD/emulator/replay/pbd_live_replay.cpp
-    PBD/emulator/match/pbd_direct_match.cpp
+    PBD/emulator/replay/pbd_direct_match.cpp
     PBD/emulator/game/pbd_anchor_dump.cpp
+    PBD/core/display/pbd_settings_controller.cpp
+    PBD/core/display/pbd_settings_launcher.cpp
+    PBD/core/display/pbd_settings_model.cpp
+    PBD/core/display/pbd_settings_view.cpp
+    PBD/core/match/pbd_paired_game_start.cpp
+    PBD/core/match/pbd_player_seats.cpp
+    PBD/core/match/pbd_spectator_channel_controls.cpp
+    PBD/core/match/pbd_spectator_local_channel.cpp
+    PBD/core/match/pbd_spectator_manifest.cpp
+    PBD/core/match/pbd_match_settings.cpp
+    PBD/core/match/pbd_match_bind.cpp
+    PBD/core/match/pbd_corner_chat.cpp
+    PBD/core/match/pbd_set_manifest.cpp
+    PBD/core/match/pbd_set_notices.cpp
+    PBD/core/match/pbd_set_records.cpp
+    PBD/core/match/pbd_set_commands.cpp
+    PBD/core/match/pbd_set_event_payload.cpp
+    PBD/core/match/pbd_set_channel.cpp
+    PBD/core/match/pbd_lobby_set_driver.cpp
+    PBD/core/match/pbd_notice_art.cpp
+    PBD/core/match/pbd_rank_stakes.cpp
+    PBD/core/match/pbd_search_badge.cpp
+    PBD/core/match/pbd_select_band.cpp
+    PBD/core/match/pbd_select_timer.cpp
+    PBD/core/match/pbd_spectator_packet.cpp
+    PBD/core/match/pbd_spectator_presentation.cpp
+    PBD/core/match/pbd_spectator_reports.cpp
+    PBD/core/match/pbd_spectator_ui.cpp
+    PBD/core/match/pbd_vs_cards.cpp
+    PBD/core/match/pbd_rematch_json.cpp
+    PBD/core/match/pbd_player_plates.cpp
+    PBD/core/match/pbd_spectator_mouse.cpp
+    PBD/core/match/pbd_rematch.cpp
+    PBD/core/display/pbd_game_overlay.cpp
+    PBD/core/display/pbd_game_overlay_parser.cpp
+    PBD/core/display/pbd_live_stats.cpp
+    PBD/core/display/pbd_held_presentation.cpp
+    PBD/core/display/pbd_game_host_screen_policy.cpp
+    PBD/core/display/pbd_clip_button.cpp
+    PBD/core/display/pbd_clip_hud.cpp
+    PBD/core/display/pbd_shader_build.cpp
+    PBD/core/display/pbd_live_stats_publisher.cpp
+    PBD/core/display/pbd_game_host_policy.cpp
+    PBD/core/display/pbd_game_overlay_model.cpp
+    PBD/core/display/pbd_watch_view.cpp
+    PBD/core/display/pbd_clip_buffer.cpp
+    PBD/core/display/pbd_settings_signals.cpp
+    PBD/core/session/pbd_match_return.cpp
+    PBD/core/session/pbd_environment_snapshot.cpp
+    PBD/core/session/pbd_atrac_failure.cpp
+    PBD/core/session/pbd_match_summary.cpp
+    PBD/core/session/pbd_session_wait.cpp
+    PBD/core/session/pbd_diagnostic_budget.cpp
+    PBD/core/session/pbd_fight_timing.cpp
+    PBD/core/session/pbd_session_health.cpp
+    PBD/core/session/pbd_freeze_probe.cpp
+    PBD/core/session/pbd_stop_request.cpp
+    PBD/core/session/pbd_setup_capture_record.cpp
+    PBD/core/session/pbd_emulator_identity.cpp
+    PBD/core/session/pbd_output_gain.cpp
+    PBD/core/session/pbd_freeze_external.cpp
+    PBD/core/practice/pbd_dummy_move_channel.cpp
+    PBD/core/practice/pbd_move_notation.cpp
+    PBD/core/practice/pbd_practice_wakeup.cpp
+    PBD/core/practice/pbd_movement_transitions.cpp
+    PBD/core/practice/pbd_practice_move_list.cpp
+    PBD/core/practice/pbd_practice_button_map.cpp
+    PBD/core/practice/pbd_movement_presets.cpp
+    PBD/core/practice/pbd_practice_punish.cpp
+    PBD/core/practice/pbd_practice_precision.cpp
+    PBD/core/practice/pbd_practice_streak.cpp
+    PBD/core/practice/pbd_practice_random.cpp
+    PBD/core/practice/pbd_practice_floor.cpp
+    PBD/core/practice/pbd_practice_walls.cpp
+    PBD/core/practice/pbd_practice_wall_classification.cpp
+    PBD/core/practice/pbd_practice_frame_calculator.cpp
+    PBD/core/practice/pbd_practice_whiff.cpp
+    PBD/core/practice/pbd_practice_lesson_channel.cpp
+    PBD/core/practice/pbd_practice_store.cpp
+    PBD/core/practice/pbd_practice_store_codec.cpp
+    PBD/core/practice/pbd_practice_menu_model.cpp
+    PBD/core/practice/pbd_movement_observation.cpp
+    PBD/core/practice/pbd_throw_break_moves.cpp
+    PBD/core/practice/pbd_throw_break_rule.cpp
+    PBD/core/practice/pbd_practice_touchpad.cpp
+    PBD/core/practice/pbd_throw_break_record.cpp
+    PBD/core/practice/pbd_practice_mouse.cpp
+    PBD/core/practice/pbd_practice_menu.cpp
+    PBD/core/practice/pbd_practice_presentation.cpp
+    PBD/core/practice/pbd_practice_frame_model.cpp
+    PBD/core/practice/pbd_dummy_move_input.cpp
+    PBD/core/practice/pbd_dummy_move_store.cpp
+    PBD/core/practice/pbd_practice_chords.cpp
+    PBD/core/practice/pbd_practice_takes.cpp
+    PBD/core/practice/pbd_movement_recovery.cpp
+    PBD/core/practice/pbd_practice_stage.cpp
+    PBD/core/practice/pbd_throw_break.cpp
+    PBD/core/practice/pbd_practice_startup.cpp
+    PBD/core/practice/pbd_practice_game_pause.cpp
+    PBD/core/replay/pbd_replay_carry_codec.cpp
+    PBD/core/replay/pbd_replay_game_file.cpp
+    PBD/core/replay/pbd_replay_actor_records.cpp
+    PBD/core/replay/pbd_match_recording.cpp
+    PBD/core/replay/pbd_replay_viewer_controller.cpp
+    PBD/core/replay/pbd_replay_viewer_menu.cpp
+    PBD/core/replay/pbd_replay_journal.cpp
+    PBD/core/replay/pbd_replay_viewer_presentation.cpp
+    PBD/core/replay/pbd_replay_rewind.cpp
+    PBD/core/replay/pbd_replay_notices.cpp
+    PBD/core/replay/pbd_replay_checkpoint.cpp
+    PBD/core/replay/pbd_replay_set.cpp
+    PBD/core/replay/pbd_page_journal.cpp
+    PBD/core/util/pbd_json_reader.cpp
+    PBD/core/util/pbd_json.cpp
+    PBD/core/util/pbd_exception_text.cpp
+    PBD/core/util/pbd_host_info.cpp
+    PBD/core/util/pbd_numbered_files.cpp
+    PBD/core/util/pbd_small_file.cpp
+    PBD/core/util/pbd_host_timing.cpp
+    PBD/core/peer/pbd_peer_recovery.cpp
+    PBD/core/peer/pbd_confirmed_hash.cpp
+    PBD/core/peer/pbd_transport_rows.cpp
+    PBD/core/peer/pbd_peer_message.cpp
+    PBD/core/peer/pbd_peer_auth.cpp
+    PBD/core/peer/pbd_peer_auth_state.cpp
+    PBD/core/peer/pbd_peer_endpoint.cpp
+    PBD/core/peer/pbd_set_delay.cpp
+    PBD/core/peer/pbd_peer_diagnostics.cpp
+    PBD/core/input/pbd_controller_display.cpp
+    PBD/core/input/pbd_controller_mapper.cpp
+    PBD/core/input/pbd_input_command_parser.cpp
+    PBD/core/input/pbd_input_script.cpp
+    PBD/core/input/pbd_input_script_format.cpp
+    PBD/core/input/pbd_controller_settings.cpp
+    PBD/core/input/pbd_controller_takeover.cpp
+    PBD/core/input/pbd_button_layout.cpp
+    PBD/core/input/pbd_input_taps.cpp
+    PBD/core/customs/pbd_custom_look.cpp
+    PBD/core/customs/pbd_custom_wire.cpp
+    PBD/core/customs/pbd_custom_files.cpp
+    PBD/core/customs/pbd_custom_catalogue_format.cpp
+    PBD/core/customs/pbd_catalogue_builder.cpp
+    PBD/core/rollback/pbd_frame_tags.cpp
+    PBD/core/rollback/pbd_correction_journal.cpp
+    PBD/core/rollback/pbd_correction_records.cpp
+    PBD/core/rollback/pbd_skip_guard.cpp
+    PBD/core/rollback/pbd_update_script.cpp
+    PBD/core/rollback/pbd_checkpoint_write_plan.cpp
+    PBD/core/game/pbd_memory_dump.cpp
+    PBD/core/game/pbd_game_profile.cpp
+    PBD/core/game/pbd_function_hook_config.cpp
+    PBD/core/stats/pbd_tick_rows.cpp
     PBD/platform/pbd_host.cpp
     PBD/platform/pbd_environment.cpp
     PBD/platform/pbd_file_host.cpp
     PBD/platform/pbd_peer_key_pipe.cpp
+    PBD/platform/pbd_peer_socket_setup.cpp
+    PBD/platform/pbd_peer_local_route.cpp
+    PBD/platform/windows/pbd_raw_keyboard.cpp
     PBD/emulator/game/pbd_memory_dump_native.cpp
     PBD/emulator/replay/pbd_replay_bone_segments.cpp
     PBD/emulator/replay/pbd_replay_boot.cpp
     PBD/emulator/replay/pbd_replay_carry.cpp
+    PBD/emulator/replay/pbd_replay_capsule_start.cpp
     PBD/emulator/replay/pbd_replay_game_carry.cpp
     PBD/emulator/replay/pbd_replay_hit_contacts.cpp
     PBD/emulator/replay/pbd_replay_reaction.cpp
@@ -334,11 +568,13 @@ target_sources(rpcs3_emu PRIVATE
     PBD/emulator/replay/pbd_replay_resource_cursor.cpp
     PBD/emulator/replay/pbd_replay_restore.cpp
     PBD/emulator/replay/pbd_replay_retained_terms.cpp
+    PBD/emulator/replay/pbd_replay_standby.cpp
     PBD/emulator/match/pbd_rematch_native.cpp
     PBD/emulator/match/pbd_character_rule_native.cpp
     PBD/emulator/match/pbd_stage_rule_native.cpp
     PBD/emulator/customs/pbd_fight_money_native.cpp
-    PBD/emulator/match/pbd_pick_transition.cpp
+    PBD/emulator/customs/pbd_costume_select.cpp
+    PBD/emulator/customs/pbd_costume_panel.cpp
     PBD/emulator/match/pbd_rank_screens.cpp
     Cell/PPUTranslator.cpp
     Cell/RawSPUThread.cpp
@@ -558,7 +794,13 @@ endif()
 target_sources(rpcs3_emu PRIVATE
     CPU/CPUThread.cpp
     PBD/platform/pbd_diagnostic_file.cpp
+    PBD/platform/pbd_process_watch.cpp
+    PBD/platform/pbd_window_contract.cpp
+    PBD/platform/pbd_socket.cpp
     PBD/emulator/session/pbd_ordinary_metrics.cpp
+    PBD/emulator/session/pbd_stall_metrics.cpp
+    PBD/emulator/session/pbd_player_volume.cpp
+    PBD/emulator/session/pbd_session_samples.cpp
     CPU/CPUTranslator.cpp
 )
 
@@ -718,13 +960,27 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Overlays/overlay_perf_metrics.cpp
     RSX/Overlays/overlay_gauge_button.cpp
     RSX/Overlays/pbd/pbd_overlays.cpp
+    RSX/Overlays/pbd/pbd_glyph_atlas.cpp
+    RSX/Overlays/pbd/pbd_lettering.cpp
     RSX/Overlays/pbd/pbd_status_overlay.cpp
+    RSX/Overlays/pbd/pbd_replay_overlay.cpp
     RSX/Overlays/pbd/pbd_menu_overlay.cpp
+    RSX/Overlays/pbd/pbd_notice_drawing.cpp
+    RSX/Overlays/pbd/pbd_overlay_canvas.cpp
+    RSX/Overlays/pbd/pbd_overlay_drawing.cpp
+    RSX/Overlays/pbd/pbd_challenger_drawing.cpp
+    RSX/Overlays/pbd/pbd_lobby_panel_drawing.cpp
+    RSX/Overlays/pbd/pbd_practice_menu_drawing.cpp
     RSX/Overlays/pbd/pbd_practice_overlay.cpp
     RSX/Overlays/pbd/pbd_clip_overlay.cpp
+    RSX/Overlays/pbd/pbd_clip_drawing.cpp
+    RSX/Overlays/pbd/pbd_score_strip_drawing.cpp
     RSX/Overlays/pbd/pbd_spectator_overlay.cpp
     RSX/Overlays/pbd/pbd_lobby_set_overlay.cpp
+    RSX/Overlays/pbd/pbd_costume_drawing.cpp
     RSX/Overlays/pbd/pbd_settings_overlay.cpp
+    RSX/Overlays/pbd/pbd_button_layout_drawing.cpp
+    RSX/Overlays/pbd/pbd_versus_drawing.cpp
     RSX/Overlays/overlay_progress_bar.cpp
     RSX/Overlays/overlay_save_dialog.cpp
     RSX/Overlays/overlay_select.cpp
@@ -757,6 +1013,7 @@ target_sources(rpcs3_emu PRIVATE
     RSX/RSXOffload.cpp
     RSX/RSXTexture.cpp
     RSX/RSXThread.cpp
+    RSX/pbd_rsx_thread.cpp
     RSX/RSXZCULL.cpp
     RSX/rsx_methods.cpp
     RSX/rsx_vertex_data.cpp
@@ -848,7 +1105,14 @@ if(TARGET 3rdparty_vulkan)
         RSX/VK/VKVertexProgram.cpp
         RSX/VK/VKTextureCache.cpp
         RSX/VK/VulkanAPI.cpp
+        RSX/VK/pbd_frame_readback.cpp
+        RSX/VK/pbd_present.cpp
     )
+    if(PBD_DIAGNOSTIC_BUILD)
+        target_sources(rpcs3_emu PRIVATE
+            RSX/VK/pbd_black_probe.cpp
+        )
+    endif()
     if(APPLE)
         target_sources(rpcs3_emu PRIVATE
             RSX/VK/vkutils/metal_layer.mm
@@ -860,10 +1124,11 @@ endif()
 get_target_property(RPCS3_EMU_SOURCES rpcs3_emu SOURCES)
 foreach(source IN LISTS RPCS3_EMU_SOURCES)
     if(source MATCHES "(^|/)PBD/.*\\.(cpp|cc|cxx)$" OR source MATCHES "(^|/)pbd_[^/]*\\.(cpp|cc|cxx)$")
-        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>")
+        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>" ${PBD_CHECKED_SOURCE})
         set_source_files_properties("${source}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     endif()
 endforeach()
+target_link_options(rpcs3_emu PUBLIC ${PBD_CHECKERS})
 
 if(NOT WIN32)
     set(THREADS_PREFER_PTHREAD_FLAG ON)

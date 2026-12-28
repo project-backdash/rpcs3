@@ -8,12 +8,18 @@ using pbd::test::check;
 
 using namespace pbd::rematch;
 
-PBD_TEST(PbdRematch, NextSetLoad)
+PBD_TEST(PbdRematch, TheNextSetsLoadFollowsTheSealedGame)
 {
 	sealed_state previous{1, 5700, 0, {{12, 32}, 17}, {3, 2, {100, 100}}};
 	for (u32 game = 0; game < 32; ++game)
 	{
-		load next{1, 1, previous.end_frame, previous.epoch + 1, {{12, 32}, game % 2 ? 17u : 20u}, previous.rules, true};
+		load next{.previous_game = 1,
+			.next_game = 1,
+			.end_frame = previous.end_frame,
+			.epoch = previous.epoch + 1,
+			.selected = {{12, 32}, game % 2 ? 17u : 20u},
+			.rules = previous.rules,
+			.random_stage = true};
 		check(validate(next, previous, false, true) == error::none);
 		check(validate(next, previous, false) == error::stale_game);
 		native_load loader;
@@ -28,7 +34,7 @@ PBD_TEST(PbdRematch, NextSetLoad)
 	}
 }
 
-PBD_TEST(PbdRematch, InitialFixedPicks)
+PBD_TEST(PbdRematch, OnlyPicksTheGameCanLoadStartAFixedSet)
 {
 	const selection selected{{12, 32}, 17};
 	const options rules{3, 2, {100, 100}};
@@ -74,7 +80,14 @@ PBD_TEST(PbdRematch, InitialFixedPicks)
 	pbd::character_rule::configure(0, false);
 }
 
-static void loser_repick_checks(const load& same, const sealed_state& previous, load& changed)
+namespace
+{
+	// The first game as it ended, and the load of a Rematch that changes nothing.
+	const sealed_state previous{1, 5700, 0, {{12, 32}, 17}, {3, 2, {100, 100}}};
+	const load same{.previous_game = 1, .next_game = 2, .end_frame = 5700, .epoch = 1, .selected = previous.selected, .rules = previous.rules};
+} // namespace
+
+PBD_TEST(PbdRematch, ACharacterChangeFreesOnlyTheChoosersRow)
 {
 	// Change character: the loser's side picks again. The load still freezes both previous rows and the stage.
 	for (u32 side = 0; side < 2; ++side)
@@ -93,7 +106,7 @@ static void loser_repick_checks(const load& same, const sealed_state& previous, 
 		// The frozen rows still describe the last game: a load that names another row for either side is stale.
 		for (u32 port = 0; port < 2; ++port)
 		{
-			changed = repick;
+			auto changed = repick;
 			++changed.selected.rows[port];
 			check(validate(changed, previous, false) == error::changed_fighters);
 		}
@@ -114,7 +127,7 @@ static void loser_repick_checks(const load& same, const sealed_state& previous, 
 	check(!valid(outside) && validate(outside, previous, false) == error::invalid_load);
 }
 
-PBD_TEST(PbdRematch, Checks)
+PBD_TEST(PbdRematch, OnlyAValidLoadThatIsReadyHoldsThePeer)
 {
 	for (bool ready : {false, true})
 		for (bool held : {false, true})
@@ -127,8 +140,10 @@ PBD_TEST(PbdRematch, Checks)
 			check(!stock.announce && !stock.hold);
 			check(gate_resource(false, true, true, ready, held).hold);
 		}
-	const sealed_state previous{1, 5700, 0, {{12, 32}, 17}, {3, 2, {100, 100}}};
-	const load same{1, 2, 5700, 1, previous.selected, previous.rules, false};
+}
+
+PBD_TEST(PbdRematch, OnlyARandomStageMayDifferFromTheLastGame)
+{
 	check(validate(same, previous, false) == error::none);
 	auto changed = same;
 	changed.selected.stage = 31;
@@ -139,6 +154,11 @@ PBD_TEST(PbdRematch, Checks)
 	changed = same;
 	changed.random_stage = true;
 	check(validate(changed, previous, false) == error::changed_stage);
+}
+
+PBD_TEST(PbdRematch, ALoadThatDiffersFromTheLastGameIsRefused)
+{
+	auto changed = same;
 	for (unsigned port = 0; port < 2; ++port)
 	{
 		changed = same;
@@ -172,7 +192,11 @@ PBD_TEST(PbdRematch, Checks)
 	changed = same;
 	changed.selected.stage = 38;
 	check(validate(changed, previous, false) == error::invalid_load);
-	changed = same;
+}
+
+PBD_TEST(PbdRematch, ADrawIsReplayedOnItsOwnStageInTheNextEpoch)
+{
+	auto changed = same;
 	changed.next_game = 1;
 	check(validate(changed, previous, true) == error::none);
 	changed.random_stage = true;
@@ -186,8 +210,11 @@ PBD_TEST(PbdRematch, Checks)
 	check(validate(changed, drawn, true) == error::none);
 	changed.epoch = 1;
 	check(validate(changed, drawn, true) == error::stale_epoch);
+}
+
+PBD_TEST(PbdRematch, ASetWhoseEpochsRanOutIsRefused)
+{
 	auto exhausted = previous;
 	exhausted.epoch = max_serial;
 	check(validate(same, exhausted, false) == error::invalid_state);
-	loser_repick_checks(same, previous, changed);
 }

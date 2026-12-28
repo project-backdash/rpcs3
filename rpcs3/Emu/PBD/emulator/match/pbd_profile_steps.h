@@ -1,6 +1,24 @@
 #pragma once
 
 // A lobby set's PLAYER DATA, ranks and looks, as both PCs agreed them; a watcher shows what its set's players show.
+
+#include "Emu/PBD/emulator/replay/pbd_direct_match_state.h"
+#include "Emu/PBD/emulator/session/pbd_session_state.h"
+#include "Emu/PBD/emulator/peer/pbd_peer_match.h"
+#include "Emu/PBD/emulator/match/pbd_spectator_state.h"
+#include "Emu/PBD/core/game/pbd_game_profile.h"
+#include "Emu/PBD/core/match/pbd_player_plates.h"
+#include "Emu/PBD/core/match/pbd_rank_stakes.h"
+#include "Emu/PBD/core/match/pbd_set_commands.h"
+#include "Emu/PBD/emulator/session/pbd_session_log.h"
+#include "Emu/Memory/vm.h"
+
+#include <array>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
 namespace pbd::session_runtime
 {
 	struct profile_steps
@@ -11,9 +29,11 @@ namespace pbd::session_runtime
 			bool (*access)(u32 address, void* bytes, u32 size, bool write);
 			decltype(pbd_session_log)& log;
 		};
-		const rollback_engine& engine;
-		peer_match& match;
-		const spectator_state& spectator;
+		const session_state& session;
+		const pbd::direct_match& replay;
+		lobby_state& lobby;
+		const bool& peer_enabled;
+		const std::unique_ptr<pbd::spectator::local_channel>& watched;
 		services host{pbd::session_runtime::read_word,
 			[](u32 address, void* bytes, u32 size, bool write)
 			{

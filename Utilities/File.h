@@ -109,7 +109,8 @@ namespace fs
 		virtual u64 read(void* buffer, u64 size) = 0;
 		virtual u64 read_at(u64 offset, void* buffer, u64 size) = 0;
 		virtual u64 write(const void* buffer, u64 size) = 0;
-		// Optional host output must report I/O failure to its caller. Unsupported virtual devices refuse the write.
+		// PBD: write() and sync() end the process on an error. These two return it, for files a game can go on without. A
+		// kind of file that has no such version writes nothing.
 		virtual u64 write_checked(const void*, u64)
 		{
 			return 0;
@@ -377,7 +378,7 @@ namespace fs
 			return m_file->write(buffer, count);
 		}
 
-		// A closed or unavailable output returns failure, without invoking the fatal file checks.
+		// PBD: see file_base::write_checked. A file that is not open counts as an error.
 		u64 write_checked(const void* buffer, u64 count) const
 		{
 			return m_file ? m_file->write_checked(buffer, count) : 0;
@@ -694,6 +695,7 @@ namespace fs
 		fs::file file{};
 
 		// This is meant to modify files atomically, overwriting is likely
+		// PBD: with `checked` an error is returned that would otherwise end the process
 		bool commit(bool overwrite = true, bool checked = false);
 		bool open(std::string_view path);
 

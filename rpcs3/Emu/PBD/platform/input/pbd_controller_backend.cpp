@@ -1,104 +1,33 @@
 #include "stdafx.h"
-#include "Emu/PBD/core/replay/pbd_replay_control_buttons.h"
 #include "Input/pbd_controller_backend.h"
+#include "Emu/PBD/platform/input/pbd_launcher_controls.h"
 #include "Emu/PBD/core/input/pbd_controller_display.h"
 #include "Emu/PBD/core/input/pbd_controller_settings.h"
 #include "Emu/PBD/core/util/pbd_env.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Emu/PBD/core/match/pbd_player_seats.h"
 #include "Emu/PBD/core/match/pbd_versus_input.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "Emu/PBD/core/input/pbd_controller_takeover.h"
-#include "Emu/PBD/core/display/pbd_clip_buffer.h"
-#include "util/pbd_clips.h"
-#include "Emu/PBD/core/practice/pbd_practice_controls.h"
-#include "Emu/PBD/core/display/pbd_settings_runtime.h"
-#include "Input/sdl_instance.h"
-#include "rpcs3qt/pbd_raw_keyboard.h"
+#include "Emu/PBD/core/display/pbd_settings_signals.h"
+#include "Emu/PBD/platform/windows/pbd_raw_keyboard.h"
+#include "Emu/PBD/platform/input/pbd_sdl_pads.h"
 #include "Utilities/StrUtil.h"
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QDateTime>
-#include <QCryptographicHash>
-#include <chrono>
-#include <cstdio>
-#include <thread>
 #ifdef __linux__
-#include "Emu/PBD/platform/pbd_process_watch.h"
 #include "Emu/PBD/platform/linux/pbd_keyboard.h"
 #endif
 #ifdef _WIN32
 #include <Windows.h>
-#include <shellapi.h>
-#endif
-#ifdef HAVE_SDL3
-#include <SDL3/SDL.h>
-#include "Input/pbd_gamecontrollerdb.h"
 #endif
 
 namespace pbd::controllers
 {
 	namespace
 	{
-		QJsonArray json_raw(const raw_state& raw)
-		{
-			QJsonArray buttons, axes, hats;
-			for (const bool b : raw.buttons)
-				buttons.append(b);
-			for (const float a : raw.axes)
-				axes.append(a);
-			for (const unsigned h : raw.hats)
-				hats.append(static_cast<int>(h));
-			return {buttons, axes, hats};
-		}
-		std::string text(const char* value)
-		{
-			return value ? value : "";
-		}
-		constexpr std::array<std::string_view, count> default_keys{
-			"Scan:36:4a", "Scan:37:4b", "Scan:22:55", "Scan:23:49", "Scan:24:4f", "Scan:25:50", "Scan:38:4c",
-			"Scan:39:3b", "Backspace", "Return", "Scan:33:46", "Scan:19:52", "", "", "Scan:17:57", "Scan:31:53",
-			"Scan:30:41", "Scan:32:44"};
-		constexpr std::array<std::string_view, count> legacy_keys{
-			"J", "K", "U", "I", "O", "P", "L", ";", "Backspace", "Return", "F", "R", "", "", "W", "S", "A", "D"};
-		std::string keyboard_label(std::string_view key)
-		{
-			if (!pbd::physical_key::scan(key))
-				return std::string(key);
-			const auto suffix = key.find(':', 5);
-			if (suffix != std::string_view::npos)
-			{
-				unsigned label = 0;
-				const auto end = key.data() + key.size();
-				const auto parsed = std::from_chars(key.data() + suffix + 1, end, label, 16);
-				if (parsed.ec == std::errc{} && parsed.ptr == end && label <= 0x10ffff)
-				{
-					const auto glyph = static_cast<char32_t>(label);
-					return QString::fromUcs4(&glyph, 1).toStdString();
-				}
-			}
-			return std::string(key);
-		}
-		std::optional<binding> read_binding(QJsonObject b)
-		{
-			const auto index = [&](const char* key)
-			{
-				return b.value(key).toInt(-1);
-			};
-			if (b.contains("button") && index("button") >= 0 && index("button") < 128)
-				return binding{binding::button, static_cast<unsigned>(index("button"))};
-			if (b.contains("hat") && index("hat") >= 0 && index("hat") < 16 && index("mask") > 0 && index("mask") <= 15)
-				return binding{binding::hat, static_cast<unsigned>(index("hat")), index("mask")};
-			if (b.contains("axis") && index("axis") >= 0 && index("axis") < 64 && (index("sign") == 1 || index("sign") == -1))
-				return binding{binding::axis, static_cast<unsigned>(index("axis")), index("sign"), static_cast<float>(b.value("rest").toDouble())};
-			return {};
-		}
 #ifdef _WIN32
 		int virtual_key(std::string_view key)
 		{
-			// Key names are UTF-8, so a letter such as "Ã‡" is one character in two bytes. It is looked up in the layout of
+			// Key names are UTF-8, so a letter such as "Ç" is one character in two bytes. It is looked up in the layout of
 			// the foreground window, the one the player types with.
 			if (const std::wstring character = utf8_to_wchar(key); character.size() == 1)
 			{
@@ -116,26 +45,8 @@ namespace pbd::controllers
 			const auto found = codes.find(key);
 			return found == codes.end() ? 0 : found->second;
 		}
-		bool foreground_process(unsigned pid)
-		{
-			DWORD foreground = 0;
-			GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-			return foreground == pid;
-		}
-		// The stream's settings file as UTF-8, from Windows' UTF-16 command line: argv holds it in the system code page,
-		// which loses the letters of a non-English user folder.
-		std::string stream_settings_path(const char* fallback)
-		{
-			int count = 0;
-			wchar_t** words = CommandLineToArgvW(GetCommandLineW(), &count);
-			if (!words)
-				return fallback;
-			const std::string path = count == 4 ? QString::fromWCharArray(words[2]).toStdString() : std::string(fallback);
-			LocalFree(words);
-			return path;
-		}
 #endif
-		// The launcher's layout (gameSettings.ts buttonMapping, or the Controls page's last change): each physical button's
+		// The launcher's layout (its settings file, or the Controls page's last change): each physical button's
 		// action, so a face button or shoulder can be any attack or combination and a stick click with an action is that action.
 		state map_actions(state value, const settings::layout& mapping)
 		{
@@ -160,333 +71,430 @@ namespace pbd::controllers
 			}
 			return value;
 		}
-
-		settings::layout read_mapping(const QJsonObject& mapping)
-		{
-			auto result = settings::values{}.mapping;
-			for (unsigned i = 0; i < settings::button_slots.size(); ++i)
-				result[i] = mapping.value(QString::fromUtf8(settings::button_slots[i].data(), static_cast<int>(settings::button_slots[i].size())))
-				                .toString(QString::fromStdString(result[i]))
-				                .toStdString();
-			return result;
-		}
 	} // namespace
 
 } // namespace pbd::controllers
 
-#include "Input/pbd_controller_backend_state.h"
-
-namespace pbd::controllers
+// Who plays with which controller. A poll reads the controllers and the keyboard, gives each player its input and tells the
+// menus, the prompts and the launcher what it saw.
+class pbd::controllers::backend::impl
 {
+	launcher_controls m_launcher;
+	// The launcher's own view of the pads (run_controller_stream), without a game.
+	const bool m_standalone;
+#ifdef _WIN32
+	const std::shared_ptr<pbd::raw_keyboard::sink> m_keyboard = pbd::raw_keyboard::shared_sink();
+#endif
+#ifdef HAVE_SDL3
+	sdl_pads m_pads{m_standalone};
+#endif
+	readings m_now;
+	std::uint64_t m_polled_us = 0;
+	bool m_focused = false;
+	state m_last_report;
 
-	backend::backend(std::string config, bool standalone) : m(std::make_unique<impl>())
+	selector m_first;
+	std::string m_requested; // the settings file's last used controller, which m_first starts from
+	// Offline Player 2 locks to its Start-joined seat; other modes select among devices Player 1 is not using.
+	selector m_second{std::string()};
+
+	// Offline play: each local player keeps its controller (pbd_player_seats.h), and each controller its own layout once
+	// Button setup changed it there (`m_layouts`; until then player 1 has the launcher's and player 2 the default).
+	const bool m_seated = !m_standalone && pbd::session_mode::offline_versus();
+	seats::table m_players;
+	std::uint64_t m_seats_shown = 0;
+	std::uint32_t m_seats_opened = 0;
+
+	settings::layouts m_layouts;
+	// The Controls page's last change: its layout, and the controller it was made on, which then plays.
+	std::optional<settings::values> m_page_change;
+	std::uint64_t m_page_revision = m_standalone ? 0 : settings::current_revision();
+	std::uint64_t m_page_published_us = 0;
+	pbd::pad_bits::word m_customize_previous = 0;
+
+	const pbd::configuration::environment* m_switches = nullptr;
+	bool m_raw_buttons = false; // read from `m_switches`
+
+	// Practice, replays and spectating take the buttons as they are: they apply the layout themselves, after their menu and
+	// shortcuts have had their buttons.
+	bool takes_raw_buttons()
 	{
-		m->config = std::move(config);
-		m->standalone = standalone;
-#ifdef _WIN32
-		m->keyboard = pbd::raw_keyboard::shared_sink();
-#endif
-		m->seated = !standalone && pbd::session_mode::offline_versus();
-		if (!standalone)
-			m->controls_revision = settings::current_revision();
-		m->reload();
-		// The launch device takes precedence over an older last-used value in the settings file.
-		if (!standalone)
+		// A snapshot of the environment never changes and is never freed, so its address says whether this one was read.
+		const auto& environment = pbd::configuration::current();
+		if (m_switches != &environment)
 		{
-			const char* initial = pbd::configuration::current().find("PBD_CONTROLLER_INITIAL");
-			const auto saved = m->settings.value("savedPad").toObject().value("deviceName").toString().toStdString();
-			m->selection = selector(initial_owner(initial ? initial : "", m->requested, saved));
-		}
-#ifdef HAVE_SDL3
-		if (standalone)
-		{
-			SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-			SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
-			// Match the game's SDL device backends, so GUIDs and raw bindings agree in both windows.
-#ifdef _WIN32
-			SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS3_SIXAXIS_DRIVER, "1");
-			SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_LG4FF, "0");
-#else
-			SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS3, "1");
+			m_switches = &environment;
+			m_raw_buttons = pbd::session_mode::customize() || environment.find("PBD_PRACTICE_BUTTON_MAP") || environment.find("PBD_REPLAY_VIEWER") ||
+			                environment.find("PBD_REPLAY_V2_GAME") || environment.find("PBD_SPECTATOR_CHANNEL");
+#ifdef PBD_DIAGNOSTIC_BUILD
+			m_raw_buttons = m_raw_buttons || environment.find("PBD_SESSION_REPLAY");
 #endif
-			m->ready = SDL_Init(SDL_INIT_GAMEPAD);
 		}
-		else
-			m->ready = sdl_instance::get_instance().initialize();
-		if (m->ready)
-		{
-			for (const auto block : gamecontrollerdb)
-				if (auto io = SDL_IOFromConstMem(block.data(), block.size()))
-					SDL_AddGamepadMappingsFromIO(io, true);
-		}
-#endif
+		return m_raw_buttons;
 	}
-	backend::~backend()
+
+	void read_launcher_settings()
 	{
-#ifdef HAVE_SDL3
-		for (auto& [id, d] : m->devices)
-			if (d.gamepad)
-				SDL_CloseGamepad(d.gamepad);
+		const auto found = m_launcher.refresh();
+		if (found == launcher_controls::found::nothing)
+			return;
+		// A layout from the Controls page stays until the launcher saves another layout or controller.
+		if (!m_page_change || found == launcher_controls::found::controls)
+		{
+			m_page_change.reset();
+			m_layouts.first = m_launcher.buttons();
+		}
+		const auto last_used = m_launcher.last_used();
+		if (last_used != m_requested && (last_used == "keyboard" || last_used.starts_with("sdl3:")))
+		{
+			m_requested = last_used;
+			m_first = selector(m_requested);
+		}
+	}
+
+	void take_page_changes()
+	{
+		for (auto& change : settings::take(m_page_revision))
+		{
+			// Offline play: the layout belongs to the controller the Controls page showed, and the players keep theirs.
+			if (m_seated)
+				m_layouts.saved[change.device] = change.mapping;
 			else
-				SDL_CloseJoystick(d.joystick);
-		if (m->standalone && m->ready)
-			SDL_Quit();
-#endif
-	}
-	bool backend::available() const
-	{
-		return m->ready;
-	}
-	bool backend::local_lock() const
-	{
-		return m->lock;
-	}
-	std::uint16_t backend::dpad() const
-	{
-		return m->dpad;
-	}
-	state backend::poll(bool focused, bool typing, std::string_view locked)
-	{
-		const auto now_us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-		// The game samples at the same rate with or without the focus, since its controllers keep playing in the background
-		// and a press and release between two samples is never seen. Only the launcher's stream slows down behind the game.
-		if (focused == m->focused && now_us - m->last_poll_us < (focused || !m->standalone ? 2000 : 16000))
-			return m->last_report;
-		if (focused != m->focused)
-			m->last_reload = 0;
-		m->focused = focused;
-		m->last_poll_us = now_us;
-		m->reload();
-		if (!m->standalone)
-		{
-			for (auto& change : settings::take(m->controls_revision))
 			{
-				// Offline play: the layout belongs to the controller the Controls page showed, and the players keep theirs.
-				if (m->seated)
-					m->layouts.saved[change.device] = change.mapping;
-				else
-				{
-					m->controls_override = std::move(change);
-					m->selection = selector(m->controls_override->device);
-					m->layouts.first = m->controls_override->mapping;
-				}
+				m_page_change = std::move(change);
+				m_first = selector(m_page_change->device);
+				m_layouts.first = m_page_change->mapping;
 			}
 		}
-		m->sources.clear();
-		m->pads = {};
-		m->dpad = 0;
-#ifdef HAVE_SDL3
-		if (m->ready)
-			m->read_devices();
-#endif
-#ifdef PBD_DIAGNOSTIC_BUILD
-		if (!m->standalone)
-			m->read_test_pads(now_us);
-#endif
+	}
+
+	state read_keyboard() const
+	{
 		state keyboard;
+		if (!m_focused)
+			return keyboard;
 #ifdef _WIN32
-		if (focused)
-			keyboard = sample_keyboard(m->keys, [&](std::string_view key)
-				{
-					return m->keyboard->levels().pressed(key, [](std::string_view name)
-						{
-							const int vk = virtual_key(name);
-							return vk && (GetAsyncKeyState(vk) & 0x8000);
-						});
-				});
+		keyboard = sample_keyboard(m_launcher.keys(), [&](std::string_view key)
+			{
+				return m_keyboard->levels().pressed(key, [](std::string_view name)
+					{
+						const int vk = virtual_key(name);
+						return vk && (GetAsyncKeyState(vk) & 0x8000);
+					});
+			});
 		// Escape opens the game's menu through its window, without adding a guest button.
-		if (focused && (GetAsyncKeyState(VK_ESCAPE) & 0x8000))
+		if (GetAsyncKeyState(VK_ESCAPE) & 0x8000)
 			keyboard.buttons |= bit(home);
 #elif defined(__linux__)
-		if (focused)
-			keyboard = sample_keyboard(m->keys, pbd::linux_keyboard::pressed);
-#endif
-		m->sources.push_back({"keyboard", keyboard, true});
-		if (m->seated)
-		{
-			m->seat_players();
-			m->publish_players();
-		}
-		const std::string_view selected_lock = !locked.empty() && m->controls_override ? std::string_view(m->controls_override->device) : locked;
-		auto value = m->seated ? m->sample_first(focused, typing) : m->selection.sample(m->sources, focused, typing, selected_lock);
-		auto d = device_display(m->selection.owner(), m->present(m->selection.owner()));
-		for (const auto& pad : m->pads)
-			if (pad.toObject().value("id").toString().toStdString() == d.device)
+		keyboard = sample_keyboard(m_launcher.keys(), [](std::string_view key)
 			{
-				d.family = pad.toObject().value("family").toString().toStdString();
-				d.button_type = pad.toObject().value("buttonType").toString().toStdString();
-				d.clip_button = pad.toObject().value("clipButton").toString().toStdString();
-				const auto bindings = pad.toObject().value("promptBindings").toArray();
-				for (unsigned a = 0; a < count && a < static_cast<unsigned>(bindings.size()); ++a)
-					d.bindings[a] = bindings[a].toString().toStdString();
-			}
-		for (unsigned i = 0; i < count; ++i)
-			if (!m->keys[i].empty())
-				d.keys[i] = keyboard_label(m->keys[i].front());
-		publish(std::move(d));
-		// SDL devices contributed their digital Up before the movement filter. Keep the keyboard's focus and release rules.
-		if (!m->selection.owner().starts_with("sdl3:"))
-			m->dpad |= canonical(value);
+				return pbd::linux_keyboard::pressed(key);
+			});
+#endif
+		return keyboard;
+	}
+
+	void read_controllers([[maybe_unused]] std::uint64_t now_us)
+	{
+		m_now.clear();
+#ifdef HAVE_SDL3
+		if (m_pads.ready())
+			m_pads.read(m_launcher, m_seated && pbd::versus::input::active().load(std::memory_order_acquire), m_now);
+#endif
+		m_now.sources.push_back({"keyboard", read_keyboard(), true});
+	}
+
+	bool present(std::string_view id) const
+	{
+		return std::any_of(m_now.sources.begin(), m_now.sources.end(), [&](const source& input)
+			{
+				return input.id == id;
+			});
+	}
+
+	std::string name_of(std::string_view id) const
+	{
+		if (id == "keyboard")
+			return "Keyboard";
+		for (const pad_report& pad : m_now.pads)
+			if (pad.id == id)
+				return pad.name;
+		return std::string(id);
+	}
+
+	void announce_player(unsigned player, const std::string& id) const
+	{
+		pbd::controller_takeover::announce_text("Player " + std::to_string(player + 1) + ": " + name_of(id));
+	}
+
+	// Each controller's buttons as the question of which player it is reads them. A lever that reports as a left stick moves
+	// through the question. Select asks it only at the Versus character select, and not from a player's open Controller
+	// Setup, where it removes a button.
+	std::vector<seats::pad> seat_reports() const
+	{
+		std::vector<seats::pad> reports;
+		for (const auto& input : m_now.sources)
+		{
+			auto value = input.value;
+			fold_left_stick(value);
+			if (!pbd::versus::input::select().load(std::memory_order_acquire))
+				value.buttons &= ~bit(select);
+			for (unsigned i = 0; i < seats::players; ++i)
+				if (m_players.player(i) == input.id && pbd::versus::input::panel()[i].load(std::memory_order_acquire))
+					value.buttons &= ~bit(select);
+			reports.push_back({input.id, name_of(input.id), value.buttons});
+		}
+		return reports;
+	}
+
+	// Start on a controller without a player takes the first free player.
+	void join_on_start()
+	{
+		for (const auto& input : m_now.sources)
+			if ((input.value.buttons & bit(start)) && !m_players.seated(input.id))
+				for (unsigned i = 0; i < seats::players; ++i)
+					if (m_players.claim(i, input.id))
+					{
+						announce_player(i, input.id);
+						break;
+					}
+	}
+
+	// Offline play (pbd_player_seats.h): the controller being asked, or still letting go of the press that joined or answered,
+	// gives the game nothing. The keyboard is one more controller, with Enter as its Start; it is never unplugged, so it
+	// leaves a player when the VS mode opens again or by changing sides.
+	void seat_players()
+	{
+		const auto result = m_players.update(seat_reports());
+		if (const auto opened = pbd::versus::input::opened().load(std::memory_order_acquire); opened != m_seats_opened)
+		{
+			m_seats_opened = opened;
+			m_players.reset();
+		}
+		join_on_start();
+		if (result == seats::outcome::setup)
+			pbd::settings_menu::request_controls_open(m_players.answered());
+		if (result == seats::outcome::seated)
+			announce_player(m_players.answered_player(), m_players.answered());
+		for (auto& input : m_now.sources)
+			if (m_players.withheld(input.id))
+				input.value = state{};
+		if (const auto view = m_players.snapshot(); view.revision != m_seats_shown)
+		{
+			m_seats_shown = view.revision;
+			seats::publish(view);
+		}
+	}
+
+	// The first controller nobody plays with; the keyboard comes last. Empty without one.
+	std::string free_device() const
+	{
+		for (const pad_report& pad : m_now.pads)
+			if (!m_players.seated(pad.id))
+				return pad.id;
+		return m_players.seated("keyboard") ? std::string() : "keyboard";
+	}
+
+	// A free player's prompts show the controller that can join.
+	void publish_players() const
+	{
+		std::array<display, seats::players> shown;
+		for (unsigned i = 0; i < seats::players; ++i)
+		{
+			const auto id = m_players.player(i).empty() ? free_device() : m_players.player(i);
+			if (id.empty())
+				continue;
+			shown[i] = pad_display(m_now.pads, id, present(id), prompt_target::seat);
+			shown[i].keys = m_launcher.key_labels();
+		}
+		pbd::controllers::publish_players(std::move(shown));
+	}
+
+	// Player 1: its controller, whoever else presses. While it has none the keyboard works the game's menus, unless it is
+	// player 2; at the Versus select a free player waits for a controller's Start.
+	state sample_seated_first(bool typing)
+	{
+		const auto& first = m_players.player(0);
+		if (!first.empty())
+			return m_first.sample(m_now.sources, m_focused, typing, first);
+		std::vector<source> keyboard;
+		if (!pbd::versus::input::select().load(std::memory_order_acquire))
+			for (const auto& input : m_now.sources)
+				if (input.keyboard && !m_players.seated(input.id))
+					keyboard.push_back(input);
+		return m_first.sample(keyboard, m_focused, typing);
+	}
+
+	// A lock holds the controller of the Controls page's change once there is one, else the one it names.
+	state sample_first(bool typing, std::string_view locked)
+	{
+		if (!locked.empty() && m_page_change)
+			locked = m_page_change->device;
+		return m_first.sample(m_now.sources, m_focused, typing, locked);
+	}
+
+	void publish_prompts() const
+	{
+		const auto& owner = m_first.owner();
+		auto shown = pad_display(m_now.pads, owner, present(owner), prompt_target::owner);
+		shown.keys = m_launcher.key_labels();
+		publish(std::move(shown));
+	}
+
+	// The keyboard's part of the HUD button, by the selector's focus and release rules. A pad's Up was read with the pad.
+	void add_keyboard_hud(const selector& player, const state& value)
+	{
+		if (!player.owner().starts_with("sdl3:"))
+			m_now.dpad |= canonical(value);
+	}
+
+	// The in-game menu reads the buttons of every poll and, four times a second, the controllers and their layouts.
+	void publish_menu(const state& value, std::uint64_t now_us)
+	{
+		settings::menu_word().store(canonical(value), std::memory_order_release);
+		settings::active().store(true, std::memory_order_release);
+		pbd::settings_menu::customize_start(pbd::session_mode::customize(), canonical(value), m_customize_previous);
+		if (now_us - m_page_published_us < 250000)
+			return;
+		m_page_published_us = now_us;
+		settings::values controls;
+		controls.device = m_first.owner();
+		controls.mapping = m_layouts.first;
+		std::vector<settings::device> devices{{"keyboard", "Keyboard"}};
+		for (const pad_report& pad : m_now.pads)
+			devices.push_back({pad.id, pad.name});
+		if (m_seated)
+		{
+			auto view = m_layouts.presentation(controls.device, std::move(devices), m_players.player(0));
+			controls = std::move(view.current);
+			devices = std::move(view.devices);
+		}
+		settings::publish(std::move(controls), std::move(devices), m_page_revision);
+	}
+
+public:
+	impl(const std::string& settings_file, bool standalone) : m_launcher(settings_file), m_standalone(standalone)
+	{
+		read_launcher_settings();
+		// The launch device takes precedence over an older last-used value in the settings file.
+		if (!m_standalone)
+		{
+			const char* initial = pbd::configuration::current().find("PBD_CONTROLLER_INITIAL");
+			m_first = selector(initial_owner(initial ? initial : "", m_requested, m_launcher.saved_pad()));
+		}
+	}
+
+	bool available() const
+	{
+#ifdef HAVE_SDL3
+		return m_pads.ready();
+#else
+		return false;
+#endif
+	}
+	bool local_lock() const
+	{
+		return m_launcher.lock();
+	}
+	std::uint16_t dpad() const
+	{
+		return m_now.dpad;
+	}
+
+	state poll(bool focused, bool typing, std::string_view locked)
+	{
+		const auto now_us = steady_us();
+		// The game samples at the same rate with or without the focus, since its controllers keep playing in the background
+		// and a press and release between two samples is never seen. Only the launcher's stream slows down behind the game.
+		const std::uint64_t interval_us = focused || !m_standalone ? 2000 : 16000;
+		if (focused == m_focused && now_us - m_polled_us < interval_us)
+			return m_last_report;
+		if (focused != m_focused)
+			m_launcher.look_now();
+		m_focused = focused;
+		m_polled_us = now_us;
+		read_launcher_settings();
+		if (!m_standalone)
+			take_page_changes();
+		read_controllers(now_us);
+		if (m_seated)
+		{
+			seat_players();
+			publish_players();
+		}
+		auto value = m_seated ? sample_seated_first(typing) : sample_first(typing, locked);
+		publish_prompts();
+		add_keyboard_hud(m_first, value);
 		fold_left_stick(value);
-		if (!m->standalone)
-		{
-			settings::menu_word().store(canonical(value), std::memory_order_release);
-			settings::active().store(true, std::memory_order_release);
-			pbd::settings_menu::customize_start(pbd::session_mode::customize(), canonical(value), m->customize_previous);
-			if (now_us - m->controls_published >= 250000)
-			{
-				m->controls_published = now_us;
-				settings::values controls;
-				controls.device = m->selection.owner();
-				controls.mapping = m->layouts.first;
-				std::vector<settings::device> devices{{"keyboard", "Keyboard"}};
-				for (const auto& pad : m->pads)
-				{
-					settings::device entry{pad.toObject().value("id").toString().toStdString(), pad.toObject().value("name").toString().toStdString()};
-					devices.push_back(std::move(entry));
-				}
-				if (m->seated)
-				{
-					auto view = m->layouts.presentation(controls.device, std::move(devices), m->players.player(0));
-					controls = std::move(view.current);
-					devices = std::move(view.devices);
-				}
-				settings::publish(std::move(controls), std::move(devices), m->controls_revision);
-			}
-		}
-		// Practice consumes its own raw action map after its menu and shortcuts have had their buttons.
-		const auto& environment = pbd::configuration::current();
-		bool raw_controls = pbd::session_mode::customize() || environment.find("PBD_PRACTICE_BUTTON_MAP") || environment.find("PBD_REPLAY_VIEWER") ||
-		                    environment.find("PBD_REPLAY_V2_GAME") || environment.find("PBD_SPECTATOR_CHANNEL");
-#ifdef PBD_DIAGNOSTIC_BUILD
-		raw_controls = raw_controls || environment.find("PBD_SESSION_REPLAY");
-#endif
+		if (!m_standalone)
+			publish_menu(value, now_us);
+		if (m_seated)
+			pbd::versus::input::words()[0].store(canonical(value), std::memory_order_release);
 		// In a fight a stick click with an action is that action; with none it stays the click it was. Offline play's Versus reads
 		// the buttons themselves at its select (pbd_versus_input.h).
-		if (m->seated)
-			pbd::versus::input::words()[0].store(canonical(value), std::memory_order_release);
-		if (!m->standalone && !raw_controls && (!m->seated || !pbd::versus::input::select().load(std::memory_order_acquire)))
-			value = map_actions(value, m->seated ? m->layouts.for_player(m->players.player(0), 0) : m->layouts.first);
-		m->last_report = value;
+		const bool versus_select = m_seated && pbd::versus::input::select().load(std::memory_order_acquire);
+		if (!m_standalone && !versus_select && !takes_raw_buttons())
+			value = map_actions(value, m_seated ? m_layouts.for_player(m_players.player(0), 0) : m_layouts.first);
+		m_last_report = value;
 		return value;
 	}
-	state backend::poll_second(bool focused)
+
+	state poll_second(bool focused)
 	{
 		state value;
 		// Offline play's player 2 is its own controller, or nobody until a controller joins with Start (seat_players).
-		if (m->seated)
-		{
-			if (!m->players.player(1).empty())
-				value = m->second.sample(m->sources, focused, false, m->players.player(1));
-		}
-		else
-			value = m->second.sample(without(m->sources, m->selection.owner()), focused, false);
-		if (!m->second.owner().starts_with("sdl3:"))
-			m->dpad |= canonical(value);
+		if (!m_seated)
+			value = m_second.sample(without(m_now.sources, m_first.owner()), focused, false);
+		else if (!m_players.player(1).empty())
+			value = m_second.sample(m_now.sources, focused, false, m_players.player(1));
+		add_keyboard_hud(m_second, value);
 		fold_left_stick(value);
 		// Either player works the in-game menu, which holds both ports while it is open (Emu/Cell/Modules/pbd_pad_read.cpp).
-		if (!m->standalone)
+		if (!m_standalone)
 			settings::menu_word().fetch_or(canonical(value), std::memory_order_acq_rel);
 		// Offline play's player 2 plays with its controller's own layout (Button setup) or the default one.
-		if (m->seated)
+		if (m_seated)
 		{
 			pbd::versus::input::words()[1].store(canonical(value), std::memory_order_release);
 			if (!pbd::versus::input::select().load(std::memory_order_acquire))
-				value = map_actions(value, m->layouts.for_player(m->players.player(1), 1));
+				value = map_actions(value, m_layouts.for_player(m_players.player(1), 1));
 		}
 		return value;
 	}
+
+	std::string snapshot() const
+	{
+		return controller_snapshot(m_now.pads, m_first.owner(), m_first.serial());
+	}
+};
+
+namespace pbd::controllers
+{
+	backend::backend(const std::string& settings_file, bool standalone) : m(std::make_unique<impl>(settings_file, standalone)) {}
+	backend::~backend() = default;
+	bool backend::available() const
+	{
+		return m->available();
+	}
+	bool backend::local_lock() const
+	{
+		return m->local_lock();
+	}
+	std::uint16_t backend::dpad() const
+	{
+		return m->dpad();
+	}
+	state backend::poll(bool focused, bool typing, std::string_view locked)
+	{
+		return m->poll(focused, typing, locked);
+	}
+	state backend::poll_second(bool focused)
+	{
+		return m->poll_second(focused);
+	}
 	std::string backend::snapshot() const
 	{
-		return QJsonDocument(QJsonObject{{"version", 1}, {"pads", m->pads}, {"owner", QString::fromStdString(m->selection.owner())},
-								 {"sequence", static_cast<qint64>(m->selection.serial())}})
-		    .toJson(QJsonDocument::Compact)
-		    .toStdString();
-	}
-	int run_controller_stream(int argc, char** argv)
-	{
-#if defined(HAVE_SDL3) && defined(_WIN32)
-		if (argc != 4)
-			return 2;
-		char* end = nullptr;
-		const unsigned pid = static_cast<unsigned>(std::strtoul(argv[3], &end, 10));
-		if (!pid || !end || *end)
-			return 2;
-		HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, pid);
-		if (!parent)
-			return 2;
-		backend input(stream_settings_path(argv[2]), true);
-		if (!input.available())
-		{
-			CloseHandle(parent);
-			return 3;
-		}
-		std::string previous;
-		while (WaitForSingleObject(parent, 0) == WAIT_TIMEOUT)
-		{
-			SDL_PumpEvents();
-			input.poll(foreground_process(pid), true);
-			const auto sample = input.snapshot();
-			if (sample != previous)
-			{
-				if (std::printf("%s\n", sample.c_str()) < 0 || std::fflush(stdout) != 0)
-					break;
-				previous = sample;
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(4));
-		}
-		CloseHandle(parent);
-		return 0;
-#elif defined(HAVE_SDL3) && defined(__linux__)
-		if (argc != 4)
-			return 2;
-		char* end = nullptr;
-		const unsigned pid = static_cast<unsigned>(std::strtoul(argv[3], &end, 10));
-		if (!pid || !end || *end)
-			return 2;
-		pbd::process_watch parent;
-		if (!parent.open(pid))
-			return 2;
-#ifdef _WIN32
-		backend input(stream_settings_path(argv[2]), true);
-#else
-		backend input(argv[2], true);
-#endif
-		if (!input.available())
-		{
-			parent.close();
-			return 3;
-		}
-		std::string previous;
-		while (!parent.ended())
-		{
-			// SDL turns POSIX termination signals into quit events, which must end the helper's loop.
-			SDL_Event event{};
-			bool quit = false;
-			while (SDL_PollEvent(&event))
-				quit |= event.type == SDL_EVENT_QUIT;
-			if (quit)
-				break;
-#ifdef _WIN32
-			input.poll(foreground_process(pid), true);
-#else
-			// SDL supplies pad state here; the launcher applies its own focus rules to the stream.
-			input.poll(true, true);
-#endif
-			const auto sample = input.snapshot();
-			if (sample != previous)
-			{
-				if (std::printf("%s\n", sample.c_str()) < 0 || std::fflush(stdout) != 0)
-					break;
-				previous = sample;
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(4));
-		}
-		parent.close();
-		return 0;
-#else
-		return 3;
-#endif
+		return m->snapshot();
 	}
 } // namespace pbd::controllers
 
@@ -498,29 +506,5 @@ bool pbd::controllers::up_arrow() noexcept
 	return pbd::linux_keyboard::pressed("Up");
 #else
 	return false;
-#endif
-}
-
-// The replay keys of the focused game window (pbd::replay_controls::playback_keyboard) as one controller word.
-std::uint16_t pbd::replay_controls::keyboard_word() noexcept
-{
-	if (pbd::controllers::read_display().active)
-		return 0;
-#ifdef _WIN32
-	DWORD foreground = 0, focus = 0;
-	GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-	GUITHREADINFO info{};
-	info.cbSize = sizeof(info);
-	if (GetGUIThreadInfo(0, &info) && info.hwndFocus)
-		GetWindowThreadProcessId(info.hwndFocus, &focus);
-	if (foreground != GetCurrentProcessId() && focus != GetCurrentProcessId())
-		return 0;
-	u16 word = 0;
-	for (const auto& [key, button] : pbd::replay_controls::playback_keyboard)
-		if (GetAsyncKeyState(key) & 0x8000)
-			word |= button;
-	return word;
-#else
-	return 0;
 #endif
 }

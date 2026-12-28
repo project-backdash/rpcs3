@@ -13,7 +13,7 @@
 
 using pbd::test::check;
 
-PBD_TEST(SdlInstance, KeepsTheDefaultTerminationAction)
+PBD_TEST(PbdSdlInstance, KeepsTheDefaultTerminationAction)
 {
 	struct sigaction action{};
 	check(sigaction(SIGTERM, nullptr, &action) == 0 && action.sa_handler == SIG_DFL,

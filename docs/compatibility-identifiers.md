@@ -1,49 +1,53 @@
 # Compatibility identifiers
 
-Stored headers, wire magics, JIT symbols and schema strings are contracts. Source names use PBD; the spellings
-below remain accepted or emitted where stated. Retain their bytes: changing a label in source does not migrate
-saved inputs, checkpoints, cached objects or a connected peer. No removal version is specified.
+This page lists names and magics that other files or programs compare byte for byte: saved files, compiled objects, the other player's emulator and
+the launcher. A new spelling in the source does not change a file that is already on a disk. So these stay as they are, also the ones with an older
+project name in them. New names use `pbd` or `PBD`.
 
-The older spellings below identify stored and wire formats. Saved files, cached compiled objects,
-connected peers and readers outside this executable compare their exact bytes. New identifiers use
-`pbd` or `PBD`. The `DRMD001`,
-`DRTWS001`, `DRMM0001`, `DRMM0002` and `DRTPB001` magics under [Memory and checkpoint records](#memory-and-checkpoint-records)
-are retained the same way: they are format tags of this project's own diagnostic files (guest-memory snapshots,
-page lists, mismatch rows and tick pages), and existing files and their readers check them byte for byte.
+Paths that start with `core/` or `emulator/` are under `rpcs3/Emu/PBD/`. The launcher, its set-up scripts and the test scripts belong to other
+repositories.
 
-Paths beginning `core/` or `emulator/` are under `rpcs3/Emu/PBD/`. Companion paths identify the launcher/setup
-consumer, rather than a file in this checkout.
+## Input files
 
-## Input and peer contracts
+| Header | Read by | Written by |
+|---|---|---|
+| `DR2026-PAD-TAPE 1` | `core/input/pbd_input_script.h` | Ready files of the launcher's package, and test scripts |
+| `DR2026-LIVE-CMD 1` | `core/input/pbd_input_command_parser.h`, used by `emulator/input/pbd_input_live.h` | The set-up scripts |
+| `DR2026_UPDATE_TAPE 1` | `core/rollback/pbd_update_script.cpp` | The launcher for a set, Practice and spectating, and test scripts |
+| `pbd-tape-1` | `core/input/pbd_input_script_format.h` | Test scripts only |
+| `DR2026_SESSION_REPLAY 1` | The same reader: an older name of `pbd-tape-1` | Older test scripts only |
 
-| Identifier | Owner and reader | Current producer | Retention |
-|---|---|---|---|
-| `DR2026-PAD-TAPE 1` | Pad-script reader `core/input/pbd_input_script.h`, used by the Cell pad adapter | None in the emulator or launcher; external scripts write the text format below | Required input header; retain. |
-| `DR2026-LIVE-CMD 1` | `core/input/pbd_input_command_parser.h`; `rpcs3/Emu/Cell/Modules/pbd_input_live.h` | None in the emulator or launcher; external scripts write the text format below | Required command header; retain. |
-| `DR2026_UPDATE_TAPE 1` | `core/rollback/pbd_update_script.h` | Companion watcher profile; external scripts also write it | Required update-script header; retain. |
-| `pbd-tape-1`, `DR2026_SESSION_REPLAY 1` | `core/input/pbd_input_script_format.h` and the session replay reader | None in the emulator or launcher; external scripts write either header | Both identify the same session input format; retain both accepted headers. |
-| `PBD-PEER`, `PBD-END!` | `core/peer/pbd_peer_message.h` | Its input/end encoders | Current datagram magics; input versions 12 and 13 have different tails. |
-| `DR26PEER`, `DR26END!` | Same decoder accepts these aliases | Current encoders emit the PBD magics | Retain reader acceptance; the alias alone does not bypass version, extent or authentication checks. |
+Each is a text file that begins with its header line. `#` starts a comment.
 
-Each text script begins with its header line, and `#` starts a comment. A session input script may put comment
-lines before its header and accepts `#` only at the start of a line.
+| File | Rows | Limits |
+|---|---|---|
+| Pad script | Eight decimals: `port poll digital1 digital2 RX RY LX LY` | 64 KiB, 4,096 rows |
+| Live command | One field per line, its name and then its values. The last line is `end` | See `pbd_input_command_parser.h` |
+| Update script | `count N`, then `index p1 p2` | 64 KiB, `N` from 8 to 1,048,576, masks of 16 bits |
+| Session input script | `seg segment index p1 p2` and `sync segment counter` | 64 MiB, masks of 16 bits |
 
-- A pad script may follow the header with `anchor fight`, then has rows of eight unsigned decimals,
-  `port poll digital1 digital2 RX RY LX LY`. Each port starts at poll 0, increases strictly and ends neutral; a
-  script holds at most 64 KiB and 4,096 rows.
-- A live command has one line per field, its name then its values (`run`, `seq`, `op`, `buttons`, the `*_polls`
-  counts, `ack_mode`, `ack` and `dump`), and ends with `end`.
-- An update script has `count N` (8 to 1,048,576), then `index p1 p2` rows: indices start at 0 and increase
-  strictly, the masks are 16-bit, and the last row leaves both ports neutral.
-- A session input script has `seg segment index p1 p2` input rows and `sync segment counter` rows, the frame
-  counter a segment was synced at.
+- In a pad script each port starts at poll 0, increases strictly and ends neutral. The second line may be `anchor fight`; then only one port may
+  have rows.
+- In an update script the indices start at 0 and increase strictly. The last row leaves both ports neutral.
+- In a session input script a comment takes a whole line, and comments may come before the header. `sync` names the frame counter at which a segment
+  was synchronised.
+
+## Peer packets
+
+| Magic | Packet | Versions read |
+|---|---|---|
+| `PBD-PEER` | Inputs, hashes and times | 14 and 15 |
+| `PBD-END!` | End of the session | 1 |
+| `PBD-AUTH` | The signed form around either one | 1 |
+
+The first two are in `core/peer/pbd_peer_message.h`, the third in `core/peer/pbd_peer_auth.h`. No other spelling is accepted.
+[Network recovery](design/native-network-recovery.md#packets) has their fields.
 
 ## Replay schemas
 
-`core/replay/pbd_replay_carry_codec.h` writes and reads these eight schema/field pairs. They are current emitted
-names, not obsolete aliases:
+`core/replay/pbd_replay_carry_codec.cpp` writes and reads these fields of a recorded start:
 
-| Field | Exact schema |
+| Field | Schema |
 |---|---|
 | `vsMatchHistory` | `dr-vs-match-history-draft-1` |
 | `actorReactionCursor` | `dr-actor-reaction-cursor-draft-1` |
@@ -54,65 +58,72 @@ names, not obsolete aliases:
 | `actorDescriptorDeltas` | `dr-actor-descriptor-deltas-draft-1` |
 | `descriptorDerivedFlag` | `dr-descriptor-derived-flag-draft-1` |
 
-`emulator/replay/pbd_live_replay.cpp` writes `carryOver.nativeInputContext.schema` as
-`dr-native-keyread-clock-draft-1`; `emulator/replay/pbd_replay_capsule_start.h` reads it. The value records the
-key-read clock; playback never copies it into a fresh game's running input clock.
+The recorder and the readers of whole games use these:
 
-The same recorder emits `pbd-game-start-capsule-draft-2`, `-draft-3` or `-draft-4`, and
-`pbd-round-start-capsule-draft-1` or `-draft-2`. `core/replay/pbd_replay_game_file.h` reads the completed
-`pbd-replay-v2` format; the native start and round readers apply their additional checks. Retain these names
-and the markers that must be present and false. “draft” in a stored name does not disable playback.
-[Game starts](design/game-start-capsule.md), [rounds](design/replay-round-capsules.md) and
-[custom costumes](custom-costume-compatibility.md) specify admission and execution limits.
+| Schema | Meaning |
+|---|---|
+| `pbd-replay-v2` | One recorded game, read by `core/replay/pbd_replay_game_file.cpp` |
+| `pbd-game-start-capsule-draft-2`, `-draft-3`, `-draft-4` | The start of a game |
+| `pbd-round-start-capsule-draft-1`, `-draft-2` | The start of a later round |
+| `dr-native-keyread-clock-draft-1` | `carryOver.nativeInputContext`: the clock of the key reads, never copied into the game |
 
-## Memory and checkpoint records
+[Game starts](design/game-start-capsule.md) and [rounds](design/replay-round-capsules.md) list their fields. "draft" in a stored name says nothing
+about its use: these files play. [Custom costumes](custom-costume-compatibility.md) has the rules for recorded looks.
 
-The code defines the following meanings. Retain the magics exactly; they are format identifiers, not renamable
-display text.
+## Memory and mismatch files
 
-| Magic | Owner/reader | Current producer and layout |
+| Magic | Contents | Written by | Read by |
+|---|---|---|---|
+| `DRMD001` and a NUL | A snapshot of guest memory | `core/game/pbd_memory_dump.h` | `emulator/game/pbd_memory_dump_native.h`, `pbd_anchor_dump.cpp` |
+| `PBDCC001` | What each costume may wear | `core/customs/pbd_catalogue_builder.h` | `core/customs/pbd_custom_catalogue_format.h` |
+| `DRTWS001` | The pages of a checkpoint, when they are not the fixed ones of a set | A ready file of the launcher's package for Practice, and test scripts | `emulator/rollback/pbd_checkpoint_setup.cpp` |
+| `DRTPB001` | The copied pages and the registers of the owner thread | `emulator/rollback/pbd_diagnostic_session.cpp` | Test scripts only |
+| `DRMM0002` | The last ticks before a mismatch | `core/session/pbd_mismatch_bundle.h` | The launcher's problem reports |
+| `DRMM0001` | The same without the observation. Older emulators wrote it | Nothing here | The launcher's problem reports |
+
+Numbers are little-endian, except in the costume file.
+
+| Magic | After the magic |
+|---|---|
+| `DRMD001` | u32 page count, then for each page its u32 address and 4,096 bytes |
+| `PBDCC001` | Big-endian u32 row count (`row_count`, 86), then 67 bytes per row: eight big-endian u64 item masks and three colour counts |
+| `DRTWS001` | u32 count from 1 to 4,096, then the page addresses in ascending order, each a multiple of 4,096. Nothing may follow |
+| `DRTPB001` | u32 tick, u32 page count, the page addresses, the pages, then the registers |
+| `DRMM0002` | u32 failing tick, then up to 17 ticks: u32 tick, three memory regions and the 432 bytes of `transition` |
+
+`core/session/pbd_mismatch_transition.h` asserts the 432 bytes. [Session input records](design/session-input-records.md) names the regions and the
+fields.
+
+A checkpoint also depends on `core/rollback/pbd_checkpoint_compatibility.h` and on `core/game/pbd_hle_pinned_order.inc`. The second fixes the
+numbers of the emulator's own system functions. [pbd-hle-order.md](pbd-hle-order.md) says why.
+
+## Compiled objects
+
+| Name | Where | Meaning |
 |---|---|---|
-| `DRMD001` plus NUL | `core/game/pbd_memory_dump.h`; native snapshot reader/paste in `emulator/game/pbd_memory_dump_native.h` and `pbd_anchor_dump.cpp` | Native guest-memory snapshot writer: 8-byte magic, little-endian u32 page count, then u32 guest address and 4,096 bytes per page. |
-| `PBDCC001` | `core/customs/pbd_custom_catalogue_format.h` | Setup writes an 8-byte magic, a big-endian u32 row count and one entry per costume row. Each entry holds eight big-endian u64 item words and three colour-count bytes. |
-| `DRTWS001` | `emulator/rollback/pbd_checkpoint_setup.cpp` | No producer in this executable: explicit capture consumes an external page-list file. Magic, u32 count (1–4,096), then sorted unique 4 KiB-aligned u32 addresses, exact file extent. |
-| `DRMM0002` | Companion `launcher/src/diagnostics/problemReportMismatch.ts` | [Transition records](design/session-input-records.md) append a 384-byte observation to each retained tick. |
-| `DRMM0001` | Companion `launcher/src/diagnostics/problemReportMismatch.ts` | `emulator/rollback/pbd_rollback_session_rows.cpp`: failing tick followed by retained tick index and three combat regions per record; at most the failing tick and preceding sixteen. |
-| `DRTPB001` | No reader in the emulator or launcher; external analysis reads the files | `emulator/rollback/pbd_tick_entry.cpp` and `pbd_diagnostic_session.cpp`: tick index, page count, page addresses, captured pages and owner context. |
+| `v9-dr2026-abi7-` | `cache_key_prefix` in `emulator/game/pbd_ppu_object_name.h` | Start of the name of every compiled PPU object |
+| `__dr2026_update_latch` | `update_latch` there | The object's call at a frame boundary |
+| `__dr2026_fn_probe` | `function_probe` there | The object's call at a probed function |
+| `__dr2026_get_tb` | `read_timebase` there | The object's read of the time base |
 
-Checkpoint compatibility additionally depends on `core/rollback/pbd_checkpoint_compatibility.h` and
-`core/game/pbd_hle_pinned_order.inc`. The latter fixes firmware HLE slots; it is emulator compatibility data, not game state.
+`rpcs3/Emu/Cell/PPUTranslator.cpp` emits the three calls and `PPUThread.cpp` links them. A cached object keeps them as text. A new prefix throws away
+the compiled game of every player; it is needed when the emitted code changes and no other part of the name does.
+[Compiled object names](design/ppu-object-names.md) describes the rest of a name.
 
-## Compiled objects and local observation
+## First set-up
 
-`pbd::ppu_import::cache_key_prefix` in `emulator/game/pbd_ppu_object_name.h` holds the `v9-dr2026-abi7-` prefix;
-`pbd_ppu_object_name.cpp` follows it with the PPU layout, policy/probe tags and object identity. `rpcs3/Emu/Cell/PPUThread.cpp` consumes those names in the object cache.
-Retain the prefix and its ABI meaning; incompatible emitted code requires a matching code-identity change,
-not a cosmetic spelling substitution. [Compiled object names](design/ppu-object-names.md) describes the tags.
+`emulator/input/pbd_input_live.cpp` and `pbd_first_run_report.cpp` write these for the launcher's set-up scripts:
 
-The other `pbd::ppu_import` entries hold the link symbols `rpcs3/Emu/Cell/PPUTranslator.cpp` emits and `PPUThread.cpp`
-registers: `__dr2026_update_latch`, `__dr2026_fn_probe`, `__dr2026_get_tb`, `__dr2026_undo`,
-`__dr2026_undo_on_ptr` and `__dr2026_undo_bits_ptr`. The compiled-object validator also inspects
-`__dr2026_fn_probe`. Retain these JIT link spellings with their cache compatibility.
+| Value | File |
+|---|---|
+| `dr2026-input-live-obs-v1` | Each observation while a set-up script plays |
+| `dr2026-first-run-verification-v1`, `-v2` | The result of the check after set-up |
+| `dr2026-first-run-native` | The `emitter` of that result |
 
-The Cell pad adapters write `dr2026-input-live-obs-v1`, `dr2026-first-run-verification-v1` and
-`dr2026-first-run-verification-v2`, with emitter `dr2026-first-run-native`. Companion setup readers consume
-these first-run observations. Retain their schema and emitter values; changing a source identifier does not
-change the host's parser. The same principle applies to existing diagnostic column names and log channels.
-
-## Companion records
-
-Launcher setup reads `dr2026-first-run-live-recipe-v1` in recipes, `dr2026-first-run-identity-lite-v1` in setup
-records and `dr2026-practice-checkpoint-v1` in Practice checkpoints. The interval coverage reader checks
-the eight-byte header `DR26INT1`.
-
-In run.json the field `dr2026_environment` holds recorded switches. Its older keys and warmup fingerprints
-use the prefix `DR2026_`. Report readers recognize that prefix when filtering names and paths.
-The replay log reader also accepts the older channel `DR2026_REPLAY`. Earlier compiled objects have the
-prefix `v8-dr2026-abi7-`. The Windows installer upgrade identifier derives from `com.dr2026.launcher`.
+The launcher keeps `dr2026-first-run-identity-lite-v1` in its set-up record, `dr2026-practice-checkpoint-v1` in the record of the Practice checkpoint,
+and the switches of a run under `dr2026_environment` in `run.json`. It reads switches with the older prefix `DR2026_` there as `PBD_`.
 
 ## Debugger stub
 
-`rpcs3/Emu/GDB.cpp` adds the feature `DR2026SafeDetach+` to the stub's `qSupported` reply (`pbd_supported_features`). It tells a client that
-a detach (`D`) or a dropped connection removes the breakpoints this stub set and restores the emulator's previous
-running state. Stock RPCS3 does not send it, so a client that needs that cleanup can require it. Retain the
-feature name: it is part of the debugger protocol, not a source name.
+`rpcs3/Emu/GDB.cpp` adds `DR2026SafeDetach+` to its answer to `qSupported`. The feature means: a detach (`D`) or a lost connection removes the
+breakpoints this stub set and lets the emulator run again if it ran before. RPCS3 does not send it, so a client that needs this can ask for it.

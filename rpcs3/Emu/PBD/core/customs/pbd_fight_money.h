@@ -9,21 +9,26 @@
 #include <cstdint>
 #include <span>
 
+// The balance word of the player's profile. It is written once per boot, at the first character select of Versus or
+// Practice, and on every frame of the costume editor. The word lies in the game's save as it stands in memory: the
+// emulator writes no save, but one that the game makes later in the same run carries it. The costume editor refuses every
+// save (custom_editor::blocks_saves).
 namespace pbd::fight_money
 {
 	using u8 = std::uint8_t;
 	using u32 = std::uint32_t;
-	inline constexpr u32 maximum = 999999999;
+	// The largest value the game stores in a balance word, and the one written here.
+	inline constexpr u32 balance_limit = 999999999;
 	inline constexpr u32 profile_offset = 0x400, money_offset = profile_offset + 8;
 	inline constexpr std::array<u32, 3> saves{setup_digest::save_image,
 		setup_digest::records + setup_digest::record_save,
 		setup_digest::records + setup_digest::record_stride + setup_digest::record_save};
-	inline constexpr std::array<u8, 4> maximum_bytes{0x3b, 0x9a, 0xc9, 0xff};
-	// The balance word at money_offset; the game clamps writes to `maximum`. No checksum covers it.
+	inline constexpr std::array<u8, 4> limit_bytes{0x3b, 0x9a, 0xc9, 0xff};
+	// The balance word at money_offset; the game clamps its writes to `balance_limit`. No checksum covers it.
 	inline constexpr u32 save_magic = 0x0132406d, profile_magic = 765, profile_size = 0x29a0;
 
-	// The player cards. The select's item shop spends the card's balance, which the select confirm copies from the
-	// profile.
+	// The player cards. The select's item shop reads the card's balance word, which the select confirm copies from
+	// the profile.
 	inline constexpr u32 cards = pbd::supported_game::player_records, card_stride = pbd::supported_game::player_record_stride,
 						 card_money_offset = 0x114;
 	constexpr u32 card_money(u32 side) noexcept
@@ -44,10 +49,16 @@ namespace pbd::fight_money
 	};
 	using pbd::bytes::be32;
 
+	// Only a save that is not there yet is looked for again. Anything else is final for the boot.
+	constexpr bool settled(status state) noexcept
+	{
+		return state != status::waiting;
+	}
+
 	// Preflight every initialized save before the first write. Empty side records have not entered VS yet; the game
 	// fills them from the updated main save when they do. Every write is confined to that save's four-byte balance.
 	template <class Read, class Writable, class Write>
-	result maximise(bool pinned, Read&& read, Writable&& writable, Write&& write)
+	result write_balances(bool pinned, Read&& read, Writable&& writable, Write&& write)
 	{
 		if (!pinned)
 			return {status::refused};
@@ -70,10 +81,10 @@ namespace pbd::fight_money
 			}
 			const auto amount = be32(profile.data() + 8);
 			if (be32(magic.data()) != save_magic || be32(profile.data()) != profile_magic ||
-				be32(profile.data() + 4) != profile_size || amount > maximum)
+				be32(profile.data() + 4) != profile_size || amount > balance_limit)
 				return {status::refused};
 			++out.profiles;
-			change[i] = amount != maximum;
+			change[i] = amount != balance_limit;
 			if (change[i] && !writable(saves[i] + money_offset, 4))
 				return {status::refused};
 		}
@@ -81,27 +92,38 @@ namespace pbd::fight_money
 			if (change[i])
 			{
 				std::array<u8, 4> after{};
-				if (!write(saves[i] + money_offset, std::span<const u8>(maximum_bytes)) ||
-					!read(saves[i] + money_offset, std::span<u8>(after)) || after != maximum_bytes)
+				std::array<u8, 4> before{};
+				if (!read(saves[i] + money_offset, std::span<u8>(before)))
 					return {status::refused, out.profiles, out.writes};
+				if (!write(saves[i] + money_offset, std::span<const u8>(limit_bytes)) ||
+					!read(saves[i] + money_offset, std::span<u8>(after)) || after != limit_bytes)
+				{
+					// Part of the word may have been written.
+					write(saves[i] + money_offset, std::span<const u8>(before));
+					return {status::refused, out.profiles, out.writes};
+				}
 				++out.writes;
 			}
 		return out;
 	}
 
-	// Gives one card the balance its profile holds after maximise(): the maximum. True when the card holds it afterwards;
-	// `writes` counts a balance that had to be written. Only the card's four balance bytes are read or written.
+	// Writes one card's balance word as write_balances() writes its profile's. True when the card holds the value
+	// afterwards; `writes` counts a word that differed. Only the card's four balance bytes are read or written.
 	template <class Read, class Write>
-	bool fill_card(u32 side, Read&& read, Write&& write, u32& writes)
+	bool write_card(u32 side, Read&& read, Write&& write, u32& writes)
 	{
 		std::array<u8, 4> held{};
 		if (!read(card_money(side), std::span<u8>(held)))
 			return false;
-		if (held == maximum_bytes)
+		if (held == limit_bytes)
 			return true;
-		if (!write(card_money(side), std::span<const u8>(maximum_bytes)) || !read(card_money(side), std::span<u8>(held)) ||
-			held != maximum_bytes)
+		const auto before = held;
+		if (!write(card_money(side), std::span<const u8>(limit_bytes)) || !read(card_money(side), std::span<u8>(held)) ||
+			held != limit_bytes)
+		{
+			write(card_money(side), std::span<const u8>(before));
 			return false;
+		}
 		++writes;
 		return true;
 	}

@@ -39,22 +39,38 @@ namespace
 	}
 } // namespace
 
-PBD_TEST(PbdPracticeRandom, Checks)
+PBD_TEST(PbdPracticeRandom, PositionsFillAClosedRoom)
 {
 	namespace geometry = pbd::practice::walls;
 	const auto octagon = geometry::survey(room_fixture::octagon_room);
 	check(octagon.path != geometry::wall_path::none, "the closed convex room is supported");
 	sample_arena(octagon.arena);
-	const auto tiles = geometry::survey(room_fixture::tiled_floor);
-	check(!pbd::practice::random_position(tiles.arena, 1),
-		"a floor-only collection needs a separate floor reader");
+}
+
+PBD_TEST(PbdPracticeRandom, PositionsFillARoomWithGaps)
+{
+	namespace geometry = pbd::practice::walls;
 	const auto gapped = geometry::survey(room_fixture::gapped_room);
 	check(gapped.path != geometry::wall_path::none, "the gapped room is supported");
 	sample_arena(gapped.arena);
+}
+
+PBD_TEST(PbdPracticeRandom, RoomsWithoutWallsAreRefused)
+{
+	namespace geometry = pbd::practice::walls;
+	const auto tiles = geometry::survey(room_fixture::tiled_floor);
+	check(!pbd::practice::random_position(tiles.arena, 1),
+		"a floor-only collection needs a separate floor reader");
 	geometry::boundary unavailable;
 	check(!pbd::practice::random_position(unavailable, 1), "unsupported geometry is refused");
 	unavailable.supported = true;
 	check(!pbd::practice::random_position(unavailable, 1), "an unbounded floor needs a separate floor reader");
+}
+
+PBD_TEST(PbdPracticeRandom, ImpossibleDistancesAreRefused)
+{
+	namespace geometry = pbd::practice::walls;
+	const auto octagon = geometry::survey(room_fixture::octagon_room);
 	check(!pbd::practice::random_position(octagon.arena, 1, {0.f, 2000.f}), "zero clearance is refused");
 	check(!pbd::practice::random_position(octagon.arena, 1, {750.f, -1.f}), "negative separation is refused");
 	check(!pbd::practice::random_position(octagon.arena, 1, {750.f, 100000.f}),

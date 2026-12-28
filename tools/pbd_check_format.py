@@ -5,8 +5,8 @@
 
 Without --changed, every C++ file the fork adds on top of upstream must be formatted; the data tables listed in
 .clang-format-ignore are skipped. With --changed REV, only the lines changed since REV are checked, in every C++
-file: a finding on an unchanged line is not reported, because upstream's own code is not formatted throughout and a
-change can sit inside it.
+file. Upstream's own code is not formatted throughout, so a finding on a line that did not change, or that reads as
+upstream's again, is not reported.
 
 The formatter is pinned to clang-format 20.1.8, since other versions format the same code differently.
 Exit code: 0 when formatted, 1 when something is not, 2 when git or clang-format cannot run.
@@ -17,9 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pbd_source_md import BASE  # noqa: E402
-
+BASE = "47599599a4cea37f350eb0936d7c5e4de6f7bf57"  # the upstream commit the fork stands on
 VERSION = "20.1.8"
 CPP = re.compile(r"\.(h|hpp|cpp|cc|inc)$")
 FINDING = re.compile(r"^(.+?):(\d+):(\d+): (?:warning|error): code should be clang-formatted", re.M)
@@ -42,13 +40,18 @@ def cpp_files(root, *diff_args):
     return [name for name in git(root, "diff", "--name-only", *diff_args).splitlines() if CPP.search(name)]
 
 
-def changed_ranges(root, rev, path):
-    ranges = []
+def changed_lines(root, rev, path):
+    lines = set()
     for m in HUNK.finditer(git(root, "diff", "-U0", rev, "HEAD", "--", path)):
-        count = int(m.group(2)) if m.group(2) is not None else 1
-        if count:
-            ranges.append((int(m.group(1)), int(m.group(1)) + count - 1))
-    return ranges
+        lines.update(range(int(m.group(1)), int(m.group(1)) + int(m.group(2) or 1)))
+    return lines
+
+
+def ranges(lines):
+    """The runs of consecutive numbers in `lines`, as (first, last)."""
+    first = [n for n in sorted(lines) if n - 1 not in lines]
+    last = [n for n in sorted(lines) if n + 1 not in lines]
+    return list(zip(first, last))
 
 
 def findings(clang_format, root, paths, extra=()):
@@ -73,11 +76,10 @@ def check_changed(clang_format, root, rev):
     paths = cpp_files(root, "--diff-filter=AM", rev, "HEAD")
     found = []
     for path in paths:
-        ranges = changed_ranges(root, rev, path)
-        if not ranges:
+        lines = changed_lines(root, rev, path) & changed_lines(root, BASE, path)
+        if not lines:
             continue
-        lines = {n for a, b in ranges for n in range(a, b + 1)}
-        hits = findings(clang_format, root, [path], [f"--lines={a}:{b}" for a, b in ranges])
+        hits = findings(clang_format, root, [path], [f"--lines={a}:{b}" for a, b in ranges(lines)])
         found += [hit for hit in hits if hit[1] in lines]
     return len(paths), found
 

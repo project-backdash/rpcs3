@@ -4,11 +4,9 @@
 #include "Emu/Io/pad_config.h"
 #include "Emu/Io/KeyboardHandler.h"
 #include "Emu/Io/interception.h"
-#include "Emu/PBD/core/practice/pbd_practice_presentation.h"
-#include "Emu/PBD/core/practice/pbd_practice_mouse.h"
-#include "Emu/PBD/core/display/pbd_settings_runtime.h"
+#include "Input/pbd_menu_input.h"
 #include "Input/product_info.h"
-#include "Emu/PBD/core/replay/pbd_replay_viewer_menu.h"
+#include "Emu/PBD/core/replay/pbd_replay_viewer_presentation.h"
 #include "rpcs3qt/gs_frame.h"
 
 #include <algorithm>
@@ -428,17 +426,15 @@ bool keyboard_pad_handler::eventFilter(QObject* target, QEvent* ev)
 	// !m_target->isVisible() is a hack since currently a guiless application will STILL inititialize a gsrender (providing a valid target)
 	if (!m_target || !m_target->isVisible()|| target == m_target)
 	{
-		// The filter runs before gs_frame::event. Viewer clicks/motion must not become mapped fight inputs.
-		// Releases still clear a mouse button held before the viewer opened; keyboard bindings stay available.
+		// PBD: this filter runs before gs_frame::event. Clicks and movement in the replay viewer must not become fight inputs
+		// through a mouse binding. Releases still clear a button held before the viewer opened, and keys keep working.
 		if (pbd::replay_viewer::presentation.enabled.load(std::memory_order_relaxed) &&
 			(ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseButtonDblClick ||
 				ev->type() == QEvent::MouseMove || ev->type() == QEvent::Wheel))
 			return false;
 		const bool pointer_event = ev->type() == QEvent::MouseMove || ev->type() == QEvent::MouseButtonPress ||
 		                           ev->type() == QEvent::MouseButtonRelease || ev->type() == QEvent::MouseButtonDblClick || ev->type() == QEvent::Wheel;
-		if (pointer_event && ((pbd::practice::requested() && (pbd::practice::input_claim().load(std::memory_order_acquire) ||
-																 pbd::practice::mouse::captured_buttons().load(std::memory_order_acquire))) ||
-								 pbd::settings_menu::pointer_owned()))
+		if (pointer_event && pbd::menu_input::owns_pointer())
 		{
 			// Clear a mouse binding held before pause or before the in-game Settings menu opened, without converting any menu
 			// click into a new attack.

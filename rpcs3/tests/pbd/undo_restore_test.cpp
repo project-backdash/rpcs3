@@ -2,10 +2,12 @@
 
 #include "Emu/PBD/core/rollback/pbd_undo_restore.h"
 #include "Emu/PBD/core/rollback/pbd_checkpoint_write_plan.h"
+#include "Emu/PBD/core/replay/pbd_page_journal.h"
 #include "Emu/PBD/core/replay/pbd_replay_capture.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <random>
 #include <string_view>
 #include <vector>
@@ -24,9 +26,11 @@ namespace
 		} restored{};
 		bool terminal = false, host_restored = false, writer_rewound = false, inputs_resumed = false, bridge_started = false;
 		std::vector<std::uint8_t> memory = std::vector<std::uint8_t>(8192, 0x55);
+		bool lifecycle_changed = false; // by another thread of the game, during the wait
+		bool waited = false;
 		bool check_anchor()
 		{
-			return failure != "anchor";
+			return failure != "anchor" && !lifecycle_changed;
 		}
 		bool plan_journal()
 		{
@@ -34,6 +38,8 @@ namespace
 		}
 		bool wait_restore_ready()
 		{
+			waited = true;
+			lifecycle_changed = failure == "changed_while_waiting";
 			return failure != "busy";
 		}
 		bool restore_memory()
@@ -44,8 +50,7 @@ namespace
 			const std::vector<std::uint32_t> pages{0x1000, 0x2000};
 			std::vector<std::uint8_t> saved(8192, 0xa7);
 			pbd::checkpoint_memory::write_plan writes;
-			writes.reset(pages);
-			writes.prepare(pages);
+			writes.build(pages);
 			std::uint64_t written = 0;
 			const bool ok = writes.write_pages_except(pages, saved, written,
 				[&](std::uint32_t address, std::span<const std::uint8_t> bytes)
@@ -63,7 +68,6 @@ namespace
 				memory.back() ^= 1;
 			return memory == saved;
 		}
-		void audit_restore() {}
 		bool restore_host_state()
 		{
 			host_restored = true;
@@ -93,13 +97,64 @@ namespace
 	};
 } // namespace
 
+PBD_TEST(PbdUndoRestore, OnlyTheSameBusyLocksCanSkipTheNextPeerWait)
+{
+	using namespace std::chrono_literals;
+	pbd::undo_restore::lock_wait<2> locks;
+	locks.busy.rows[0] = {42, 3, 4};
+	locks.busy.count = 1;
+	check(locks.limit(true) == 30ms);
+	locks.force_restore();
+	check(locks.limit(true) == 0ms);
+	check(locks.limit(false) == 30ms);
+
+	locks.busy.rows[1] = {43, 0, 2};
+	locks.busy.count = 2;
+	check(locks.limit(true) == 30ms);
+	locks.busy.count = 1;
+	check(locks.limit(true) == 0ms);
+	locks.busy.rows[0][2] = 5;
+	check(locks.limit(true) == 30ms);
+	locks.busy.rows[0] = {42, 4, 4};
+	check(locks.limit(true) == 30ms);
+}
+
+PBD_TEST(PbdUndoRestore, TheFirstWaitCannotMatchAnEmptyReport)
+{
+	using namespace std::chrono_literals;
+	pbd::undo_restore::lock_wait<2> locks;
+	// A probe can fail on a lock that is free again by the time its owner is read.
+	check(locks.limit(true) == 30ms, "no earlier restore went ahead of these locks");
+	locks.force_restore();
+	check(locks.limit(true) == 0ms);
+	check(locks.limit(false) == 30ms);
+}
+
+PBD_TEST(PbdUndoRestore, LocksThatWereFreeInBetweenAreWaitedForAgain)
+{
+	using namespace std::chrono_literals;
+	pbd::undo_restore::lock_wait<2> locks;
+	locks.busy.rows[0] = {42, 3, 4};
+	locks.busy.count = 1;
+	locks.observe(false);
+	locks.force_restore();
+	locks.observe(false);
+	check(locks.limit(true) == 0ms, "the same locks never became free");
+
+	locks.observe(true);
+	check(locks.free);
+	locks.observe(false);
+	check(!locks.free && locks.limit(true) == 30ms);
+}
+
 PBD_TEST(PbdUndoRestore, RefusalsBeforeAnyGuestWriteKeepTheCurrentBoundaryUsable)
 {
-	for (const auto failure : {"anchor", "journal", "busy", "voice"})
+	for (const auto failure : {"anchor", "journal", "busy", "changed_while_waiting", "voice"})
 	{
 		restore_fault steps{failure};
 		check(!pbd::undo_restore::restore_anchor(steps));
 		check(!steps.restored.started && !steps.terminal);
+		check(steps.waited == (steps.failure != "anchor"), "a moment that is gone needs no wait");
 		check(!steps.host_restored && !steps.writer_rewound && !steps.inputs_resumed && !steps.bridge_started);
 		check(std::all_of(steps.memory.begin(), steps.memory.end(), [](auto byte)
 			{
@@ -132,12 +187,10 @@ PBD_TEST(PbdCheckpointMemory, PublicCapturePreservesLiveVoiceHandlesInStaticAndU
 {
 	const std::vector<std::uint32_t> pages{0x106d4000, 0x4000a000};
 	pbd::checkpoint_memory::write_plan restore;
-	restore.reset(pages);
-	for (const auto& [begin, end] : pbd::game_address::write_exclusions)
-		restore.exclude(begin, end, pages);
+	std::vector<std::pair<std::uint64_t, std::uint64_t>> exclusions;
 	for (const auto& [begin, end] : pbd::game_address::checkpoint_exclusions)
-		restore.exclude(begin, end, pages);
-	restore.prepare(pages);
+		exclusions.emplace_back(begin, end);
+	restore.build(pages, exclusions);
 	std::vector<std::uint8_t> snapshot(8192, 0x11), memory(8192, 0x77);
 	const auto write = [&](std::uint32_t address, std::span<const std::uint8_t> bytes)
 	{
@@ -162,54 +215,46 @@ PBD_TEST(PbdCheckpointMemory, PublicCapturePreservesLiveVoiceHandlesInStaticAndU
 	check_live();
 }
 
-PBD_TEST(PbdCheckpointMemory, PublicCaptureKeepsTheGeometryRequestManagerLive)
+PBD_TEST(PbdCheckpointMemory, EveryRewindLeavesTheGeometryQueueWithItsWorker)
 {
-	// The manager object holds its request pool, pending lists and request lists with their link nodes. One of its pages
-	// holds only link nodes and reaches a correction through the undo journal, so both restore paths must leave every byte
-	// of the object as the worker left it.
 	constexpr std::uint32_t begin = 0x10742880, end = 0x10749948;
-	check(pbd::game_address::checkpoint_exclusions.size() == 35);
-	check(std::count(pbd::game_address::checkpoint_exclusions.begin(), pbd::game_address::checkpoint_exclusions.end(),
-			  pbd::game_address::checkpoint_span{begin, end}) == 1);
+	constexpr std::uint32_t first = 0x10742000, limit = 0x1074a000;
+	// One page of links reaches a rewind only through the undo journal.
 	std::vector<std::uint32_t> pages;
-	for (std::uint32_t page = 0x10742000; page < 0x1074a000; page += 4096)
-		pages.push_back(page);
+	for (const auto page : pbd::replay_capture::static_checkpoint_pages())
+		if (first <= page && page < limit)
+			pages.push_back(page);
+	check(pages.size() == 7 && std::find(pages.begin(), pages.end(), 0x10747000u) == pages.end());
+
 	pbd::checkpoint_memory::write_plan restore;
-	restore.reset(pages);
-	for (const auto& [from, to] : pbd::game_address::write_exclusions)
-		restore.exclude(from, to, pages);
-	for (const auto& [from, to] : pbd::game_address::checkpoint_exclusions)
-		restore.exclude(from, to, pages);
-	restore.prepare(pages);
-	std::vector<std::uint8_t> snapshot(pages.size() * 4096, 0x11), memory(pages.size() * 4096, 0x77);
+	restore.build(pages);
+	std::vector<std::uint8_t> snapshot(pages.size() * 4096, 0x11), memory(limit - first, 0x77);
 	const auto write = [&](std::uint32_t address, std::span<const std::uint8_t> bytes)
 	{
-		check(address >= pages.front() && address + bytes.size() <= pages.back() + 4096);
-		std::copy(bytes.begin(), bytes.end(), memory.begin() + (address - pages.front()));
+		if (address < first || address + bytes.size() > limit)
+			return false;
+		std::copy(bytes.begin(), bytes.end(), memory.begin() + (address - first));
 		return true;
-	};
-	const auto at = [&](std::uint32_t address)
-	{
-		return memory[address - pages.front()];
 	};
 	const auto check_live = [&]
 	{
-		check(at(begin - 1) == 0x11 && at(end) == 0x11);
-		for (const std::uint32_t address : {begin, begin + 8, begin + 0x50, 0x107468e0u, 0x10746920u, 0x10747000u, 0x10748114u, end - 1})
-			check(at(address) == 0x77);
-		check(std::all_of(memory.begin() + (begin - pages.front()), memory.begin() + (end - pages.front()), [](auto byte)
-			{
-				return byte == 0x77;
-			}));
+		check(memory[begin - first - 1] == 0x11 && memory[end - first] == 0x11);
+		check(std::all_of(memory.begin() + (begin - first), memory.begin() + (end - first),
+				  [](auto byte)
+				  {
+					  return byte == 0x77;
+				  }),
+			"rewind wrote to the live geometry queue");
 	};
 	std::uint64_t written = 0, excluded = 0;
 	check(restore.write_pages_except(pages, snapshot, written, write));
 	check_live();
-	memory.assign(memory.size(), 0x77);
-	for (std::size_t slot = 0; slot < pages.size(); ++slot)
-		check(restore.write_page_except_ranges(pages[slot], snapshot.data() + slot * 4096, excluded, write));
+	check(written == (begin - first) + (limit - end));
+	std::fill(memory.begin(), memory.end(), 0x77);
+	for (auto page = first; page < limit; page += 4096)
+		check(restore.write_page_except_ranges(page, snapshot.data(), excluded, write));
 	check_live();
-	check(excluded >= end - begin);
+	check(excluded == end - begin);
 }
 
 PBD_TEST(PbdUndoRestore, KeepsTheOldestPreimageAndTheOrderOfFinalWrites)
@@ -233,9 +278,20 @@ PBD_TEST(PbdUndoRestore, KeepsTheOldestPreimageAndTheOrderOfFinalWrites)
 	const std::array<std::uint32_t, 1> malformed{0x1001};
 	check(!restore.append(1, malformed));
 	check(restore.candidates() == 3 && restore.copies().size() == 3);
-	restore.clear();
-	check(restore.append(8, first, false) && restore.append(9, later, false));
-	check(restore.copies().size() == 7);
+}
+
+PBD_TEST(PbdUndoRestore, AReservedPlanNeverMovesWhileJournalsAreAdded)
+{
+	plan restore;
+	restore.reserve(3);
+	for (std::uint32_t correction = 0; correction < 2; ++correction)
+	{
+		restore.clear();
+		check(restore.append(0, std::array<std::uint32_t, 1>{0x1000}));
+		const auto* const first = restore.copies().data();
+		check(restore.append(1, std::array<std::uint32_t, 2>{0x2000, 0x3000}));
+		check(restore.copies().size() == 3 && restore.copies().data() == first, "a correction's plan grew during the restore");
+	}
 }
 
 PBD_TEST(PbdUndoRestore, FullAndUniqueRewindsProduceTheSameBytesWithExclusions)
@@ -314,14 +370,8 @@ PBD_TEST(PbdCheckpointMemory, StaticAndUndoWritesPreserveExcludedLiveBytes)
 	const std::vector<std::uint32_t> pages{0x1000, 0x2000};
 	std::vector<std::uint8_t> image(8192, 0xa7), memory(8192, 0x55);
 	write_plan restore, other_session;
-	restore.reset(pages);
-	restore.exclude(0x1800, 0x1a00, pages);
-	restore.exclude(0x1880, 0x1900, pages);
-	restore.exclude(0x1ff0, 0x2010, pages);
-	restore.prepare(pages);
-	other_session.reset(pages);
-	other_session.exclude(0x1000, 0x3000, pages);
-	other_session.prepare(pages);
+	restore.build(pages, {{0x1ff0, 0x2010}, {0x1800, 0x1a00}, {0x1880, 0x1900}});
+	other_session.build(pages, {{0x1000, 0x3000}});
 	const auto write = [&](std::uint32_t address, std::span<const std::uint8_t> bytes)
 	{
 		check(address >= 0x1000 && address + bytes.size() <= 0x3000);
@@ -349,6 +399,15 @@ PBD_TEST(PbdCheckpointMemory, StaticAndUndoWritesPreserveExcludedLiveBytes)
 		{
 			return false;
 		}));
+	// A plan built again keeps nothing of the last one, and one that was never built refuses instead of writing over live bytes.
+	written = 0;
+	other_session.build(pages);
+	check(other_session.write_pages_except(pages, image, written, write) && written == 8192);
+	std::fill(memory.begin(), memory.end(), 0x55);
+	const write_plan unbuilt{};
+	check(!unbuilt.write_pages_except(pages, image, written, write));
+	check(!unbuilt.write_page_except_ranges(pages[0], image.data(), skipped, write));
+	check(memory == std::vector<std::uint8_t>(8192, 0x55));
 	image.pop_back();
 	check(!restore.write_pages_except(pages, image, written, write));
 }
@@ -358,8 +417,7 @@ PBD_TEST(PbdCheckpointMemory, AFailedSecondGuestWriteLeavesTheFirstPageRestored)
 	const std::vector<std::uint32_t> pages{0x1000, 0x3000};
 	std::vector<std::uint8_t> image(8192, 0x11), memory(8192, 0x77);
 	pbd::checkpoint_memory::write_plan restore;
-	restore.reset(pages);
-	restore.prepare(pages);
+	restore.build(pages);
 	std::uint64_t written = 0;
 	std::uint32_t calls = 0;
 	const bool complete = restore.write_pages_except(pages, image, written,
@@ -374,4 +432,46 @@ PBD_TEST(PbdCheckpointMemory, AFailedSecondGuestWriteLeavesTheFirstPageRestored)
 	check(!complete && calls == 2 && written == 4096);
 	check(memory[0] == 0x11 && memory[4095] == 0x11);
 	check(memory[4096] == 0x77 && memory.back() == 0x77);
+}
+
+PBD_TEST(PbdUndoRestore, AFullJournalOnlyOverflowsOnANewPage)
+{
+	pbd::replay_checkpoint::page_journal journal;
+	journal.prepare();
+	const auto reserved = journal.storage_bytes();
+	std::array<std::uint8_t, 4096> page{};
+	constexpr std::uint32_t last = 0xfffff000;
+	for (std::uint32_t i = 0; i < 4096; ++i)
+	{
+		page.front() = static_cast<std::uint8_t>(i);
+		check(journal.capture(last - i * 4096, page.data()));
+	}
+	page.front() = 17;
+	check(!journal.capture(last, page.data()));
+	check(!journal.overflow && journal.bytes.front() == 0);
+	check(!journal.capture(0, page.data()));
+	check(journal.overflow && journal.pages.size() == 4096);
+	check(journal.bytes.size() == 4096 * page.size() && journal.storage_bytes() == reserved);
+
+	journal.clear();
+	check(!journal.overflow && journal.capture(last, page.data()));
+	check(journal.bytes.front() == 17 && journal.storage_bytes() == reserved);
+}
+
+PBD_TEST(PbdUndoRestore, ReturningToASealedJournalKeepsTheFirstCopy)
+{
+	pbd::replay_checkpoint::page_journal journal;
+	std::array<std::uint8_t, 4096> page{};
+	page.back() = 13;
+	journal.prepare();
+	check(journal.capture(4096, page.data()));
+	journal.seal();
+	journal.prepare();
+	const auto reserved = journal.storage_bytes();
+	page.back() = 29;
+	check(!journal.capture(4096, page.data()));
+	check(journal.capture(0, page.data()));
+	check(journal.pages.size() == 2 && journal.pages[0] == 4096 && journal.pages[1] == 0);
+	check(journal.bytes[4095] == 13 && journal.bytes.back() == 29);
+	check(journal.storage_bytes() == reserved && !journal.overflow);
 }

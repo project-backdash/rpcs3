@@ -28,7 +28,10 @@ namespace
 		}
 		bool matches(const digest::site<4>& code) const
 		{
-			return digest::matches(code, [this](std::uint32_t address, std::uint32_t& out) { return read(address, out); });
+			return digest::matches(code, [this](std::uint32_t address, std::uint32_t& out)
+				{
+					return read(address, out);
+				});
 		}
 	};
 } // namespace
@@ -68,7 +71,10 @@ PBD_TEST(PbdCodeDigest, RefusesWhatCannotBeRead)
 		check(!unmapped.matches(stand_in), "an unreadable word");
 	}
 	const memory good;
-	const auto read = [&](std::uint32_t address, std::uint32_t& out) { return good.read(address, out); };
+	const auto read = [&](std::uint32_t address, std::uint32_t& out)
+	{
+		return good.read(address, out);
+	};
 	check(!digest::words_match(std::span<const std::uint32_t>{}, stand_in.sha256, read), "no words");
 	for (std::size_t count = 1; count < 4; ++count)
 	{

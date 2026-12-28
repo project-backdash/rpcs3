@@ -1,11 +1,23 @@
 #include "pbd_test.h"
 
-#include "rpcs3qt/pbd_game_host_policy.h"
-#include "rpcs3qt/pbd_game_host_visibility.h"
-#include "rpcs3qt/pbd_game_host_shell.h"
+#include "Emu/PBD/core/display/pbd_game_host_policy.h"
+#include "Emu/PBD/core/display/pbd_game_host_screen_policy.h"
+#include "Emu/PBD/platform/pbd_window_contract.h"
+#include "Emu/PBD/platform/windows/pbd_game_host_visibility.h"
+#include "Emu/PBD/platform/windows/pbd_game_host_shell.h"
 #include "Emu/PBD/core/display/pbd_screen_check.h"
 
 #include <string>
+
+#ifdef _WIN32
+#include "Emu/PBD/platform/windows/pbd_game_host_pipe.h"
+
+#include <aclapi.h>
+#include <cstddef>
+#include <cstdlib>
+#include <string_view>
+#include <thread>
+#endif
 
 using pbd::test::check;
 
@@ -16,12 +28,12 @@ PBD_TEST(PbdGameHost, ChallengeListUsesAuthenticatedControl)
 	for (const auto choice : {"always", "fade-3", "fade-5", "fade-10", "hide"})
 	{
 		const auto text = "PBD1 42 strip " + std::string(choice) + " 17\n";
-		check(parse_control(text, 42, nullptr, &strip) == 10);
+		check(parse_control(text, 42, nullptr, &strip) == control::strip);
 		check(strip.choice == choice && strip.revision == 17);
 	}
 	for (const auto request : {"PBD1 41 strip hide 17\n", "PBD1 42 strip fade-4 17\n", "PBD1 42 strip hide 0\n",
 			 "PBD1 42 strip hide 01\n", "PBD1 42 strip hide 4294967296\n", "PBD1 42 strip hide 17 extra\n"})
-		check(parse_control(request, 42) == 0);
+		check(parse_control(request, 42) == control::none);
 }
 
 PBD_TEST(PbdGameHost, AudioRequiresExactTokenRangeAndMute)
@@ -31,7 +43,7 @@ PBD_TEST(PbdGameHost, AudioRequiresExactTokenRangeAndMute)
 	for (const int volume : {0, 35, 100})
 		for (const int muted : {0, 1})
 		{
-			check(parse_control("PBD1 42 audio " + std::to_string(volume) + " " + std::to_string(muted) + " 17\n", 42, &audio) == 9);
+			check(parse_control("PBD1 42 audio " + std::to_string(volume) + " " + std::to_string(muted) + " 17\n", 42, &audio) == control::audio);
 			check(audio.volume == volume && audio.muted == (muted == 1) && audio.revision == 17);
 		}
 	for (const auto request : {"PBD1 41 audio 50 0\n", "PBD1 42 audio -1 0\n", "PBD1 42 audio 101 0\n",
@@ -41,9 +53,36 @@ PBD_TEST(PbdGameHost, AudioRequiresExactTokenRangeAndMute)
 			 "PBD1 42 audio 50 0 17 extra\n", "PBD1 41 audio 50 0 17\n"})
 	{
 		const auto previous = audio;
-		check(parse_control(request, 42, &audio) == 0);
+		check(parse_control(request, 42, &audio) == control::none);
 		check(audio.volume == previous.volume && audio.muted == previous.muted && audio.revision == previous.revision);
 	}
+}
+
+PBD_TEST(PbdGameHost, AContractGivesTheSameAnswersOnEverySystem)
+{
+	using namespace pbd::game_host;
+	const auto parse = [](const std::string& fields)
+	{
+		return parse_window_contract("{\"schema\":\"pbd-game-host-1\"" + fields + "}", 100);
+	};
+	const auto least = parse(",\"pid\":42,\"token\":7");
+	check(least && least->launcher_pid == 42 && least->token == 7 && !least->launcher_window);
+	check(least->display == display_mode::windowed && least->hosted && least->surface == "child");
+	check(!least->external_overlay && !least->painted_return && least->control_socket.empty() && least->screen_check.empty());
+
+	const auto full = parse(",\"hwnd\":\"123456789012\",\"pid\":42,\"token\":2147483647,\"displayMode\":\"borderless\",\"presentation\":\"standalone\","
+							"\"surface\":\"popup\",\"externalOverlay\":true,\"paintedReturn\":true,\"controlSocket\":\"/run/game-{pid}.sock\"");
+	check(full && full->launcher_window == 123456789012ull && full->token == 2147483647u);
+	check(full->display == display_mode::borderless && !full->hosted && full->surface == "popup");
+	check(full->external_overlay && full->painted_return && full->control_socket == "/run/game-{pid}.sock");
+	check(parse(",\"pid\":42,\"token\":7,\"displayMode\":\"fullscreen\"")->display == display_mode::fullscreen);
+	check(parse(",\"pid\":42,\"token\":7,\"hwnd\":\"0x10\"")->launcher_window == 0, "a handle is decimal text");
+
+	for (const auto refused : {",\"token\":7", ",\"pid\":0,\"token\":7", ",\"pid\":100,\"token\":7", ",\"pid\":42", ",\"pid\":42,\"token\":0",
+			 ",\"pid\":42,\"token\":2147483648", ",\"pid\":42,\"token\":7,\"displayMode\":\"maximized\"",
+			 ",\"pid\":42,\"token\":7,\"presentation\":\"elsewhere\"", ",\"pid\":42,\"token\":7,"})
+		check(!parse(refused), refused);
+	check(!parse_window_contract("{\"schema\":\"pbd-game-host-2\",\"pid\":42,\"token\":7}", 100));
 }
 
 PBD_TEST(PbdGameHost, RecordingKeysNeverToggleFullscreen)
@@ -73,33 +112,34 @@ PBD_TEST(PbdGameHost, DoesNotCoverLauncherBeforeFirstFrame)
 	check(can_show_frame(true, true));
 }
 
-PBD_TEST(PbdGameHost, Checks)
+PBD_TEST(PbdGameHost, ControlRequestsRequireExactTokenAndMessage)
 {
+	using pbd::game_host::control;
 	using pbd::game_host::parse_control;
-	check(parse_control("PBD1 42 close\n", 42) == 1);
-	check(parse_control("PBD1 42 resize\n", 42) == 2);
-	check(parse_control("PBD1 42 launcher\n", 42) == 3);
-	check(parse_control("PBD1 42 game\n", 42) == 4);
-	check(parse_control("PBD1 42 visible\n", 42) == 5);
-	check(parse_control("PBD1 42 recover\n", 42) == 6);
-	check(parse_control("PBD1 42 escape\n", 42) == 8);
-	check(parse_control("PBD1 41 escape\n", 42) == 0);
+	check(parse_control("PBD1 42 close\n", 42) == control::close);
+	check(parse_control("PBD1 42 resize\n", 42) == control::resize);
+	check(parse_control("PBD1 42 launcher\n", 42) == control::launcher);
+	check(parse_control("PBD1 42 game\n", 42) == control::game);
+	check(parse_control("PBD1 42 visible\n", 42) == control::visible);
+	check(parse_control("PBD1 42 recover\n", 42) == control::recover);
+	check(parse_control("PBD1 42 escape\n", 42) == control::escape);
+	check(parse_control("PBD1 41 escape\n", 42) == control::none);
 	for (const auto request : {"", "PBD1 42 close", "PBD1 41 close\n", "PBD1 -42 close\n", "PBD1 4294967296 close\n",
 			 "PBD1 42 kill\n", "PBD1 42 close extra\n", "PBD1 42 close\nclose\n", "PBD1 42  close\n", "PBD1 42close\n",
 			 "PBD1  close\n", "PBD1 42 \n"})
-		check(parse_control(request, 42) == 0);
-	check(parse_control("PBD1 0 close\n", 0) == 0);
-	check(parse_control("PBD1 42 " + std::string(128, 'x') + "\n", 42) == 0);
+		check(parse_control(request, 42) == control::none);
+	check(parse_control("PBD1 0 close\n", 0) == control::none);
+	check(parse_control("PBD1 42 " + std::string(128, 'x') + "\n", 42) == control::none);
 }
 
 PBD_TEST(PbdGameHost, VisibilityCommandsRequireExactTokenAndMessage)
 {
 	for (const auto command : {"visible", "recover"})
 	{
-		check(pbd::game_host::parse_control("PBD1 41 " + std::string(command) + "\n", 42) == 0);
-		check(pbd::game_host::parse_control("PBD1 42 " + std::string(command) + " extra\n", 42) == 0);
-		check(pbd::game_host::parse_control("PBD1 42 " + std::string(command), 42) == 0);
-		check(pbd::game_host::parse_control("PBD1 42 " + std::string(command) + "\nclose\n", 42) == 0);
+		check(pbd::game_host::parse_control("PBD1 41 " + std::string(command) + "\n", 42) == pbd::game_host::control::none);
+		check(pbd::game_host::parse_control("PBD1 42 " + std::string(command) + " extra\n", 42) == pbd::game_host::control::none);
+		check(pbd::game_host::parse_control("PBD1 42 " + std::string(command), 42) == pbd::game_host::control::none);
+		check(pbd::game_host::parse_control("PBD1 42 " + std::string(command) + "\nclose\n", 42) == pbd::game_host::control::none);
 	}
 }
 
@@ -125,25 +165,26 @@ PBD_TEST(PbdGameHost, VisibilityRequiresEveryObservedCondition)
 
 PBD_TEST(PbdGameHost, VisibilityReplyDistinguishesObservationFromQueuedCommand)
 {
+	using pbd::game_host::control;
 	using pbd::game_host::control_response;
-	check(control_response(5, true, true) == "OK\n");
-	check(control_response(5, true, false) == "NO\n");
-	check(control_response(5, false, true) == "ERR\n");
+	check(control_response(control::visible, true, true) == "OK\n");
+	check(control_response(control::visible, true, false) == "NO\n");
+	check(control_response(control::visible, false, true) == "ERR\n");
 	// A game not yet confirmed says whether the player is in front of it; a confirmed one is just OK.
-	check(control_response(5, true, false, true) == "NO FRONT\n");
-	check(control_response(5, true, true, true) == "OK\n");
-	check(control_response(5, false, false, true) == "ERR\n");
+	check(control_response(control::visible, true, false, true) == "NO FRONT\n");
+	check(control_response(control::visible, true, true, true) == "OK\n");
+	check(control_response(control::visible, false, false, true) == "ERR\n");
 	// One whose screen check still runs in its own window, shown and in front, says so; once confirmed it is just OK.
-	check(control_response(5, true, false, true, true) == "NO PENDING\n");
-	check(control_response(5, true, true, true, true) == "OK\n");
-	check(control_response(5, false, false, true, true) == "ERR\n");
-	check(control_response(6, true, false, true) == "OK\n");
-	for (int action : {1, 2, 3, 4, 6})
+	check(control_response(control::visible, true, false, true, true) == "NO PENDING\n");
+	check(control_response(control::visible, true, true, true, true) == "OK\n");
+	check(control_response(control::visible, false, false, true, true) == "ERR\n");
+	check(control_response(control::recover, true, false, true) == "OK\n");
+	for (const auto action : {control::close, control::resize, control::launcher, control::game, control::recover})
 	{
 		check(control_response(action, true) == "OK\n");
 		check(control_response(action, false) == "ERR\n");
 	}
-	check(control_response(0, false) == "ERR\n");
+	check(control_response(control::none, false) == "ERR\n");
 }
 
 namespace
@@ -441,7 +482,8 @@ PBD_TEST(PbdGameHost, AnImageSizedToTheMonitorIsComparedWhereTheWindowShowsIt)
 	// The drawn part at the client size, or no frame: the window's own grid in the first reading.
 	for (std::uint32_t i = 0; i < points; ++i)
 	{
-		check(client_x(i, client_w, image_w, client_w, false) == point_x(i, client_w) && client_y(i, client_h, image_h, client_h, false) == point_y(i, client_h));
+		check(
+			client_x(i, client_w, image_w, client_w, false) == point_x(i, client_w) && client_y(i, client_h, image_h, client_h, false) == point_y(i, client_h));
 		check(client_x(i, 1920, 1920, 1920, true) == point_x(i, 1920) && client_y(i, 1080, 1080, 1080, true) == point_y(i, 1080));
 		check(client_x(i, 0, 0, client_w, true) == point_x(i, client_w) && client_y(i, 0, 0, client_h, false) == point_y(i, client_h));
 		// A drawn part wider than the client (a window that shrank before the renderer followed) stays within the client.
@@ -576,8 +618,8 @@ PBD_TEST(PbdGameHost, QtShellStylePreservesEveryUnrelatedBit)
 		check((style & ~(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW)) == (original & ~(WS_EX_TOOLWINDOW | WS_EX_APPWINDOW)));
 		check(qt_shell_ex_style(style) == style);
 	}
-	check(surface_ex_style(false) == WS_EX_TOOLWINDOW);
-	check(surface_ex_style(true) == WS_EX_APPWINDOW);
+	check(surface_ex_style(window_mode::over_launcher) == WS_EX_TOOLWINDOW);
+	check(surface_ex_style(window_mode::separate) == WS_EX_APPWINDOW);
 }
 
 PBD_TEST(PbdGameHost, ObservesHiddenWindowsAndRejectsWrongRoot)
@@ -630,6 +672,138 @@ PBD_TEST(PbdGameHost, ObservesHiddenWindowsAndRejectsWrongRoot)
 	// An owner in front never makes a hidden window count as shown.
 	check(!observe_window_visibility(root.value, root.value, GetForegroundWindow()).state.verified());
 }
+
+namespace
+{
+	std::wstring control_pipe_name()
+	{
+		return L"\\\\.\\pipe\\PBD-game-control-" + std::to_wstring(GetCurrentProcessId());
+	}
+
+	// One command of the launcher, from its connection to its receipt. `rest` follows once the game has read the start.
+	// Empty when no answer came.
+	std::string ask_the_game(std::string_view request, std::string_view rest = {})
+	{
+		const auto name = control_pipe_name();
+		if (!WaitNamedPipeW(name.c_str(), 5000))
+			return {};
+		const pbd::os_handle client{CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr)};
+		char reply[128];
+		DWORD length = 0, written = 0;
+		if (client.value == INVALID_HANDLE_VALUE ||
+			!WriteFile(client.value, request.data(), static_cast<DWORD>(request.size()), &written, nullptr) ||
+			(!rest.empty() && (!FlushFileBuffers(client.value) ||
+								  !WriteFile(client.value, rest.data(), static_cast<DWORD>(rest.size()), &written, nullptr))) ||
+			!ReadFile(client.value, reply, sizeof(reply), &length, nullptr))
+			return {};
+		WriteFile(client.value, "ACK\n", 4, &written, nullptr);
+		return {reply, length};
+	}
+
+	// A game's pipe whose first client connected and left before the game served it.
+	struct abandoned_pipe
+	{
+		const pbd::os_handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+		const pbd::os_handle monitor_changed{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+		pbd::game_host::control_pipe pipe;
+		std::jthread worker;
+		~abandoned_pipe()
+		{
+			SetEvent(stop.value);
+		}
+		bool open(HANDLE launcher)
+		{
+			if (!pipe.open({stop.value, launcher, monitor_changed.value}, [] {}))
+				return false;
+			const pbd::os_handle client{CreateFileW(control_pipe_name().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr)};
+			return client.value != INVALID_HANDLE_VALUE;
+		}
+		void serve()
+		{
+			worker = std::jthread([this]
+				{
+					pipe.serve([](std::string_view request) -> std::string_view
+						{
+							return request == "PBD1 42 visible\n" ? "OK\n" : "ERR\n";
+						});
+				});
+		}
+	};
+} // namespace
+
+PBD_TEST(PbdGameHost, OnlyTheUserCanOpenTheControlPipe)
+{
+	pbd::game_host::control_pipe pipe;
+	check(pipe.open({}, [] {}));
+	// As the launcher opens it.
+	const pbd::os_handle client{
+		CreateFileW(control_pipe_name().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr)};
+	check(client.value != INVALID_HANDLE_VALUE, "the launcher's own user is refused");
+	pbd::os_handle token;
+	alignas(TOKEN_USER) std::byte user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+	DWORD size = 0;
+	check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value) && GetTokenInformation(token.value, TokenUser, user, sizeof(user), &size));
+	ACL* list = nullptr;
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	check(GetSecurityInfo(client.value, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &list, nullptr, &descriptor) == ERROR_SUCCESS);
+	ACCESS_ALLOWED_ACE* entry = nullptr;
+	const bool one = list && list->AceCount == 1 && GetAce(list, 0, reinterpret_cast<void**>(&entry));
+	const bool own = one && entry->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && EqualSid(&entry->SidStart, reinterpret_cast<const TOKEN_USER*>(user)->User.Sid);
+	LocalFree(descriptor);
+	check(own, "another account can open the pipe");
+}
+
+PBD_TEST(PbdGameHost, TheControlPipeAnswersAfterAClientThatLeftEarly)
+{
+	const pbd::os_handle launcher{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+	abandoned_pipe game;
+	check(game.open(launcher.value));
+	game.serve();
+	check(ask_the_game("PBD1 42 visible\n") == "OK\n");
+	check(ask_the_game("PBD1 41 visible\n") == "ERR\n");
+}
+
+PBD_TEST(PbdGameHost, TheControlPipeWaitsForAWholeRequest)
+{
+	const pbd::os_handle launcher{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+	abandoned_pipe game;
+	check(game.open(launcher.value));
+	game.serve();
+	check(ask_the_game("PBD1 42 ", "visible\n") == "OK\n", "a request in two pieces was refused");
+	check(ask_the_game(std::string(127, 'x')).empty(), "a request without an end was answered");
+	check(ask_the_game("PBD1 42 visible\n") == "OK\n");
+}
+
+#if GTEST_HAS_DEATH_TEST
+namespace
+{
+	[[noreturn]] void lose_the_launcher()
+	{
+		wchar_t executable[32768]{};
+		STARTUPINFOW startup{};
+		startup.cb = sizeof(startup);
+		PROCESS_INFORMATION launcher{};
+		// Any process can stand for the launcher. This one never runs an instruction.
+		if (!GetModuleFileNameW(nullptr, executable, 32768) ||
+			!CreateProcessW(executable, nullptr, nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &launcher))
+			std::_Exit(1);
+		abandoned_pipe game;
+		const bool opened = game.open(launcher.hProcess);
+		if (opened)
+			game.serve();
+		const bool answered = opened && ask_the_game("PBD1 42 visible\n") == "OK\n";
+		TerminateProcess(launcher.hProcess, 0);
+		if (answered)
+			Sleep(5000);
+		std::_Exit(answered ? 2 : 3);
+	}
+} // namespace
+
+PBD_TEST(PbdGameHostDeathTest, TheGameEndsWithItsLauncher)
+{
+	EXPECT_EXIT(lose_the_launcher(), ::testing::ExitedWithCode(0x50424402), "");
+}
+#endif
 
 PBD_TEST(PbdGameHost, DisplayAdaptersNameEachDisplay)
 {

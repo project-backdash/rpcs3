@@ -1,6 +1,6 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/session/pbd_ordinary_metrics.h"
-#include "Emu/PBD/core/util/pbd_env.h"
+#include "Emu/PBD/emulator/session/pbd_upstream_counters.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "sys_rsx.h"
 
 #include "Emu/System.h"
@@ -17,11 +17,12 @@
 #include "util/asm.hpp"
 #include "sys_event.h"
 #include "sys_vm.h"
+#include <mutex>
 
 LOG_CHANNEL(sys_rsx);
 
-// Report a long context-lock or full-queue wait without changing its scheduling or acquiring another guest lock.
-// The log prefix identifies the waiting thread; a vblank sender and a PPU context call can expose a circular wait.
+// PBD: logs a thread of the supported title that has waited half a second for the lock of the context calls or for room in the
+// event queue. When two threads wait for each other, their two lines show it.
 struct pbd_rsx_wait_probe
 {
 	u64 started = 0;
@@ -29,16 +30,8 @@ struct pbd_rsx_wait_probe
 
 	void observe(u32 context_id, u32 package_id, u32 event_port = 0, u64 event_flags = 0)
 	{
-#ifdef PBD_DIAGNOSTIC_BUILD
-		// PBD_RSX_WAIT_DIAGNOSTICS=0 silences the report.
-		static const bool enabled = []
-		{
-			const char* value = pbd::env::find("PBD_RSX_WAIT_DIAGNOSTICS");
-			return !value || std::string_view(value) != "0";
-		}();
-		if (!enabled)
+		if (!pbd::supported_title::running())
 			return;
-#endif
 		if (reported)
 			return;
 		const u64 now = get_system_time();
@@ -52,40 +45,69 @@ struct pbd_rsx_wait_probe
 	}
 };
 
-#include <mutex>
-// PBD: flip completions are counted, not levelled. The guest's present polls bit 31 of head[1].flipFlags, resets it and
-// only then flushes its own flip command, so one completion normally meets one reset. When the renderer runs a flip
-// while the bit is still set for the previous one, a level bit would absorb the second completion; the single reset
-// would clear both and the next present would poll forever. Instead a completion that finds the bit set is owed, and the
-// reset that would clear the bit re-delivers it.
+// PBD: completed flips are counted, where upstream only sets a bit. The game's present waits for bit 31 of
+// head[1].flipFlags, resets it and only then sends its own flip command, so one completion normally meets one reset. When
+// the renderer runs a flip while the bit is still set for the previous one, the second completion would be lost in it: the
+// one reset would clear both, and the next present would wait forever. Instead a completion that finds the bit set is owed,
+// and the reset that would clear the bit delivers it. Only the supported title is counted; every other one keeps the bit.
 static std::mutex s_pbd_flip_mtx;
 static u32 s_pbd_flip_owed = 0; // guarded by the mutex
 std::atomic<u32> g_pbd_flip_double_done{0}, g_pbd_flip_redelivered{0}, g_pbd_flip_dropped{0}, g_pbd_flip_resets{0};
-#ifdef PBD_DIAGNOSTIC_BUILD
-// PBD_TEST_FLIP_RESET_DELAY_US=<us> sleeps in the reset while a rollback window re-executes, to widen that race.
-static const u32 s_pbd_test_reset_delay_us = []() -> u32
+
+static void pbd_reset_flip(atomic_be_t<u32>& flags, u64 head, u32 keep, u32 set)
 {
-#ifdef _WIN32
-	const wchar_t* v = pbd::env::find_wide("PBD_TEST_FLIP_RESET_DELAY_US");
-	return v && *v ? static_cast<u32>(std::wcstoul(v, nullptr, 10)) : 0u;
-#else
-	return 0;
-#endif
-}();
-#endif
-extern std::atomic<bool> g_pbd_replay_timing;
-// A reused game starts its next match with no completion owed from the last one.
+	std::lock_guard lock(s_pbd_flip_mtx);
+	u32 redeliver = 0;
+	if (head == 1 && !(keep & 0x80000000u) && !(set & 0x80000000u))
+	{
+		// The guest clears DONE. A completion absorbed since the last reset is delivered now instead.
+		g_pbd_flip_resets++;
+		if (s_pbd_flip_owed)
+		{
+			s_pbd_flip_owed--;
+			redeliver = 0x80000000u;
+			g_pbd_flip_redelivered++;
+		}
+	}
+	flags.atomic_op([&](be_t<u32>& status)
+	{
+		status = (status & keep) | set | redeliver;
+	});
+}
+
+static void pbd_complete_flip(atomic_be_t<u32>& flags)
+{
+	std::lock_guard lock(s_pbd_flip_mtx);
+	const bool was_done = flags.atomic_op([](be_t<u32>& status)
+	{
+		const bool done = (status & 0x80000000u) != 0u;
+		status = status | 0x80000000u;
+		return done;
+	});
+	if (was_done)
+	{
+		g_pbd_flip_double_done++;
+		// At most 2 owed: a present path that never resets (none is known in this game) cannot bank more than two frames
+		// of un-throttled presents for the path that does.
+		if (s_pbd_flip_owed < 2)
+			s_pbd_flip_owed++;
+		else
+			g_pbd_flip_dropped++;
+	}
+}
+
 void pbd_flip_forget_owed()
 {
 	std::lock_guard lock(s_pbd_flip_mtx);
 	s_pbd_flip_owed = 0;
 }
+
 std::string pbd_flip_debug_state()
 {
 	std::unique_lock lock(s_pbd_flip_mtx, std::try_to_lock);
 	if (!lock)
 		return "flip completion summary unavailable: lock busy";
-	return fmt::format("completions absorbed %u, re-delivered %u, dropped %u, resets %u, owed %u, counting 1",
+	return fmt::format("completions absorbed %u, re-delivered %u, dropped %u, resets %u, owed %u",
 		g_pbd_flip_double_done.load(), g_pbd_flip_redelivered.load(), g_pbd_flip_dropped.load(), g_pbd_flip_resets.load(), s_pbd_flip_owed);
 }
 
@@ -309,7 +331,7 @@ bool rsx::thread::send_event(rsx::context* ctx, u64 data1, u64 event_flags, u64 
 
 		// The queue drains through the guest's event handler, which makes context calls of its own; holding their lock
 		// here (vblank does, for package 0xFED) would keep the queue full for good.
-		const bool released = context_lock && context_lock->owns_lock();
+		const bool released = pbd::supported_title::running() && context_lock && context_lock->owns_lock();
 		if (released)
 		{
 			context_lock->unlock();
@@ -927,7 +949,7 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 	case 0x102: // Display flip
 	{
 		u32 flip_idx = ~0u;
-		render->pbd_note_flip_head(static_cast<u32>(a4)); // PBD: no-op unless PBD_PRESENT_IDENTITY_QUEUE_TAG=1
+		render->pbd_note_flip_head(static_cast<u32>(a4)); // PBD: ties the flip to its frame of the session (PBD_PRESENT_IDENTITY_QUEUE_TAG)
 
 		// high bit signifys grabbing a queued buffer
 		// otherwise it contains a display buffer offset
@@ -1058,28 +1080,16 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		// NOTE: There currently seem to only be 2 active heads on PS3
 		ensure(a3 < 2);
 
-
-#ifdef PBD_DIAGNOSTIC_BUILD
-		if (s_pbd_test_reset_delay_us && g_pbd_replay_timing.load(std::memory_order_relaxed))
-			std::this_thread::sleep_for(std::chrono::microseconds(s_pbd_test_reset_delay_us)); // test switch: widen the race
-#endif
-		std::lock_guard pbd_flip_lock(s_pbd_flip_mtx);
-		u32 pbd_redeliver = 0;
-		if (a3 == 1 && !(a4 & 0x80000000ull) && !(a5 & 0x80000000ull))
+		if (pbd::supported_title::running())
 		{
-			// The guest clears DONE. A completion absorbed since the last reset is delivered now instead.
-			g_pbd_flip_resets++;
-			if (s_pbd_flip_owed)
-			{
-				s_pbd_flip_owed--;
-				pbd_redeliver = 0x80000000u;
-				g_pbd_flip_redelivered++;
-			}
+			pbd_reset_flip(driverInfo.head[a3].flipFlags, a3, static_cast<u32>(a4), static_cast<u32>(a5));
+			break;
 		}
+
 		driverInfo.head[a3].flipFlags.atomic_op([&](be_t<u32>& flipStatus)
-			{
-				flipStatus = (flipStatus & static_cast<u32>(a4)) | static_cast<u32>(a5) | pbd_redeliver;
-			});
+		{
+			flipStatus = (flipStatus & static_cast<u32>(a4)) | static_cast<u32>(a5);
+		});
 		break;
 	}
 	case 0x10b:
@@ -1269,32 +1279,16 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 	case 0xFEC: // hack: flip event notification
 	{
 		// we only ever use head 1 for now
-		{
-			std::lock_guard pbd_flip_lock(s_pbd_flip_mtx);
-			const bool was_done = driverInfo.head[1].flipFlags.atomic_op([](be_t<u32>& f)
-				{
-					const bool d = (f & 0x80000000u) != 0u;
-					f = f | 0x80000000u;
-					return d;
-				});
-			if (was_done)
-			{
-				g_pbd_flip_double_done++;
-				// At most 2 owed: a present path that never resets (none is known in this game) cannot bank more than two frames
-				// of un-throttled presents for the path that does.
-				if (s_pbd_flip_owed < 2)
-					s_pbd_flip_owed++;
-				else
-					g_pbd_flip_dropped++;
-			}
-		}
+		if (pbd::supported_title::running())
+			pbd_complete_flip(driverInfo.head[1].flipFlags);
+		else
+			driverInfo.head[1].flipFlags |= 0x80000000;
 		driverInfo.head[1].lastFlipTime = _sys_rsx_get_timestamp(); // should rsxthread set this?
 		driverInfo.head[1].flipBufferId = static_cast<u32>(a3);
 
 		// seems gcmSysWaitLabel uses this offset, so lets set it to 0 every flip
 		// NOTE: Realhw resets 16 bytes of this semaphore for some reason
 		vm::_ptr<atomic_t<u128>>(ctx->fw.label_addr + 0x10)->store(u128{});
-		pbd::ordinary_metrics::producer("flip_label_cleared", ctx->fw.label_addr + 0x10, 16, a3);
 
 		render->send_event(ctx, 0, SYS_RSX_EVENT_FLIP_BASE << 1, 0);
 		break;
@@ -1326,7 +1320,6 @@ error_code sys_rsx_context_attribute(u32 context_id, u32 package_id, u64 a3, u64
 		driverInfo.head[a3].lastVTimeHigh = static_cast<u32>(current_time >> 32);
 
 		driverInfo.head[a3].vBlankCount++;
-		pbd::ordinary_metrics::producer("vblank_driver_written", vm::get_addr(&driverInfo.head[a3]), sizeof(driverInfo.head[a3]), a4);
 
 		u64 event_flags = SYS_RSX_EVENT_VBLANK;
 

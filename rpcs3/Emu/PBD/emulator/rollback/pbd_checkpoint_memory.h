@@ -1,24 +1,21 @@
 #pragma once
 
+#include "Emu/Memory/vm.h"
+#include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/rollback/pbd_checkpoint_write_plan.h"
+#include "Emu/PBD/core/rollback/pbd_undo_restore.h"
+
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+class ppu_thread;
 
 namespace pbd::session_runtime
 {
-	inline bool read_pages(const std::vector<u32>& pages, std::vector<u8>& out) noexcept
-	{
-		try
-		{
-			out.resize(pages.size() * 4096ull);
-		}
-		catch (...)
-		{
-			return false;
-		}
-		for (usz i = 0; i < pages.size(); i++)
-			if (!vm::try_access(pages[i], out.data() + i * 4096, 4096, false))
-				return false;
-		return true;
-	}
+	// Copies these pages of the game into `out`, one after the other. False when one cannot be read.
+	bool read_pages(const std::vector<u32>& pages, std::vector<u8>& out) noexcept;
 
 	class checkpoint_memory_writer
 	{
@@ -29,17 +26,9 @@ namespace pbd::session_runtime
 		}
 
 	public:
-		void reset(const std::vector<u32>& pages)
+		void build(const std::vector<u32>& pages, std::vector<std::pair<u64, u64>> exclusions = {})
 		{
-			policy.reset(pages);
-		}
-		void exclude(u64 begin, u64 end, const std::vector<u32>& pages)
-		{
-			policy.exclude(begin, end, pages);
-		}
-		void prepare(const std::vector<u32>& pages)
-		{
-			policy.prepare(pages);
+			policy.build(pages, std::move(exclusions));
 		}
 		bool write_pages_except(const std::vector<u32>& pages, std::vector<u8>& image, u64& written) noexcept
 		{
@@ -51,85 +40,26 @@ namespace pbd::session_runtime
 		}
 
 		// The diagnostic identity restore also writes the voice page; it uses the same lease as live correction.
-		bool write_pages_voice_guarded(ppu_thread& ppu, const std::vector<u32>& pages, std::vector<u8>& image, u64& written) noexcept
-		{
-			if (!pbd::fn_hook::voice_restore_begin(ppu))
-				return false;
-			struct release
-			{
-				~release()
-				{
-					pbd::fn_hook::voice_restore_end();
-				}
-			} lease;
-			return write_pages_except(pages, image, written);
-		}
+		bool write_pages_voice_guarded(ppu_thread& ppu, const std::vector<u32>& pages, std::vector<u8>& image, u64& written) noexcept;
 
 		// Non-excluded differing bytes; first 4,096 spans as [address,length].
-		std::string byte_differences(const std::vector<u32>& pages, const std::vector<u8>& a, const std::vector<u8>& b, u64& count, u64& excluded_count)
-		{
-			std::string spans;
-			u32 listed = 0;
-			for (usz i = 0; i < pages.size(); i++)
-			{
-				for (u32 o = 0; o < 4096; o++)
-				{
-					if (a[i * 4096 + o] == b[i * 4096 + o])
-						continue;
-					if (policy.excluded_at(i, o, pages[i] + o))
-					{
-						excluded_count++;
-						continue;
-					}
-					u32 s = o;
-					while (o + 1 < 4096 && a[i * 4096 + o + 1] != b[i * 4096 + o + 1] && !policy.excluded_at(i, o + 1, pages[i] + o + 1))
-						o++;
-					count += o + 1 - s;
-					if (listed++ < 4096)
-						spans += fmt::format("%s[%u,%u]", spans.empty() ? "" : ",", pages[i] + s, o + 1 - s);
-				}
-			}
-			return spans;
-		}
+		std::string byte_differences(const std::vector<u32>& pages, const std::vector<u8>& a, const std::vector<u8>& b, u64& count, u64& excluded_count);
 	};
 
+	// A restore first waits until the game's lightweight mutexes (game_address::lwmutexes) and this kernel mutex are free, so
+	// that no other thread is halfway through a change of the data they guard. The kernel mutex belongs to the condition
+	// variable with which the main thread wakes the draw thread. Its id follows from the order in which the game creates its
+	// objects, which is the same at every start.
+	inline constexpr u32 draw_signal_mutex_id = 0x85006d00;
+
+	// The snapshot has room for each lightweight mutex and the one kernel mutex.
+	using restore_locks = pbd::undo_restore::lock_wait<game_address::lwmutexes.size() + 1>;
+
+	// Which of these locks are busy: address or id, owner, waiter. A lock that cannot be read has neither owner nor waiter.
+	// lwmutex blocks are never restored, so their words are the truth.
+	restore_locks::sample busy_guest_locks() noexcept;
 	inline bool guest_locks_free() noexcept
 	{
-		for (u32 address : sampled_lwmutexes)
-		{
-			std::array<be_t<u32>, 2> w{};
-			if (!vm::try_access(address, w.data(), sizeof(w), false) || w[0] != 0xffffffffu || w[1] != 0u)
-				return false;
-		}
-		auto* mutex = idm::check_unlocked<lv2_obj, lv2_mutex>(sampled_mutex_id);
-		if (!mutex)
-			return false;
-		std::shared_lock object_lock(mutex->mutex, std::try_to_lock);
-		if (!object_lock.owns_lock())
-			return false;
-		const auto control = mutex->control.load();
-		return !control.owner && !control.sq;
+		return !busy_guest_locks().count;
 	}
-
-	// Diagnostic: which guarded locks are busy, as JSON items. lwmutex blocks are never restored, so their words are
-	// the truth.
-	inline std::string guest_locks_busy_text() noexcept
-	{
-		std::string text;
-		for (u32 address : sampled_lwmutexes)
-		{
-			std::array<be_t<u32>, 2> w{};
-			const bool read = vm::try_access(address, w.data(), sizeof(w), false);
-			if (!read || w[0] != 0xffffffffu || w[1] != 0u)
-				text += fmt::format("%s[%u,%u,%u]", text.empty() ? "" : ",", address, read ? u32{w[0]} : 0u, read ? u32{w[1]} : 0u);
-		}
-		if (auto* mutex = idm::check_unlocked<lv2_obj, lv2_mutex>(sampled_mutex_id))
-		{
-			const auto control = mutex->control.load();
-			if (control.owner || control.sq)
-				text += fmt::format("%s[%u,%u,%u]", text.empty() ? "" : ",", sampled_mutex_id, control.owner, control.sq ? 1u : 0u);
-		}
-		return text;
-	}
-
 } // namespace pbd::session_runtime

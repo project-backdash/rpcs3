@@ -55,6 +55,8 @@ namespace pbd::replay_carry
 	// The VS flow object's saved words, each only when the file has it: the match history and the previous game's flow.
 	bool apply_vs_flow(ppu_thread& owner, u64 generation, const game_values& saved) noexcept;
 	bool owner_ready(ppu_thread& ppu, u64 generation) noexcept;
+	// The owner thread stands at match_initialize for a VS game: the point where a replay's saved values go in.
+	bool at_game_start(ppu_thread& ppu, u64 generation) noexcept;
 	bool read_actor_hit_contacts(ppu_thread& owner, u64 generation, actor_hit_contacts& out) noexcept;
 	bool apply_actor_hit_contacts(ppu_thread& owner, u64 generation, const actor_hit_contacts& saved) noexcept;
 	bool read_actor_segment_deltas(ppu_thread& owner, u64 generation, actor_segment_deltas& out) noexcept;
@@ -67,9 +69,6 @@ namespace pbd::replay_carry
 	bool apply_stage_camera(ppu_thread& owner, u64 generation, const stage_camera& saved) noexcept;
 	bool read_stage_projection(ppu_thread& owner, u64 generation, stage_projection& out) noexcept;
 	bool apply_match_start_projection(ppu_thread& owner, u64 generation, const game_values& carry) noexcept;
-	// An absent old field succeeds without inspecting or changing memory.
-	bool apply_stage_projection(ppu_thread& owner, u64 generation,
-		const std::optional<stage_projection>& saved) noexcept;
 	bool read_background_characters(ppu_thread& owner, u64 generation, background_characters& out) noexcept;
 	background_refusal apply_background_characters(ppu_thread& owner, u64 generation,
 		const std::optional<background_characters>& saved) noexcept;
@@ -79,6 +78,4 @@ namespace pbd::replay_carry
 	// Writes both actors' records at the match initializer, checked against this boot's COM images and bone roots;
 	// `changed` counts differing bytes.
 	records_refusal apply_actor_records(ppu_thread& owner, u64 generation, const actor_records& saved, u32& changed) noexcept;
-	// The same placement/readback policy, at an authenticated replay round boundary with loaded resources.
-	records_refusal apply_round_actor_records(ppu_thread& owner, u64 generation, const actor_records& saved, u32& changed) noexcept;
 } // namespace pbd::replay_carry

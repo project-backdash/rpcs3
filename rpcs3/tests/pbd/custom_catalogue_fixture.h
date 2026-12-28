@@ -1,6 +1,15 @@
 #pragma once
 
-#include "Emu/PBD/core/customs/pbd_custom_look.h"
+#include "Emu/PBD/core/customs/pbd_custom_wire.h"
+#include "Emu/PBD/core/util/pbd_base64.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
 
 namespace pbd::test
 {
@@ -48,4 +57,19 @@ namespace pbd::test
 			custom_catalogue::detail::installed.table_pointer.store(previous);
 		}
 	};
+
+	// The looks one player brings: a row of the catalogue above on one costume slot, nothing on the others.
+	inline std::vector<std::uint8_t> custom_table(std::uint32_t row = first_fixture_row, std::uint32_t slot = 3)
+	{
+		std::vector<std::uint8_t> out(custom_wire::block_bytes, 255);
+		const auto look = custom_wire::pack({row, {104, 101, 103, 102}, {-1, 3, 8}});
+		std::copy(look.begin(), look.end(), out.begin() + (slot - 1) * custom_wire::look_bytes);
+		return out;
+	}
+
+	// A table as the launcher's files and the set's manifest carry it.
+	inline std::string custom_table_text(std::span<const std::uint8_t> table)
+	{
+		return base64::encode(table, base64::alphabet::standard);
+	}
 } // namespace pbd::test

@@ -1,11 +1,11 @@
 #pragma once
 
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
+#include "Emu/PBD/core/util/pbd_json.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Utilities/File.h"
-#include "Utilities/StrFmt.h"
 #include "../VulkanAPI.h"
 
-#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -16,9 +16,10 @@
 // PBD_PRESENT_WAIT_TRACE=<absolute path>: records, for every presented frame, when it was handed to the swapchain and when
 // the driver reports it on screen (VK_KHR_present_wait), one JSON line each. Without the variable nothing is enabled and the
 // present path is unchanged. The gap between the two times is the part of input latency that lies after the emulator: the
-// window manager's composition and the display's own refresh.
+// window manager's composition and the display's own refresh. A player build has the calls but no trace behind them.
 namespace pbd::present_wait
 {
+#ifdef PBD_DIAGNOSTIC_BUILD
 	inline const std::filesystem::path::string_type& requested_path()
 	{
 		static const std::filesystem::path::string_type path = []
@@ -34,11 +35,6 @@ namespace pbd::present_wait
 	inline bool requested()
 	{
 		return !requested_path().empty();
-	}
-
-	inline u64 now_ns()
-	{
-		return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
 
 	// One waiter thread per process: it waits on each presented frame in order and writes when the driver showed it. A
@@ -91,17 +87,22 @@ namespace pbd::present_wait
 							break;
 					}
 				}
-				const u64 shown_ns = now_ns();
+				const u64 shown_ns = pbd::steady_ns();
 				lock.lock();
 				m_in_driver = VK_NULL_HANDLE;
 				m_wake.notify_all();
 				if (m_retiring == next.swapchain)
 					continue;
-				const std::string line = result == VK_SUCCESS ?
-				                             fmt::format("{\"id\":%u,\"presented_ns\":%u,\"shown_ns\":%u,\"ms\":%.3f}\n", next.id, next.presented_ns, shown_ns,
-												 (shown_ns - next.presented_ns) / 1e6) :
-				                             fmt::format("{\"id\":%u,\"presented_ns\":%u,\"result\":%d}\n", next.id, next.presented_ns, static_cast<int>(result));
-				m_output.write(line.data(), line.size());
+				pbd::json::object_writer row;
+				row.integer("id", next.id)
+					.integer("presented_ns", next.presented_ns);
+				if (result == VK_SUCCESS)
+					row.integer("shown_ns", shown_ns)
+						.fixed("ms", (shown_ns - next.presented_ns) / 1e6, 3);
+				else
+					row.integer("result", static_cast<int>(result));
+				const std::string line = row.line();
+				m_output.write_checked(line.data(), line.size());
 			}
 		}
 
@@ -129,13 +130,11 @@ namespace pbd::present_wait
 			std::lock_guard lock(m_mutex);
 			if (m_thread.joinable())
 				return m_device == device;
-			const auto wide = requested_path();
-			const auto utf8 = std::filesystem::path(wide).u8string();
 			m_wait = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(device, "vkWaitForPresentKHR"));
-			if (!m_wait || !m_output.open(std::string(utf8.begin(), utf8.end()), fs::write_new + fs::isfile))
+			if (!m_wait || !m_output.open(pbd::env::to_utf8(requested_path()), fs::write_new + fs::isfile))
 				return false;
 			const std::string header = "{\"type\":\"header\",\"schema\":1,\"clock\":\"steady_ns\"}\n";
-			m_output.write(header.data(), header.size());
+			m_output.write_checked(header.data(), header.size());
 			m_device = device;
 			m_thread = std::thread([this]
 				{
@@ -151,8 +150,9 @@ namespace pbd::present_wait
 			return ++m_next_id;
 		}
 
-		void presented(VkSwapchainKHR swapchain, u64 id, u64 presented_ns)
+		void presented(VkSwapchainKHR swapchain, u64 id)
 		{
+			const u64 presented_ns = pbd::steady_ns();
 			{
 				std::lock_guard lock(m_mutex);
 				if (!m_thread.joinable() || m_frames.size() >= 64)
@@ -178,4 +178,32 @@ namespace pbd::present_wait
 			m_retiring = VK_NULL_HANDLE;
 		}
 	};
+#else
+	constexpr bool requested()
+	{
+		return false;
+	}
+
+	struct tracer
+	{
+		static tracer get()
+		{
+			return {};
+		}
+		bool start(VkDevice)
+		{
+			return false;
+		}
+		u64 next_id()
+		{
+			return 0;
+		}
+		void presented(VkSwapchainKHR, u64)
+		{
+		}
+		void retire(VkSwapchainKHR)
+		{
+		}
+	};
+#endif
 } // namespace pbd::present_wait

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/practice/pbd_throw_break.h"
-#include "Emu/PBD/core/match/pbd_set_channel.h"
+#include "Emu/PBD/core/util/pbd_json_reader.h"
 
 #include <optional>
 #include <string_view>
@@ -27,9 +27,9 @@ namespace pbd::throw_break
 		return value.any() ? capsule_schema_rule : capsule_schema_stock;
 	}
 
-	inline pbd::set_channel::json_value record_json(const lookahead_setting& value)
+	inline pbd::json::json_value record_json(const lookahead_setting& value)
 	{
-		using json = pbd::set_channel::json_value;
+		using json = pbd::json::json_value;
 		auto out = json::object({{"version", json::number(record_version)}, {"left", json::number(value.lookahead[0])},
 			{"right", json::number(value.lookahead[1])}});
 		if (value.tech_rolls)
@@ -38,36 +38,14 @@ namespace pbd::throw_break
 	}
 
 	// Whether a record names the retired rule.
-	inline bool retired_record(const pbd::set_channel::json_value* field)
+	inline bool retired_record(const pbd::json::json_value* field)
 	{
 		u32 version = 0;
-		return field && field->kind == pbd::set_channel::json_kind::object &&
-		       pbd::set_channel::detail::number32(field->find("version"), retired_version, retired_version, version);
+		return field && field->kind == pbd::json::json_kind::object &&
+		       pbd::json::number32(field->find("version"), retired_version, retired_version, version);
 	}
 
 	// The setting a record names: none for an absent field (L 0 on both sides), nothing for any other form, including a field
 	// that names no L or another version, which no writer of this rule produces.
-	inline std::optional<lookahead_setting> read_record(const pbd::set_channel::json_value* field)
-	{
-		using pbd::set_channel::json_kind;
-		lookahead_setting out;
-		if (!field)
-			return out;
-		if (field->kind != json_kind::object)
-			return std::nullopt;
-		for (const auto& [name, value] : field->fields)
-		{
-			if (name == "version" || name == "left" || name == "right")
-				continue;
-			if (name != "techRolls" || value.kind != json_kind::boolean || !value.truth)
-				return std::nullopt;
-			out.tech_rolls = true;
-		}
-		u32 version = 0;
-		if (!pbd::set_channel::detail::number32(field->find("version"), record_version, record_version, version) ||
-			!pbd::set_channel::detail::number32(field->find("left"), 0, max_lookahead, out.lookahead[0]) ||
-			!pbd::set_channel::detail::number32(field->find("right"), 0, max_lookahead, out.lookahead[1]) || !out.any())
-			return std::nullopt;
-		return out;
-	}
+	std::optional<lookahead_setting> read_record(const pbd::json::json_value* field);
 } // namespace pbd::throw_break

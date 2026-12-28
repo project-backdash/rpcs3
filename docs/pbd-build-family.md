@@ -15,7 +15,7 @@ pbd-native-family-v1
 <replay format>:<version>:draft-<draftRevision>
 ```
 
-`tools/pbd_build_family.cmake` reads the clean committed tree and actual native
+`tools/pbd_build_family.cmake` reads the source tree and actual native
 peer protocol constants. `tools/pbd_build_family.json` records the session rules
 and replay format; package verification checks these against the launcher and
 native replay reader. CMake and MSBuild run the same generator before compiling.
@@ -26,4 +26,10 @@ its startup identity log. The launcher reads it without starting the emulator.
 
 Committing any native change changes the tree and therefore the family. Compiler
 and OS differences change the executable SHA-256 while preserving the family.
-Uncommitted or incomplete source cannot claim a committed tree's family.
+
+Source with edits or untracked files cannot claim a committed tree's family. Its
+marker carries, in place of the tree, a SHA-1 over the committed tree, the edits
+and the untracked files. That family matches only a build of the same changes, and
+package signing, which expects the committed tree, refuses it. `PBD_RELEASE_BUILD`
+(CMake) and `PbdReleaseBuild` (MSBuild) refuse to build such source. Edits inside
+submodules count; untracked files there are build output and do not.

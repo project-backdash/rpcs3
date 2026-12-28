@@ -752,7 +752,7 @@ namespace vk
 	u64 shader_interpreter::state_hash(const vk::pipeline_props& properties)
 	{
 		const vk::pipeline_props state = portable_state(properties);
-		return pbd::shader_build::fnv1a64(&state, sizeof(state));
+		return pbd::shader_build::hash_state(&state, sizeof(state));
 	}
 
 	// Runs on the builder thread. Reads no guest memory and no RSX registers: the key holds all of it.
@@ -807,8 +807,8 @@ namespace vk
 		std::memcpy(bytes.data() + sizeof(header), static_cast<const void*>(&state), sizeof(state));
 
 		// Writing an existing record again only renews its time, which keeps the variants in use among the newest.
-		const std::string name = pbd::shader_build::record_name(key.compiler_opt, pbd::shader_build::fnv1a64(&state, sizeof(state)));
-		if (!fs::write_file(m_record_dir + name, fs::rewrite, bytes.data(), bytes.size()))
+		const std::string name = pbd::shader_build::record_name(key.compiler_opt, pbd::shader_build::hash_state(&state, sizeof(state)));
+		if (fs::file out(m_record_dir + name, fs::rewrite); !out || out.write_checked(bytes.data(), bytes.size()) != bytes.size())
 		{
 			rsx_log.warning("Interpreter record %s could not be written: %s", name, fs::g_tls_error);
 		}
