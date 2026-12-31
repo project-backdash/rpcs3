@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pbd_function_hook_experiments.h"
+#include "Emu/PBD/emulator/diagnostics/pbd_function_hook_experiments.h"
 #include "pbd_function_hook_state.h"
 #include "Emu/Cell/PPUThread.h"
 
@@ -16,9 +16,9 @@ namespace pbd::fn_hook::detail
 		bool replay;
 
 		void inspect_mt();   // random_core::twister
-		void seed_mobs();    // session_policy::stage_check_end
-		void seed_stage();   // session_policy::stage_check_start
-		void reseed_match(); // session_policy::reseed_hook
+		void seed_mobs();    // session_sites.stage_check_end
+		void seed_stage();   // session_sites.stage_check_start
+		void reseed_match(); // session_sites.reseed
 		void leave_out_reseed(u32& count, const char* what);
 	};
 
@@ -45,14 +45,15 @@ namespace pbd::fn_hook::detail
 		// custom_editor::profile_draws and select_rank_update, and the draws that practice::paint names.
 		std::optional<hook_action> owner_entry();
 		// throw_break::input_hook_sites and supported_game::gpu_load_probe go to the rollback session
-		void player_draw_gate();                       // session_policy::player_draw
-		void camera_gate();                            // session_policy::stage_camera_draw
+		void player_draw_gate();                       // session_sites.player_draw
+		void camera_gate();                            // session_sites.stage_camera_draw
 		void fight_gate();                             // the replay policy's fight_skips
 		std::optional<hook_action> character_policy(); // character_rule::availability_check, saved_fighter_reader
 		std::optional<hook_action> vs_gate();          // game_code::readiness_test
+		std::optional<hook_action> style_gate();       // game_address::style_ready_test
 		// random_event's handlers stand among these. The steps of hook_experiments do too, which do nothing in a player build.
-		void session_exit_gate(); // session_policy::slot_step_start, second_slot_step_start
-		void clear_exit_gate();   // session_policy::slot_step_end, second_slot_step_end
+		void session_exit_gate(); // session_sites.slot_step_start, second_slot_step_start
+		void clear_exit_gate();   // session_sites.slot_step_end, second_slot_step_end
 		void early_flush();       // game_code::flip_tail
 
 		// Ends the event and the thread with it.

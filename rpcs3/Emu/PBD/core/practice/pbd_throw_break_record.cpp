@@ -18,8 +18,7 @@ namespace pbd::throw_break
 				return std::nullopt;
 			out.tech_rolls = true;
 		}
-		u32 version = 0;
-		if (!pbd::json::number32(field->find("version"), record_version, record_version, version) ||
+		if (!pbd::json::number32(field->find("version"), bank_rule_version, record_version, out.version) ||
 			!pbd::json::number32(field->find("left"), 0, max_lookahead, out.lookahead[0]) ||
 			!pbd::json::number32(field->find("right"), 0, max_lookahead, out.lookahead[1]) || !out.any())
 			return std::nullopt;

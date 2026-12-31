@@ -24,8 +24,7 @@ namespace pbd::select_timer
 	inline constexpr u16 save_load = pad_bits::l1;
 	// Six samples held, eighteen released give each confirmation a fresh edge.
 	inline constexpr u32 press_samples = 6, cadence_samples = 24;
-	// Cover the lockstep input delay (up to six boundaries, plus a missing entry sample) before admitting directions or
-	// another confirmation, so delayed input cannot change the handicap or confirm the following state.
+	// Minimum guard for a press to reach the select and the changed state to become visible.
 	inline constexpr u32 confirm_flight_samples = 12;
 	inline constexpr u32 even_handicap = 100;
 	// Vary the roulette stop delay within the configured stage duration rather than follow a fixed selection timing.
@@ -76,8 +75,10 @@ namespace pbd::select_timer
 		// Origin of the local handicap confirmation cadence.
 		std::optional<u32> handicap_from;
 		// Timeout presses wait for the last handicap confirmation to reach the game.
-		u32 confirmation_until = 0;
-		u32 owner = 0, last_source = 0, flight_until = 0;
+		std::optional<u32> confirmation_from, flight_from;
+		// The last press at the character countdown's zero.
+		std::optional<u32> zero_from;
+		u32 owner = 0, last_source = 0, flight_samples = confirm_flight_samples;
 		// Bound the caller's random draw once the local role is known to own the stage.
 		u32 stop_draw = 0, stop_span = 1, stop_delay = 0;
 		// A repick (begin_repick): the role that picks again. Absent in every other selection.
@@ -88,6 +89,9 @@ namespace pbd::select_timer
 
 		static bool pressing(u32 source, u32 deadline);
 		static u32 remaining(u32 source, u32 from, u32 frames);
+		// Whether the cadence presses at `source`. The next press waits until `last` can have shown its effect, so a press
+		// sent twice never reaches a later state.
+		bool presses(u32 source, u32 from, std::optional<u32>& last) const;
 
 		void observe_selection(u32 source, const view& now, u16 physical);
 
@@ -143,7 +147,7 @@ namespace pbd::select_timer
 		band status(u32 source, const view& now) const;
 
 		// The caller freezes each source once; newer sources advance origins and held-button tracking.
-		u16 sample(u32 source, const view& now, u16 word);
+		u16 sample(u32 source, const view& now, u16 word, u32 queued_ahead = 0);
 	};
 
 	// A plain Rematch clears the timer; recreate it when a later game returns to stock selection.

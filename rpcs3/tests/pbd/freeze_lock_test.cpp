@@ -5,13 +5,7 @@
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
-#include <future>
-#include <mutex>
-#include <shared_mutex>
-#include <string>
-#include <thread>
 
 using pbd::test::check;
 
@@ -44,37 +38,41 @@ namespace
 	};
 } // namespace
 
-PBD_TEST(PbdFreezeLock, HeldRegistryAndObjectLocksLeaveTheCaptureGoing)
+PBD_TEST(PbdFreezeLock, ReadersTryOnceAndReleaseOnlyAnAcquiredLock)
 {
-	std::shared_mutex registry, object;
-	std::promise<void> held, release;
-	auto released = release.get_future();
-	std::thread owner([&]
-		{
-			std::unique_lock table(registry), queue(object);
-			held.set_value();
-			released.wait();
-		});
-	held.get_future().wait();
-	// Keep the owner locked until a complete diagnostic has returned, not just until a timeout expires.
-	auto capture = std::async(std::launch::async, [&]
-		{
-			std::string text;
-			if (!pbd::freeze_probe::try_reader(registry))
-				text += pbd::freeze_probe::lock_busy;
-			if (!pbd::freeze_probe::try_reader(object))
-				text += pbd::freeze_probe::lock_busy;
-			return text + "graphics reached\n";
-		});
-	const bool returned_while_held = capture.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
-	const auto text = returned_while_held ? capture.get() : std::string();
-	release.set_value();
-	owner.join();
+	// A blocking acquisition would deadlock the probe if the frozen thread owned this lock. Count the
+	// calls instead, so even a regression to a blocking lock is observable without a scheduler deadline.
+	struct observed_mutex
+	{
+		bool held = true;
+		unsigned attempts = 0, blocking = 0, releases = 0;
 
-	check(returned_while_held, "the capture waited for a held lock");
-	check(text == "unavailable: lock busy\nunavailable: lock busy\ngraphics reached\n");
-	check(pbd::freeze_probe::try_reader(registry));
-	check(pbd::freeze_probe::try_reader(object));
+		bool try_lock_shared()
+		{
+			++attempts;
+			return !held;
+		}
+		void lock_shared()
+		{
+			++blocking;
+		}
+		void unlock_shared()
+		{
+			++releases;
+		}
+	} registry, object;
+
+	for (auto* lock : {&registry, &object})
+	{
+		check(!pbd::freeze_probe::try_reader(*lock));
+		check(lock->attempts == 1 && !lock->blocking && !lock->releases);
+		lock->held = false;
+		{
+			const auto reader = pbd::freeze_probe::try_reader(*lock);
+			check(reader && lock->attempts == 2 && !lock->blocking && !lock->releases);
+		}
+		check(lock->releases == 1);
+	}
 }
 
 PBD_TEST(PbdFreezeLock, MemoryReadDeclinesAnActiveWriter)

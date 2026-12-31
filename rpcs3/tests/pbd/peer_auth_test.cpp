@@ -20,7 +20,7 @@ using pbd::test::check;
 
 namespace
 {
-	using pbd::test::public_key;
+	using pbd::test::shared_test_key;
 	namespace auth = pbd::peer_auth;
 	namespace message = pbd::peer_message;
 	using bytes = std::vector<std::uint8_t>;
@@ -44,7 +44,7 @@ namespace
 	{
 		const auto payload = message::encode_end({0, session, 7, 900});
 		bytes result(auth::maximum_bytes);
-		const auto size = auth::seal(public_key(), sequence, payload, result);
+		const auto size = auth::seal(shared_test_key(), sequence, payload, result);
 		check(size != 0);
 		result.resize(size);
 		return result;
@@ -111,7 +111,7 @@ PBD_TEST(PbdPeerAuth, BoundedSocketEvidenceDoesNotAdmitRejectedTraffic)
 PBD_TEST(PbdPeerAuth, LostTerminalAnnouncementsCanDrainBeforeTheServiceResultAck)
 {
 	auth::state left, right;
-	check(left.install(public_key(), 0) && right.install(public_key(), 1));
+	check(left.install(shared_test_key(), 0) && right.install(shared_test_key(), 1));
 	const auto announce = [&](auth::state& sender, std::uint32_t role)
 	{
 		message::input_message value;
@@ -149,7 +149,7 @@ PBD_TEST(PbdPeerAuth, LostTerminalAnnouncementsCanDrainBeforeTheServiceResultAck
 	left.retire();
 	right.retire();
 	check(left.epoch() != epoch && !right.receive(retransmit));
-	auto next_key = public_key();
+	auto next_key = shared_test_key();
 	next_key[0] ^= 7;
 	check(left.install(next_key, 0) && right.install(next_key, 1));
 	check(!right.receive(retransmit));
@@ -177,7 +177,7 @@ PBD_TEST(PbdPeerAuth, WritesAndReadsLiteralAuthenticatedEndBytes)
 								 "5042442d454e442101000000000000004d3c2b1a070000008403000000000000"
 								 "694d6805a8081d9c5b1fbec185a0199d");
 	check(signed_end() == golden);
-	const auto opened = auth::open(public_key(), golden);
+	const auto opened = auth::open(shared_test_key(), golden);
 	check(opened && opened->sequence == 0x0102030405060708);
 	const auto end = message::read_end(opened->payload, 1, session);
 	check(end && end->role == 0 && end->session == session && end->reason == 7 && end->tick == 900);
@@ -190,22 +190,22 @@ PBD_TEST(PbdPeerAuth, RefusesEveryTamperedByteWrongKeyAndLength)
 	{
 		auto spoof = golden;
 		spoof[i] ^= 1;
-		check(!auth::open(public_key(), spoof), "a changed header, game field or tag must refuse");
+		check(!auth::open(shared_test_key(), spoof), "a changed header, game field or tag must refuse");
 	}
-	auto wrong_key = public_key();
+	auto wrong_key = shared_test_key();
 	wrong_key[0] ^= 1;
 	check(!auth::open(wrong_key, golden));
 	for (std::size_t size = 0; size < golden.size(); ++size)
-		check(!auth::open(public_key(), std::span(golden).first(size)));
+		check(!auth::open(shared_test_key(), std::span(golden).first(size)));
 	auto oversized = golden;
 	oversized.push_back(0);
-	check(!auth::open(public_key(), oversized));
+	check(!auth::open(shared_test_key(), oversized));
 }
 
 PBD_TEST(PbdPeerAuth, GatesOlderPeerInBothDirections)
 {
 	const auto raw = message::encode_end({0, session, 7, 900});
-	check(!auth::open(public_key(), raw));
+	check(!auth::open(shared_test_key(), raw));
 	check(!message::read_end(signed_end(), 1, session));
 	message::input_message input;
 	check(message::read_input(signed_end(), 1, session, input) == message::input_check::bad_message);
@@ -214,13 +214,13 @@ PBD_TEST(PbdPeerAuth, GatesOlderPeerInBothDirections)
 PBD_TEST(PbdPeerAuth, RefusesInvalidWritesAndAcceptsMaximumPayload)
 {
 	bytes output(auth::maximum_bytes), payload(auth::maximum_payload_bytes, 0x42);
-	check(auth::seal(public_key(), 1, payload, output) == auth::maximum_bytes);
-	check(auth::open(public_key(), output));
-	check(auth::seal(public_key(), 0, payload, output) == 0);
-	check(auth::seal(public_key(), 1, {}, output) == 0);
-	check(auth::seal(public_key(), 1, payload, std::span(output).first(output.size() - 1)) == 0);
+	check(auth::seal(shared_test_key(), 1, payload, output) == auth::maximum_bytes);
+	check(auth::open(shared_test_key(), output));
+	check(auth::seal(shared_test_key(), 0, payload, output) == 0);
+	check(auth::seal(shared_test_key(), 1, {}, output) == 0);
+	check(auth::seal(shared_test_key(), 1, payload, std::span(output).first(output.size() - 1)) == 0);
 	payload.push_back(0);
-	check(auth::seal(public_key(), 1, payload, output) == 0);
+	check(auth::seal(shared_test_key(), 1, payload, output) == 0);
 }
 
 PBD_TEST(PbdPeerAuth, RejectsReplaysButAllowsReorderingWithinTheWindow)
@@ -258,11 +258,11 @@ PBD_TEST(PbdPeerAuth, NoKeyPinsTheEndpointAndKeepsTheOlderWire)
 PBD_TEST(PbdPeerAuth, SpoofCannotConsumeSequenceAndRetiredQueuedPacketsStayRetired)
 {
 	auth::state peer;
-	check(peer.install(public_key(), 1));
+	check(peer.install(shared_test_key(), 1));
 	check(peer.can_learn());
 	const auto raw = message::encode_end({0, session, 7, 900});
 	auth::state sender;
-	check(sender.install(public_key(), 0));
+	check(sender.install(shared_test_key(), 0));
 	bytes valid(auth::maximum_bytes);
 	valid.resize(sender.send(raw, valid));
 	auto spoof = valid;
@@ -271,9 +271,9 @@ PBD_TEST(PbdPeerAuth, SpoofCannotConsumeSequenceAndRetiredQueuedPacketsStayRetir
 	const auto received = peer.receive(valid);
 	check(received && message::read_end(received->payload, 1, session));
 	check(!peer.receive(valid));
-	check(!peer.install(public_key(), 1), "reinstalling one key must not reset its replay window");
+	check(!peer.install(shared_test_key(), 1), "reinstalling one key must not reset its replay window");
 	check(!peer.receive(valid));
-	auto rotated = public_key();
+	auto rotated = shared_test_key();
 	rotated[0] ^= 1;
 	check(peer.install(rotated, 1));
 	check(!peer.current(received->epoch));
@@ -288,13 +288,13 @@ PBD_TEST(PbdPeerAuth, SpoofCannotConsumeSequenceAndRetiredQueuedPacketsStayRetir
 
 PBD_TEST(PbdPeerAuth, ReflectionCannotConsumeAnInboundSequence)
 {
-	const auto left_key = auth::direction_key(public_key(), 0), right_key = auth::direction_key(public_key(), 1);
+	const auto left_key = auth::direction_key(shared_test_key(), 0), right_key = auth::direction_key(shared_test_key(), 1);
 	check(left_key && right_key);
 	check(bytes(left_key->begin(), left_key->end()) == from_hex("aa29577698a5b5e7b08e89b58f9d1f901698cb87a714a27d71eb5e6fcb7da0e8"));
 	check(bytes(right_key->begin(), right_key->end()) == from_hex("3177e323497cf4d890249d52f6a64b7995950a29b3a2df7833b148eb01f378cd"));
-	check(!auth::direction_key(public_key(), 2));
+	check(!auth::direction_key(shared_test_key(), 2));
 	auth::state left, right;
-	check(left.install(public_key(), 0) && right.install(public_key(), 1));
+	check(left.install(shared_test_key(), 0) && right.install(shared_test_key(), 1));
 	const auto raw_left = message::encode_end({0, session, 7, 900});
 	const auto raw_right = message::encode_end({1, session, 7, 900});
 	bytes outbound(auth::maximum_bytes), inbound(auth::maximum_bytes);
@@ -309,7 +309,7 @@ PBD_TEST(PbdPeerAuth, ReflectionCannotConsumeAnInboundSequence)
 PBD_TEST(PbdPeerAuth, RetirementDoesNotDowngradeAndFreshContinuationRestartsTheSequence)
 {
 	auth::state left, right;
-	check(left.install(public_key(), 0) && right.install(public_key(), 1));
+	check(left.install(shared_test_key(), 0) && right.install(shared_test_key(), 1));
 	const auto raw = message::encode_end({1, session, 7, 900});
 	bytes old(auth::maximum_bytes);
 	old.resize(right.send(raw, old));
@@ -320,8 +320,8 @@ PBD_TEST(PbdPeerAuth, RetirementDoesNotDowngradeAndFreshContinuationRestartsTheS
 	check(!left.receive(old) && !left.receive(raw));
 	bytes output(auth::maximum_bytes);
 	check(left.send(raw, output) == 0);
-	check(!left.install(public_key(), 0));
-	auto fresh = public_key();
+	check(!left.install(shared_test_key(), 0));
+	auto fresh = shared_test_key();
 	fresh[0] ^= 1;
 	check(left.install(fresh, 0) && right.install(fresh, 1));
 	check(!left.retired() && left.can_learn() && !left.receive(old));
@@ -329,7 +329,7 @@ PBD_TEST(PbdPeerAuth, RetirementDoesNotDowngradeAndFreshContinuationRestartsTheS
 	check(auth::detail::load<std::uint64_t>(output, 12) == 1);
 	const auto continued = left.receive(output);
 	check(continued);
-	check(!left.install(public_key(), 0) && !right.install(public_key(), 1),
+	check(!left.install(shared_test_key(), 0) && !right.install(shared_test_key(), 1),
 		"a previously used key cannot restart either sequence after an intervening set");
 	check(left.current(continued->epoch) && left.can_learn() && !left.receive(old));
 	output.resize(auth::maximum_bytes);
@@ -364,7 +364,7 @@ PBD_TEST(PbdPeerKeyPipe, WritesExactBoundedRequestAndRequiresThePrivateResponseV
 	std::copy(pipe::magic.begin(), pipe::magic.end(), response.begin());
 	auth::detail::store(std::span(response), 8, std::uint32_t{1});
 	auth::detail::store(std::span(response), 12, std::uint32_t{1});
-	const auto secret = public_key();
+	const auto secret = shared_test_key();
 	std::copy(secret.begin(), secret.end(), response.begin() + 16);
 	check(pipe::read_response(response) == secret);
 	for (std::size_t length = 0; length < response.size(); ++length)
@@ -382,7 +382,7 @@ PBD_TEST(PbdPeerKeyPipe, FailedAcknowledgementRetiresTheInstalledEpochWithoutDow
 	for (const bool acknowledged : {false, true})
 	{
 		auth::state receiver, sender;
-		check(receiver.install(public_key(), 0) && sender.install(public_key(), 1));
+		check(receiver.install(shared_test_key(), 0) && sender.install(shared_test_key(), 1));
 		const auto raw = message::encode_end({1, session, 7, 900});
 		bytes packet(auth::maximum_bytes);
 		packet.resize(sender.send(raw, packet));

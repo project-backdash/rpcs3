@@ -10,6 +10,7 @@
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/session/pbd_fight_tape.h"
 #include "Emu/PBD/core/session/pbd_setup_capture.h"
+#include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/System.h"
 #include "Input/pad_thread.h"
@@ -29,7 +30,7 @@ namespace pbd
 	{
 		return input_script_fight_mode().load(std::memory_order_acquire);
 	}
-	void observe_fight_tape(std::uint32_t boundary, std::uint32_t scene, std::uint32_t pending, std::uint32_t ordinal,
+	void observe_fight_tape(std::uint32_t boundary, std::optional<std::uint32_t> scene, std::optional<std::uint32_t> pending, std::optional<std::uint32_t> ordinal,
 		std::uint32_t delay)
 	{
 		input_tape_clock().observe(boundary, scene, pending, ordinal, delay);
@@ -43,7 +44,23 @@ namespace pbd
 	{
 		auto& tape = get_input_script();
 		if (!tape.fight_anchored())
+		{
+			if (!tape.enabled())
+				return std::nullopt;
+			const auto& config = configuration::current();
+			const auto* save = config.find_native("PBD_INPUT_TAPE_SAVESTATE");
+			if (save && env::is(save, "1"))
+			{
+				if (!tape.admit_checkpoint(session_mode::practice_rewind()))
+				{
+					pbd_input_script_log.error("Practice checkpoint tape disabled: only port 0 may be scripted.");
+					return std::nullopt;
+				}
+				const auto* verify = config.find_native("PBD_FIRST_RUN_VERIFY_PATH");
+				return tape.next(port, port == 0 && verify && *verify);
+			}
 			return tape.next(port);
+		}
 		const auto frame = input_tape_clock().poll_frame();
 		return frame ? tape.at_frame(port, *frame) : std::nullopt;
 	}

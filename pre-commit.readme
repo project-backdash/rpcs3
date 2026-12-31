@@ -1,4 +1,5 @@
 #!/bin/bash
+# Modified by Project Backdash, 2026-12-10.
 
 # Inherited optional RPCS3 hook example; installing it is not part of the PBD workflow.
 # Its commands can rewrite the index. For current Python 3 and clang-format 20.1.8

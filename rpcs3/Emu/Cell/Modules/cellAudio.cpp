@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "Emu/PBD/emulator/session/pbd_upstream_counters.h"
 #include "Emu/emu_callbacks.h"
@@ -185,7 +186,7 @@ audio_ringbuffer::~audio_ringbuffer()
 		flush();
 	}
 
-	backend->Close();
+	audio_output::detach(*backend);
 }
 
 f32 audio_ringbuffer::set_frequency_ratio(f32 new_ratio)
@@ -220,7 +221,7 @@ void audio_ringbuffer::backend_state_callback(AudioStateEvent event)
 {
 	if (event == AudioStateEvent::DEFAULT_DEVICE_MAYBE_CHANGED)
 	{
-		backend_device_changed = true;
+		devices.notify();
 	}
 }
 
@@ -838,21 +839,9 @@ namespace audio
 			// Only reboot the audio renderer if a relevant setting changed
 			const cell_audio_config::raw_config new_raw = get_raw_config();
 
-			if (const cell_audio_config::raw_config raw = g_audio.cfg.raw;
-				force_reset ||
-				raw.audio_device != new_raw.audio_device ||
-				raw.desired_buffer_duration != new_raw.desired_buffer_duration ||
-				raw.buffering_enabled != new_raw.buffering_enabled ||
-				raw.time_stretching_threshold != new_raw.time_stretching_threshold ||
-				raw.enable_time_stretching != new_raw.enable_time_stretching ||
-				raw.convert_to_s16 != new_raw.convert_to_s16 ||
-				raw.renderer != new_raw.renderer ||
-				raw.dump_to_file != new_raw.dump_to_file)
-			{
-				std::lock_guard lock{g_audio.emu_cfg_upd_m};
-				g_audio.cfg.new_raw = new_raw;
-				g_audio.m_update_configuration = raw.renderer != new_raw.renderer ? audio_backend_update::ALL : audio_backend_update::PARAM;
-			}
+			std::lock_guard lock{g_audio.emu_cfg_upd_m};
+			g_audio.m_update_configuration = cell_audio_config::queue_update(g_audio.cfg.raw, g_audio.cfg.new_raw,
+				new_raw, g_audio.m_update_configuration.load(), force_reset);
 		}
 	}
 }
@@ -943,14 +932,15 @@ void cell_audio_thread::operator()()
 	{
 		loop_count++;
 
-		const audio_backend_update update_req = m_update_configuration.observe();
-		if (update_req != audio_backend_update::NONE)
+		if (m_update_configuration.observe() != audio_backend_update::NONE)
 		{
 			cellAudio.warning("Updating cell_audio_thread configuration");
+			audio_backend_update update_req;
 			{
+				// The kind of change is read with its settings: a new renderer can be chosen while a smaller change waits.
 				std::lock_guard lock{emu_cfg_upd_m};
 				cfg.raw = cfg.new_raw;
-				m_update_configuration = audio_backend_update::NONE;
+				update_req = m_update_configuration.exchange(audio_backend_update::NONE);
 			}
 			update_config(update_req == audio_backend_update::ALL);
 		}

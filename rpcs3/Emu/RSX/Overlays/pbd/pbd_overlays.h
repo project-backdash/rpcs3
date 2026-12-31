@@ -34,9 +34,20 @@ namespace rsx
 
 		class display_manager;
 
-		// An overlay with controller glyphs. Its layout stays on the 1280x720 canvas; the output scale only picks the glyph
-		// atlas drawn at this size.
-		struct pbd_scaled_overlay : overlay
+		// An overlay drawn over the game's picture, on the part of the 1280x720 canvas it shows (pbd_overlay_fit.h). Its drawing
+		// goes through pbd_ui::layer, which places it there.
+		struct pbd_overlay : overlay
+		{
+			pbd_overlay()
+			{
+				over_picture = true;
+			}
+			u16 get_virtual_width() const final;
+		};
+
+		// An overlay with controller glyphs. The output scale, canvas units to pixels, only picks the glyph atlas drawn at this
+		// size.
+		struct pbd_scaled_overlay : pbd_overlay
 		{
 			void set_render_viewport(u16 width, u16 height) final;
 
@@ -111,7 +122,7 @@ namespace rsx
 		};
 
 		// Fading corner messages from pbd::corner_chat. A stale emulation generation must never draw over a new session.
-		struct pbd_corner_chat_overlay final : overlay
+		struct pbd_corner_chat_overlay final : pbd_overlay
 		{
 			void init();
 			void update(u64 timestamp_us) override;
@@ -150,13 +161,13 @@ namespace rsx
 		private:
 			compiled_resource m_compiled{};
 			f32 m_compiled_scale = 0.f;
-			u64 m_revision = ~u64{0}, m_costume_revision = ~u64{0}, m_text_revision = 0;
+			u64 m_revision = ~u64{0}, m_costume_revision = ~u64{0}, m_text_revision = 0, m_picture_revision = 0, m_prompt_revision = 0;
 			void refresh(const pbd::select_band::snapshot& band);
 		};
 
 		// The cover's cards carry the only names and plates there. Over the visible game the cards belong to Overlay.
 		// Created before the menu so panels draw above it.
-		struct pbd_vs_cards_overlay final : overlay
+		struct pbd_vs_cards_overlay final : pbd_overlay
 		{
 			void init();
 			void update(u64 timestamp_us) override;
@@ -164,7 +175,7 @@ namespace rsx
 
 		private:
 			compiled_resource m_compiled{};
-			u64 m_revision = ~u64{0}, m_text_revision = 0;
+			u64 m_revision = ~u64{0}, m_text_revision = 0, m_picture_revision = 0;
 			bool m_over_cover = false;
 			void refresh(const pbd::vs_cards::snapshot& cards);
 		};
@@ -175,7 +186,7 @@ namespace rsx
 		// the pad, a file or guest memory. Created before the menu overlay, so a launcher panel and the in-game menus draw over it.
 		// Over a replay the pill belongs to the view's Overlay group (pbd_watch_view.h); the plate stands in for the game's own
 		// plate and always draws.
-		struct pbd_notice_overlay final : overlay
+		struct pbd_notice_overlay final : pbd_overlay
 		{
 			void init();
 			void update(u64 timestamp_us) override;
@@ -183,7 +194,7 @@ namespace rsx
 
 		private:
 			compiled_resource m_compiled{}, m_pill{};
-			u64 m_revision = ~u64{0}, m_text_revision = 0;
+			u64 m_revision = ~u64{0}, m_text_revision = 0, m_picture_revision = 0;
 			void refresh(const pbd::set_notices::snapshot& set);
 		};
 
@@ -219,15 +230,17 @@ namespace rsx
 		private:
 			compiled_resource m_compiled{};
 			f32 m_compiled_scale = 0.f;
-			u64 m_revision = 0, m_text_revision = 0;
+			u64 m_revision = 0, m_text_revision = 0, m_prompt_revision = 0;
 			// The clip keys its control bar ends with, as last drawn.
 			pbd::clips::hud::legend m_legend{};
+			pbd::settings_menu::connection_line m_connection{};
 			void refresh(const pbd::settings_menu::view& view);
 			// While the menu is closed in replays and spectating: a controller takeover's toast (pbd_controller_takeover.h).
 			// Practice shows its own toast. In offline play: the question which player a controller is (pbd_player_seats.h),
 			// and the Versus prompts, panels and menu (pbd_versus.h).
 			bool m_practice = false;
-			u64 m_notice_key = 0, m_seats_revision = 0, m_versus_revision = 0;
+			f32 m_notice_scale = 0.f;
+			u64 m_notice_text_revision = 0, m_notice_prompt_revision = 0, m_notice_key = 0, m_seats_revision = 0, m_versus_revision = 0;
 			bool m_clip_toast = false;
 			compiled_resource m_notice_compiled{};
 			compiled_resource notices();

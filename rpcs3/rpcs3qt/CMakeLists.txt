@@ -1,3 +1,4 @@
+# Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 add_library(rpcs3_ui STATIC
     about_dialog.cpp
     anaglyph_settings_dialog.cpp
@@ -183,6 +184,7 @@ add_library(rpcs3_ui STATIC
     ../Input/mouse_gyro_handler.cpp
     ../Input/pad_thread.cpp
     ../Emu/PBD/platform/input/pbd_controller_backend.cpp
+    ../Emu/PBD/platform/input/pbd_controller_keyboard.cpp
     ../Emu/PBD/platform/input/pbd_controller_stream.cpp
     ../Emu/PBD/platform/input/pbd_launcher_controls.cpp
     ../Emu/PBD/platform/input/pbd_replay_keys.cpp
@@ -230,8 +232,8 @@ endif()
 # PBD adapters handle host, device and session failures in their owning sources.
 get_target_property(RPCS3_UI_SOURCES rpcs3_ui SOURCES)
 foreach(source IN LISTS RPCS3_UI_SOURCES)
-    if(source MATCHES "(^|/)PBD/.*\\.(cpp|cc|cxx)$" OR source MATCHES "(^|/)pbd_[^/]*\\.(cpp|cc|cxx)$")
-        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>")
+    if(source STREQUAL "gs_frame.cpp" OR source MATCHES "(^|/)PBD/.*\\.(cpp|cc|cxx)$" OR source MATCHES "(^|/)pbd_[^/]*\\.(cpp|cc|cxx)$")
+        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>" ${PBD_CHECKED_SOURCE})
         set_source_files_properties("${source}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     endif()
 endforeach()
@@ -288,4 +290,9 @@ target_link_libraries(rpcs3_emu INTERFACE $<LINK_ONLY:rpcs3_ui>)
 
 if(TARGET PkgConfig::XKBCOMMON_X11)
     target_link_libraries(rpcs3_ui PRIVATE PkgConfig::XKBCOMMON_X11)
+endif()
+
+# PBD: display_sleep_control.cpp keeps an X11 screen awake.
+if(X11_FOUND)
+    target_link_libraries(rpcs3_ui PRIVATE X11::X11)
 endif()

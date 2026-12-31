@@ -5,6 +5,7 @@
 #include "Emu/PBD/core/customs/pbd_custom_catalogue_format.h"
 #include "Emu/PBD/core/util/pbd_bytes.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -30,6 +31,8 @@ namespace pbd::custom_look
 
 	// The rows character select can put on a fighter. The catalogue's last two are in no costume list.
 	inline constexpr u32 selectable_rows = 84;
+	// One fighter in the game's table, separate owners of numbered slots in the launcher.
+	inline constexpr u32 kuma_row = 30, panda_row = 31;
 
 	struct look
 	{
@@ -76,18 +79,52 @@ namespace pbd::custom_look
 	// then `worn` on its row. A default look therefore also clears an earlier record's look.
 	std::array<u8, blocks_size> record_blocks(std::span<const u8, blocks_size> saved, const look& worn) noexcept;
 
-	// Puts `worn` into a side's player record. `access(address, data, bytes, write)` copies the game's memory and returns
-	// whether it could. True when the record reads back as written.
+	enum class record_result
+	{
+		skipped,
+		unverified,
+		different,
+		verified
+	};
+
+	// A successful write is never repeated to resolve a missed readback. Only the bytes held by the game count.
+	template <typename Access>
+	record_result apply_record(Access&& access, u32 side, const look& worn)
+	{
+		const auto copy = [&](u32 address, auto& bytes, bool write)
+		{
+			return access(address, bytes.data(), blocks_size, write);
+		};
+		const auto* row = catalogue_row(worn.row);
+		std::array<u8, blocks_size> saved{}, held{};
+		// Without a catalogue only a default costume can be written. The select filled the record from the same save.
+		if ((!row && pbd::custom_catalogue::current()) || !copy(row ? save_blocks_address(row->fighter) : record_address(side), saved, false))
+			return record_result::skipped;
+		auto blocks = record_blocks(saved, worn);
+		if (!copy(record_address(side), blocks, true))
+			return record_result::skipped;
+		if (!copy(record_address(side), held, false))
+			return record_result::unverified;
+		if (held == blocks)
+			return record_result::verified;
+		// A changed inventory does not contradict the outfit. Compare only the equipped parts of the selected block.
+		if (row && row->costume < block_count)
+		{
+			const auto same = [&](u32 offset, u32 count)
+			{
+				const u32 first = row->costume * block_size + offset;
+				return std::equal(blocks.begin() + first, blocks.begin() + first + count, held.begin() + first);
+			};
+			if (!same(equipped_offset, 2 * item_slots) || !same(colour_offset, colour_parts))
+				return record_result::different;
+		}
+		return record_result::unverified;
+	}
+
 	template <typename Access>
 	bool write_record(Access&& access, u32 side, const look& worn)
 	{
-		const auto* row = catalogue_row(worn.row);
-		std::array<u8, blocks_size> saved{}, held{};
-		if (!row || !access(save_blocks_address(row->fighter), saved.data(), blocks_size, false))
-			return false;
-		auto blocks = record_blocks(saved, worn);
-		return access(record_address(side), blocks.data(), blocks_size, true) &&
-		       access(record_address(side), held.data(), blocks_size, false) && held == blocks;
+		return apply_record(access, side, worn) == record_result::verified;
 	}
 
 	// Read only the selected costume's equipped items and colours. Owned inventory never becomes part of a saved look.

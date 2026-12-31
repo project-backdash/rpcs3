@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <span>
 
+// Callers validate the full field width at the requested offset before loading or storing.
 // Byte order where PBD reads and writes raw bytes: the game's memory and saves are big-endian (the PS3's own order);
 // PBD's peer messages and its spectator files are little-endian.
 namespace pbd::bytes

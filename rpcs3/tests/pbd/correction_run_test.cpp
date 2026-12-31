@@ -2,6 +2,7 @@
 // fight whose words come late must play each tick again as often as its corrections say, publish the same rows as the same
 // fight with every word in time, each once, and leave the same memory.
 #include "stand_in_fight.h"
+#include "Emu/PBD/core/session/pbd_diagnostic_file.h"
 
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 
@@ -79,9 +80,10 @@ namespace
 
 	// The fight on the PC of port `role`. `reported`: the other PC's rows, whose state it tells this one.
 	outcome play(u32 role, std::array<std::vector<u16>, 2> words, const std::vector<stand_in_fight::arrival>& late = {},
-		const std::vector<trace_snapshot>* reported = nullptr)
+		const std::vector<trace_snapshot>* reported = nullptr, std::function<bool(const trace_snapshot&)> write_trace = {},
+		std::optional<stand_in_fight::pad_write> reader = {})
 	{
-		stand_in_fight::setup setup{.role = role, .fight_ticks = fight_ticks, .words = std::move(words), .reported = reported};
+		stand_in_fight::setup setup{.role = role, .fight_ticks = fight_ticks, .words = std::move(words), .reported = reported, .write_trace = std::move(write_trace)};
 		for (u32 t = 0; t < extent; ++t)
 		{
 			const auto found = std::find_if(late.begin(), late.end(), [&](const auto& word)
@@ -90,9 +92,12 @@ namespace
 				});
 			setup.arrivals.push_back(found != late.end() ? *found : stand_in_fight::arrival{t, t < setup.delay ? 0 : t - setup.delay});
 		}
+		setup.reader = reader;
 		stand_in_fight fight(std::move(setup));
 		fight.play(last_tick, [&](const auto& held, const auto& pressed)
 			{
+				if (reader && fight.tick() >= reader->tick)
+					check(fight.load<u32>(reader->address) == reader->value, "a correction rewound the pad reader");
 				update_battle(fight, held, pressed);
 			});
 		const auto& peer = fight.session.match().peer;
@@ -153,7 +158,25 @@ PBD_TEST(PbdCorrectionRun, LateWordsEndWhereTheRightOnesDo)
 	}
 }
 
-// What the test above relies on: the game shows a wrong word to the end.
+PBD_TEST(PbdCorrectionRun, BothOrdersOnThePadPageMatchTheOnTimeFight)
+{
+	const auto words = changing_words();
+	for (const bool first : {true, false})
+	{
+		const stand_in_fight::pad_write reader{20, 0x12345678, first};
+		const auto in_time = play(0, words, {}, nullptr, {}, reader);
+		check(!in_time.corrections && in_time.rows.size() == last_tick);
+		for (const u32 role : {0u, 1u})
+		{
+			const auto late = play(role, words, {{20, 24}}, &in_time.rows, {}, reader);
+			check(late.corrections == 1 && late.played == expected_ticks({{24, 20}}));
+			check(std::equal(late.rows.begin(), late.rows.end(), in_time.rows.begin(), in_time.rows.end(), same_row));
+			check(late.memory == in_time.memory && late.carried == in_time.carried);
+		}
+	}
+}
+
+// What the late-word tests rely on: the game shows a wrong word to the end.
 PBD_TEST(PbdCorrectionRun, OneWrongWordStaysInTheGame)
 {
 	const auto words = changing_words();
@@ -167,4 +190,38 @@ PBD_TEST(PbdCorrectionRun, OneWrongWordStaysInTheGame)
 		for (u32 t = 0; t < last_tick; ++t)
 			check((wrong.rows[t].tick.combat == right.rows[t].tick.combat) == (t <= 20), "the state after the wrong word");
 	}
+}
+
+PBD_TEST(PbdCorrectionRun, AShortDiagnosticWriteLeavesConfirmedRowsAndGameMemoryIntact)
+{
+	struct disk
+	{
+		unsigned writes = 0;
+		bool open(const std::string&, bool) { return true; }
+		void close() {}
+		std::uint64_t seek(std::uint64_t)
+		{
+			return ~std::uint64_t{0};
+		}
+		bool truncate()
+		{
+			return false;
+		}
+		std::size_t write(const void*, std::size_t size) { return ++writes == 4 ? size - 1 : size; }
+	};
+	const auto words = changing_words();
+	const std::vector<stand_in_fight::arrival> late{{20, 24}};
+	const auto expected = play(0, words, late);
+	pbd::diagnostics::bounded_file<disk> output;
+	check(output.open("short/update-inputs.jsonl"));
+	unsigned calls = 0;
+	const auto actual = play(0, words, late, nullptr, [&](const trace_snapshot& row)
+		{
+			++calls;
+			return output.write(&row.index, sizeof(row.index)) == sizeof(row.index);
+		});
+	check(calls == 4 && output.stopped());
+	check(actual.played == expected.played && actual.corrections == 1);
+	check(actual.rows.size() == last_tick && std::equal(actual.rows.begin(), actual.rows.end(), expected.rows.begin(), expected.rows.end(), same_row));
+	check(actual.memory == expected.memory && actual.carried == expected.carried);
 }

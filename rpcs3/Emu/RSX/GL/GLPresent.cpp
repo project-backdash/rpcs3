@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-29.
 #include "stdafx.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
 #include "Emu/PBD/core/display/pbd_display_shape.h"
@@ -32,26 +33,25 @@ void GLGSRender::clips_resolve()
 	{
 		g_fxo->get<utils::video_provider>().frame_dropped();
 	};
-	// Several readbacks can finish between two flips. Fences signal in submission order, so offering the oldest first
-	// keeps the frames in presentation order, and the first unsignalled one means the newer ones are not done either.
-	while (true)
+	const auto poll = [](GLsync fence)
 	{
-		clip_readback* oldest = nullptr;
-		for (auto& item : m_clip_readbacks)
+		using pbd::clips::fence_status;
+		switch (glClientWaitSync(fence, 0, 0))
 		{
-			if (item && item->ready && (!oldest || item->time_us < oldest->time_us))
-				oldest = item.get();
+		case GL_ALREADY_SIGNALED:
+		case GL_CONDITION_SATISFIED:
+			return fence_status::ready;
+		case GL_TIMEOUT_EXPIRED:
+			return fence_status::pending;
+		default:
+			return fence_status::failed;
 		}
-		if (!oldest)
-			return;
-		auto& slot = *oldest;
-		const auto ready = glClientWaitSync(slot.ready, 0, 0);
-		if (ready != GL_ALREADY_SIGNALED && ready != GL_CONDITION_SATISFIED)
-			return;
+	};
+	pbd::clips::resolve_readbacks(m_clip_readbacks, poll, [&](clip_readback& slot)
+	{
 		glDeleteSync(slot.ready);
-		slot.ready = nullptr;
 		m_clip_copies.offer(slot.mapped, slot.width * 4, slot.width, slot.height, false, slot.time_us, slot.copying, deliver, lost);
-	}
+	}, lost);
 }
 
 // False when the presented frame could not be read back; the caller counts it as dropped. `left` is the first column read.
@@ -81,7 +81,7 @@ bool GLGSRender::clips_record(gl::texture* image, u32 width, u32 height, u32 lef
 			slot.width = width;
 			slot.height = height;
 		}
-		if (!slot.mapped)
+		if (!pbd::clips::keep_mapping(slot.mapped, [&] { slot.pixels.remove(); }))
 			return false;
 		const gl::buffer::save_binding_state binding(gl::buffer::target::pixel_pack);
 		const coord3u region{{left, 0, 0}, {width, height, 1}};
@@ -89,6 +89,11 @@ bool GLGSRender::clips_record(gl::texture* image, u32 width, u32 height, u32 lef
 		glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
 		slot.time_us = get_system_time();
 		slot.ready = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		if (!slot.ready)
+		{
+			item.reset();
+			return false;
+		}
 		return true;
 	}
 	return false;
@@ -369,7 +374,8 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 	{
 		aspect_ratio = { 0, 0, width, height };
 	}
-	// PBD: a 4:3 player sees the picture in a 4:3 rectangle; the overlays keep the area a 16:9 picture has.
+	// PBD: a 4:3 player sees the picture in a 4:3 rectangle. PBD's overlays are drawn over it (over_picture), the emulator's own
+	// over the area a 16:9 picture has.
 	const areai overlay_area = aspect_ratio;
 	if (pbd::display_shape::requested() == pbd::display_shape::shape::standard && pbd::supported_title::running())
 	{
@@ -402,7 +408,7 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 		overlay_manager->dispose(uids_to_dispose);
 	}
 
-	const auto render_overlays = [this, &cmd, overlay_manager](gl::texture* dst, const areau& aspect_ratio, bool flip_vertically = false)
+	const auto render_overlays = [this, &cmd, overlay_manager](gl::texture* dst, const areau& area, const areau& picture, bool flip_vertically = false)
 	{
 		if (overlay_manager && overlay_manager->has_visible())
 		{
@@ -428,7 +434,8 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 				// An offscreen target is a screenshot or recording frame.
 				if (dst && view->screen_only)
 					continue;
-				const areau render_area = view->use_window_space ? display_area : aspect_ratio;
+				const areau render_area = view->over_picture ? picture : view->use_window_space ? display_area :
+				                                                                                  area;
 				m_ui_renderer.run(cmd, render_area, target, *view.get(), flip_vertically, dst != nullptr);
 			}
 		}
@@ -446,57 +453,68 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 			gl::texture* tex = image_to_flip;
 
-			// PBD: a 4:3 player's clip composes the overlays on the 16:9 area around the picture, as the screen shows them;
-			// the display buffer sits at clip_canvas.buffer_left and the clip reads only its columns (pbd_display_shape.h).
-			const auto clip_canvas = asynchronous && pbd::supported_title::running() ?
-			                             pbd::display_shape::clip_canvas(pbd::display_shape::requested(), buffer_width) :
-			                             pbd::display_shape::capture_canvas{buffer_width, 0};
-			u32 clip_left = 0;
-
-			if (g_cfg.video.record_with_overlays || asynchronous)
+			const auto capture = [&]
 			{
-				m_sshot_fbo.create();
-				const u32 recording_width = image_to_flip->width() + 2 * clip_canvas.buffer_left;
+				// PBD: a 4:3 player's clip composes the emulator's own overlays on the 16:9 area around the picture, as the screen
+				// shows them, and PBD's on the picture; the display buffer sits at clip_canvas.buffer_left and the clip reads only its
+				// columns (pbd_display_shape.h).
+				const auto clip_canvas = asynchronous && pbd::supported_title::running() ?
+				                             pbd::display_shape::clip_canvas(pbd::display_shape::requested(), buffer_width) :
+				                             pbd::display_shape::capture_canvas{buffer_width, 0};
+				u32 clip_left = 0;
 
-				if (!m_sshot_tex ||
-					m_sshot_tex->get_target() != image_to_flip->get_target() ||
-					m_sshot_tex->width() != recording_width ||
-					m_sshot_tex->height() != image_to_flip->height() ||
-					m_sshot_tex->depth() != image_to_flip->depth() ||
-					m_sshot_tex->levels() != image_to_flip->levels() ||
-					m_sshot_tex->samples() != image_to_flip->samples() ||
-					m_sshot_tex->get_internal_format() != image_to_flip->get_internal_format() ||
-					m_sshot_tex->format_class() != image_to_flip->format_class())
+				if (g_cfg.video.record_with_overlays || asynchronous)
 				{
-					m_sshot_tex = std::make_unique<gl::texture>(
-						GLenum(image_to_flip->get_target()),
-						recording_width,
-						image_to_flip->height(),
-						image_to_flip->depth(),
-						image_to_flip->levels(),
-						image_to_flip->samples(),
-						GLenum(image_to_flip->get_internal_format()),
-						image_to_flip->format_class());
+					m_sshot_fbo.create();
+					const u32 recording_width = image_to_flip->width() + 2 * clip_canvas.buffer_left;
+
+					if (!m_sshot_tex ||
+						m_sshot_tex->get_target() != image_to_flip->get_target() ||
+						m_sshot_tex->width() != recording_width ||
+						m_sshot_tex->height() != image_to_flip->height() ||
+						m_sshot_tex->depth() != image_to_flip->depth() ||
+						m_sshot_tex->levels() != image_to_flip->levels() ||
+						m_sshot_tex->samples() != image_to_flip->samples() ||
+						m_sshot_tex->get_internal_format() != image_to_flip->get_internal_format() ||
+						m_sshot_tex->format_class() != image_to_flip->format_class())
+					{
+						m_sshot_tex = std::make_unique<gl::texture>(
+							GLenum(image_to_flip->get_target()),
+							recording_width,
+							image_to_flip->height(),
+							image_to_flip->depth(),
+							image_to_flip->levels(),
+							image_to_flip->samples(),
+							GLenum(image_to_flip->get_internal_format()),
+							image_to_flip->format_class());
+					}
+
+					tex = m_sshot_tex.get();
+
+					static const position3u offset{};
+					clip_left = clip_canvas.buffer_left;
+					const position3u placed{clip_left, 0, 0};
+					gl::g_hw_blitter->copy_image(cmd, image_to_flip, tex, offset, placed, { image_to_flip->width(), image_to_flip->height(), 1 });
+
+					render_overlays(tex, areau(0, 0, clip_left ? clip_canvas.width : image_to_flip->width(), image_to_flip->height()),
+						areau(clip_left, 0, clip_left + image_to_flip->width(), image_to_flip->height()), true);
+					m_sshot_fbo.remove();
 				}
 
-				tex = m_sshot_tex.get();
+				return !asynchronous || clips_record(tex, buffer_width, buffer_height, clip_left);
+			};
 
-				static const position3u offset{};
-				clip_left = clip_canvas.buffer_left;
-				const position3u placed{clip_left, 0, 0};
-				gl::g_hw_blitter->copy_image(cmd, image_to_flip, tex, offset, placed, { image_to_flip->width(), image_to_flip->height(), 1 });
-
-				render_overlays(tex, areau(0, 0, clip_left ? clip_canvas.width : image_to_flip->width(), image_to_flip->height()), true);
-				m_sshot_fbo.remove();
-			}
-			
 			if (asynchronous)
 			{
-				if (!clips_record(tex, buffer_width, buffer_height, clip_left))
+				if (!pbd::clips::submit_readback(capture))
+				{
+					m_sshot_fbo.remove();
 					g_fxo->get<utils::video_provider>().frame_dropped();
+				}
 			}
 			else
 			{
+				capture();
 				std::vector<u8> sshot_frame(buffer_height * buffer_width * 4);
 				glGetError();
 
@@ -569,7 +587,7 @@ bool GLGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
-	render_overlays(nullptr, areau(overlay_area));
+	render_overlays(nullptr, areau(overlay_area), areau(aspect_ratio));
 
 	if (g_cfg.video.debug_overlay && res())
 	{

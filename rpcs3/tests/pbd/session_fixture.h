@@ -77,9 +77,9 @@ namespace pbd::test
 		{
 			runtime.initialize_pacing();
 		}
-		void prepare_undo_capture()
+		void prepare_undo_capture(long host_page_bytes = utils::get_page_size())
 		{
-			runtime.prepare_undo_capture(utils::get_page_size());
+			runtime.prepare_undo_capture(host_page_bytes);
 		}
 		session_runtime::record_writer make_record_writer()
 		{

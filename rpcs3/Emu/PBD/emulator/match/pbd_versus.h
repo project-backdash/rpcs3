@@ -2,6 +2,7 @@
 
 #include "pbd_versus_model.h"
 
+#include <array>
 #include <utility>
 
 namespace pbd::versus
@@ -15,16 +16,21 @@ namespace pbd::versus
 			bool choose_stage = false, submitted = false;
 		};
 		std::array<setup, sides> m_setup{};
+		std::array<std::string, sides> m_setup_device{};
 		menu m_menu{};
 		std::optional<plan> m_plan;
 		bool m_played = false;
+		std::optional<unsigned> m_loser;
 		pbd::rematch::selection m_previous;
 		bool m_known = false;
 		u32 m_tick = 0, m_load_from = 0;
 		std::array<bool, sides> m_release{};
+		// Set for each player by a failed load, until that player chooses again.
+		std::array<bool, sides> m_rechoose{};
 		std::array<u16, sides> m_last{};
 		std::string m_notice;
-		u32 m_notice_until = 0, m_menu_from = 0, m_leave_hold = 0;
+		u32 m_notice_until = 0, m_menu_from = 0;
+		std::array<u32, sides> m_leave_hold{};
 
 		void release_all();
 		void start(next choice, u32 random);
@@ -37,6 +43,8 @@ namespace pbd::versus
 
 	public:
 		void load_failed();
+		// The game refused a direct load. One that had set nothing goes back to the select; false when the game cannot go on.
+		bool load_refused(bool partly_set);
 		output step(const frame& f);
 		view snapshot(const frame& f) const;
 	};

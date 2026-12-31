@@ -130,4 +130,23 @@ namespace pbd::set_channel
 	bool parse_score(const json_value* value, std::uint32_t max, score& out);
 	result<manifest> parse_manifest(std::string_view text, const running_build& running);
 	result<manifest> read_manifest(const std::filesystem::path& directory, const running_build& running);
+
+	// What the game that is asked to play a set found out about itself.
+	struct set_start
+	{
+		// A synchronized peer session with its seed, checked settings, the shared in-game menu and nothing else in charge.
+		bool session_ready = false;
+		std::uint32_t peer_role = 0;
+		bool emulator_matches = false;
+		// Whether the launch asked for the automatic pre-selection. A warm game had no set to ask for at its launch.
+		std::optional<bool> preselect;
+	};
+	struct set_refusal
+	{
+		const char* code;    // for the launcher
+		const char* message; // for the launcher
+		const char* stop;    // why the session ends
+	};
+	// Decides whether the game may play the set, before the set changes anything.
+	std::optional<set_refusal> refuse_start(const manifest& set, const set_start& game) noexcept;
 } // namespace pbd::set_channel

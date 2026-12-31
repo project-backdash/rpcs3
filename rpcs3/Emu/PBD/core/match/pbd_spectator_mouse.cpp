@@ -1,6 +1,7 @@
 #include "Emu/PBD/core/match/pbd_spectator_mouse.h"
 
-#include <cmath>
+#include "Emu/PBD/core/display/pbd_overlay_fit.h"
+
 #include <deque>
 #include <mutex>
 
@@ -46,23 +47,23 @@ namespace pbd::spectator::mouse
 
 	bool pointer(float x, float y, float width, float height, bool press, float left, float top, bool focusing)
 	{
-		if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) || !std::isfinite(height) || !std::isfinite(left) ||
-			!std::isfinite(top) || width <= 0 || height <= 0)
+		const overlay_canvas::picture_area picture{left, top, width, height};
+		const auto at = overlay_canvas::under_pointer(display_shape::requested(), picture, x, y);
+		if (!at)
 			return false;
-		const float px = (x - left) * 1280.f / width, py = (y - top) * 720.f / height;
 		auto& shared = state();
 		std::lock_guard lock(shared.mutex);
 		for (std::uint32_t i = 0; i < shared.current.count; ++i)
 		{
 			const auto& control = shared.current.targets[i];
-			if (!control.contains(px, py))
+			if (!control.contains(at->x, at->y))
 				continue;
 			if (press && !(focusing && control.what == kind::view) && shared.pending.size() < 8)
-				shared.pending.push_back({control.what, control.value});
+				shared.pending.push_back({control.what, control.value, shared.current.chat});
 			return true;
 		}
-		if (press && !focusing && shared.current.picture && px >= 0.f && py >= 0.f && px < 1280.f && py < 720.f && shared.pending.size() < 8)
-			shared.pending.push_back({kind::picture, 0});
+		if (press && !focusing && shared.current.picture && overlay_canvas::in_picture(picture, x, y) && shared.pending.size() < 8)
+			shared.pending.push_back({kind::picture, 0, shared.current.chat});
 		return false;
 	}
 

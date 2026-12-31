@@ -31,6 +31,15 @@ namespace pbd::stage_rule
 		return original(stage) || (stage >= 0x11 && stage <= 0x22) || stage == 0x25;
 	}
 
+	// The boss stage as the select lists it. The game turns it into 0x25 unless Jinpachi fights on it.
+	inline constexpr std::uint32_t listed_boss_stage = 0x23, boss_stage = 0x25;
+
+	// The stage that was played, by the number under which it can be loaded and named.
+	constexpr std::uint32_t played(std::uint32_t stage) noexcept
+	{
+		return stage == listed_boss_stage ? boss_stage : stage;
+	}
+
 	// What the rule reads before it writes.
 	struct observation
 	{
@@ -40,27 +49,39 @@ namespace pbd::stage_rule
 		std::uint8_t value = 0;
 	};
 
+	constexpr const char* layout_refusal(const observation& seen) noexcept
+	{
+		if (!seen.pinned)
+			return "the executable was not verified";
+		if (seen.save_slot != game_address::save_object)
+			return "the save object address differs";
+		if (seen.pointer != stage_list_byte)
+			return "the stage list pointer differs";
+		return nullptr;
+	}
+
 	// Set the stage-list bit and preserve other bits; reject unexpected state.
 	constexpr std::optional<std::uint8_t> stage_list_value(const observation& seen) noexcept
 	{
-		if (!seen.pinned || seen.save_slot != game_address::save_object || seen.pointer != stage_list_byte)
+		if (layout_refusal(seen))
 			return {};
 		return static_cast<std::uint8_t>(seen.value | original_stages);
 	}
 
-	// Writes the byte only when it lacks the bit, so one that already holds it need not be writable. False when the rule
-	// stays off or the byte cannot be written.
+	// A successful writable check promises that write completes synchronously without failure. There is no readback.
+	// Writes the byte only when it lacks the bit, so one that already holds it need not be writable.
+	// Returns the reason for refusal, or null on success.
 	template <class Writable, class Write>
-	bool open_stages(const observation& seen, Writable&& writable, Write&& write)
+	const char* open_stages(const observation& seen, Writable&& writable, Write&& write)
 	{
 		const auto next = stage_list_value(seen);
 		if (!next)
-			return false;
+			return layout_refusal(seen);
 		if (*next == seen.value)
-			return true;
+			return nullptr;
 		if (!writable())
-			return false;
+			return "the stage list byte is not writable";
 		write(*next);
-		return true;
+		return nullptr;
 	}
 } // namespace pbd::stage_rule

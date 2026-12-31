@@ -1,9 +1,11 @@
 set(PBD_CORE_TESTS
+    failing_allocations.cpp
     env_test.cpp
     env_parse_test.cpp
     peer_auth_test.cpp
     peer_recovery_test.cpp
     peer_message_test.cpp
+    exit_gate_rule_test.cpp
     confirmed_hash_test.cpp
     peer_message_conformance_test.cpp
     transport_rows_test.cpp
@@ -51,6 +53,7 @@ set(PBD_CORE_TESTS
     clip_hud_test.cpp
     advantage_tone_test.cpp
     display_shape_test.cpp
+    overlay_fit_test.cpp
     game_overlay_test.cpp
     presentation_rows_test.cpp
     settings_menu_test.cpp
@@ -66,8 +69,9 @@ set(PBD_CORE_TESTS
     practice_pause_test.cpp
     practice_takes_test.cpp
     practice_input_delay_test.cpp
-    practice_lesson_test.cpp
+    match_indicators_test.cpp
     practice_punish_test.cpp
+    practice_punish_popup_test.cpp
     practice_random_test.cpp
     practice_recording_guard_test.cpp
     practice_movement_test.cpp
@@ -88,6 +92,7 @@ set(PBD_CORE_TESTS
     search_badge_test.cpp
     set_command_test.cpp
     set_notices_test.cpp
+    auto_delay_test.cpp
     spectator_channel_test.cpp
     spectator_set_test.cpp
     spectator_start_test.cpp
@@ -99,6 +104,7 @@ set(PBD_CORE_TESTS
     player_seats_test.cpp
     select_band_test.cpp
     select_timer_test.cpp
+    hidden_selection_test.cpp
     vs_cards_test.cpp
     atrac_failure_test.cpp
     character_rule_test.cpp
@@ -114,6 +120,7 @@ set(PBD_CORE_TESTS
     frame_copy_test.cpp
     frame_tags_test.cpp
     freeze_lock_test.cpp
+    host_test.cpp
     host_timing_test.cpp
     install_argument_test.cpp
     lobby_next_set_test.cpp

@@ -156,6 +156,7 @@ try {
         source = $source
         base_commit = $lock.rpcs3_commit
         source_commit = $commit
+        submodules = $submodules
         visual_studio = $VisualStudioPath
         compiler = $compiler
         qt = $env:QTDIR
@@ -181,7 +182,7 @@ try {
     $preflight | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $logDirectory 'environment.json')
     $sourcePatch = Join-Path $logDirectory 'source.patch'
     # Git writes the file itself: PowerShell's pipe would change its encoding and line ends.
-    & git -C $source diff HEAD --binary "--output=$sourcePatch"
+    & git -C $source diff HEAD --binary --no-ext-diff --no-textconv --ignore-submodules=untracked --submodule=diff "--output=$sourcePatch"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot save the local changes' }
     Save-UntrackedSource $logDirectory
     # Some upstream projects call plain ninja, which otherwise ignores MSBuild's

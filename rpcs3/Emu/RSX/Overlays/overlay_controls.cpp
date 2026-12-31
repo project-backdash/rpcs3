@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-20 to 2026-12-21.
 #include "stdafx.h"
 #include "overlay_controls.h"
 

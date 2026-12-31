@@ -12,6 +12,10 @@
 #include <string_view>
 
 class ppu_thread;
+namespace pbd::session_runtime
+{
+	class match_pass;
+}
 namespace pbd::test
 {
 	struct local_fight_fixture;
@@ -67,13 +71,14 @@ namespace pbd
 		// The rounds whose start is known, one bit each, and the fight frame a round starts at.
 		u32 captured_rounds() const noexcept;
 		std::optional<u32> round_frame(u32 round) const noexcept;
+		bool can_take(u64 generation) const noexcept;
 		bool set_continuation(u64 generation, replay_continuation continuation) noexcept;
 		bool verify_sync(u32 boundary, u32 segment, u32 scene, u32 counter, u32 mask,
 			const std::array<u64, 3>& combat, bool verified, const std::function<void()>& before_refusal) noexcept;
 		u32 position() const noexcept;
 		u32 recorded_frame(u32 boundary) const noexcept;
 		u32 recorded_round(u32 boundary) const noexcept;
-		// The recorded game's input count: position() reaches it when the recording runs out.
+		// Number of recorded inputs. The last sampled position is count minus one. Playback reports its end separately.
 		u32 input_count() const noexcept;
 		// The players' names the recorded file saved, left and right, which the replayed game
 		// draws under the life bars; empty without a file, and for a live watcher's start, whose names come from the launcher.
@@ -113,6 +118,11 @@ namespace pbd
 		};
 		// The restore bridge re-executes its recorded boundary before the taken controller becomes live.
 		sample_result sample(u32 boundary, u32 scene, u32 counter, std::array<u16, 2>& input, u32& segment,
-			bool recorded_only = false) noexcept;
+			const session_runtime::match_pass& view, bool recorded_only = false, std::optional<u16> viewer = {}) noexcept;
+
+		static u16 continuation_word(std::optional<u16> viewer, auto read_pad) noexcept
+		{
+			return viewer ? *viewer : read_pad();
+		}
 	};
 } // namespace pbd

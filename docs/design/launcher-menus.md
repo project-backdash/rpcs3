@@ -10,19 +10,34 @@ repository.
 | `event-<generation>-<serial>.pbd` | emulator | The player's answer, `PBD-EVENT-1` |
 | `search.pbd` | launcher, replaced as often as needed | The search line, `PBD-SEARCH-1` |
 
-The folder must exist and its path must be absolute. The game reads `menu.pbd` every 8 ms and `search.pbd` every 250 ms, and only when the time
-of the last write has changed. A refused file is named in the log and the panel on screen stays. One
-mistake ends the set: a visible panel while the game picks fighters and stage by itself (`selection_menu_conflict`).
+Use an existing folder with an absolute path. The game polls `menu.pbd` every 8 ms and, during Practice, `search.pbd` every 250 ms.
+It rechecks even an unchanged timestamp. Invalid files leave the previous display in place. Repeated errors need
+not produce another log entry. During automatic selection a competing panel waits until selection releases the controls.
 
 Source: `rpcs3/Emu/PBD/core/display/pbd_game_overlay_parser.cpp`, `pbd_game_overlay.cpp` and
 `rpcs3/Emu/PBD/core/match/pbd_search_badge.cpp`.
 
-## Common rules
+## Practice failures
+
+Before closing a broken fight, the game atomically replaces `<PBD_MENU_CHANNEL>/practice-ended.json` in the same run
+folder as `practice-start.json` and `practice-start-result.json`. The entire record is
+`{"schema":"pbd-practice-ended-1","reason":"stage_load_failed"}`.
+
+| Reason | When the game writes it |
+| --- | --- |
+| `stage_load_failed` | The requested fight was invalid or timed out. |
+| `stage_load_partial` | A stage request failed after it started loading resources. |
+| `reset_failed` | The game's reset started but did not finish safely. |
+
+Exit Practice, a launcher stop, a portrait and a refused opening write no such file. A failed write only logs.
+The launcher can use the marker to keep a search running even when the process exits successfully.
+
+## Common rules for the panel, answers and search line
 
 - The first line is the name of the format. Every other line is `key=value`. Empty lines are allowed.
 - Parts of a value are separated by `|`. Texts are UTF-8. A control character, `|` or `%` inside a text is written as `%` and two hex digits, but
   a decoded text must not contain control characters either.
-- An unknown key, a repeated key or a value outside its limits refuses the whole file.
+- Unknown keys and out-of-range values invalidate the file. Only `row`, `game` and `base` may repeat in a menu.
 - `generation` grows with every new content. A file with the same or an older generation is ignored.
 - Lengths are bytes after decoding.
 
@@ -128,13 +143,12 @@ At most 256 bytes. A line under the life bars during Practice that shows how lon
 {"schema":"pbd-navigate-1","target":"launcher"}
 ```
 
-The game's own Settings menu ends the run through the launcher. The emulator writes this file to the path that `PBD_NAVIGATE_REQUEST` names, whole
-and moved into place. The launcher takes it and ends the game.
+The emulator publishes a complete request at `PBD_NAVIGATE_REQUEST` when the player chooses a destination in Settings.
 
-| `target` | Row | The launcher then |
+| `target` | Row | Requested action |
 | --- | --- | --- |
-| `launcher` | Return to Launcher | shows its main menu |
-| `quit` | Exit Game | closes too |
+| `launcher` | Return to Launcher | Open the main menu |
+| `quit` | Exit Game | Close the launcher |
 
 Without the switch the menu has neither row.
 
@@ -148,7 +162,7 @@ Source: `rpcs3/Emu/PBD/core/display/pbd_settings_launcher.cpp`.
 | `PBD_RANK_NAMES` | Names of the ranks in order, separated by `\|` | Up to 37 names of 1 to 24 printable ASCII characters. One wrong name discards all. |
 | `PBD_NOTICE_ART` | Folder with the pictures of the notices | PNG, up to 4 MiB each. `version.txt` must hold `pbd-notice-art-2`. |
 
-The folders are absolute paths. The launcher fills them at its setup. A missing one is looked for again when a new panel or a
+The folders are absolute paths. A missing one is looked for again when a new panel or a
 `vs_cards` command arrives, at most every ten seconds. Without a badge the plate shows the name of the rank, and without a name no words.
 
 ## Tests

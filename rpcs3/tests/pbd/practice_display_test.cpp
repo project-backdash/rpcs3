@@ -1,15 +1,19 @@
 #include "pbd_test.h"
+#include "release_on_exit.h"
 
 #include "Emu/PBD/core/display/pbd_control_bar.h"
 #include "Emu/PBD/core/practice/pbd_practice_display_model.h"
 #include "Emu/PBD/core/practice/pbd_practice_frame_model.h"
+#include "Emu/PBD/core/practice/pbd_practice_indicators.h"
 #include "Emu/PBD/core/practice/pbd_practice_presentation.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <latch>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -58,6 +62,11 @@ PBD_TEST(PbdPracticeDisplay, AReaderGetsItsOwnCopyOfTheView)
 	check(loaded.toast == "Situation saved" && loaded.fighters[0].damage == 12u, "publisher must copy caller-owned data");
 	loaded.toast.clear();
 	check(pbd::practice::load().toast == "Situation saved", "loaded view must not mutate shared data");
+	check(!pbd::practice::open_menu().open, "a fight without its menu");
+	original.native_menu = true;
+	original.menu_generation = 7;
+	pbd::practice::publish(original);
+	check(pbd::practice::open_menu().open && pbd::practice::open_menu().generation == 7, "the open menu and which one it is");
 	pbd::practice::publish({});
 }
 
@@ -167,6 +176,14 @@ PBD_TEST(PbdPracticeDisplay, HitsAndComboDamageFollowTheLatestCombo)
 	check(!juggle.active, "and a longer pause ends it");
 	juggle.reset();
 	check(!juggle.active && juggle.hits == 0 && juggle.damage == 0, "a restart clears it");
+	combo_tracker stomped;
+	stomped.frame(10, false);
+	stomped.frame(8, false);
+	stomped.ground();
+	stomped.ground();
+	check(!stomped.active && stomped.hits == 2 && stomped.damage == 18, "hits on the floor are no part of the combo before them");
+	stomped.frame(5, false);
+	check(stomped.active && stomped.hits == 1 && stomped.damage == 5, "a hit that lifts them again starts its own count");
 	combo_tracker stuck;
 	stuck.frame(10, false);
 	for (std::uint32_t f = 0; f < pbd::practice::combo_cap_frames; ++f)
@@ -175,6 +192,20 @@ PBD_TEST(PbdPracticeDisplay, HitsAndComboDamageFollowTheLatestCombo)
 	stuck.frame(0, false);
 	stuck.frame(6, false);
 	check(stuck.active && stuck.hits == 1 && stuck.damage == 6, "a reading stuck away from rest ends the combo at the cap");
+	// Ganryu's u/f+1 on a crouching dummy, then d/f+2: the stagger can guard before the second hit lands.
+	combo_tracker stagger;
+	stagger.frame(15, false);
+	for (int f = 0; f < 39; ++f)
+		stagger.frame(0, false);
+	stagger.frame(20, false, true);
+	check(stagger.active && stagger.hits == 1 && stagger.damage == 20, "a hit the dummy could have guarded starts a new combo");
+	stagger.frame(8, false);
+	check(stagger.hits == 2 && stagger.damage == 28, "and the next one it could not guard joins it");
+	stagger.wall(1);
+	check(stagger.hits == 2 && stagger.damage == 29, "the wall adds its damage without a hit");
+	stagger.reset();
+	stagger.wall(1);
+	check(!stagger.active && !stagger.damage, "and starts no combo of its own");
 }
 
 PBD_TEST(PbdPracticeDisplay, ThePanelsNeverCoverTheGamesHudOrEachOther)
@@ -240,28 +271,63 @@ PBD_TEST(PbdPracticeDisplay, AReaderNeverSeesHalfAPublication)
 {
 	pbd::practice::publish({});
 	std::atomic<bool> done{false}, coherent{true};
-	std::thread writer([&]
+	std::latch first{1}, sampled{1};
+	std::jthread writer([&]
 		{
-			for (std::uint32_t generation = 1; generation <= 1000; ++generation)
+			pbd::test::release_on_exit published([&] { first.count_down(); });
+			const bool completed = pbd::try_optional([&]
 			{
-				pbd::practice::snapshot value;
-				value.active = true;
-				value.menu_generation = generation;
-				value.section = std::to_string(generation);
-				value.fighters[0].damage = generation;
-				value.fighters[1].damage = generation;
-				pbd::practice::publish(value);
-			}
+				for (std::uint32_t generation = 1; generation <= 1000; ++generation)
+				{
+					pbd::practice::snapshot value;
+					value.active = true;
+					value.menu_generation = generation;
+					value.section = std::to_string(generation);
+					value.fighters[0].damage = generation;
+					value.fighters[1].damage = generation;
+					pbd::practice::publish(value);
+					if (generation == 1)
+					{
+						published.finish();
+						sampled.wait();
+					}
+				}
+			});
+			if (!completed)
+				coherent.store(false);
 			done.store(true);
 		});
+	pbd::test::release_on_exit unblock([&] { sampled.count_down(); });
+	first.wait();
 	do
 	{
 		const auto value = pbd::practice::load();
+		if (!sampled.try_wait())
+		{
+			check(value.active && value.menu_generation == 1);
+			unblock.finish();
+		}
 		if (value.active && (value.section != std::to_string(value.menu_generation) ||
 								value.fighters[0].damage != value.menu_generation || value.fighters[1].damage != value.menu_generation))
 			coherent.store(false);
 	} while (!done.load());
 	writer.join();
+	const auto last = pbd::practice::load();
+	check(last.active && last.menu_generation == 1000 && last.section == "1000" &&
+		last.fighters[0].damage == 1000 && last.fighters[1].damage == 1000);
 	check(coherent.load(), "reader must receive one coherent generation during concurrent publication");
 	pbd::practice::publish({});
+}
+
+PBD_TEST(PbdPracticeDisplay, OnlyTheStockCounterAndComboLettersMakeRoomForTheIndicators)
+{
+	// COUNTER, then the combo's caption and digits, then its one- to four-digit forms.
+	const std::vector<std::uint64_t> hidden{0x2fa94, 0x2faa8, 0x2fc78, 0x2fca8, 0x2fcc4, 0x2fce0, 0x2fd14, 0x2fd38, 0x2fd44, 0x2fd58,
+		0x2fd6c, 0x3006c, 0x30090, 0x300a0, 0x300b0, 0x3010c, 0x3017c};
+	std::vector<std::uint64_t> found;
+	// Every call in the code that draws Attack Data; its other rows are among them.
+	for (std::uint64_t returns_to = 0x2e000; returns_to < 0x31000; returns_to += 4)
+		if (pbd::practice::punish::stock_indicator(returns_to))
+			found.push_back(returns_to);
+	pbd::test::check(found == hidden);
 }

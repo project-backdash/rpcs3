@@ -1,4 +1,3 @@
-#include "stdafx.h"
 #include "Emu/PBD/core/util/pbd_host.h"
 
 #include <chrono>

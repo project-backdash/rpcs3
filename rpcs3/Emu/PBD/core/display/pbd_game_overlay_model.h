@@ -281,7 +281,7 @@ namespace pbd::game_overlay
 
 	// One read of this PC's controller word `pad` by the shared panel (at a fresh boundary, and on every poll while a panel holds
 	// one). The read that finds every button up ends the hold but navigates nothing, so the next press is a fresh edge.
-	claim_read read_claim(bool ignore_until_release, std::uint16_t pad, bool visible, bool selector_owns) noexcept;
+	claim_read read_claim(bool ignore_until_release, std::uint16_t pad, bool visible, bool selector_owns, bool settings_owns = false) noexcept;
 
 	// Whether a newly read panel takes this PC's controller. With a second PC a hidden panel that replaces a shown one
 	// does too, because the press that chose may still be down when it arrives.

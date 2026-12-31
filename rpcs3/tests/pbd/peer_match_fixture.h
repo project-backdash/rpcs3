@@ -89,7 +89,6 @@ namespace pbd::test
 			engine.rows.peer_remote_arrival.fill(-1);
 			match.peer.enabled = true;
 			engine.session.enabled = true;
-			match.peer.phase.delay_on = false;
 			match.peer.link.auth.retire();
 			match.peer.window_begin = 10;
 			match.lobby.channel = std::make_unique<set_channel::channel>(directory, lobby_test_state::identity());

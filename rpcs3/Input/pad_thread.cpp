@@ -1,4 +1,6 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
+#include <shared_mutex>
 #include "pad_thread.h"
 #include "pbd_controller_ports.h"
 #include "pbd_pad_session.h"
@@ -314,8 +316,6 @@ void pad_thread::apply_copilots()
 		return (value - 128) / 127.0f;
 	};
 
-	std::lock_guard lock(pad::g_pad_mutex);
-
 	for (auto& pad : m_pads)
 	{
 		if (!pad || !pad->is_connected())
@@ -409,6 +409,8 @@ void pad_thread::apply_copilots()
 
 void pad_thread::update_pad_states()
 {
+	std::unique_lock lock(pad::g_pad_mutex);
+	const auto previous = m_pads_connected;
 	for (usz i = 0; i < m_pads.size(); i++)
 	{
 		const auto& pad = m_pads[i];
@@ -431,14 +433,16 @@ void pad_thread::update_pad_states()
 			}
 		}
 
-		const bool connected = pad && !pad->is_fake_pad && pad->is_connected();
+		m_pads_connected[i] = pad && !pad->is_fake_pad && pad->is_connected();
+	}
 
-		if (m_pads_connected[i] == connected)
-			continue;
-
-		pad_state_notify_state_change(i, connected ? CELL_PAD_STATUS_CONNECTED : CELL_PAD_STATUS_DISCONNECTED);
-
-		m_pads_connected[i] = connected;
+	// The connection callback can itself take the pad lock during startup.
+	const auto current = m_pads_connected;
+	lock.unlock();
+	for (usz i = 0; i < current.size(); i++)
+	{
+		if (previous[i] != current[i])
+			pad_state_notify_state_change(i, current[i] ? CELL_PAD_STATUS_CONNECTED : CELL_PAD_STATUS_DISCONNECTED);
 	}
 }
 
@@ -455,7 +459,7 @@ void pad_thread::operator()()
 
 	bool mode_changed = true;
 
-	atomic_t<pad_handler_mode> pad_mode{g_cfg.io.pad_mode.get()};
+	atomic_t<pad_handler_mode> pad_mode{pbd::pads::handler_mode(!!m_pbd_takeover, g_cfg.io.pad_mode.get())};
 	std::vector<std::unique_ptr<named_thread<std::function<void()>>>> threads;
 
 	const auto stop_threads = [&threads]()
@@ -584,7 +588,7 @@ void pad_thread::operator()()
 
 		// Update variables
 		const bool needs_reset = pad::g_reset && pad::g_reset.exchange(false);
-		const pad_handler_mode new_pad_mode = g_cfg.io.pad_mode.get();
+		const pad_handler_mode new_pad_mode = pbd::pads::handler_mode(!!m_pbd_takeover, g_cfg.io.pad_mode.get());
 		mode_changed |= new_pad_mode != pad_mode.exchange(new_pad_mode);
 
 		// Reset pad handlers if necessary
@@ -625,70 +629,40 @@ void pad_thread::operator()()
 			}
 		}
 
-		apply_copilots();
+		pbd::pads::publish_reports(pad::g_pad_mutex, [this] { apply_copilots(); }, [this]
+			{
+				if (m_pbd_takeover)
+					m_pbd_takeover->hold_new_player(m_pads[0]);
+			});
 		pbd_update_controllers(); // Not under the pad lock: finding devices and reading settings must not hold up the game's reads.
 
+		const auto ports = pbd::match_pad::snapshot(m_pads, pad::g_pad_mutex);
 		if (Emu.IsRunning())
 		{
 			update_pad_states();
 
 			// Apply mouse-based gyro emulation.
 			// Intentionally bound to Player 1 only.
-			m_mouse_gyro.apply_gyro(m_pads[0]);
+			m_mouse_gyro.apply_gyro(ports[0]);
 		}
-
-		m_info.now_connect = connected_devices + num_ldd_pad + (m_pbd_ports ? m_pbd_ports->connected() : 0);
 
 		// The ignore_input section is only reached when a dialog was closed and the pads are still intercepted.
 		// As long as any of the listed buttons is pressed, cellPadGetData will ignore all input (needed for Hotline Miami).
 		// ignore_input was added because if we keep the pads intercepted, then some games will enter the menu due to unexpected system interception (tested with Ninja Gaiden Sigma).
-		if (m_info.ignore_input && !(m_info.system_info & CELL_PAD_INFO_INTERCEPTED))
-		{
-			bool any_button_pressed = false;
-
-			for (usz i = 0; i < m_pads.size() && !any_button_pressed; i++)
-			{
-				const auto& pad = m_pads[i];
-
-				if (!pad->is_connected())
-					continue;
-
-				for (const Button& button : pad->m_buttons)
-				{
-					if (button.m_pressed && (
-						(button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 && (
-							button.m_outKeyCode == CELL_PAD_CTRL_START ||
-							button.m_outKeyCode == CELL_PAD_CTRL_SELECT)) ||
-						(button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL2 && (
-							button.m_outKeyCode == CELL_PAD_CTRL_CROSS ||
-							button.m_outKeyCode == CELL_PAD_CTRL_CIRCLE ||
-							button.m_outKeyCode == CELL_PAD_CTRL_TRIANGLE ||
-							button.m_outKeyCode == CELL_PAD_CTRL_SQUARE))
-						))
-					{
-						any_button_pressed = true;
-						break;
-					}
-				}
-			}
-
-			if (!any_button_pressed)
-			{
-				m_info.ignore_input = false;
-			}
-		}
+		pbd::pads::release_dialog(pad::g_pad_mutex, m_info, m_pads, connected_devices + num_ldd_pad + (m_pbd_ports ? m_pbd_ports->connected() : 0));
 
 		// Handle home menu if requested
 		if (!is_vsh && !m_home_menu_open && Emu.IsRunning())
 		{
 			bool ps_button_pressed = false;
 
-			for (usz i = 0; i < m_pads.size() && !ps_button_pressed; i++)
+			std::shared_lock report_lock(pad::g_pad_mutex);
+			for (usz i = 0; i < ports.size() && !ps_button_pressed; i++)
 			{
 				if (i > 0 && g_cfg.io.lock_overlay_input_to_player_one)
 					break;
 
-				const auto& pad = m_pads[i];
+				const auto& pad = ports[i];
 
 				if (!pad->is_connected())
 					continue;
@@ -701,7 +675,7 @@ void pad_thread::operator()()
 					break;
 				}
 
-				for (const Button& button : pad->m_buttons)
+				for (const ButtonExternal& button : pad->m_buttons_external)
 				{
 					if (button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 && button.m_outKeyCode == CELL_PAD_CTRL_PS && button.m_pressed)
 					{
@@ -711,6 +685,7 @@ void pad_thread::operator()()
 				}
 			}
 
+			report_lock.unlock();
 			// Make sure we call this function only once per button press
 			if ((ps_button_pressed && !m_ps_button_pressed) || pad::g_home_menu_requested.exchange(false))
 			{
@@ -755,27 +730,28 @@ void pad_thread::operator()()
 			u64 timestamp = get_system_time();
 			u32 pressed_mask = 0;
 
-			for (usz i = 0; i < m_pads.size(); i++)
+			// Pads keep working while the window is unfocused, so a START held for another game also reaches a parked
+			// standby game. That pause is held on purpose, and only the standby's activation resumes it.
+			if (!pbd::held_presentation::output().parked())
 			{
-				const auto& pad = m_pads[i];
-
-				if (!pad->is_connected())
-					continue;
-
-				for (const Button& button : pad->m_buttons)
+				std::shared_lock report_lock(pad::g_pad_mutex);
+				for (usz i = 0; i < ports.size(); i++)
 				{
-					if (button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 && button.m_outKeyCode == CELL_PAD_CTRL_START && button.m_pressed)
+					const auto& pad = ports[i];
+
+					if (!pad->is_connected())
+						continue;
+
+					for (const ButtonExternal& button : pad->m_buttons_external)
 					{
-						pressed_mask |= 1u << i;
-						break;
+						if (button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 && button.m_outKeyCode == CELL_PAD_CTRL_START && button.m_pressed)
+						{
+							pressed_mask |= 1u << i;
+							break;
+						}
 					}
 				}
 			}
-
-			// Pads keep working while the window is unfocused, so a START held for another game also reaches a parked
-			// standby game. That pause is held on purpose, and only the standby's activation resumes it.
-			if (pbd::held_presentation::output().parked())
-				pressed_mask = 0;
 
 			m_mask_start_press_to_resume &= pressed_mask;
 

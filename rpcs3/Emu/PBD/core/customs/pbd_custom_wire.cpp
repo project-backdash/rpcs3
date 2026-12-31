@@ -11,6 +11,8 @@ namespace pbd::custom_wire
 {
 	namespace
 	{
+		constexpr u8 maximum_wire_colour = 11;
+
 		bool empty(std::span<const u8, look_bytes> value)
 		{
 			return std::all_of(value.begin(), value.end(), [](u8 byte)
@@ -41,7 +43,7 @@ namespace pbd::custom_wire
 		for (u32 part = 0; part < colour_parts; ++part)
 		{
 			const u8 colour = value[9 + part];
-			if (colour != 0xff && colour > 11)
+			if (colour != 0xff && colour > maximum_wire_colour)
 				return {};
 			out.colours[part] = static_cast<s8>(colour);
 		}
@@ -92,21 +94,21 @@ namespace pbd::custom_wire
 		return {};
 	}
 
-	std::optional<drawn> resolve(const pick& value, u32 row)
+	std::optional<drawn> resolve(u32 slot, std::span<const u8> table, u32 row)
 	{
-		if (!value.slot || value.slot > slot_count || row > pbd::supported_game::max_character_row || value.table.empty() ||
-			value.table.size() > maximum_bytes || value.table.size() % block_bytes)
+		if (!slot || slot > slot_count || row > pbd::supported_game::max_character_row || table.empty() ||
+			table.size() > maximum_bytes || table.size() % block_bytes)
 			return {};
 		std::optional<drawn> out;
-		for (std::size_t block = 0; block < value.table.size(); block += block_bytes)
+		for (std::size_t block = 0; block < table.size(); block += block_bytes)
 		{
-			const auto at = block + (value.slot - 1) * look_bytes;
-			if (value.table[at] != row)
+			const auto at = block + (slot - 1) * look_bytes;
+			if (table[at] != row)
 				continue;
 			if (out)
 				return {};
-			drawn found{value.slot};
-			std::copy_n(value.table.data() + at, look_bytes, found.value.begin());
+			drawn found{slot};
+			std::copy_n(table.data() + at, look_bytes, found.value.begin());
 			if (!unpack(found.value))
 				return {};
 			out = found;
@@ -114,41 +116,48 @@ namespace pbd::custom_wire
 		return out;
 	}
 
-	std::array<std::optional<look>, slot_count> choices(const std::vector<u8>& table, u32 fighter)
+	std::optional<drawn> resolve(const pick& value, u32 row)
 	{
-		std::array<std::optional<look>, slot_count> out{};
+		return resolve(value.slot, value.table, row);
+	}
+
+	std::array<std::optional<look>, 2 * slot_count> choices(const std::vector<u8>& table, u32 fighter)
+	{
+		std::array<std::optional<look>, 2 * slot_count> out{};
 		for (u32 slot = 1; slot <= slot_count; ++slot)
-		{
-			bool ambiguous = false;
 			for (u32 row = 0; row < custom_look::selectable_rows; ++row)
 			{
 				const auto* entry = catalogue_row(row);
-				if (!entry || entry->fighter != fighter)
+				if (!entry || !entry->dressable || entry->fighter != fighter)
 					continue;
-				if (const auto found = resolve({slot, table}, row))
-					if (const auto normal = normalise(*unpack(found->value)))
-					{
-						ambiguous = ambiguous || out[slot - 1].has_value();
-						out[slot - 1] = normal;
-					}
+				const auto found = resolve(slot, table, row);
+				if (!found)
+					continue;
+				const auto normal = normalise(*unpack(found->value));
+				if (!normal)
+					continue;
+				auto& first = out[slot - 1];
+				if (!first)
+					first = normal;
+				else if (first->row == kuma_row && row == panda_row)
+					out[slot_count + slot - 1] = normal;
+				else
+				{
+					// Only the two bears own separate slots. Leave a conflicting slot out altogether.
+					first.reset();
+					out[slot_count + slot - 1].reset();
+					break;
+				}
 			}
-			if (ambiguous)
-				out[slot - 1].reset();
-		}
 		return out;
-	}
-
-	std::string hex(const bytes& value)
-	{
-		return pbd::json::lower_hex(value);
 	}
 
 	json drawn_json(const drawn& value)
 	{
-		return json::object({{"slot", json::number(value.slot)}, {"bytes", json::string(hex(value.value))}});
+		return json::object({{"slot", json::number(value.slot)}, {"bytes", json::string(pbd::json::lower_hex(value.value))}});
 	}
 
-	std::optional<drawn> read_drawn(const json* value, u32 row)
+	std::optional<drawn> read_drawn(const json* value, std::optional<u32> row)
 	{
 		if (!value || value->kind != pbd::json::json_kind::object || value->fields.size() != 2)
 			return {};
@@ -159,7 +168,9 @@ namespace pbd::custom_wire
 			return {};
 		if (!pbd::json::parse_lower_hex(text->text, out.value))
 			return {};
-		return out.value[0] == row && unpack(out.value) ? std::optional(out) : std::nullopt;
+		if (row ? out.value[0] != *row : out.value[0] >= custom_look::selectable_rows)
+			return {};
+		return unpack(out.value) ? std::optional(out) : std::nullopt;
 	}
 
 	bool capsule_matches(const json& capsule, const std::array<u32, 2>& rows, const pair& expected)
@@ -192,7 +203,7 @@ namespace pbd::custom_wire
 			if (const auto* value = players->items[side].find("look"))
 			{
 				const auto drawn = read_drawn(value, row);
-				if (!drawn || resolve({drawn->slot, tables[side]}, row) != drawn)
+				if (!drawn || resolve(drawn->slot, tables[side], row) != drawn)
 					return false;
 			}
 		}

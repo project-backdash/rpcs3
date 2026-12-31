@@ -4,11 +4,13 @@
 // or invalid picture falls back to lettering alone.
 
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
+#include "Emu/PBD/core/match/pbd_search_badge.h"
 
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +33,7 @@ namespace pbd::notice_art
 		placement_match,
 		new_challenger,
 		select_flames,
+		match_font, // optional local font 3 masks, no substitute lettering
 		// lamps-<total>-<lit>[-flash], for a total of 4 or 5 sets: lit 0..total, and 1..total with the flash.
 		lamps_first
 	};
@@ -67,25 +70,37 @@ namespace pbd::notice_art
 		bool recipe = false; // version.txt matched
 		u32 found = 0;
 	};
-	folder read_folder(const std::filesystem::path& directory);
+	folder read_folder(const std::filesystem::path& directory, folder held = {});
 
-	// PBD_NOTICE_ART: the launcher's folder of notice pictures; empty when it names none.
-	inline std::filesystem::path directory()
+	// One reader for setup and later requests. It owns its files and cache until its last read returns.
+	class cache
 	{
-		return pbd::configuration::current().path("PBD_NOTICE_ART");
-	}
+		struct state;
+		std::shared_ptr<state> data;
 
-	// Takes from `read` the pictures `held` lacks; whether it took any. A picture already held is kept.
-	bool take_missing(folder& held, const folder& read) noexcept;
+	public:
+		using reader = std::function<bytes(u32)>;
+		cache();
+		cache(const cache&) = delete;
+		~cache();
+		void start(std::filesystem::path pictures, std::filesystem::path badges, reader source = {}, bool search = false);
+		// Only the calling session publishes a completed search read. Never wait for a file here.
+		std::string poll_search(const std::shared_ptr<search_badge::reader>& from, std::chrono::steady_clock::time_point now);
+		// True when a missing file needs another pass.
+		bool retry(std::chrono::steady_clock::time_point now);
+		bytes get(u32 id) const;
+		bytes rank_badge(u32 rank) const;
+		std::uint64_t revision() const noexcept;
+		// Tests can observe a completed read pass even while releasing the cache.
+		std::function<void()> idle_wait() const;
+	};
 
-	// The process's pictures. A held game can start before the launcher fills the folder, so missing pictures are
-	// looked for again.
-
-	// Reads the folder the first time it is called; returns what it read then (for the log), or nothing on later calls.
-	std::optional<folder> load();
-	// Looks again, at most every ten seconds, for pictures still missing. Returns the folder when this look found more.
-	std::optional<folder> retry(std::chrono::steady_clock::time_point now);
+	void load(bool search = false) noexcept;
+	std::string poll_search(const std::shared_ptr<search_badge::reader>& from, std::chrono::steady_clock::time_point now);
+	void retry(std::chrono::steady_clock::time_point now);
 	bytes get(u32 id);
 	bytes get(picture id);
 	bytes rank_badge(u32 rank);
+	// Moves when a picture arrives, which can be after the notice it belongs to was first drawn.
+	std::uint64_t revision() noexcept;
 } // namespace pbd::notice_art

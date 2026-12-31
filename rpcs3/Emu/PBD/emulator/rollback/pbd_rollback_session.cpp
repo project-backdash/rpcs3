@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/core/display/pbd_match_indicator_view.h"
 #include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/rollback/pbd_row_records.h"
@@ -35,10 +36,30 @@ pbd::rollback_session::~rollback_session()
 		m_practice->store.reset();
 }
 
-void pbd::rollback_session::finish_lobby_leave()
+void pbd::rollback_session::finish_channels()
 {
+	// The writer or its watch runs this after the owner leaves. Without either, teardown does it after all threads join.
+	if (!m_engine || std::exchange(m_channels_finished, true))
+		return;
+	if (m_spectator->channel)
+	{
+		// Keep a more precise in-channel refusal or the player's own close, which the launcher does not restart.
+		auto& watch = *m_spectator->channel;
+		if (watch.healthy())
+		{
+			const u32 reason = m_engine->reason.load();
+			if (reason == emulation_stopped && m_match->lobby.end.window_close)
+				watch.close("window_closed");
+			else
+				watch.refuse(end_code(reason, m_engine->setup_failure, m_engine->guard_failure.load()));
+		}
+		if (!watch.flush())
+			pbd_session_log.error("Spectator final report could not be written.");
+	}
+	if (m_match->lobby.set && !m_match->lobby.set->write_refusal())
+		pbd_session_log.error("Lobby set: the final refusal could not be written.");
 	// Classify the first termination request using its saved peer status, then publish after the channel's owner has drained.
-	if (m_engine && m_match->lobby.set && !m_match->lobby.leave_decided.exchange(true))
+	if (m_match->lobby.set && !m_match->lobby.leave_decided.exchange(true))
 	{
 		auto facts = m_match->lobby.end;
 		// Without the failstop receiver nothing here watches the other PC, so the quit stands as made.
@@ -48,7 +69,7 @@ void pbd::rollback_session::finish_lobby_leave()
 			const char* cause = facts.window_close                            ? "window_closed" :
 			                    m_engine->session.pending_end == user_stopped ? "start_select" :
 			                                                                    "stop_request";
-			if (m_match->lobby.set->leave_seat(cause))
+			if (m_match->lobby.set->leave_seat(cause) && m_match->lobby.channel->flush())
 				pbd_session_log.warning("Lobby set: this player left the set (%s); leave_seat written.", cause);
 			else
 				pbd_session_log.error("Lobby set: the leave_seat event for %s could not be written.", cause);
@@ -61,18 +82,11 @@ void pbd::rollback_session::finish_lobby_leave()
 
 void pbd::rollback_session::finish_hud()
 {
+	pbd::match_indicators::output.clear();
 	pbd::replay_viewer::presentation.enabled.store(0, std::memory_order_relaxed);
 	pbd::replay_viewer::pointer_ui.clear();
 	if (m_engine && m_match->lobby.selection)
-	{
-		auto panel = pbd::game_overlay::load();
-		if (panel.selection_transition)
-		{
-			panel.selection_transition = false;
-			panel.visible = false;
-			pbd::game_overlay::publish(panel);
-		}
-	}
+		pbd::game_overlay::hide_selection();
 	g_pbd_tick_undo_enabled.store(false, std::memory_order_release);
 	// A correction clears these when it is done. One cut short by a failed guard, the match's end or a stop never
 	// does, because observe() returns early from then on, and they would stay set for the rest of the process.
@@ -161,7 +175,7 @@ void pbd::rollback_session::send_session_end(u32 reason)
 	{
 		auto& link = m_match->peer.link;
 		std::lock_guard socket_lock(link.socket_mutex);
-		if (m_engine->session.enabled && m_match->peer.enabled && m_engine->session.failstop && link.socket_handle != ~u64{0} &&
+		if (m_engine->session.enabled && m_match->peer.enabled && m_engine->session.failstop && (link.socket_handle != ~u64{0} || link.end_transport) &&
 			!m_engine->session.end_sent.exchange(true))
 		{
 			const auto message = pbd::peer_message::encode_end({m_match->peer.role, m_match->peer.session, reason, pbd::fn_hook::current_tick.load()});
@@ -170,17 +184,23 @@ void pbd::rollback_session::send_session_end(u32 reason)
 				// Each datagram has its own sequence: one that comes by a path the other PC refuses must not use up another's.
 				std::array<u8, pbd::peer_auth::maximum_bytes> authenticated;
 				if (const auto size = link.auth.send(message, authenticated))
-					link.send(std::span(authenticated).first(size), endpoint);
+				{
+					const auto bytes = std::span(authenticated).first(size);
+					if (link.end_transport)
+						link.end_transport(bytes, endpoint);
+					else
+						link.send(bytes, endpoint);
+				}
 			};
 			const auto epoch = link.auth.epoch();
 			for (u32 notice = 0; notice < notices; ++notice)
 			{
 				if (notice)
-					std::this_thread::sleep_for(notice_interval);
+					link.wait_between_notices(notice_interval);
 				notify(link.target.load());
 				if (const auto candidate = link.recovery.probe(epoch))
 					notify(*candidate);
-				if (const auto previous = link.recovery.previous(epoch, session_us()))
+				if (const auto previous = link.recovery.previous(epoch, link.end_time_us()))
 					notify(*previous);
 			}
 		}
@@ -189,7 +209,7 @@ void pbd::rollback_session::send_session_end(u32 reason)
 }
 
 bool pbd::session_runtime::write_peer_stop(peer_state::link_state& link, u32 role, u32 session, const std::filesystem::path& directory, const char* reason,
-	u32 remote_reason, u32 remote_tick, u64 last_valid_us) noexcept
+	u32 remote_reason, u32 remote_tick, u64 last_valid_us, const std::function<bool()>& current) noexcept
 {
 	// The receiver's silence, recovery and end watches and the record writer's stall watch share one record. The first one
 	// written stands; a record that cannot be written leaves the next notice free to try.
@@ -211,8 +231,20 @@ bool pbd::session_runtime::write_peer_stop(peer_state::link_state& link, u32 rol
 		// record in the same folder is replaced.
 		const auto path = pbd::env::to_utf8(directory / "session-peer-stop.json");
 		fs::pending_file out(path);
-		if (!out.file || out.file.write_checked(text.data(), text.size()) != text.size() || !out.commit(true, true))
+		bool withdrawn = false;
+		const auto publish = [&]
+		{
+			withdrawn = current && !current();
+			return !withdrawn;
+		};
+		if (!out.file || out.file.write_checked(text.data(), text.size()) != text.size() || !out.commit(true, true, publish))
+		{
+			if (!withdrawn && !link.stop_failure_logged.exchange(true))
+				pbd_session_log.error("Peer stop record not written: file open, write or commit failed.");
 			return false;
+		}
+		// The host can act on a committed timeout even if traffic resumes before the next poll.
+		link.stop_noticed.store(true, std::memory_order_release);
 		link.stop_recorded.store(true, std::memory_order_release);
 		return true;
 	}
@@ -233,18 +265,6 @@ void pbd::rollback_session::restore_session_presentation()
 		pbd::host_pace::put_back(m_engine->pacing);
 	if (m_engine && m_spectator->channel)
 	{
-		// The watch ends with the session's first end and its code; the player's own close is a stop the launcher does
-		// not restart.
-		auto& watch = *m_spectator->channel;
-		if (watch.healthy())
-		{
-			const u32 reason = m_engine->reason.load();
-			if (reason == emulation_stopped && m_match->lobby.end.window_close)
-				watch.close("window_closed");
-			else
-				watch.refuse(end_code(reason, m_engine->setup_failure, m_engine->guard_failure.load()));
-			watch.flush();
-		}
 		rsx::set_native_ui_flip();
 		g_disable_frame_limit = m_spectator->saved_frame_limit_disabled;
 		m_engine->pacing.skip_draws.store(m_spectator->saved_skip_draws, std::memory_order_release);
@@ -280,27 +300,35 @@ void pbd::rollback_session::restore_session_presentation()
 		m_engine->writes.release();
 }
 
-void pbd::session_runtime::finish(rollback_engine& engine, peer_match& match, u32 reason) noexcept
+void pbd::session_runtime::finish(rollback_engine& engine, peer_match& match, u32 reason, const char* guard, guard_record record) noexcept
 {
 	// Host and output threads may request termination while the owner is still running.
-	// Stop accepting callbacks before publishing the reason; read owner state only after thread joins.
+	// Stop accepting callbacks before publishing the reason. The writer also waits for the last callback to leave.
 	engine.active.store(false);
+	std::lock_guard lock(match.lobby.end_mutex);
+	if (engine.reason.load() != collecting)
+		return;
+	if (guard)
+		(record == guard_record::code ? engine.guard_failure : engine.guard_detail).store(guard);
 	if (reason == guard_failed && match.peer.fault)
 	{
 		const char* missing = nullptr;
 		engine.guard_failure.compare_exchange_strong(missing, match.peer.fault);
 	}
-	pbd::lobby_set::end_facts facts;
+	auto& facts = match.lobby.end;
 	facts.user_stop = reason == user_stopped;
 	facts.window_close = reason == emulation_stopped && pbd::session_mode::window_closed_by_player();
 	facts.still_collecting = true;
 	facts.peer_ended = match.peer.link.stop_noticed.load(std::memory_order_acquire);
 	facts.peer_heard_us = match.peer.link.last_valid_us.load(std::memory_order_acquire);
-	facts.now_us = session_us();
-	u32 expected = collecting;
-	// Gather only atomic facts before reception can stop. The winning caller owns this snapshot until all callers join.
-	if (engine.reason.compare_exchange_strong(expected, reason))
-		match.lobby.end = facts;
+	facts.now_us = match.peer.link.end_time_us();
+	engine.reason.store(reason);
+}
+
+void pbd::session_runtime::defer_guard_end(rollback_engine& engine, const char* name) noexcept
+{
+	engine.session.pending_end = guard_failed;
+	engine.guard_failure.store(name);
 }
 
 void pbd::rollback_session::finish(u32 reason) noexcept
@@ -317,18 +345,18 @@ void pbd::rollback_session::finalize() noexcept
 	// A checkpoint load may retire a callback before the resident replay starts.
 	if (m_engine)
 		pbd::held_presentation::output().end();
-	finish_lobby_leave();
+	finish_channels();
 	finish_hud();
 	pbd::move_observer::finish();
-	if (pbd::fn_hook::requested())
-		pbd::fn_hook::write_report(m_engine ? m_engine->checkpoint.capture_directory : std::filesystem::path());
-	write_audio_health();
+	const std::filesystem::path empty;
+	pbd::fn_hook::write_report(m_engine ? m_engine->checkpoint.capture_directory : empty);
+	pbd::try_optional([&] { write_audio_health(); });
 	if (m_engine && m_practice->enabled)
 		m_practice->inputs.flush();
-	write_dummy_health();
-	if (m_engine && m_engine->match_summary.active)
-		session_runtime::finish_match_summary(*m_engine, m_match->peer, false);
-	write_input_policy();
+	pbd::try_optional([&] { write_dummy_health(); });
+	if (m_engine)
+		m_engine->drain_match_summaries(&m_match->peer);
+	pbd::try_optional([&] { write_input_policy(); });
 	if (m_engine)
 		session_runtime::write_host_timing(m_engine->host_timing, m_engine->correction, m_engine->writes, m_engine->next_index, m_match->peer.prediction, true);
 	send_session_end(reason);
@@ -369,7 +397,7 @@ void pbd::rollback_session::operator=(thread_state state) noexcept
 		if (m_engine)
 		{
 			m_match->peer.rx.stop.store(true, std::memory_order_release);
-			m_match->lobby.return_watch.request_stop();
+			m_match->lobby.return_stop.request_stop();
 		}
 		if (state != thread_state::aborting && m_engine && m_match->peer.rx.thread.joinable())
 			m_match->peer.rx.thread.join();
@@ -414,12 +442,14 @@ void pbd::rollback_session::park_after_end(ppu_thread& ppu) noexcept
 	// The host ends the process while the owner is parked, so finalize() never runs. The end notice goes out here, or from the
 	// record writer when that comes to it first; the second of the two finds it sent.
 	send_session_end(engine.reason.load());
+	// No tick is left to record, so the move trace's writer can finish its file and report it closed.
+	pbd::move_observer::finish();
 	write_host_timing(engine.host_timing, engine.correction, engine.writes, engine.next_index, m_match->peer.prediction, true);
 	pbd_session_log.warning("session ended (%s): gameplay owner parked until host shutdown", reason_text(engine.reason.load()));
 	engine.release_callback();
 	// The closing host_timing row can follow the summary the session's end already waited for, when the end came
 	// between two callbacks. This thread parks anyway: let it wait a short time for the journal's summary to cover it.
-	engine.correction.file.finish();
+	engine.correction.finish_journal();
 	while (!(ppu.state & (cpu_flag::exit + cpu_flag::req_exit)) && !Emu.IsStopped())
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
@@ -452,42 +482,61 @@ void pbd::rollback_session::run_boundary(ppu_thread& ppu, u32 pc) noexcept
 	session_runtime::boundary{engine, *m_match, *m_playback, *m_practice, *m_spectator, ppu, pc}.run();
 }
 
+namespace pbd::session_runtime
+{
+	// Everything the live recording builds, its inputs included. Run only through configure_live_recording.
+	static void start_live_recording(rollback_engine& engine, peer_match& match, replay_playback& playback, const practice_state& practice)
+	{
+		const auto trace_environment = engine.configuration.path("PBD_TICK_TRACE");
+		std::array<pbd::live_replay::player, 2> players{{{"local-left", "Player 1"}, {"local-right", "Player 2"}}};
+		if (match.lobby.channel)
+		{
+			const auto& identity = match.lobby.channel->identity();
+			players = {{{identity.left.member_id, identity.left.name}, {identity.right.member_id, identity.right.name}}};
+		}
+		const bool checkpoint_source = playback.replay.session_replay && !match.peer.enabled && !playback.replay.controls &&
+		                               switch_is(diagnostic_switch(engine.configuration, "PBD_TEST_REPLAY_V2_RECORD_SOURCE"), "1");
+		// A LIVE recording needs the run directory, not the optional page-probe capture.
+		// Retain the existing journal location when that capture is already enabled.
+		const auto recording_root = engine.checkpoint.capture_directory.empty() && !trace_environment.empty() ?
+		                                trace_environment.parent_path() :
+		                                engine.checkpoint.capture_directory;
+		if (!playback.match_replay.live.configure(engine.generation, recording_root, engine.session.enabled, engine.round_lifecycle,
+				(playback.replay.session_replay && !checkpoint_source) || practice.enabled || pbd::direct_match::requested(),
+				engine.session.seed, std::move(players), checkpoint_source))
+			pbd_session_log.warning("Replay recording unavailable; gameplay continues.");
+		if (match.lobby.friend_plates)
+			playback.match_replay.live.record_player_names([&match]
+				{
+					return pbd::player_plates::replay_names(match.lobby.friend_shown);
+				});
+		// Each game's start records the PLAYER DATA numbers a lobby set's bars show.
+		playback.match_replay.live.record_player_stats([&match]
+			{
+				return match.lobby.records_shown;
+			});
+		playback.match_replay.live.record_custom_looks([&match]
+			{
+				return match.lobby.looks_shown;
+			});
+		playback.match_replay.live.record_throw_break([&engine](bool round)
+			{
+				return throw_break_round_start(engine.throw_break, engine.rows, round);
+			});
+	}
+} // namespace pbd::session_runtime
+
 void pbd::session_runtime::configure_live_recording(rollback_engine& engine, peer_match& match, replay_playback& playback, const practice_state& practice)
 {
-	const auto trace_environment = engine.configuration.path("PBD_TICK_TRACE");
-	std::array<pbd::live_replay::player, 2> players{{{"local-left", "Player 1"}, {"local-right", "Player 2"}}};
-	if (match.lobby.channel)
-	{
-		const auto& identity = match.lobby.channel->identity();
-		players = {{{identity.left.member_id, identity.left.name}, {identity.right.member_id, identity.right.name}}};
-	}
-	const bool checkpoint_source = playback.replay.session_replay && !match.peer.enabled && !playback.replay.controls &&
-	                               switch_is(diagnostic_switch(engine.configuration, "PBD_TEST_REPLAY_V2_RECORD_SOURCE"), "1");
-	// A LIVE recording needs the run directory, not the optional page-probe capture.
-	// Retain the existing journal location when that capture is already enabled.
-	const auto recording_root = engine.checkpoint.capture_directory.empty() && !trace_environment.empty() ?
-	                                trace_environment.parent_path() :
-	                                engine.checkpoint.capture_directory;
-	if (!playback.match_replay.live.configure(engine.generation, recording_root, engine.session.enabled, engine.round_lifecycle,
-			(playback.replay.session_replay && !checkpoint_source) || practice.enabled || pbd::direct_match::requested(),
-			engine.session.seed, std::move(players), checkpoint_source))
-		pbd_session_log.warning("Replay recording unavailable; gameplay continues.");
-	if (match.lobby.friend_plates)
-		playback.match_replay.live.record_player_names([&match]
+	if (!pbd::live_replay::requested())
+		return;
+	// A failure anywhere in the recording's setup costs the recording alone.
+	if (!pbd::try_optional([&]
 			{
-				return pbd::player_plates::replay_names(match.lobby.friend_shown);
-			});
-	// Each game's start records the PLAYER DATA numbers a lobby set's bars show.
-	playback.match_replay.live.record_player_stats([&match]
-		{
-			return match.lobby.records_shown;
-		});
-	playback.match_replay.live.record_custom_looks([&match]
-		{
-			return match.lobby.looks_shown;
-		});
-	playback.match_replay.live.record_throw_break([&engine](bool round)
-		{
-			return throw_break_round_start(engine.throw_break, engine.rows, round);
-		});
+				start_live_recording(engine, match, playback, practice);
+			}))
+	{
+		playback.match_replay.live.close_incomplete("setup_failed");
+		pbd_session_log.warning("Replay recording unavailable; gameplay continues.");
+	}
 }

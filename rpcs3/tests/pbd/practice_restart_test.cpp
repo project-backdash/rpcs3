@@ -138,3 +138,24 @@ PBD_TEST(PbdPracticeRestart, RestartSettingsListDummyDirectionAndSwitchPositions
 		for (const auto& option : list.options)
 			check(option.enabled && !option.help.empty(), "every choice can be taken and says what it does");
 }
+
+PBD_TEST(PbdPracticeRestart, AnExhaustedDrawIsFinalEvenWhenTheMenuSeedFits)
+{
+	auto arena = pbd::practice::walls::survey(room_fixture::octagon_room).arena;
+	constexpr float scale = 1760.f / 7800.f;
+	for (auto& wall : arena.walls)
+	{
+		wall.a.x *= scale;
+		wall.a.z *= scale;
+		wall.b.x *= scale;
+		wall.b.z *= scale;
+		wall.plane *= scale;
+	}
+	pbd::game_lifecycle::practice_reset command;
+	check(pbd::practice::random_destination(arena, command, {1, 2}));
+	command.random_seed = 1;
+	pbd::game_lifecycle::receipt result;
+	result.may_clear = true;
+	check(!pbd::practice::random_destination(arena, command, {1, 2}, &result));
+	check(!result.may_clear && !result.attempted && std::string_view(result.reason) == "random_position_unavailable");
+}

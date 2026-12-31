@@ -197,6 +197,14 @@ namespace pbd::peer_message
 		return load<std::uint64_t>(in, input_head::entries + entry_bytes * count + input_tail::echo_us);
 	}
 
+	void renew_input(std::span<std::uint8_t> message, std::uint64_t send_us) noexcept
+	{
+		const auto tail = input_head::entries + entry_bytes * load<std::uint32_t>(message, input_head::count);
+		store(message, tail + input_tail::send_us, send_us);
+		store(message, tail + input_tail::echo_us, std::uint64_t{0});
+		store(message, tail + input_tail::echo_held_us, std::uint32_t{0});
+	}
+
 	input_check read_input(std::span<const std::uint8_t> in, std::uint32_t receiver_role, std::uint32_t session,
 		input_message& out) noexcept
 	{
@@ -258,7 +266,9 @@ namespace pbd::peer_message
 			{
 				// While this side waits at a barrier, the other may still run the previous segment, a load, for longer.
 				// This side has no tick to compare those hashes with, so it keeps the inputs and drops the confirmation.
-				if (window.segment <= 1 || message.segment.number != window.segment - 1 || message.segment.first_index > window.boundary)
+				// Segment zero is the initial selection. It always starts at zero.
+				if (!window.segment || message.segment.number != window.segment - 1 ||
+					message.segment.first_index > (window.segment == 1 ? 0u : window.boundary))
 					return input_check::bad_confirmed;
 				message.confirmed = -1;
 				message.combat = {};

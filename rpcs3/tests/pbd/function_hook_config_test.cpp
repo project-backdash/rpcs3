@@ -1,16 +1,23 @@
 #include "pbd_test_directory.h"
+#include "failing_allocations.h"
 #include "test_ppu.h"
+#include "session_fixture.h"
+#include "Emu/PBD/emulator/game/pbd_hle_slots.h"
+#include "Emu/PBD/emulator/session/pbd_boot_request_state.h"
 #include "test_switches.h"
 
+#include "Emu/PBD/core/display/pbd_held_presentation.h"
 #include "Emu/PBD/core/game/pbd_function_hook_config.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 #include "Emu/PBD/core/session/pbd_session_policy.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/emulator/game/pbd_function_hook_state.h"
 #include "Emu/PBD/emulator/game/pbd_function_hook_event.h"
 #include "Emu/PBD/emulator/match/pbd_rank_screens.h"
 #include "Emu/PBD/emulator/replay/pbd_direct_match.h"
 #include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
+#include "Emu/PBD/emulator/rollback/pbd_checkpoint_restore.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/System.h"
 #include <array>
@@ -18,7 +25,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <future>
 #include <map>
+#include <optional>
 #include <thread>
 
 using pbd::test::check;
@@ -198,15 +207,28 @@ PBD_TEST(PbdHookConfiguration, MidSetWatchPreparationEmitsTheWatchersHooks)
 	check(prepared_from_start.skippable == from_start.skippable);
 }
 
+#endif
+
+#if GTEST_HAS_DEATH_TEST
 PBD_TEST(PbdHookConfiguration, ReportsOnlyAfterAllThreadsHaveJoined)
 {
 	// The process owns a single probe capture. Give this test a fresh one and inspect the files a player gets.
+	::testing::GTEST_FLAG(death_test_style) = "threadsafe";
 	const auto verify = []
 	{
 		const pbd::test::temporary_directory scratch;
 		const auto& directory = scratch.path;
 		const auto path = directory / "fn-probe-summary.json";
-		check(pbd::env::set_wide("PBD_ORDINARY_OUTPUT", directory.c_str()));
+		check(pbd::env::set_utf8("PBD_ORDINARY_OUTPUT", pbd::env::to_utf8(directory)));
+		pbd::supported_title::note_boot(&pbd::executables::retail);
+		// The loader selected the game but stopped before configuring its probes. Ending it must neither
+		// parse the hook lists nor use up the next game's one report.
+		{
+			pbd::rollback_session early;
+			const pbd::test::failing_allocations fail(256);
+			early = thread_state::destroying_context;
+		}
+		check(pbd::fn_hook::detail::supplied_addresses.empty() && !std::filesystem::exists(path));
 		pbd::fn_hook::detail::cfg().observed_sites = {0x15a88};
 		auto& probe = pbd::fn_hook::detail::recorded.probe;
 		pbd::rollback_session session;
@@ -252,6 +274,18 @@ PBD_TEST(PbdHookConfiguration, ReportsOnlyAfterAllThreadsHaveJoined)
 		check(probe.foreign_calls() == 456);
 		session = thread_state::destroying_context;
 		check(read_summary() == text);
+
+		// The configured game's report owns even a failed copy of its directory. It gets one attempt.
+		probe.allow_next_report();
+		pbd::test::session_fixture next("report-end", pbd::configuration::current());
+		next.engine().checkpoint.capture_directory = directory / std::string(512, 'x');
+		next.engine().pacing.credits.store(5);
+		{
+			const pbd::test::failing_allocations fail(256);
+			next.runtime = thread_state::destroying_context;
+		}
+		check(next.finalized() && !next.engine().pacing.credits.load() && !probe.begin_report());
+		check(read_summary() == text);
 	};
 	EXPECT_EXIT(
 		{
@@ -266,7 +300,7 @@ PBD_TEST(PbdHookConfiguration, ReportsOnlyAfterAllThreadsHaveJoined)
 PBD_TEST(PbdHookConfiguration, AHeldWatcherMayWaitForItsStageSeed)
 {
 	using pbd::fn_hook::stage_sync_seed_missing;
-	const auto channel = (std::filesystem::temp_directory_path() / "pbd-spectator-start").string();
+	const auto channel = pbd::env::to_utf8(std::filesystem::temp_directory_path() / u8"pbd-spectator-start-日本");
 	std::map<std::string_view, std::string_view> request{
 		{"PBD_SESSION", "1"}, {"PBD_SPECTATOR_STANDBY", "1"}, {"PBD_SPECTATOR_CHANNEL", channel}};
 	const auto missing = [&](bool seeded)
@@ -278,7 +312,7 @@ PBD_TEST(PbdHookConfiguration, AHeldWatcherMayWaitForItsStageSeed)
 		};
 		return stage_sync_seed_missing(seeded, read, [&](const char* key)
 			{
-				return std::filesystem::path(read(key));
+				return pbd::env::from_utf8(read(key));
 			});
 	};
 	check(!missing(false));
@@ -303,7 +337,7 @@ PBD_TEST(PbdHookConfiguration, AHeldWatcherMayWaitForItsStageSeed)
 
 PBD_TEST(PbdHookConfiguration, AHeldMatchMayWaitForItsStageSeed)
 {
-	const auto channel = (std::filesystem::temp_directory_path() / "pbd-match-start").string();
+	const auto channel = pbd::env::to_utf8(std::filesystem::temp_directory_path() / u8"pbd-match-start-日本");
 	std::map<std::string_view, std::string_view> request{
 		{"PBD_SESSION", "1"}, {"PBD_PREPARE_FOR", "lobby"}, {"PBD_MATCH_STANDBY_CHANNEL", channel}};
 	const auto missing = [&](bool seeded = false)
@@ -315,7 +349,7 @@ PBD_TEST(PbdHookConfiguration, AHeldMatchMayWaitForItsStageSeed)
 		};
 		return pbd::fn_hook::stage_sync_seed_missing(seeded, read, [&](const char* key)
 			{
-				return std::filesystem::path(read(key));
+				return pbd::env::from_utf8(read(key));
 			});
 	};
 	check(!missing());
@@ -518,8 +552,13 @@ PBD_TEST(PbdHookConfiguration, ReturnedGameBindsItsNextSetLikeAFreshGame)
 	pbd::rank_screens::arm({{2, 1}, {-1, 6}}, {5u, 7u});
 	running.gate_node = 0x10a00000;
 	check(!bind_match_seed(next));
+	// The stopped game has left its probe report.
+	auto& probe = detail::recorded.probe;
+	static_cast<void>(probe.begin_report());
+	check(!probe.begin_report());
 
 	check(reset_for_next_game());
+	check(probe.begin_report(), "the next game of the process leaves no probe report");
 	check(state.stage_sync);
 	check(!state.match_seed_set && !state.direct_match_epoch_applied && !state.epoch.match_seeds && !state.epoch.mobs.count());
 	check(!current_tick && !current_pass && !gate_ready_tick && !gate_hold && !spectator_vs_init_gate && !rematch_vs_init_gate);
@@ -534,37 +573,172 @@ PBD_TEST(PbdHookConfiguration, ReturnedGameBindsItsNextSetLikeAFreshGame)
 	check(pbd::stage_sync::screen_seed(state.match_seed_base, state.epoch.match_seeds) == pbd::stage_sync::screen_seed(next, 0));
 }
 
-PBD_TEST(PbdHookConfiguration, AStopDuringAVoiceWaitIsNoVoiceFault)
+PBD_TEST(PbdHookConfiguration, VoiceHistoryIsCheckedBeforeTheFirstUndoWrite)
+{
+	using namespace pbd::fn_hook;
+	using namespace pbd::session_runtime;
+	pbd::test::session_fixture session("voice-restore", pbd::configuration::current());
+	const auto other = pbd::test::make_ppu("foreign-voice", pbd::supported_game::main_ppu_id + 1);
+	auto& voice = detail::voice_runtime();
+	struct restore
+	{
+		detail::voice_state& voice;
+		detail::voice_leases leases;
+		bool locked = voice.lock;
+		u64 claims = voice.claims.load(), restores = voice.restores.load(), refusals = voice.foreign_claim_rewound.load();
+		~restore()
+		{
+			static_cast<detail::voice_leases&>(voice) = leases;
+			voice.lock = locked;
+			voice.claims = claims;
+			voice.restores = restores;
+			voice.foreign_claim_rewound = refusals;
+		}
+	} saved{voice, {}};
+	saved.leases = voice;
+	static_cast<detail::voice_leases&>(voice) = {};
+	voice.lock = true;
+	const u64 before = voice_checkpoint_token();
+	detail::voice_enter(*other);
+	const u64 during = voice_checkpoint_token();
+	detail::voice_leave(*other);
+	const u64 after = voice_checkpoint_token();
+	check(before == 0 && during == ((u64{1} << 63) | 1) && after == 2);
+	check(!voice.activity.load() && !voice.foreign_active && !voice.owner.load());
+	check(voice.foreign_last.thread == other->id && voice.foreign_last.leave);
+	const auto attempt = [&](u64 token, bool refused)
+	{
+		ring_entry entry;
+		entry.voice_checkpoint_token = token;
+		checkpoint_restore_result result;
+		bool undo_called = false;
+		auto target = session.engine().restore_target();
+		target.suspend = [](ppu_thread&, const std::function<void()>& rewind, checkpoint_restore_result& restored)
+		{
+			restored.suspend_ns = 1;
+			rewind();
+			return true;
+		};
+		check(!restore_checkpoint_memory(target, *session.owner, entry, 1, [&]
+			{
+				undo_called = true;
+				return false; // stop at the first write
+			},
+			{}, result));
+		check(result.voice_history_refused == refused && !result.voice_refused);
+		check(result.suspend_ns == (refused ? 0u : 1u));
+		check(undo_called == !refused && result.started == undo_called && !voice.activity.load());
+	};
+	attempt(before, true);
+	attempt(during, true);
+	attempt(after, false);
+	voice.lock = false;
+	attempt(before, false);
+	check(voice.foreign_claim_rewound.load() == saved.refusals + 2);
+}
+
+PBD_TEST(PbdHookConfiguration, TraceDeliveryDoesNotOwnAVoiceClaim)
+{
+	using namespace pbd::fn_hook;
+	Emu.SetTestMode();
+	const pbd::test::temporary_directory folder;
+	const auto path = folder.path / "voices.jsonl";
+	const auto owner = pbd::test::make_ppu("voice-trace-test");
+	static_cast<void>(detail::cfg()); // The first diagnostic probe reads the configured lock setting.
+	auto& voice = detail::voice_runtime();
+	check(!voice.trace);
+	struct restore
+	{
+		detail::voice_state& voice;
+		detail::voice_leases leases;
+		bool lock = voice.lock;
+		u64 claims = voice.claims.load(), restores = voice.restores.load();
+		~restore()
+		{
+			voice.trace.reset();
+			static_cast<detail::voice_leases&>(voice) = leases;
+			voice.lock = lock;
+			voice.claims = claims;
+			voice.restores = restores;
+		}
+	} saved{voice, {}};
+	saved.leases = voice;
+	static_cast<detail::voice_leases&>(voice) = {};
+	voice.lock = true;
+	auto& output = voice.trace.emplace().file;
+	check(output.open(pbd::env::to_utf8(path)));
+	std::promise<void> release;
+	check(output.start({}, [&](auto work)
+		{
+			return std::thread([ready = release.get_future(), work = std::move(work)]() mutable
+				{
+					ready.wait();
+					work();
+				});
+		}));
+	bool ran = true;
+	for (unsigned i = 0; i < 2; ++i)
+	{
+		ran &= detail::voice_actions(*owner, game_code::voice_claim);
+		ran &= detail::voice_actions(*owner, game_code::voice_chosen);
+		ran &= detail::voice_actions(*owner, game_code::voice_claim_returns[0]);
+	}
+	const bool idle = !voice.activity.load() && !voice.owner.load();
+	const bool restored = idle && voice_restore_begin(*owner);
+	if (restored)
+		voice_restore_end();
+	const auto pending = std::filesystem::file_size(path);
+	release.set_value();
+	output.stop();
+	check(ran && restored && !pending && output && std::filesystem::file_size(path) != 0);
+}
+
+PBD_TEST(PbdHookConfiguration, VoiceWaitRequiresOwnershipAfterResumptionAndStopsWithoutEntering)
 {
 	using namespace pbd::fn_hook;
 	Emu.SetTestMode();
 	const auto thread = pbd::test::make_ppu("voice-stop-test");
 	auto& owner = *thread;
+	detail::config configured; // Before the lock below: it reads the launch settings, which leave the lock off.
 	auto& voice = detail::voice_runtime();
 	struct restore
 	{
 		detail::voice_state& voice;
 		bool lock = voice.lock;
-		u64 timeout_us = voice.timeout_us;
 		u32 activity = voice.activity.load(), claimer = voice.owner.load();
 		~restore()
 		{
 			voice.lock = lock;
-			voice.timeout_us = timeout_us;
 			voice.activity = activity;
 			voice.owner = claimer;
 		}
 	} saved{voice};
-	// A thread of the game holds the claim for longer than this test runs.
 	voice.lock = true;
-	voice.timeout_us = 60'000'000;
+	voice.activity = 1;
+	voice.owner = owner.id + 1;
+	// The waiter runs first after a scheduling gap. Only the other PPU's release
+	// can give it ownership. No host clock advances the claim.
+	const auto release_owner = [](ppu_thread& waiter) noexcept
+	{
+		auto& state = detail::voice_runtime();
+		if (state.owner.load() != waiter.id + 1 || state.activity.load() != 2)
+			return false;
+		state.owner.store(0);
+		state.activity.fetch_sub(1);
+		return true;
+	};
+	check(detail::voice_enter(owner, release_owner));
+	check(voice.owner.load() == owner.id && voice.activity.load() == 1);
+	detail::voice_leave(owner);
+	check(!voice.owner.load() && !voice.activity.load());
+
 	voice.activity = 1;
 	voice.owner = owner.id + 1;
 	owner.state += cpu_flag::exit;
 	const auto faults = voice.faults.load();
 	check(!voice_restore_begin(owner) && voice.activity.load() == 1, "a restore goes on during a stop");
-	detail::voice_enter(owner);
-	detail::voice_leave(owner);
+	detail::hook_event event{configured, owner, game_code::voice_claim};
+	check(event.run() == hook_action::fatal, "the stopped waiter entered the allocator");
 	check(voice.faults.load() == faults, "a stop is reported as a voice fault");
 	check(voice.activity.load() == 1 && voice.owner.load() == owner.id + 1, "the claim of the other thread changed");
 }
@@ -588,9 +762,11 @@ PBD_TEST(PbdHookConfiguration, AReseedInAReexecutedFrameIsLeftOutAndCounted)
 	check(vm::falloc(scene_page, 0x10000) && vm::falloc(thread_data, 0x20000));
 	struct restore
 	{
+		bool incomplete = std::exchange(pbd::fn_hook::running.controllers_incomplete, false);
 		std::vector<u32> controllers = std::exchange(pbd::fn_hook::stage_controllers, {});
 		~restore()
 		{
+			pbd::fn_hook::running.controllers_incomplete = incomplete;
 			pbd::fn_hook::stage_controllers = std::move(controllers);
 		}
 	} saved;
@@ -600,7 +776,7 @@ PBD_TEST(PbdHookConfiguration, AReseedInAReexecutedFrameIsLeftOutAndCounted)
 	random_state state;
 	state.stage_sync = state.match_seed_set = true;
 	state.match_seed_base = 1060522137u;
-	constexpr std::array<u32, 3> reseeds{pbd::session_policy::stage_check_end, pbd::session_policy::stage_check_start, pbd::session_policy::reseed_hook};
+	constexpr std::array<u32, 3> reseeds{pbd::supported_game::session_sites.stage_check_end, pbd::supported_game::session_sites.stage_check_start, pbd::supported_game::session_sites.reseed};
 	const auto probe = [&](u32 address, bool replay)
 	{
 		random_event event{state, owner, address, replay};
@@ -630,7 +806,14 @@ PBD_TEST(PbdHookConfiguration, AReseedInAReexecutedFrameIsLeftOutAndCounted)
 	check(vm::read32(seed_at) == 0x1234u && vm::read32(game::frame_counter) == 77u);
 	check(!state.epoch.match_seeds && !state.epoch.mobs.count() && pbd::fn_hook::stage_controllers.empty());
 
-	probe(reseeds[0], false);
+	{
+		const pbd::test::failing_allocations fail;
+		probe(reseeds[0], false);
+		vm::write32(game::scene_address, game::scene::round_play);
+		random_event{state, owner, game::random_core::twister, false}.inspect_mt();
+	}
+	vm::write32(game::scene_address, game::scene::pre_battle_load);
+	check(pbd::fn_hook::running.controllers_incomplete && state.mt_in_fight.empty());
 	check(vm::read32(seed_at) == pbd::stage_sync::mob_batch_seed(state.match_seed_base, 0, 1));
 	probe(reseeds[1], false);
 	check(vm::read32(seed_at) == pbd::stage_sync::screen_seed(state.match_seed_base, 0));
@@ -673,3 +856,99 @@ PBD_TEST(PbdHookConfiguration, EffectiveDirectRecipeIgnoresDiagnosticOverrides)
 	check(!recipe_number(false, L"4junk", ring_size, 1, 16));
 	check(!recipe_number(false, L"17", ring_size, 1, 16));
 }
+
+PBD_TEST(PbdHiddenGame, IsAStandbyThatHasBeenGivenNothing)
+{
+	using namespace pbd::held_presentation;
+	constexpr const char* standbys[] = {"PBD_MATCH_STANDBY_CHANNEL", "PBD_LOCAL_STANDBY_CHANNEL", "PBD_REPLAY_STANDBY", "PBD_SPECTATOR_STANDBY"};
+	pbd::test::test_switches switches{{standbys[0], std::nullopt}, {standbys[1], std::nullopt}, {standbys[2], std::nullopt},
+		{standbys[3], std::nullopt}};
+	lifecycle held(purpose::match);
+	check(!standing_by(held));
+	for (const char* name : standbys)
+	{
+		switches.set(name, "1");
+		check(standing_by(held), name);
+		switches.set(name, std::nullopt);
+	}
+	switches.set(standbys[0], "standby");
+	check(held.bound(purpose::match) && !standing_by(held));
+	held.end();
+	check(!standing_by(held));
+	held.rearm();
+	check(standing_by(held));
+	// A standby watcher's output is never held.
+	lifecycle watcher(purpose::none);
+	watcher.give();
+	check(!standing_by(watcher));
+}
+
+#if defined(_WIN32) && GTEST_HAS_DEATH_TEST
+PBD_TEST(PbdHiddenGameDeathTest, RecordsItsReasonAndExits)
+{
+	const auto inherited = pbd::env::path("PBD_TEST_HIDDEN_RECORD");
+	std::optional<pbd::test::temporary_directory> own;
+	const auto directory = inherited.empty() ? own.emplace().path : inherited;
+	pbd::test::test_switches switches{{"PBD_TEST_HIDDEN_RECORD", pbd::env::to_utf8(directory)}};
+	EXPECT_EXIT(
+		{
+			if (!pbd::env::set_wide("PBD_ORDINARY_OUTPUT", directory.c_str()) || !pbd::env::set_wide("PBD_MATCH_STANDBY_CHANNEL", L"standby"))
+				std::_Exit(1);
+			pbd::fn_hook::end_hidden_game("fatal_error", "first line\nsecond line");
+			std::_Exit(0);
+		},
+		::testing::ExitedWithCode(81), "");
+	if (!inherited.empty())
+		return;
+	std::ifstream record(directory / "boot-refusal.json");
+	const std::string text{std::istreambuf_iterator<char>(record), {}};
+	const auto decoded = pbd::json::json_parser(text).parse();
+	check(decoded.value);
+	const auto* reason = decoded.value->find("reason");
+	const auto* detail = decoded.value->find("detail");
+	check(reason && reason->text == "fatal_error" && detail && detail->text == "first line");
+}
+#endif
+
+PBD_TEST(PbdHookConfiguration, ANewImageGetsItsOwnTripToTheTitle)
+{
+	const pbd::test::test_switches settings{{"PBD_BOOT_TARGET", "vs"}, {"PBD_BOOT_WITNESS", {}}};
+	pbd::boot_request::detail::boot_instances boots;
+	auto first = boots.get(7);
+	first->attempted = first->applied = true;
+	first->title = 17;
+	first->media_allocations.emplace(19, 23);
+	pbd::test::check(boots.get(7) == first);
+	auto next = boots.get(8);
+	pbd::test::check(next != first && next->enabled && !next->attempted && !next->applied);
+	pbd::test::check(!next->title && next->media_allocations.empty() && first->applied);
+}
+
+#if GTEST_HAS_DEATH_TEST
+PBD_TEST(PbdHookConfigurationDeathTest, AnUnwritableCheckpointRefusalStillExitsWith79)
+{
+	// On Windows EXPECT_EXIT restarts the test. The parent owns and checks the same file the child tried to replace.
+	const auto inherited = pbd::env::path("PBD_TEST_HLE_REFUSAL");
+	std::optional<pbd::test::temporary_directory> own;
+	const auto directory = inherited.empty() ? own.emplace().path : inherited;
+	const auto path = directory / "boot-refusal.json";
+	if (own)
+	{
+		std::ofstream(path) << "previous";
+		const auto staging = directory / "boot-refusal.json.tmp";
+		std::filesystem::create_directory(staging);
+		std::ofstream(staging / "occupied") << "keep";
+	}
+	pbd::test::test_switches settings{{"PBD_TEST_HLE_REFUSAL", pbd::env::to_utf8(directory)}};
+	EXPECT_EXIT(
+		{
+			settings.set("PBD_HLE_ORDER_EXPECT", "1");
+			settings.set("PBD_ORDINARY_OUTPUT", pbd::env::to_utf8(directory));
+			pbd::hle_slots::refuse_other_table(2);
+		},
+		::testing::ExitedWithCode(79), "could not publish");
+	std::string kept;
+	std::getline(std::ifstream(path), kept);
+	pbd::test::check(kept == "previous");
+}
+#endif

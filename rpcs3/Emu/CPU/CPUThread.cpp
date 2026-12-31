@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "CPUThread.h"
@@ -12,6 +13,8 @@
 #include "Emu/Cell/lv2/sys_spu.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/SPUThread.h"
+#include "Emu/Cell/SPUBlock.h"
+#include <optional>
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/perf_meter.hpp"
 
@@ -64,6 +67,7 @@ void fmt_class_string<cpu_flag>::format(std::string& out, u64 arg)
 		case cpu_flag::preempt: return "PREEMPT";
 		case cpu_flag::req_exit: return "REQ-EXIT";
 		case cpu_flag::dbg_global_pause: return "G-PAUSE";
+		case cpu_flag::save_pause: return "SAVE-PAUSE";
 		case cpu_flag::dbg_pause: return "PAUSE";
 		case cpu_flag::dbg_step: return "STEP";
 		case cpu_flag::__bitset_enum_max: break;
@@ -916,7 +920,7 @@ bool cpu_thread::check_state() noexcept
 			if (!is_stopped(flags) && flags.none_of(cpu_flag::ret))
 			{
 				// Check pause flags which hold thread inside check_state (ignore suspend/debug flags on cpu_flag::temp)
-				if (flags & cpu_flag::pause || (!cpu_memory_checked && flags & cpu_flag::memory) || (cpu_can_stop && flags & (cpu_flag::dbg_global_pause + cpu_flag::dbg_pause + cpu_flag::suspend + cpu_flag::yield + cpu_flag::preempt)))
+				if (flags & cpu_flag::pause || (!cpu_memory_checked && flags & cpu_flag::memory) || (cpu_can_stop && flags & (cpu_flag::dbg_global_pause + cpu_flag::dbg_pause + cpu_flag::save_pause + cpu_flag::suspend + cpu_flag::yield + cpu_flag::preempt)))
 				{
 					if (!(flags & cpu_flag::wait))
 					{
@@ -1049,7 +1053,7 @@ bool cpu_thread::check_state() noexcept
 			continue;
 		}
 
-		if (state0 & ((cpu_can_stop ? cpu_flag::suspend : cpu_flag::dbg_pause) + cpu_flag::dbg_global_pause + cpu_flag::dbg_pause))
+		if (state0 & ((cpu_can_stop ? cpu_flag::suspend : cpu_flag::dbg_pause) + cpu_flag::dbg_global_pause + cpu_flag::dbg_pause + cpu_flag::save_pause))
 		{
 			if (state0 & cpu_flag::dbg_pause)
 			{
@@ -1386,25 +1390,10 @@ bool cpu_thread::suspend_work::push(cpu_thread* _this) noexcept
 	// Can't allow pre-set wait bit (it'd be a problem)
 	ensure(!_this || !(_this->state & cpu_flag::wait));
 
-	do
+	if (!publish(s_pushed, _this != nullptr, [] { s_cpu_lock.lock_unlock(); }))
 	{
-		// Load current head
-		next = s_pushed.load();
-
-		if (!next && cancel_if_not_suspended) [[unlikely]]
-		{
-			// Give up if not suspended
-			return false;
-		}
-
-		if (!_this && next)
-		{
-			// If _this == nullptr, it only works if this is the first workload pushed
-			s_cpu_lock.lock_unlock();
-			continue;
-		}
+		return false;
 	}
-	while (!s_pushed.compare_and_swap_test(next, this));
 
 	if (!next)
 	{
@@ -1585,7 +1574,8 @@ extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool reve
 		out_list->clear();
 	}
 
-	auto get_spus = [old_counter = u64{umax}, spu_list = std::vector<shared_ptr<named_thread<spu_thread>>>()](bool can_collect, bool force_collect) mutable
+	std::optional<spu_block::save_status> blocker;
+	auto get_spus = [old_counter = u64{umax}, spu_list = std::vector<shared_ptr<named_thread<spu_thread>>>()](bool can_collect) mutable
 	{
 		const u64 new_counter = cpu_thread::g_threads_created + cpu_thread::g_threads_deleted;
 
@@ -1596,41 +1586,12 @@ extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool reve
 				return decltype(&spu_list){};
 			}
 
-			const u64 current = get_system_time();
-
-			// Fetch SPU contexts
+			// Fetch SPU contexts without reading their live registers.
 			spu_list.clear();
-
-			bool give_up = false;
-
-			idm::select<named_thread<spu_thread>>([&](u32 id, spu_thread& spu)
+			idm::select<named_thread<spu_thread>>([&](u32 id, spu_thread&)
 			{
-				if (give_up)
-				{
-					return;
-				}
-
-				if (spu.current_func && spu.unsavable && !force_collect)
-				{
-					const u64 start = spu.start_time;
-
-					// Automatically give up if it is asleep 5 seconds or more
-					if (start && current > start && current - start >= 5'000'000)
-					{
-						give_up = true;
-						return;
-					}
-				}
-
 				spu_list.emplace_back(ensure(idm::get_unlocked<named_thread<spu_thread>>(id)));
 			});
-
-			if (give_up)
-			{
-				spu_list.clear();
-				old_counter = umax;
-				return decltype(&spu_list){};
-			}
 
 			old_counter = new_counter;
 		}
@@ -1660,37 +1621,20 @@ extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool reve
 		}
 
 		// Try to fetch SPUs out of critical section
-		const auto spu_list = get_spus(true, false);
+		const auto spu_list = get_spus(true);
 
-		if (!spu_list)
-		{
-			// Give up for now
-			std::this_thread::sleep_for(50ms);
-			passed_count++;
-			start = 0;
-			continue;
-		}
-
-		// Avoid using suspend_all when more than 2 threads known to be unsavable
-		u32 savable_threads = 0;
-
-		for (auto& spu : *spu_list)
-		{
-			if (!spu->unsavable)
-			{
-				savable_threads++;
-			}
-		}
-
-		if (!savable_threads)
+		if (spu_list->empty())
 		{
 			std::this_thread::yield();
 			continue;
 		}
 
+		bool asleep = false;
+		const u64 current = get_system_time();
 		if (cpu_thread::suspend_all(nullptr, {}, [&]()
 		{
-			if (!get_spus(false, true))
+			blocker.reset();
+			if (!get_spus(false))
 			{
 				// Avoid locking IDM here because this is a critical section
 				return true;
@@ -1703,6 +1647,9 @@ extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool reve
 			{
 				if (spu->unsavable)
 				{
+					blocker = spu_block::save_status::capture(*spu);
+					const u64 since = spu->start_time;
+					asleep = blocker->in_function && since && current > since && current - since >= 5'000'000;
 					failed = true;
 					break;
 				}
@@ -1720,15 +1667,23 @@ extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool reve
 
 			for (auto& spu : *spu_list)
 			{
-				if (!failed && !is_emu_paused)
+				if (!failed)
 				{
-					ensure(!spu->state.test_and_set(cpu_flag::dbg_global_pause));
+					spu->state += cpu_flag::save_pause;
 				}
 			}
 
 			return failed;
 		}))
 		{
+			if (asleep)
+			{
+				std::this_thread::sleep_for(50ms);
+				passed_count++;
+				start = 0;
+				continue;
+			}
+
 			if (Emu.IsPaused())
 			{
 				return false;
@@ -1757,16 +1712,18 @@ extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool reve
 		return true;
 	}
 
-	for (auto& spu : *get_spus(true, true))
+	if (!revert_lock && pbd::supported_title::running())
 	{
-		if (!revert_lock && pbd::supported_title::running())
-		{
-			// PBD: the save gave up waiting. Every SPU thread as it stands now; the unsavable ones are what it waited for.
-			sys_log.error("PBD savestate refused by the SPU threads: id=0x%x pc=0x%x unsavable=%d state=0x%x current_func=%d",
-				spu->id, spu->pc, spu->unsavable, static_cast<u32>(+spu->state), spu->current_func != nullptr);
-		}
+		if (blocker)
+			sys_log.error("PBD savestate refused at suspension: id=0x%x pc=0x%x unsavable=%d current_func=%d",
+				blocker->id, blocker->pc, blocker->unsavable, blocker->in_function);
+		else
+			sys_log.error("PBD savestate refused: no suspended SPU snapshot available");
+	}
 
-		if (spu->state.test_and_reset(cpu_flag::dbg_global_pause))
+	for (auto& spu : *get_spus(true))
+	{
+		if (spu->state.test_and_reset(cpu_flag::save_pause))
 		{
 			spu->state.notify_one();
 		}

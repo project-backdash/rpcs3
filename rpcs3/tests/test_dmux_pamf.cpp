@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include <gmock/gmock.h>
 #include "Emu/Cell/Modules/cellDmuxPamf.h"
@@ -26,7 +27,7 @@ struct DmuxPamfTest : Test
 
 	DmuxPamfTest()
 	{
-		pbd::supported_title::note_boot(pbd::supported_game::title_id);
+		pbd::supported_title::note_boot(&pbd::executables::retail);
 	}
 
 	~DmuxPamfTest() override
@@ -88,7 +89,7 @@ INSTANTIATE_TEST_SUITE_P(PackStartCodeNotAtBeginning, DmuxPamfSinglePack, Values
 // Every other title keeps upstream's handling: a section without a start code at its beginning is skipped.
 TEST_F(DmuxPamfTest, PackStartCodeNotAtBeginningInAnotherTitle)
 {
-	pbd::supported_title::note_boot("BLES00000");
+	pbd::supported_title::note_boot(nullptr);
 
 	auto stream = AVC_SINGLE_PACK_STREAM;
 	std::copy_n(stream.begin(), 4, stream.begin() + 0x93);
@@ -180,6 +181,23 @@ TEST_F(DmuxPamfTest, M2vSequenceEndSplitStaysInsideATruncatedPack)
 	const auto& au = M2V_SEQUENCE_END_SPLIT_EXPECTED_AU;
 	EXPECT_CALL(demuxer, on_au_found(0xe0, 0, 0x12345678, ElementsAre(0, 0, 1, 0, 0xb7),
 		au.pts, au.dts, au.rap, au.specific_info_size, au.specific_info_buf)).WillOnce(Return(true));
+	demuxer.enable_es(0xe0, 0, false, au_queue_buffer, 0x1000, false, 0x12345678);
+	demuxer.set_stream(stream, false);
+	demuxer.process_next_pack();
+	demuxer.process_next_pack();
+}
+
+TEST_F(DmuxPamfTest, SplitEndCanUseOneByteBeyondThePacketInsideThePack)
+{
+	auto stream = M2V_SEQUENCE_END_SPLIT_STREAM;
+	constexpr usz pes = 0x800 + 0xe;
+	const usz length = (usz{stream[pes + 4]} << 8) | stream[pes + 5];
+	stream.resize(pes + 6 + length + 1);
+	stream.back() = 0x5a;
+	const auto& au = M2V_SEQUENCE_END_SPLIT_EXPECTED_AU;
+	EXPECT_CALL(demuxer, on_au_found(0xe0, 0, 0x12345678, ElementsAre(0, 0, 1, 0, 0xb7, 0x5a),
+							 au.pts, au.dts, au.rap, au.specific_info_size, au.specific_info_buf))
+		.WillOnce(Return(true));
 	demuxer.enable_es(0xe0, 0, false, au_queue_buffer, 0x1000, false, 0x12345678);
 	demuxer.set_stream(stream, false);
 	demuxer.process_next_pack();

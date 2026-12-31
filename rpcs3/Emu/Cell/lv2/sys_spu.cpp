@@ -1,5 +1,7 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "sys_spu.h"
+#include "Emu/Cell/SPUBlock.h"
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -7,6 +9,7 @@
 #include "Emu/savestate_utils.hpp"
 #include "Emu/PBD/core/session/pbd_savestate_gate.h"
 #include "Emu/PBD/core/session/pbd_supported_title.h"
+#include "Emu/PBD/emulator/game/pbd_spu_join.h"
 #include "Crypto/unself.h"
 #include "Crypto/unedat.h"
 #include "Crypto/sha1.h"
@@ -150,13 +153,16 @@ void sys_spu_image::deploy(u8* loc, std::span<const sys_spu_segment> segs, bool 
 
 		// Prevent possible segfault
 		const u32 masked_ls = seg.ls % SPU_LS_SIZE;
-		u32 masked_size = std::min<u32>(SPU_LS_SIZE - masked_ls, seg.size % SPU_LS_SIZE);
+		u32 masked_size = spu_block::segment_size(SPU_LS_SIZE, seg.ls, seg.size);
 
 		// Hash big-endian values
 		if (seg.type == SYS_SPU_SEGMENT_TYPE_COPY)
 		{
 			if (!vm::check_addr(seg.addr, 0, seg.size))
 			{
+				// A full image must have a mapped source before it can be copied.
+				if (masked_size == SPU_LS_SIZE)
+					masked_size = 0;
 				// Further clamp size to fit 4GB address space, preventing segfault
 				masked_size = masked_size ? std::min<u32>(u32{umax} - seg.addr, masked_size - 1) + 1 : 0;
 				spu_log.error("Dumping sys_spu_image log - illgal address:\n\n%s", dump);
@@ -251,6 +257,8 @@ lv2_spu_group::lv2_spu_group(utils::serial& ar) noexcept
 	, run_state(ar.pop<spu_group_status>())
 	, exit_status(ar.pop<s32>())
 {
+	pbd::serialize_spu_join(ar, join_state, GET_SERIALIZATION_VERSION(spu));
+
 	for (auto& thread : threads)
 	{
 		if (ar.pop<bool>())
@@ -328,6 +336,7 @@ void lv2_spu_group::save(utils::serial& ar)
 	USING_SERIALIZATION_VERSION(spu);
 
 	ar(name, max_num, mem_size, type, ct->id, has_scheduler_context, max_run, init, prio.load().all, run_state, exit_status);
+	pbd::serialize_spu_join(ar, join_state, pbd::spu_join_version);
 
 	for (const auto& thread : threads)
 	{
@@ -603,7 +612,8 @@ error_code _sys_spu_image_import(ppu_thread& ppu, vm::ptr<sys_spu_image> img, u3
 
 	sys_spu.warning("_sys_spu_image_import(img=*0x%x, src=*0x%x, size=0x%x, arg4=0x%x)", img, src, size, arg4);
 
-	img->load(fs::file{vm::base(src), size});
+	if (!img->load(fs::file{vm::base(src), size}))
+		return CELL_ENOEXEC;
 	return CELL_OK;
 }
 

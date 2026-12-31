@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "ds4_pad_handler.h"
 #include "pbd_menu_input.h"
@@ -849,6 +850,7 @@ PadHandlerBase::connection ds4_pad_handler::update_connection(const std::shared_
 		// try to reconnect
 		if (hid_device* hid_dev = dev->open())
 		{
+			dev->practice_touchpad.reconnect();
 			if (hid_set_nonblocking(hid_dev, 1) == -1)
 			{
 				ds4_log.error("Reconnecting Device %s: hid_set_nonblocking failed with error %s", dev->path, hid_error(hid_dev));
@@ -866,7 +868,10 @@ PadHandlerBase::connection ds4_pad_handler::update_connection(const std::shared_
 		}
 	}
 
-	if (get_data(dev) == DataStatus::ReadError)
+	const auto status = get_data(dev);
+	if (status == DataStatus::NoNewData && dev->practice_touchpad.down && !dev->practice_touchpad.held)
+		return connection::no_data;
+	if (status == DataStatus::ReadError)
 	{
 		// this also can mean disconnected, either way deal with it on next loop and reconnect
 		dev->close();

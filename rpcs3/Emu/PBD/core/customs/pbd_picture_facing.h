@@ -26,6 +26,11 @@ namespace pbd::picture_facing
 	{
 		if (jpeg.size() < 4 || jpeg[0] != 0xff || jpeg[1] != 0xd8)
 			return;
+		if (jpeg.size() >= 2 + marker_bytes && std::equal(marker.begin(), marker.end(), jpeg.begin() + 2))
+		{
+			jpeg[2 + marker.size()] = static_cast<std::uint8_t>(side == 1);
+			return;
+		}
 		jpeg.insert(jpeg.begin() + 2, marker.begin(), marker.end());
 		jpeg.insert(jpeg.begin() + 15, static_cast<std::uint8_t>(side == 1));
 	}

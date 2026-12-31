@@ -24,6 +24,9 @@ namespace pbd::freeze_probe
 		bool in_function = false, available = false;
 	};
 
+	// The producer owns both function names and must keep them readable until this call finishes copying them.
+	outside_ppu read_ppu_snapshot(const ppu_snapshot& snapshot);
+
 	std::string outside_thread_text(std::uint32_t id, bool main, const outside_ppu& p,
 		const char* kind, std::uint32_t object, std::uint32_t owner);
 

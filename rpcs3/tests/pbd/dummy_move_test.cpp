@@ -173,6 +173,17 @@ PBD_TEST(PbdDummyMove, TheDummyActsOnTheFirstFrameItsReactionLeavesIt)
 	check(contacts.take() == std::array<u32, 2>{0, 1} && contacts.free_next(125), "taking the contacts keeps the reading");
 	contacts.applied(126, false);
 	check(!contacts.earliest && !contacts.free_next(125), "the next contact clears it");
+	// A crouching dummy hit on frame 200 is free on 242. No reading comes for it, and the attacker's next move starts on 225.
+	contacts = {};
+	contacts.crouch_reaction(200, 242);
+	check(!contacts.free_next(300), "move data without its contact says nothing");
+	contacts.applied(200, false);
+	contacts.crouch_reaction(199, 220);
+	check(!contacts.free_next(240), "move data of another contact says nothing");
+	check(contacts.crouch_reaction(200, 242) && !contacts.crouch_reaction(200, 242));
+	check(!contacts.free_next(240) && contacts.free_next(241), "the word chosen after frame 241 plays on frame 242");
+	contacts.applied(241, false);
+	check(!contacts.free_next(241) && !contacts.free_next(300), "a follow-up that lands in time clears it");
 	contacts = {};
 	contacts.terminal(127, 1, 2);
 	check(!contacts.earliest, "a Restart clears the contact the reading needs");
@@ -214,31 +225,16 @@ PBD_TEST(PbdDummyMove, AReactionPlaysItsCommandIntoTheRecoveryBuffer)
 	check(!command_words(command), "a game menu input can never become a dummy command");
 }
 
-PBD_TEST(PbdDummyMove, OnlyMovesOfTheCurrentDummyAreTaken)
+PBD_TEST(PbdDummyMove, TheLaunchersListHasEveryFieldItReads)
 {
 	using namespace pbd::practice::dummy_move;
 	const picker_catalog catalog{"test-9-26", 9, 26, {{7, "Example move", "1,2", true, 1}}};
-	channel link;
 	const settings selected{{source::moves, 0, {7}}, {source::off}};
-	check(link.apply({"first", catalog.generation, 9, selected}, catalog) && link.reactions == selected,
-		"a native acknowledgement applies exactly the current character's selection");
-	check(!link.apply({"stale", "older-generation", 9, {}}, catalog) && link.error == "fighters_changed" &&
-			  link.reactions == selected,
-		"a stale selection never changes the current reactions");
-	check(!link.apply({"wrong-character", catalog.generation, 13, {}}, catalog) && link.reactions == selected,
-		"the character is checked independently of the generation");
-	auto unavailable = selected;
-	unavailable.after_guard.ids.push_back(8);
-	check(!link.apply({"missing", catalog.generation, 9, unavailable}, catalog) && link.error == "move_unavailable" &&
-			  link.reactions == selected,
-		"an unavailable selected move refuses the entire setting");
-	const auto status = pbd::json::json_parser(link.status(catalog)).parse();
-	check(status.value && status.value->find("moves")->items.size() == 1 && status.value->find("ack")->text == "missing",
-		"the status carries the current catalog and the matching native acknowledgement");
-	channel second;
-	check(!second.reactions.enabled() && second.apply({"first", catalog.generation, 9, {}}, catalog),
-		"the next Practice session accepts its own first request");
-	check(!second.reactions.enabled() && link.reactions == selected, "a second picker cannot clear another player's moves");
+	const auto status = pbd::json::json_parser(picker_status(catalog, selected, 13)).parse();
+	const auto* moves = status.value ? status.value->find("moves") : nullptr;
+	check(moves && moves->items.size() == 1 && status.value->find("playerRow") &&
+			  status.value->find("reactions") && status.value->find("ack") && status.value->find("error"),
+		"the launcher refuses a list with a field missing");
 }
 
 PBD_TEST(PbdDummyMove, ReactionsSurviveAProfilesReload)
@@ -255,4 +251,23 @@ PBD_TEST(PbdDummyMove, ReactionsSurviveAProfilesReload)
 		R"({"afterGuard":{"source":"moves","ids":[7,7]},"afterHit":{"source":"off"}})")
 	                         .parse();
 	check(invalid.value && !read_settings(&*invalid.value), "duplicate selected rows are refused");
+}
+
+PBD_TEST(PbdDummyMove, ALongRecordedLeadInStillReachesTheAttack)
+{
+	pbd::practice::dummy_move::input_player player;
+	std::vector<std::uint16_t> words(720, 0x2000);
+	words.push_back(0x0010);
+	check(player.arm(words, 1));
+	player.recovery(0, 0, 0);
+	for (unsigned frame = 0; frame <= 720; ++frame)
+	{
+		check(!player.stale(frame, 600));
+		player.boundary(frame, true, true);
+		check(player.input(1) == words[frame]);
+	}
+	check(player.stale(1321, 600));
+	check(!player.stale(1321, UINT32_MAX));
+	player.accepted = true;
+	check(!player.stale(1321, 600));
 }

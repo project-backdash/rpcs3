@@ -39,7 +39,7 @@ namespace rsx
 
 		static void dim(pbd_ui::layer& out, f32 strength)
 		{
-			out.rect(pbd_ui::layer::b_under, pbd_ui::rgb(0x050203, strength), 0.f, 0.f, overlay::virtual_width, overlay::virtual_height);
+			out.shade(pbd_ui::layer::b_under, pbd_ui::rgb(0x050203, strength));
 		}
 
 		static void draw_controller_wanted(pbd_ui::layer& out)
@@ -59,31 +59,34 @@ namespace rsx
 			const auto& f = notices::type();
 			const f32 clock_w = notices::tracked(nullptr, f.caption, text_2, 0.f, line_y, clock, 1.f, .12f);
 			const f32 left = std::round(640.f - (at::wait_track_w + 12.f + clock_w) / 2.f);
-			const f32 share = std::min(1.f, static_cast<f32>(seconds) / static_cast<f32>(pbd::session_wait::leave_after_seconds));
+			const f32 share = std::min(1.f, static_cast<f32>(seconds) / static_cast<f32>(pbd::session_wait::opens_after().load(std::memory_order_acquire)));
 			out.rect(layer::b_lines, rgb(0xE9EEED, .18f), left, line_y - 1.f, at::wait_track_w, 2.f);
 			out.rect(layer::b_lines, gold, left, line_y - 1.f, at::wait_track_w * share, 2.f);
 			notices::tracked(&out, f.caption, rgb(0x000000, .8f), left + at::wait_track_w + 13.f, line_y + 1.f, clock, 1.f, .12f);
 			notices::tracked(&out, f.caption, text_2, left + at::wait_track_w + 12.f, line_y, clock, 1.f, .12f);
 		}
 
-		// The way out, centred at the foot, with the two-second hold filling under it.
+		// The way out, centred above the connection line, with the two-second hold filling under it.
 		static void draw_leave_prompt(pbd_ui::layer& out, const pbd_ui::atlas_ref& atlas, std::string_view words)
 		{
 			using namespace pbd_ui;
 			namespace at = pbd::set_notices::layout;
 			const auto& f = notices::type();
-			const rich_style style{f.prompt ? f.prompt : f.line, text_1, 16.f};
+			const rich_style style{f.line, text_1, 16.f};
 			if (!style.f)
 				return;
-			const f32 width = rich_text(nullptr, atlas, style, 0.f, at::prompt_y, words);
+			const f32 width = rich_text(nullptr, atlas, style, 0.f, at::wait_prompt_y, words);
 			const f32 x = std::round(640.f - width / 2.f);
-			rich_text(&out, atlas, style, x, at::prompt_y, words);
+			rich_style shadow{style.f, rgb(0x000000, .8f), 16.f};
+			shadow.glyph_tint = rgb(0x000000, .6f);
+			rich_text(&out, atlas, shadow, x + 1.f, at::wait_prompt_y + 1.5f, words);
+			rich_text(&out, atlas, style, x, at::wait_prompt_y, words);
 			const f32 held = std::min(1.f, static_cast<f32>(pbd::session_wait::leave_held_ms().load(std::memory_order_acquire)) /
 											   static_cast<f32>(pbd::session_wait::leave_hold.count()));
 			if (held > 0.f)
 			{
-				out.rect(layer::b_lines, rgb(0xE9EEED, .18f), x, at::prompt_y + 13.f, width, 2.f);
-				out.rect(layer::b_lines, crimson, x, at::prompt_y + 13.f, width * held, 2.f);
+				out.rect(layer::b_lines, rgb(0xE9EEED, .18f), x, at::wait_prompt_y + 13.f, width, 2.f);
+				out.rect(layer::b_lines, crimson, x, at::wait_prompt_y + 13.f, width * held, 2.f);
 			}
 		}
 
@@ -100,7 +103,7 @@ namespace rsx
 				at::wait_em, false, notices::align::centre);
 			draw_waited(out, waited, reconnecting ? at::reconnect_line_y : at::wait_line_y);
 			const auto leave = pbd::session_wait::leave().load(std::memory_order_acquire);
-			if (pbd::session_wait::leave_open(waited, leave))
+			if (pbd::session_wait::leave_open(waited, leave, pbd::session_wait::opens_after().load(std::memory_order_acquire)))
 				draw_leave_prompt(out, atlas, pbd::session_wait::leave_prompt(leave));
 		}
 
@@ -117,7 +120,7 @@ namespace rsx
 			layer out;
 			if (handoff > 0.f)
 			{
-				out.rect(layer::b_under, rgb(0x000000, handoff), 0.f, 0.f, virtual_width, virtual_height);
+				out.shade(layer::b_under, rgb(0x000000, handoff));
 				out.flush(m_compiled);
 				return;
 			}
@@ -168,10 +171,15 @@ namespace rsx
 			const u64 revision = pbd::select_band::revision();
 			const u64 costume_revision = pbd::costume_panel::revision();
 			const u64 text_revision = font::text_revision();
-			if (revision == m_revision && costume_revision == m_costume_revision && text_revision == m_text_revision && m_compiled_scale == m_output_scale)
+			const u64 prompt_revision = pbd::controllers::display_revision();
+			const u64 picture_revision = pbd::notice_art::revision();
+			if (revision == m_revision && costume_revision == m_costume_revision && text_revision == m_text_revision &&
+				prompt_revision == m_prompt_revision && picture_revision == m_picture_revision && m_compiled_scale == m_output_scale)
 				return;
 			m_revision = revision;
 			m_costume_revision = costume_revision;
+			m_prompt_revision = prompt_revision;
+			m_picture_revision = picture_revision;
 			m_text_revision = text_revision;
 			refresh(pbd::select_band::load());
 		}
@@ -225,10 +233,11 @@ namespace rsx
 			if (!visible)
 				return;
 			static const fonts type = preload_fonts();
-			const auto atlas = atlas_ref::pick(m_output_scale, pbd_xbox_glyphs());
+			const auto atlas = atlas_ref::pick(m_output_scale * fitted_scale(), pbd_xbox_glyphs());
 			// The select countdown over the stock select (the shared countdown band), and for the stage picker a lighter
 			// second band under it with the stage select's controls. No game art: the stock select stays visible around it.
 			layer out;
+			out.fit_across(pbd::overlay_canvas::select_line);
 			const f32 share = band.total ? static_cast<f32>(std::min(band.frames, band.total)) / static_cast<f32>(band.total) : 0.f;
 			if (band_visible && !costume.open)
 				countdown_band(out, type, utf8_to_u32string(band.title), two_digits(band.seconds), utf8_to_u32string(band.detail), band.detail_waiting, share);
@@ -250,8 +259,7 @@ namespace rsx
 			if (Emu.IsStopped())
 				return {};
 			// A changed band is rebuilt before it is composed, so a band hidden after the last update never shows another frame.
-			if (pbd::select_band::revision() != m_revision || pbd::costume_panel::revision() != m_costume_revision || font::text_revision() != m_text_revision)
-				update(0);
+			update(0);
 			if (!visible)
 				return {};
 			return m_compiled;
@@ -276,11 +284,13 @@ namespace rsx
 				return;
 			}
 			// The session publishes new cards only when a drawn value changed, so the draw list is rebuilt at most once a boundary.
-			const u64 revision = pbd::vs_cards::revision(), text_revision = font::text_revision();
-			if (revision == m_revision && text_revision == m_text_revision)
+			const u64 revision = pbd::vs_cards::revision(), text_revision = font::text_revision(),
+			          picture_revision = pbd::notice_art::revision();
+			if (revision == m_revision && text_revision == m_text_revision && picture_revision == m_picture_revision)
 				return;
 			m_revision = revision;
 			m_text_revision = text_revision;
+			m_picture_revision = picture_revision;
 			refresh(pbd::vs_cards::load());
 		}
 
@@ -322,8 +332,7 @@ namespace rsx
 			if (Emu.IsStopped())
 				return {};
 			// Changed cards are rebuilt before they are composed, so cards hidden after the last update never show another frame.
-			if (pbd::vs_cards::revision() != m_revision || font::text_revision() != m_text_revision)
-				update(0);
+			update(0);
 			// A watcher's in-game menu (Esc) dims the screen and puts its help line and control bar along the bottom, over the
 			// cards' text; the cards give way to it as the watcher's own screen does. A lobby set has no such menu.
 			if (!visible || pbd::settings_menu::shown())
@@ -358,11 +367,13 @@ namespace rsx
 				return;
 			}
 			// The session publishes a new snapshot only when a drawn value changed, so the draw list is rebuilt at most once a boundary.
-			const u64 revision = pbd::set_notices::revision(), text_revision = font::text_revision();
-			if (revision == m_revision && text_revision == m_text_revision)
+			const u64 revision = pbd::set_notices::revision(), text_revision = font::text_revision(),
+			          picture_revision = pbd::notice_art::revision();
+			if (revision == m_revision && text_revision == m_text_revision && picture_revision == m_picture_revision)
 				return;
 			m_revision = revision;
 			m_text_revision = text_revision;
+			m_picture_revision = picture_revision;
 			refresh(pbd::set_notices::load());
 		}
 
@@ -409,8 +420,7 @@ namespace rsx
 			if (Emu.IsStopped())
 				return {};
 			// A changed snapshot is rebuilt before it is composed, so a notice the fight has left never shows another frame.
-			if (pbd::set_notices::revision() != m_revision || font::text_revision() != m_text_revision)
-				update(0);
+			update(0);
 			// The in-game menu (Esc) dims the screen over the fight; the notices give way to it.
 			if (!visible || pbd::settings_menu::shown())
 				return {};
@@ -498,7 +508,8 @@ namespace rsx
 				return;
 			const auto practice = pbd::practice::load();
 			layer out;
-			draw_search_line(out, atlas_ref::pick(m_output_scale, pbd_xbox_glyphs()), search, pbd::search_badge::placement(practice.native_menu),
+			out.fit_across(practice.native_menu ? pbd::overlay_canvas::menu_line : pbd::overlay_canvas::search_line);
+			draw_search_line(out, atlas_ref::pick(m_output_scale * fitted_scale(), pbd_xbox_glyphs()), search, pbd::search_badge::placement(practice.native_menu),
 				pbd::unix_ms());
 			out.flush(m_compiled);
 		}

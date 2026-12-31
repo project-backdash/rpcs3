@@ -47,12 +47,16 @@ namespace pbd::practice::start
 			!json::number32(value.find("costume"), 0, 4, out.costume) ||
 			!json::number32(value.find("stage"), 0, 255, out.stage) || !stage::valid(out.stage))
 			return {{}, "invalid_practice_start"};
+		bool valid_look = false;
 		if (const auto* custom = value.find("custom"))
-			if (!parse_custom(*custom, out.custom) || out.costume != 0)
+		{
+			valid_look = parse_custom(*custom, out.custom) && out.costume == 0;
+			if (!valid_look)
 				out.custom = custom_look::look{out.character_row};
+		}
 		if (const auto* portrait = value.find("portrait"))
 		{
-			if (portrait->kind != json::json_kind::boolean || !out.custom || out.costume != 0)
+			if (portrait->kind != json::json_kind::boolean || !out.custom || out.costume != 0 || (portrait->truth && !valid_look))
 				return {{}, "invalid_practice_portrait"};
 			out.portrait = portrait->truth;
 		}
@@ -88,9 +92,9 @@ namespace pbd::practice::start
 
 	progress watch::step(const snapshot& now)
 	{
-		if (now.mode != supported_game::practice_mode)
+		if (now.scene_read && now.mode != supported_game::practice_mode)
 			return progress::refused;
-		if (!practice_fight(now.mode, now.scene, now.pending) || !now.models_ready)
+		if (!now.scene_read || !practice_fight(now.mode, now.scene, now.pending) || !now.models_ready)
 		{
 			previous.reset();
 			advancing = 0;

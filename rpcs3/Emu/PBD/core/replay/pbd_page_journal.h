@@ -51,7 +51,7 @@ namespace pbd::replay_checkpoint
 			return true;
 		}
 
-		// Eviction runs at a boundary. The combined journal can exceed the limit for a single checkpoint.
+		// An incomplete page image marks the journal unusable. Eviction runs at a boundary. The combined journal can exceed the limit for a single checkpoint.
 		void fold(const page_journal& newer);
 	};
 } // namespace pbd::replay_checkpoint

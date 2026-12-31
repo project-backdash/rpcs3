@@ -103,8 +103,8 @@ void VKGSRender::pbd_black_probe_record(const rsx::display_flip_info_t& info, vk
 				.line());
 		return;
 	}
-	if (!slot.pixels)
-		slot.pixels.create(*m_device, pbd_bp_samples * 4);
+	if (!slot.pixels && !slot.pixels.create(*m_device, pbd_bp_samples * 4))
+		return;
 	std::array<VkOffset2D, pbd_bp_samples> points{};
 	for (u32 y = 0; y < pbd_bp_grid_y; ++y)
 	{

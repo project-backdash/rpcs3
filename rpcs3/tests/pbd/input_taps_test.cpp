@@ -1,9 +1,14 @@
 #include "pbd_test.h"
+#include "Emu/Io/pad_types.h"
 
 #include "Emu/PBD/core/input/pbd_input_taps.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Input/pbd_controller_backend.h"
 #include "Input/pbd_controller_ports.h"
+#include "Input/pbd_pad_session.h"
+#include "Input/pbd_pad_spectator.h"
+#include "Input/pbd_pad_takeover.h"
+#include "Emu/PBD/emulator/input/pbd_pad_words.h"
 
 #include <algorithm>
 #include <array>
@@ -83,9 +88,68 @@ PBD_TEST(PbdInputTaps, TwoControlledPortsRetainTheirOwnTaps)
 	check(ports.read_taps(reader::game, *ports.devices[1]) == cross);
 	ports.game_read(*ports.devices[1]);
 	check(!button_down(*ports.devices[1], cross));
-	check(ports.read_taps(reader::game, *ports.devices[0]) == 0 && ports.read_taps(reader::game, *ports.devices[1]) == 0,
+	check(ports.read_taps(reader::game, *ports.devices[0]) == u16{0} && ports.read_taps(reader::game, *ports.devices[1]) == u16{0},
 		"each port is neutral on its next guest read");
 	check(ports.read_taps(reader::practice, *ports.devices[1]) == cross, "the second port's other reader retains its own tap");
+}
+
+PBD_TEST(PbdInputTaps, AReplacementPortStartsWithoutItsPredecessorsTaps)
+{
+	namespace c = pbd::controllers;
+	pbd::test::controller_ports_fixture ports;
+	std::array<c::state, 2> reports{};
+	reports[0].buttons = c::bit(c::square);
+	ports.apply_reports(reports);
+	ports.choose([](u32)
+		{
+			return true;
+		});
+	auto replacement = std::make_shared<Pad>(pad_handler::keyboard, 0, 0, 0, 0);
+	ports.bind({0, 1}, 0, replacement);
+	for (const auto from : {reader::game, reader::replay, reader::continuation, reader::practice})
+		pbd::test::check(ports.read_taps(from, *replacement) == u16{0});
+}
+
+PBD_TEST(PbdInputTaps, APortNoLongerPolledHoldsNothing)
+{
+	namespace c = pbd::controllers;
+	using pbd::test::check;
+	pbd::test::controller_ports_fixture ports;
+	std::array<c::state, 2> reports;
+	reports[0].buttons = c::bit(c::square);
+	reports[0].sticks[0] = 1.f;
+	ports.apply_reports(reports);
+
+	ports.release();
+	for (const auto from : {reader::game, reader::replay, reader::continuation, reader::practice})
+		check(ports.read_taps(from, *ports.devices[0]) == u16{0}, "a forced release cancels unread presses");
+	pbd::pads::port_pads pads{};
+	pads[0] = ports.devices[0];
+	pbd::pads::release_reports(pads);
+	for (const auto& button : pads[0]->m_buttons_external)
+		check(!button.m_pressed && !button.m_value, "a button from before the release still shows");
+	for (const auto& stick : pads[0]->m_sticks_external)
+		check(stick.m_value == 128, "a stick from before the release still shows");
+}
+
+PBD_TEST(PbdInputTaps, AReaderSeesATapOnceThoughTheGameStillHoldsIt)
+{
+	namespace c = pbd::controllers;
+	using pbd::test::check;
+	pbd::test::controller_ports_fixture ports;
+	std::array<c::state, 2> reports;
+	reports[0].buttons = c::bit(c::square);
+	ports.apply_reports(reports);
+	reports[0].buttons = 0;
+	ports.apply_reports(reports);
+	const Pad& pad = *ports.devices[0];
+	const auto read = [&]
+	{
+		return pbd_report_word(pad, ports.read_taps(reader::replay, pad));
+	};
+	check(read() == square, "a tap between two reads is lost");
+	check(read() == 0, "a released button read again from the game's kept tap");
+	check(pbd_report_word(pad, {}) == square, "the game's tap is gone before the game read it");
 }
 
 PBD_TEST(PbdInputTaps, TapBetweenReadsReadsOnce)
@@ -250,4 +314,124 @@ PBD_TEST(PbdInputTaps, EveryTapReachesOneUpdate)
 	for (const unsigned updates : level_seen)
 		lost += updates == 0;
 	check(lost >= seen.size() / 2, "Read as levels, half of these taps or more never reach the game");
+}
+
+PBD_TEST(PbdInputTaps, TheLobbyBackPressCannotStopAWatchOnFocus)
+{
+	pbd::pads::watch_focus focus;
+	const auto back = pbd::pad_bits::circle;
+	check(!focus.sample(true, 0, 0).first);
+	check(!focus.sample(false, back, back).first);
+	const auto held = focus.sample(true, back, back);
+	check(!held.first && !held.second);
+	check(!focus.sample(true, 0, 0).first);
+	check(focus.sample(true, back, back).first == back);
+}
+
+PBD_TEST(PbdInputTaps, TheFirstUnlockedReportAlreadyHidesTakeover)
+{
+	struct reader
+	{
+		bool button = false, seen = false;
+		void lock() {}
+		void unlock()
+		{
+			seen = button;
+		}
+	} pad;
+	pbd::controller_takeover::release_hold hold;
+	hold.start(100);
+	const auto report = [&](bool pressed)
+	{
+		pbd::pads::publish_reports(pad, [&]
+			{
+				pad.button = pressed;
+			},
+			[&]
+			{
+				if (hold.observe(101, pressed))
+					pad.button = false;
+			});
+		return pad.seen;
+	};
+	check(!report(true) && !report(false) && report(true));
+}
+
+PBD_TEST(PbdInputTaps, KeyboardStickReleasesAlternativesAndIncompleteChords)
+{
+	for (const bool positive : {false, true})
+	{
+		for (const u32 first : {1u, 2u})
+		{
+			AnalogStick stick;
+			(positive ? stick.m_key_combos_max : stick.m_key_combos_min) = {{1}, {2}, {3, 4}};
+			check(stick.keyboard_value(positive, 1, 255) == 128);
+			check(stick.keyboard_value(positive, 2, 255) == 128);
+			check(stick.keyboard_value(positive, first, 0) == 128);
+			check(!stick.keyboard_value(positive, 3 - first, 0));
+			check(!stick.keyboard_value(positive, 3, 255));
+			check(stick.keyboard_value(positive, 4, 127) == 64);
+			check(!stick.keyboard_value(positive, 3, 0));
+		}
+	}
+}
+
+PBD_TEST(PbdInputTaps, LateWatchPadsMustReleaseLobbyButtonsOnTheirOwn)
+{
+	pbd::pads::watch_pad ready, late;
+	const auto back = pbd::pad_bits::circle;
+	ready.sample(true, true, {});
+	check(!late.sample(false, false, {}).first);
+	check(!late.sample(true, false, {}).first);
+	check(!late.sample(true, true, {back, back}).first);
+	check(!late.sample(true, false, {}).second);
+	check(ready.sample(true, true, {back, back}).first == back);
+	late.sample(true, true, {});
+	check(late.sample(true, true, {back, back}).second == back);
+	check(late.sample(true, false, {}).first == back);
+	late.sample(false, false, {});
+	check(!late.sample(true, true, {back, back}).first);
+}
+
+PBD_TEST(PbdInputTaps, TakeoverReadsOnlyAfterTheHandlerHasFinished)
+{
+	using enum pad_handler_mode;
+	check(pbd::pads::handler_mode(true, multi_threaded) == single_threaded);
+	check(pbd::pads::handler_mode(true, single_threaded) == single_threaded);
+	check(pbd::pads::handler_mode(false, multi_threaded) == multi_threaded);
+}
+
+PBD_TEST(PbdInputTaps, DialogReleaseSharesTheGuestReportLock)
+{
+	struct report
+	{
+		bool locked = false;
+		void lock()
+		{
+			locked = true;
+		}
+		void unlock()
+		{
+			locked = false;
+		}
+		bool is_connected() const
+		{
+			check(locked);
+			return true;
+		}
+		std::array<ButtonExternal, 1> m_buttons_external{{{CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_CROSS, 255, true}}};
+	} pad;
+	PadInfo info{0, CELL_PAD_INFO_INTERCEPTED, true};
+	const auto poll = [&]
+	{
+		pbd::pads::release_dialog(pad, info, std::array{&pad}, 1);
+	};
+	poll();
+	check(info.ignore_input && !pad.locked);
+	info.system_info = 0;
+	poll();
+	check(info.ignore_input && !pad.locked);
+	pad.m_buttons_external.front().m_pressed = false;
+	poll();
+	check(!info.ignore_input && !pad.locked);
 }

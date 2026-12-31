@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -114,6 +115,10 @@ namespace pbd::watch_view
 	// drawn, so a saved Clean never shows the controls first. A later call, or one after the player's press, changes nothing.
 	void start(view saved_view, state& s = detail::shared) noexcept;
 	void start_from_environment(state& s = detail::shared);
+	void bind_view(const std::filesystem::path& root, state& s = detail::shared) noexcept;
+
+	// After the old guest ends, keep the view as a fallback but let the next bind replace it.
+	void next_game(state& s = detail::shared) noexcept;
 
 	// The view handed to a held game at bind. It is the launcher's saved value, not a change of this run's.
 	void hand(view v, state& s = detail::shared) noexcept;

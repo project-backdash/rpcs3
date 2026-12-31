@@ -3,11 +3,13 @@
 #endif
 
 #include "peer_match_fixture.h"
+#include "Emu/PBD/emulator/session/pbd_segment_agreement.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_configuration.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_receiver.h"
 #include "Emu/PBD/core/peer/pbd_peer_auth.h"
 #include "Emu/PBD/core/peer/pbd_peer_auth_state.h"
 #include "Emu/PBD/core/session/pbd_environment_names.h"
+#include "Emu/PBD/core/session/pbd_session_health.h"
 #include "Emu/PBD/platform/pbd_peer_endpoint.h"
 #include "Emu/PBD/platform/pbd_socket.h"
 
@@ -17,6 +19,7 @@
 #include <chrono>
 #include <fstream>
 #include <iterator>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -122,6 +125,26 @@ PBD_TEST(PbdPeerLink, APreparationRunNeedsNoKey)
 	check(open_link(session, "127.0.0.1") == "peer_auth_key_missing");
 }
 
+PBD_TEST(PbdPeerLink, FailedQueueGrowthDropsOnlyThatDatagram)
+{
+	peer_state::rx_state incoming;
+	rx_packet packet;
+	packet.arrival_us = 7;
+	const auto push = [&]
+	{
+		incoming.queue.push_back(packet);
+	};
+	peer_receiver::enqueue(incoming, push);
+	peer_receiver::enqueue(incoming, []
+		{
+			throw std::bad_alloc{};
+		});
+	packet.arrival_us = 9;
+	peer_receiver::enqueue(incoming, push);
+	check(incoming.overflow.load() == 1 && incoming.queue.size() == 2);
+	check(incoming.queue.front().arrival_us == 7 && incoming.queue.back().arrival_us == 9);
+}
+
 // A long queue is worked off by several polls, in the order of its arrival and without a loss.
 PBD_TEST(PbdPeerLink, ALongQueueTakesSeveralPolls)
 {
@@ -144,21 +167,8 @@ PBD_TEST(PbdPeerLink, ALongQueueTakesSeveralPolls)
 	check(session.poll(0) && peer.rx.queue.empty() && peer.link.received == queued);
 }
 
-// The receive thread fills the queue and counts while the game's thread polls, sends its state and reads the counts.
-PBD_TEST(PbdPeerLink, PacketsArriveWhileTheGamePolls)
+namespace
 {
-	lobby_test_state::sample_document test;
-	peer_match_fixture session(test.directory);
-	auto& engine = session.engine();
-	auto& peer = session.match().peer;
-	engine.rows.inputs.resize(512);
-	engine.rows.extend(session.playback().match_replay.requested);
-	peer_auth::key secret{};
-	secret[0] = 17;
-	peer_auth::state sender;
-	check(peer.link.auth.install(secret, peer.role) && sender.install(secret, 1 - peer.role));
-
-	check(socket::startup());
 	struct loopback
 	{
 		socket::handle game = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), other = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -180,22 +190,217 @@ PBD_TEST(PbdPeerLink, PacketsArriveWhileTheGamePolls)
 			socket::close(other);
 			socket::cleanup();
 		}
-	} sockets;
+	};
+} // namespace
+
+PBD_TEST(PbdPeerLink, AsymmetricTerminalLossDrainsBothResultsBeforeKeyRetirement)
+{
+	using namespace lobby_test_state;
+	const pbd::test::restore_volume volume;
+	check(socket::startup());
+	loopback sockets;
+	sample_document first, second;
+	peer_match_fixture left(first.directory), right(second.directory);
+	peer_auth::key secret{};
+	secret.fill(0x42);
+	right.match().peer.role = 1;
+	for (auto* game : {&left, &right})
+	{
+		auto& engine = game->engine();
+		auto& peer = game->match().peer;
+		peer.session = 123;
+		check(peer.link.auth.install(secret, peer.role));
+		engine.rows.inputs.resize(32);
+		engine.rows.extend(false);
+		engine.rows.peer_remote_arrival.fill(-1);
+		engine.next_index = 11;
+		auto& segments = engine.session.segments;
+		segments.number = 9;
+		segments.index = 11;
+		segments.prev_scene = supported_game::scene::round_play;
+		segments.scene = supported_game::scene::mode_init;
+		check(game->match().lobby.set->begin(0, 0x8000007b, {123, 7, std::string(64, 'b'), "NPUB30009", true}));
+	}
+	auto& sender = left.match().peer.link;
+	auto& peer = right.match().peer;
+	sender.socket_handle = static_cast<u64>(sockets.game);
+	sender.target.store(peer_endpoint::make_v4(sockets.other_at.sin_addr.s_addr, sockets.other_at.sin_port));
+	peer.link.target.store(peer_endpoint::make_v4(sockets.game_at.sin_addr.s_addr, sockets.game_at.sin_port));
+	auto menu = left.make_boundary();
+	auto lagging = right.make_boundary();
+	left.engine().rows.claim_sample(10).entry_seen = true;
+	left.engine().rows.inputs[10].p1 = 0x40;
+	peer.prediction.use_arrived = true;
+	peer.confirmation.scan_from = 10;
+	right.engine().rows.claim_sample(10).raw[0] = 0x40;
+
+	// The final send is lost. Both games saw three rounds, but only the first has agreed on the exit.
+	menu.peer().send(10);
+	check(socket::readable(sockets.other, socket::invalid).direct);
+	std::array<char, peer_auth::maximum_bytes> dropped;
+	check(peer_transport::receive(sockets.other, dropped).size > 0);
+	win_game(*left.match().lobby.set);
+	auto& driver = *right.match().lobby.set;
+	win_rounds(driver);
+	check(publish_rows(driver, 11));
+	const auto exit_game = [&]
+	{
+		const auto start = lagging.segments().peer_segment_ready(9, 11);
+		if (!start)
+			return false;
+		check(*start == 11 && lagging.readiness().remote_word(10, 11) == 0x40);
+		check(add_observation(driver, *start, phase::match_end, 3, 0, winner::left));
+		lagging.confirmed().publish_lobby_through(*start);
+		return driver.complete();
+	};
+	check(!exit_game() && !peer.fault && !driver.complete() && right.match().lobby.channel->last_event() < 3);
+
+	// A pending leave ends the menu after its first keep-peer pass, without a timed wait.
+	left.engine().game_overlay.enabled = true;
+	left.engine().session.pending_end = user_stopped;
+	check(menu.hold_game_overlay(11) && left.engine().reason.load() == user_stopped);
+	sender.socket_handle = ~u64{0};
+	check(sender.terminal_idle(sender.auth.epoch()) && !sender.auth.retired());
+	check(socket::readable(sockets.other, socket::invalid).direct);
+	peer_receiver receiver{peer.link, peer.rx, peer.role, peer.session, second.directory, sockets.other, true};
+	receiver.receive_available(sockets.other);
+	check(right.poll(10) && exit_game());
+	for (auto* files : {&first, &second})
+	{
+		check(is(files->read(3).find("type"), "game_result"));
+		check(is(files->read(4).find("type"), "set_ended"));
+	}
+	for (auto* game : {&left, &right})
+	{
+		check(!game->match().peer.link.auth.retired());
+		command agreed;
+		agreed.serial = 1;
+		agreed.kind = command_kind::show_post_set;
+		game->make_boundary().lobby().menu_command(agreed);
+		check(game->match().peer.link.auth.retired());
+	}
+}
+
+PBD_TEST(PbdPeerLink, OnlyTheFinishedKeyIgnoresAnEndWhileTheOwnerAcknowledgesTheNextSet)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& peer = session.match().peer;
+	auto& link = peer.link;
+	check(socket::startup());
+	loopback sockets;
+	link.target.store(peer_endpoint::make_v4(sockets.other_at.sin_addr.s_addr, sockets.other_at.sin_port));
+	peer_receiver receiver{link, peer.rx, peer.role, peer.session, test.directory, sockets.game, true};
+	peer_auth::key secret{};
+	peer_auth::state sender;
+	for (const u32 tick : {41u, 42u})
+	{
+		++secret[0];
+		check(link.auth.install(secret, peer.role) && sender.install(secret, 1 - peer.role));
+		if (tick == 41)
+			link.terminal_epoch.store(link.auth.epoch());
+		const auto end = peer_message::encode_end({1 - peer.role, peer.session, session_runtime::user_stopped, tick});
+		std::array<u8, peer_auth::maximum_bytes> packet;
+		const auto size = sender.send(end, packet);
+		check(size && ::sendto(sockets.other, reinterpret_cast<const char*>(packet.data()), static_cast<int>(size), 0,
+						  reinterpret_cast<const sockaddr*>(&sockets.game_at), sizeof(sockets.game_at)) == static_cast<int>(size));
+		check(socket::readable(sockets.game, socket::invalid).direct);
+		receiver.receive_available(sockets.game);
+		check(link.stop_noticed.load() == (tick == 42));
+	}
+	std::ifstream record(test.directory / "session-peer-stop.json");
+	const std::string text{std::istreambuf_iterator<char>(record), {}};
+	check(text.find("\"remote_tick\":42") != std::string::npos);
+}
+
+// The receive thread fills the queue and counts while the game's thread polls, sends its state and reads the counts.
+// A game that stands still in a fight must not look like a lost connection: its receive thread goes on answering.
+PBD_TEST(PbdPeerLink, AGameThatStandsStillInAFightIsStillHeard)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& peer = session.match().peer;
+	auto& link = peer.link;
+	check(socket::startup());
+	loopback sockets;
+	link.socket_handle = static_cast<u64>(sockets.game);
+	link.target.store(peer_endpoint::make_v4(sockets.other_at.sin_addr.s_addr, sockets.other_at.sin_port));
+	peer_auth::key secret{};
+	secret[0] = 17;
+	peer_auth::state other_pc;
+	check(link.auth.install(secret, peer.role) && other_pc.install(secret, 1 - peer.role));
+	peer_receiver receiver{link, peer.rx, peer.role, peer.session, test.directory, sockets.game, true};
+	receiver.key_epoch = link.auth.epoch();
+
+	peer_message::input_message m;
+	m.role = peer.role;
+	m.sync.session = peer.session;
+	m.sync.boundary = 61;
+	m.sync.echo_us = 7;
+	std::array<u8, peer_message::max_input_bytes> message;
+	const auto size = peer_message::encode_input(m, message);
+	const auto heard = [&]() -> std::optional<peer_message::input_message>
+	{
+		if (!socket::readable(sockets.other, socket::invalid).direct)
+			return {};
+		std::array<char, peer_auth::maximum_bytes> packet;
+		const auto got = peer_transport::receive(sockets.other, packet);
+		const auto opened = other_pc.receive(std::span(reinterpret_cast<const u8*>(packet.data()), static_cast<usz>(got.size)));
+		peer_message::input_message read;
+		check(opened && peer_message::read_input(opened->payload, 1 - peer.role, peer.session, read) == peer_message::input_check::valid);
+		return read;
+	};
+
+	constexpr u64 at = 1'000'000, still = peer_receiver::still_after_us;
+	link.last_input.keep(std::span(message).first(size), link.auth.epoch(), at);
+	receiver.answer_for_a_still_game(at + still - 1);
+	check(!heard(), "a slow frame was answered for");
+	receiver.answer_for_a_still_game(at + still);
+	receiver.answer_for_a_still_game(at + still + 1);
+	const auto first = heard();
+	check(first && first->sync.boundary == 61 && first->sync.send_us == at + still && !first->sync.echo_us);
+	check(!heard(), "the same moment was answered for twice");
+	receiver.answer_for_a_still_game(at + still + peer_receiver::answer_every_us);
+	check(heard().has_value(), "the game that still stands was given up");
+
+	// Loading, or an end that is already known, stays silent.
+	link.last_input.keep({}, link.auth.epoch(), at);
+	receiver.answer_for_a_still_game(at + 9 * still);
+	link.last_input.keep(std::span(message).first(size), link.auth.epoch(), at);
+	link.stop_noticed.store(true);
+	receiver.answer_for_a_still_game(at + 9 * still);
+	check(!heard());
+	link.socket_handle = ~u64{0};
+}
+
+PBD_TEST(PbdPeerLink, PacketsArriveWhileTheGamePolls)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	auto& peer = session.match().peer;
+	engine.rows.inputs.resize(512);
+	engine.rows.extend(session.playback().match_replay.requested);
+	peer_auth::key secret{};
+	secret[0] = 17;
+	peer_auth::state sender;
+	check(peer.link.auth.install(secret, peer.role) && sender.install(secret, 1 - peer.role));
+
+	check(socket::startup());
+	loopback sockets;
 	peer.link.target.store(peer_endpoint::make_v4(sockets.other_at.sin_addr.s_addr, sockets.other_at.sin_port));
 
+	peer_receiver receiver{peer.link, peer.rx, peer.role, peer.session, test.directory, sockets.game, true};
 	struct receiving
 	{
 		peer_state::rx_state& rx;
 		~receiving()
 		{
 			rx.stop.store(true);
-			rx.thread.join();
+			if (rx.thread.joinable())
+				rx.thread.join();
 		}
 	} stops{peer.rx};
-	peer.rx.thread = std::thread([&]
-		{
-			peer_receiver{peer.link, peer.rx, peer.role, peer.session, test.directory, sockets.game, true}.run();
-		});
 
 	// Linux drops what a socket's buffer cannot hold, here after 222 datagrams, so only a few wait to be read at a time.
 	constexpr u32 messages = 300, most_waiting = 64;
@@ -204,6 +409,11 @@ PBD_TEST(PbdPeerLink, PacketsArriveWhileTheGamePolls)
 	std::array<u8, peer_auth::maximum_bytes> packet;
 	for (u32 tick = 0; tick < messages; ++tick)
 	{
+		if (tick == 1)
+		{
+			secret[0]++;
+			check(peer.link.auth.install(secret, peer.role) && sender.install(secret, 1 - peer.role));
+		}
 		peer_message::input_message m;
 		m.role = 1 - peer.role;
 		m.sync.session = peer.session;
@@ -212,6 +422,26 @@ PBD_TEST(PbdPeerLink, PacketsArriveWhileTheGamePolls)
 		const auto size = sender.send(std::span(payload).first(peer_message::encode_input(m, payload)), packet);
 		check(::sendto(sockets.other, reinterpret_cast<const char*>(packet.data()), static_cast<int>(size), 0,
 				  reinterpret_cast<const sockaddr*>(&sockets.game_at), sizeof(sockets.game_at)) == static_cast<int>(size));
+		if (!tick)
+		{
+			// The first authenticated packet is already readable when the receiver resumes at expiry.
+			receiver.key_epoch = peer.link.auth.epoch();
+			peer.link.heard(1);
+			check(pbd::socket::readable(sockets.game, pbd::socket::invalid).direct);
+			receiver.poll_once(1 + session_health::receiver_silence_us);
+			check(!peer.link.stop_noticed.load() && receiver.watched() > 1 && peer.rx.queue.size() == 1);
+		}
+		else if (tick == 1)
+		{
+			// The key changed after the start of the pass but before service of this socket.
+			check(pbd::socket::readable(sockets.game, pbd::socket::invalid).direct);
+			receiver.receive_available(sockets.game);
+			check(receiver.key_epoch == peer.link.auth.epoch() && receiver.watched() && peer.rx.queue.size() == 1);
+			peer.rx.thread = std::thread([&]
+				{
+					receiver.run();
+				});
+		}
 		do
 			check(session.poll(0));
 		while (tick + 1 - peer.link.received >= most_waiting && session_clock::now() < until);
@@ -258,6 +488,66 @@ namespace
 	}
 } // namespace
 
+PBD_TEST(PbdPeerLink, AQueuedProbeFromACancelledRouteCannotActOnTheSet)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& peer = session.match().peer;
+	auto& link = peer.link;
+	peer_auth::key secret{};
+	secret[0] = 17;
+	check(link.auth.install(secret, 0));
+	peer.session = 42;
+	const peer_endpoint::endpoint direct{peer_endpoint::family::v4, {10, 0, 0, 2}, 0x1234};
+	const peer_endpoint::endpoint relay{peer_endpoint::family::v4, {127, 0, 0, 1}, 0x2345};
+	link.target.store(direct);
+	const peer_recovery::context identity{"session", "set", 42, link.auth.epoch()};
+	link.recovery.configure(identity, direct, 1000);
+	hear_from(session, direct, 1000);
+	check(link.recovery.apply({identity, 1, peer_recovery::operation::stage, 1}, relay));
+	peer_message::input_message probe;
+	probe.count = 1;
+	probe.inputs[0] = {0, 0x10};
+	session.queue_message(probe, 1);
+	peer.rx.queue.back().source = relay;
+	check(link.recovery.apply({identity, 2, peer_recovery::operation::cancel, 1}) && session.poll(1));
+	check(link.target.load() == direct && link.dropped_foreign == 1);
+	check(session.engine().rows.peer_remote_arrival[0] < 0 && !peer.fault);
+}
+
+PBD_TEST(PbdPeerLink, ACancelledDirectProbeCannotMoveASilentTarget)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& peer = session.match().peer;
+	auto& link = peer.link;
+	peer_auth::key secret{};
+	secret[0] = 17;
+	check(link.auth.install(secret, 0));
+	peer.session = 42;
+	const peer_endpoint::endpoint first{peer_endpoint::family::v4, {192, 0, 2, 7}, 0x1234};
+	const peer_endpoint::endpoint second{peer_endpoint::family::v4, {198, 51, 100, 9}, 0x2345};
+	link.target.store(first);
+	const peer_recovery::context identity{"session", "set", 42, link.auth.epoch()};
+	link.recovery.configure(identity, first, 1'000'000);
+	hear_from(session, first, 1'000'000);
+	check(link.recovery.apply({identity, 1, peer_recovery::operation::stage, 1}, second, {}, 1'100'000));
+	peer_message::input_message probe;
+	probe.count = 1;
+	probe.inputs[0] = {0, 0x10};
+	session.queue_message(probe, 1);
+	auto& packet = peer.rx.queue.back();
+	packet.source = second;
+	packet.arrival_us = 1'600'000;
+	check(packet.by_path(link.recovery) && packet.proposal == 1);
+	check(link.recovery.apply({identity, 2, peer_recovery::operation::cancel, 1}, {}, {}, 1'605'000));
+	hear_from(session, first, 1'610'000);
+	check(link.target.load() == first && link.target_heard_us == 1'610'000 && link.dropped_foreign == 1);
+	check(session.engine().rows.peer_remote_arrival[0] < 0 && !peer.fault);
+	hear_from(session, second, 2'210'000);
+	check(link.target.load() == second && link.endpoint_changes == 1);
+}
+
 // The launcher stages another path in mid set and commits it later. What comes by it, or by the path left behind, says
 // nothing of the current address: that one moves when it is silent and stays while it is heard.
 PBD_TEST(PbdPeerLink, OnlyItsOwnMessagesHoldTheTarget)
@@ -277,7 +567,6 @@ PBD_TEST(PbdPeerLink, OnlyItsOwnMessagesHoldTheTarget)
 	peer_auth::key secret{};
 	secret[0] = 17;
 	check(link.auth.install(secret, 0));
-	link.learn_endpoint = true;
 	link.target.store(first);
 	match.peer.session = 42;
 	const auto written = std::make_shared<std::atomic<u64>>(0); // the newest path command that the launcher wrote
@@ -326,6 +615,64 @@ PBD_TEST(PbdPeerLink, OnlyItsOwnMessagesHoldTheTarget)
 }
 
 #ifdef _WIN32
+// The exact-batch checks provide two full passes. Each read must wait for its own datagram,
+// even if the loopback stack has delivered only a prefix when the receiver wakes.
+static void expect_batches(SOCKET socket)
+{
+	u_long nonblocking = 0;
+	const DWORD timeout = 2000;
+	check(::ioctlsocket(socket, FIONBIO, &nonblocking) == 0);
+	check(::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0);
+	WSAPOLLFD input{socket, POLLRDNORM, 0};
+	check(::WSAPoll(&input, 1, timeout) == 1 && (input.revents & POLLRDNORM));
+}
+
+PBD_TEST(PbdPeerLink, ExpiryChecksTheNextBatchButRejectedTrafficCannotKeepTheSetAlive)
+{
+	for (const bool valid : {true, false})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& peer = session.match().peer;
+		check(socket::startup());
+		loopback sockets;
+		const int room = 1 << 20;
+		check(::setsockopt(sockets.game, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&room), sizeof(room)) == 0);
+		peer.link.target.store(peer_endpoint::make_v4(sockets.other_at.sin_addr.s_addr, sockets.other_at.sin_port));
+		peer_receiver receiver{peer.link, peer.rx, peer.role, peer.session, test.directory, sockets.game, true};
+		peer_auth::key secret{};
+		secret[0] = 17;
+		peer_auth::state sender;
+		check(peer.link.auth.install(secret, peer.role) && sender.install(secret, 1 - peer.role));
+		receiver.key_epoch = peer.link.auth.epoch();
+		peer.link.heard(1);
+		constexpr u32 pass = peer_receiver::datagrams_per_pass;
+		const auto send_packet = [&](const char* bytes, int size)
+		{
+			check(::sendto(sockets.other, bytes, size, 0, reinterpret_cast<const sockaddr*>(&sockets.game_at), sizeof(sockets.game_at)) == size);
+		};
+		for (u32 count = 0; count < (valid ? 2 * pass - 1 : 2 * pass + 1); ++count)
+			send_packet("x", 1);
+		if (valid)
+		{
+			peer_message::input_message m;
+			m.role = 1 - peer.role;
+			m.sync.session = peer.session;
+			m.count = 1;
+			m.inputs[0] = {1, 0x0010};
+			std::array<u8, peer_message::max_input_bytes> payload;
+			std::array<u8, peer_auth::maximum_bytes> packet;
+			const auto size = sender.send(std::span(payload).first(peer_message::encode_input(m, payload)), packet);
+			send_packet(reinterpret_cast<const char*>(packet.data()), static_cast<int>(size));
+		}
+		expect_batches(sockets.game);
+		receiver.poll_once(1 + session_health::receiver_silence_us);
+		check(peer.link.stop_noticed.load() == !valid);
+		check(peer.rx.queue.size() == (valid ? 1u : 0u));
+		check(peer.link.recovery.get().socket.datagrams == 2 * pass);
+	}
+}
+
 // Datagrams that never stop arriving leave the receiver's own watches their turn.
 PBD_TEST(PbdPeerLink, AFloodedPortStillReturnsToTheWatches)
 {
@@ -355,10 +702,10 @@ PBD_TEST(PbdPeerLink, AFloodedPortStillReturnsToTheWatches)
 	constexpr u32 pass = session_runtime::peer_receiver::datagrams_per_pass;
 	for (u32 count = 0; count < 2 * pass; ++count)
 		check(::sendto(sockets.sender, "x", 1, 0, reinterpret_cast<const sockaddr*>(&bound), bound_len) == 1);
+	expect_batches(sockets.receiver);
 	session_runtime::peer_receiver receiver{match.peer.link, match.peer.rx, match.peer.role, match.peer.session, test.directory, sockets.receiver, true};
 	receiver.receive_available(sockets.receiver);
 	check(match.peer.link.recovery.get().socket.datagrams == pass, "one pass read every datagram there was");
-	receiver.receive_available(sockets.receiver);
 	receiver.receive_available(sockets.receiver);
 	check(match.peer.link.recovery.get().socket.datagrams == 2 * pass);
 }

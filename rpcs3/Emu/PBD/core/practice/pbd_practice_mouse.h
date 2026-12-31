@@ -17,6 +17,13 @@ namespace pbd::practice::mouse
 		std::uint32_t context = 0;
 		std::uint64_t emulation = 0;
 		std::uint64_t revision = 0;
+		// The high half names the focused frequency picker. Ordinary row and wheel actions belong to the whole page.
+		static constexpr std::uint32_t page_mask = 0xffff;
+		bool same_page(const scope& other) const noexcept
+		{
+			return generation == other.generation && emulation == other.emulation && revision == other.revision &&
+				   (context & page_mask) == (other.context & page_mask);
+		}
 		bool operator==(const scope&) const = default;
 	};
 	// Mouse actions on the Practice menu, dropdowns and control bar prompts.
@@ -58,7 +65,6 @@ namespace pbd::practice::mouse
 	{
 		scope owner;
 		bool active = false;
-		float width = 1280, height = 720;
 		std::uint32_t row_count = 0, page_count = 0, option_count = 0, stepper_count = 0, prompt_count = 0;
 		// While a dropdown is open only its options and the control bar answer the pointer, as only they do the pad.
 		bool modal = false;

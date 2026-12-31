@@ -59,7 +59,7 @@ namespace pbd::mismatch_bundle
 				return out;
 			++out.ticks;
 		}
-		if (sink.sync())
+		if (sink.sync() && out.ticks == std::min<std::uint32_t>(17, tick + 1))
 			out.state = status::complete;
 		return out;
 	}

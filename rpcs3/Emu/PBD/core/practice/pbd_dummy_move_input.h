@@ -22,6 +22,11 @@ namespace pbd::practice::dummy_move
 		{
 			return position < words.size();
 		}
+		// Direction frames already delivered are progress, even before the game can accept the first attack.
+		bool stale(u32 elapsed, u32 limit) const noexcept
+		{
+			return active() && !(started && accepted) && elapsed > std::uint64_t{limit} + position;
+		}
 		bool arm(std::vector<std::uint16_t> input_sequence, u32 target);
 		void recovery(u32 counter, u32 cursor, u32 first);
 		void boundary(u32 counter, bool advanced, bool allowed);

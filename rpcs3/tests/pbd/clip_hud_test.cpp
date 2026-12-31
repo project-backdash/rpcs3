@@ -114,17 +114,19 @@ PBD_TEST(PbdClipHud, AToastFadesInHoldsAndFadesOut)
 PBD_TEST(PbdClipHud, AToastSaysWhatTheRecorderJustDid)
 {
 	events seen;
-	check(seen.update(false, "", 0).kind == toast_kind::none, "a fresh recorder says nothing");
-	auto result = seen.update(true, "", 1000);
+	check(seen.update(false, "", "", 0).kind == toast_kind::none, "a fresh recorder says nothing");
+	auto result = seen.update(true, "", "", 1000);
 	check(result.kind == toast_kind::recording, "a recording starts");
-	check(seen.update(true, "", 1100).kind == toast_kind::none, "and runs quietly");
-	check(seen.update(true, "a.mp4", 5000).kind == toast_kind::clip_saved, "a clip saved while recording is a clip");
-	result = seen.update(false, "b.mp4", 103'000);
+	check(seen.update(true, "", "", 1100).kind == toast_kind::none, "and runs quietly");
+	check(seen.update(true, "", "a.mp4", 5000).kind == toast_kind::clip_saved, "a clip saved while recording is a clip");
+	result = seen.update(false, "b.mp4", "b.mp4", 103'000);
 	check(result.kind == toast_kind::recording_saved && result.length_ms == 102'000, "the recording saved, with its length");
-	check(seen.update(false, "b.mp4", 104'000).kind == toast_kind::none, "an unchanged status says nothing again");
-	check(seen.update(false, "c.mp4", 105'000).kind == toast_kind::clip_saved, "a new file while idle is a clip");
-	seen.update(true, "c.mp4", 106'000);
-	check(seen.update(false, "c.mp4", 107'000).kind == toast_kind::none, "a stop that saved nothing says nothing");
+	check(seen.update(false, "b.mp4", "b.mp4", 104'000).kind == toast_kind::none, "an unchanged status says nothing again");
+	check(seen.update(false, "b.mp4", "c.mp4", 105'000).kind == toast_kind::clip_saved, "a new file while idle is a clip");
+	seen.update(true, "b.mp4", "c.mp4", 106'000);
+	check(seen.update(false, "b.mp4", "c.mp4", 107'000).kind == toast_kind::none, "a stop that saved nothing says nothing");
+	seen.update(true, "b.mp4", "c.mp4", 108'000);
+	check(seen.update(false, "b.mp4", "d.mp4", 109'000).kind == toast_kind::clip_saved, "a clip saved as a recording fails is a clip");
 }
 
 PBD_TEST(PbdClipHud, ANewToastReplacesTheOneShowing)

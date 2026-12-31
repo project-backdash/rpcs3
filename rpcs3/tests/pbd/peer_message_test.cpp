@@ -1,4 +1,4 @@
-// Golden bytes of the datagrams two peers exchange during a session: the version-12 input message with no inputs
+// Golden bytes of the datagrams two peers exchange during a session: the version-14 input message with no inputs
 // and with the full window of 16, and the end message. A receiver accepts only this exact layout, so a changed byte
 // splits players on different builds. The bytes are written out here field by field; the codec in pbd_peer_message.h,
 // which the sender, the receive thread and peer_session::poll all use, must read them back field by field and write exactly
@@ -347,6 +347,17 @@ PBD_TEST(PbdPeerMessage, DuplicatesReadTheSameAndKeepEveryEntry)
 	check(m == repeated, "a tick sent twice in one message reaches the receiver's duplicate rule twice, in order");
 }
 
+PBD_TEST(PbdPeerMessage, ARenewedMessageChangesOnlyItsClock)
+{
+	auto expected = full_input();
+	auto sent = encode(expected);
+	message::renew_input(sent, 5'000);
+	expected.sync.send_us = 5'000;
+	expected.sync.echo_us = 0;
+	expected.sync.echo_held_us = 0;
+	check(read(sent, 0) == expected);
+}
+
 PBD_TEST(PbdPeerMessage, TheEndMessageIsWrittenAndReadAsItsGoldenBytes)
 {
 	const bytes end = from_hex(end_hex);
@@ -514,4 +525,27 @@ PBD_TEST(PbdPeerMessage, ReceiveAdmissionDiscardsUnalignedProofsWhileThePrevious
 	input.segment.first_index = 15963;
 	check(message::read_session_input(encode(input), 1, session_tag, window, output) == input_check::bad_confirmed);
 	check(output == untouched);
+}
+
+PBD_TEST(PbdPeerMessage, APeerStillInTheInitialSegmentCanFinishWhileTheFirstBarrierWaits)
+{
+	auto input = empty_input();
+	input.segment = {};
+	input.confirmed = 248;
+	input.combat = {11, 22, 33};
+	input.count = 1;
+	input.inputs[0] = {248, 64};
+	const message::confirmed_window window{0, 1000, 200, 48, 1};
+	auto output = full_input();
+	check(message::read_session_input(encode(input), 1, session_tag, window, output) == input_check::valid);
+	auto expected = input;
+	expected.confirmed = -1;
+	expected.combat = {};
+	check(output == expected);
+	input.segment.first_index = 1;
+	check(message::read_session_input(encode(input), 1, session_tag, window, output) == input_check::bad_confirmed);
+	input.segment = {};
+	input.confirmed = 1000;
+	check(message::read_session_input(encode(input), 1, session_tag, window, output) == input_check::bad_confirmed);
+	check(output == expected);
 }

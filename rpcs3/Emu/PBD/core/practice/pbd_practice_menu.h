@@ -12,7 +12,7 @@ namespace pbd::practice::menu
 		std::uint32_t current = 0;
 	};
 	void append(choice_list& out, std::string text, std::string help, bool is_default = false, std::string note = {});
-	// A name cut to fit a menu value: at most limit bytes, never inside a UTF-8 sequence, with "..." when cut.
+	// A name cut to fit a menu value: at most limit bytes, never inside a UTF-8 sequence, with up to three dots when cut.
 	std::string shortened(std::string text, std::size_t limit);
 	choice_list restart_choices(std::uint32_t current, const std::array<bool, 7>& available);
 	// Restart Settings' Dummy Direction: Front leaves the dummy as the Restart Position places it, and

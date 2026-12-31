@@ -6,6 +6,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace pbd::controllers::settings
@@ -33,8 +34,21 @@ namespace pbd::controllers::settings
 		// the controller. Without it (`mapped` false) the page keeps the layout it shows.
 		bool mapped = false;
 		std::array<std::string, button_slots.size()> mapping{};
+		// An unedited pad can take either seat before the next device list arrives.
+		std::optional<layout> first_default{};
+		layout seated(unsigned side) const
+		{
+			if (!first_default)
+				return mapping;
+			return side ? values{}.mapping : *first_default;
+		}
 		bool operator==(const device&) const = default;
 	};
+	constexpr bool publish_due(bool seats_changed, std::uint64_t now, std::uint64_t last)
+	{
+		return seats_changed || now - last >= 250000;
+	}
+
 	struct snapshot
 	{
 		bool available = false;
@@ -78,6 +92,18 @@ namespace pbd::controllers::settings
 	}
 
 	std::atomic<std::uint16_t>& menu_word() noexcept;
+	// The first report may be cached across polls. The second is sampled afresh only with a second port.
+	struct menu_sample
+	{
+		std::uint16_t first = 0, second = 0;
+
+		void publish() noexcept
+		{
+			menu_word().store(first | second, std::memory_order_release);
+			second = 0;
+		}
+	};
+
 	std::atomic<std::uint16_t>& dpad_word() noexcept;
 	std::atomic<bool>& active() noexcept;
 	std::atomic<bool>& mapping_changed() noexcept;
@@ -86,6 +112,7 @@ namespace pbd::controllers::settings
 	// Slot `slot`'s attack bits in a packed attack_masks value.
 	std::uint16_t slot_attacks(std::uint64_t packed, unsigned slot) noexcept;
 	snapshot read();
+	layout seated_layout(std::string_view id, unsigned side);
 	// The stick clicks in `packed` that have an action: in a fight such a click is its action's attacks, not a click.
 	std::uint16_t clicks_with_actions(std::uint64_t packed) noexcept;
 	// The same for the live mapping; none before the controller's first poll.
@@ -95,6 +122,7 @@ namespace pbd::controllers::settings
 	std::uint16_t remap_attacks(std::uint16_t raw);
 	std::uint64_t current_revision();
 	void publish(values value, std::vector<device> devices, std::uint64_t seen = 0);
+	void show_edit(std::vector<device>& devices, const values& edit);
 	bool submit(const values& value);
 	std::vector<values> take(std::uint64_t& seen);
 } // namespace pbd::controllers::settings

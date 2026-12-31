@@ -1,5 +1,5 @@
 #ifndef _WINSOCK_DEPRECATED_NO_WARNINGS
-#define _WINSOCK_DEPRECATED_NO_WARNINGS // inet_addr stays the IPv4 parser, exactly as in the peer socket setup
+#define _WINSOCK_DEPRECATED_NO_WARNINGS // Compare parsed addresses with Winsock on canonical dotted quads
 #endif
 #include "pbd_test.h"
 
@@ -177,4 +177,18 @@ PBD_TEST(PbdPeerEndpoint, LogsTellLocalPrivateAndPublicAddressesApart)
 		check(scope_of(address) == "public", address);
 	for (const char* address : {"2001:db8::5", "fbff::1", "fec0::1"})
 		check(scope_of(address) == "public", address);
+}
+
+PBD_TEST(PbdPeerEndpoint, AFailedPrivateLabelOmitsTheWholeNotice)
+{
+	bool reported = false;
+	pbd::peer_endpoint::report_binding({}, {}, true, [](const auto&) -> std::string
+		{
+			throw std::bad_alloc{};
+		},
+		[&](const auto&, const auto&)
+		{
+			reported = true;
+		});
+	check(!reported);
 }

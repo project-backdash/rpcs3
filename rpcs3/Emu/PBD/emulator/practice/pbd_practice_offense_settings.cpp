@@ -62,7 +62,7 @@ auto pbd::session_runtime::offense_page::game_option_choices() -> choice_list
 	if (option == native_option::action)
 	{
 		// While recording or playback routes the dummy (route_dummy), show the action that will be restored.
-		if (route.controlled && value == route.written[0])
+		if (route.controlled() && value == route.written[0])
 			value = route.action[0];
 		if (value > pbd::practice::game_option_maximum[0])
 			return out;
@@ -106,17 +106,16 @@ void pbd::session_runtime::offense_page::choose_game_option(u32 option)
 	if (game == native_option::action)
 	{
 		value = pbd::practice::dummy_action_choices[option].action;
-		settings.reactions.guard.choose(pbd::practice::dummy_action_choices[option].guard);
 	}
 	else if (game == native_option::counter)
 	{
 		const bool random = option == 2;
-		settings.reactions.counter_hit.choose(random);
 		value = random ? 0 : option;
 	}
 	else if (game == native_option::attack_data)
 		value = option + 1;
 	calls.queue_native(pbd::practice::native::operation::option_commit, value, game);
+	calls.request->menu_choice = option;
 }
 
 // The game's options stay locked while the dummy records or plays, the Offense Movement included (it drives the dummy through
@@ -233,7 +232,7 @@ auto pbd::session_runtime::offense_page::reaction_choices() -> choice_list
 	}
 
 	auto& bank = settings.move_bank.get();
-	const auto& reactions = bank.link.reactions;
+	const auto& reactions = bank.reactions;
 	const auto& moves = reactions.after_hit.kind == source::moves ? reactions.after_hit : reactions.after_guard;
 	const std::size_t chosen = moves.kind == source::moves ? moves.ids.size() : 0;
 	const bool picker = pbd::practice::dummy_move::catalog_available(bank);
@@ -310,7 +309,7 @@ void pbd::session_runtime::offense_page::choose_reaction(u32 option)
 	}
 	// The row's choice is what plays: moves set before give way to it, so they no longer act after every contact
 	// whatever Count and After say.
-	settings.move_bank.get().link.reactions = {};
+	settings.move_bank.get().reactions = {};
 	settings.options.movement_refresh();
 	settings.offense_changed();
 }
@@ -388,10 +387,8 @@ void pbd::session_runtime::dummy_settings::offense_changed()
 
 void pbd::session_runtime::dummy_settings::restore_offense_defaults()
 {
-	reactions.guard.choose(pbd::practice::guard_option::game);
-	reactions.counter_hit.choose(false);
 	offense = {};
-	move_bank.get().link.reactions = {};
+	move_bank.get().reactions = {};
 	contact.reset();
 	offense_off = false;
 	options.movement_refresh();

@@ -5,12 +5,13 @@
 #include "Emu/Cell/Modules/cellPad.h"
 #include "Emu/Cell/Modules/pbd_input_script_runtime.h"
 #include "Emu/Io/pad_types.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/util/pbd_json.h"
 #include "Input/pad_thread.h"
 #include "Utilities/File.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <array>
 #include <filesystem>
@@ -73,10 +74,10 @@ namespace pbd::first_run_report
 		row.action = scripted.completed_action;
 		std::array<be_t<u32>, 2> scene{};
 		be_t<u32> mode{};
-		row.fields_read = vm::try_access(pbd::supported_game::scene_address, scene.data(), sizeof(scene), false) &&
-		                  vm::try_access(pbd::supported_game::game_mode_address, &mode, sizeof(mode), false) &&
-		                  vm::try_access(game_address::save_preferences, row.option_bytes.data(), row.option_bytes.size(), false) &&
-		                  vm::try_access(game_address::rounds_option, &row.mode_copy, sizeof(row.mode_copy), false);
+		row.fields_read = pbd::guest_memory::read_array(pbd::supported_game::scene_address, scene) &&
+		                  pbd::guest_memory::access(pbd::supported_game::game_mode_address, &mode, sizeof(mode), false) &&
+		                  pbd::guest_memory::access(game_address::save_preferences, row.option_bytes.data(), row.option_bytes.size(), false) &&
+		                  pbd::guest_memory::access(game_address::rounds_option, &row.mode_copy, sizeof(row.mode_copy), false);
 		if (row.fields_read)
 		{
 			row.scene = scene[0];
@@ -97,10 +98,10 @@ namespace pbd::first_run_report
 		std::array<be_t<u32>, 2> scene{};
 		be_t<u32> mode{};
 		u8 rounds_preference = 0xff, rounds_source = 0xff;
-		const bool fields_read = vm::try_access(pbd::supported_game::scene_address, scene.data(), sizeof(scene), false) &&
-		                         vm::try_access(pbd::supported_game::game_mode_address, &mode, sizeof(mode), false) &&
-		                         vm::try_access(game_address::save_rounds, &rounds_preference, sizeof(rounds_preference), false) &&
-		                         vm::try_access(game_address::rounds_option, &rounds_source, sizeof(rounds_source), false);
+		const bool fields_read = pbd::guest_memory::read_array(pbd::supported_game::scene_address, scene) &&
+		                         pbd::guest_memory::access(pbd::supported_game::game_mode_address, &mode, sizeof(mode), false) &&
+		                         pbd::guest_memory::access(game_address::save_rounds, &rounds_preference, sizeof(rounds_preference), false) &&
+		                         pbd::guest_memory::access(game_address::rounds_option, &rounds_source, sizeof(rounds_source), false);
 		const bool final_neutral = scripted.sample.digital1 == 0 && scripted.sample.digital2 == 0 &&
 		                           scripted.sample.sticks[0] == 128 && scripted.sample.sticks[1] == 128 &&
 		                           scripted.sample.sticks[2] == 128 && scripted.sample.sticks[3] == 128;
@@ -146,14 +147,23 @@ namespace pbd::first_run_report
 		                      .value("observations", rows)
 		                      .integer("tape_final_poll", scripted.poll)
 		                      .line();
-		if (fs::file out(pbd::env::to_utf8(verification_path), fs::rewrite); out.write_checked(text.data(), text.size()) == text.size())
+		return publish(verification_path, text, scripted.poll, capture_valid);
+	}
+
+	bool publish(const pbd::env::native_char* path, std::string_view text, u64 poll, bool capture_valid)
+	{
+		bool committed = false;
+		pbd::try_optional([&]
+			{
+				fs::pending_file out;
+				committed = out.open(pbd::env::to_utf8(path)) && out.file.write_checked(text.data(), text.size()) == text.size() && out.commit(true, true);
+			});
+		if (!committed)
 		{
-			pbd_input_script_log.warning("First-run native verification at tape poll %u: %s", scripted.poll, capture_valid ? "PASS" : "REFUSED");
+			pbd_input_script_log.error("First-run native verification output could not be written; refusing capture");
+			return false;
 		}
-		else
-		{
-			pbd_input_script_log.error("First-run native verification output could not be written; identity publication will refuse");
-		}
+		pbd_input_script_log.warning("First-run native verification at tape poll %u: %s", poll, capture_valid ? "PASS" : "REFUSED");
 		return capture_valid;
 	}
 } // namespace pbd::first_run_report

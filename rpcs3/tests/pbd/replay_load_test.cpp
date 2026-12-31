@@ -1,4 +1,6 @@
 #include "pbd_test_directory.h"
+#include "test_switches.h"
+#include "failing_allocations.h"
 #include "custom_catalogue_fixture.h"
 #include "replay_game_file_fixture.h"
 
@@ -159,25 +161,28 @@ PBD_TEST(PbdReplayGameFile, TheThrowBreakRuleComesFromTheGameStart)
 	check(read_start_text(std::string_view(stock_schema), 123).error == "capsule_start_throw_break",
 		"a start that names the rule under the stock schema");
 	const auto text = replace(stock_schema, "pbd-game-start-capsule-draft-2", "pbd-game-start-capsule-draft-3");
-	check(text.find("\"throwBreakLookahead\":{\"version\":2,\"left\":3,\"right\":3}") != std::string::npos, "the recorded form");
+	check(text.find("\"throwBreakLookahead\":{\"version\":3,\"left\":3,\"right\":3}") != std::string::npos, "the recorded form");
 	const auto start = read_start_text(std::string_view(text), 123);
 	check(start.value && start.value->throw_break == recorded, "the game start's L");
+	const auto legacy = read_start_text(std::string_view(replace(text, "{\"version\":3,", "{\"version\":2,")), 123);
+	check(legacy.value && legacy.value->throw_break.lookahead == recorded.lookahead && legacy.value->throw_break != recorded,
+		"version 2 starts keep the old rule");
 	const auto tech = pbd::throw_break::lookahead_setting{{2, 5}, true};
 	const auto tech_json = pbd::throw_break::record_json(tech);
 	check(pbd::throw_break::read_record(&tech_json) == tech, "the developer's tech-roll switch round trips");
-	for (const char* bad : {"{\"version\":2,\"left\":0,\"right\":0}", "{\"version\":2,\"left\":7,\"right\":3}", "{\"version\":2,\"left\":3}",
-			 "{\"version\":2,\"left\":3,\"right\":3,\"techRolls\":false}", "{\"version\":2,\"left\":3,\"right\":3,\"x\":1}", "{\"left\":3,\"right\":3}",
-			 "{\"version\":3,\"left\":3,\"right\":3}", "[3,3]", "3"})
+	for (const char* bad : {"{\"version\":3,\"left\":0,\"right\":0}", "{\"version\":3,\"left\":7,\"right\":3}", "{\"version\":3,\"left\":3}",
+			 "{\"version\":3,\"left\":3,\"right\":3,\"techRolls\":false}", "{\"version\":3,\"left\":3,\"right\":3,\"x\":1}", "{\"left\":3,\"right\":3}",
+			 "{\"version\":4,\"left\":3,\"right\":3}", "[3,3]", "3"})
 	{
 		const auto refused = read_start_text(
-			std::string_view(replace(text, "{\"version\":2,\"left\":3,\"right\":3}", bad)), 123);
+			std::string_view(replace(text, "{\"version\":3,\"left\":3,\"right\":3}", bad)), 123);
 		check(!refused.value && refused.error == "capsule_start_throw_break", std::string("refused: ") + bad);
 	}
 	const auto without = read_start_text(
-		std::string_view(replace(text, ",\"throwBreakLookahead\":{\"version\":2,\"left\":3,\"right\":3}", "")), 123);
+		std::string_view(replace(text, ",\"throwBreakLookahead\":{\"version\":3,\"left\":3,\"right\":3}", "")), 123);
 	check(!without.value && without.error == "capsule_start_throw_break", "the rule's schema without the rule");
 	// A recording of the retired rule, which read the held fighter's whole word ahead, refuses with its own reason.
-	check(read_start_text(std::string_view(replace(text, "{\"version\":2,", "{\"version\":1,")), 123).error ==
+	check(read_start_text(std::string_view(replace(text, "{\"version\":3,", "{\"version\":1,")), 123).error ==
 			  pbd::throw_break::retired_refusal,
 		"a game start of the retired rule");
 	check(read_start_text(std::string_view(replace(text, "capsule-draft-3", "capsule-draft-5")), 123).error ==
@@ -228,6 +233,8 @@ PBD_TEST(PbdReplayGameFile, RecordedPlacementNoticesFollowTheSameIntroAndRoundSc
 		malformed.fields.emplace_back("placements", *pbd::json::json_parser(text).parse().value);
 		const auto refused = pbd::replay_start::read_capsule_start(malformed, 123);
 		check(!refused.value && refused.error == "capsule_start_placements");
+		const auto saved = pbd::replay_start::read_capsule_start(malformed, 123, pbd::replay_start::source::saved_game);
+		check(saved.value && !saved.value->placements, "A bad placement notice blocked the game or reached the overlay");
 	}
 	shown.mode = notices::set_mode::quick;
 	check(!capture(shown, 7), "Quick Match was labeled as placement");
@@ -431,4 +438,21 @@ PBD_TEST(PbdReplayGameFile, SavedReplayAdoptionRetiresOnlyItsLiveWatchingCover)
 	check(!spectator::load_presentation(binding.generation).active, "the replacement watch reactivated the saved game's cover");
 	standby::current_report() = {};
 	spectator::publish_presentation(0, {});
+}
+
+PBD_TEST(PbdReplayGameFile, AFailedPathCopyCannotTurnAReplayIntoAnOrdinaryGame)
+{
+	const pbd::test::temporary_directory directory;
+	const auto path = directory.path / (std::string(120, 'x') + ".pbdreplay");
+	const pbd::test::test_switches switches{{"PBD_REPLAY_V2_GAME", pbd::env::to_utf8(path)}};
+	pbd::direct_match control;
+	check(!control.configure(1, true, 1) && std::string_view(control.refusal()) != "replay_file_path");
+	pbd::direct_match direct;
+	bool requested = false, configured = true;
+	{
+		const pbd::test::failing_allocations fail{100};
+		requested = pbd::direct_match::requested();
+		configured = direct.configure(1, true, 1);
+	}
+	check(requested && !configured && std::string_view(direct.refusal()) == "replay_file_path");
 }

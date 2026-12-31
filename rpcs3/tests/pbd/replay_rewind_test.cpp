@@ -1,7 +1,11 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
+#include <new>
+#include "Emu/PBD/core/replay/pbd_page_journal.h"
 
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/replay/pbd_replay_rewind.h"
+#include "Emu/PBD/core/replay/pbd_replay_viewer_model.h"
 #include "Emu/PBD/core/replay/pbd_replay_checkpoint.h"
 
 #include <array>
@@ -22,12 +26,12 @@ PBD_TEST(PbdReplayRewind, CapturesOneCheckpointPerSecondOfFightAndEveryRoundStar
 	check(!capture_due(true, true, false, true, 900, 900));
 }
 
-PBD_TEST(PbdReplayRewind, RestoresTheNewestCheckpointAtOrBeforeTheTarget)
+PBD_TEST(PbdReplayRewind, RestoresTheNewestCheckpointThatCanReachTheTarget)
 {
 	const std::vector<point> points{{100, 1, 0, 1, true}, {160, 1, 60, 1}, {220, 1, 120, 1}, {700, 1, 600, 2, true}, {760, 1, 660, 2}};
 	check(restore_choice(points, 1, 0) == 0u);
 	check(restore_choice(points, 1, 59) == 0u);
-	check(restore_choice(points, 1, 60) == 1u);
+	check(restore_choice(points, 1, 60) == 0u);
 	check(restore_choice(points, 1, 599) == 2u);
 	check(restore_choice(points, 1, 5000) == 4u);
 	check(!restore_choice(points, 2, 100));
@@ -36,6 +40,17 @@ PBD_TEST(PbdReplayRewind, RestoresTheNewestCheckpointAtOrBeforeTheTarget)
 	check(restore_choice(later, 1, 50) == 0u); // before the first: the earliest moment still held
 	check(round_choice(points, 1, 2) == 3u && round_choice(points, 1, 1) == 0u);
 	check(!round_choice(points, 1, 3) && !round_choice(later, 1, 1)); // only a pinned start counts
+}
+
+PBD_TEST(PbdReplayRewind, CompressionBlocksOnlyFoldsThatNeedItsPages)
+{
+	std::vector<point> points{{0, 1}, {60, 1}, {90, 1}, {120, 1}, {210, 1}, {300, 1}};
+	points[2].packing = true;
+	check(eviction_choice(points, 101, 100) == 1u);
+	points[0].packing = true;
+	check(eviction_choice(points, 101, 100) == 4u);
+	points[4].packing = true;
+	check(!eviction_choice(points, 101, 100));
 }
 
 PBD_TEST(PbdReplayRewind, ThinsEvenlyAndKeepsTheEndsAndRoundStarts)
@@ -76,11 +91,45 @@ PBD_TEST(PbdReplayRewind, BackStepsUseAnEarlierCheckpointWithoutFallingForward)
 	const std::vector<point> points{{100, 1, 0, 1, true}, {160, 1, 60, 1}, {220, 1, 120, 1}};
 	// Paused at 61: target 60. The bridge executes once, so restoring 60 would land at 61 again.
 	const auto target = step_target(61, -1, 500);
-	check(target == 60 && restore_choice(points, 1, target - 1, true) == 0u);
-	check(restore_choice(points, 1, 60, true) == 1u);
+	check(target == 60 && restore_choice(points, 1, target, true) == 0u);
+	check(restore_choice(points, 1, 61, true) == 1u);
 	const std::vector<point> later{{300, 1, 200, 1}};
 	check(!restore_choice(later, 1, 199, true));
 	check(restore_choice(later, 1, 199) == 0u);
+}
+
+PBD_TEST(PbdReplayRewind, FiveSecondsBackCanPauseOnACheckpoint)
+{
+	const std::vector<point> points{{240, 1, 240, 1}, {300, 1, 300, 1}};
+	const auto target = step_target(600, -static_cast<s32>(step_frames), 600);
+	check(target == 300 && restore_choice(points, 1, target) == 0u);
+	check(restore_choice(points, 1, target + 1) == 1u);
+	const std::vector<point> earliest{points.back()};
+	check(restore_choice(earliest, 1, target) == 0u && !restore_choice(earliest, 1, target, true));
+}
+
+PBD_TEST(PbdReplayRewind, ReturningToARoundLeavesItsOpeningInputAvailable)
+{
+	constexpr u32 fight = 2947;
+	const point pin{3947, 1, fight, 2, true};
+	const point before{3840, 1, 2840, 1}, after{4007, 1, 3007, 2};
+	for (const auto& points : {std::vector<point>{before, pin, after}, std::vector<point>{before, after}})
+	{
+		const auto choice = restore_choice(points, 1, fight, false, 2);
+		check(choice);
+		u32 next = points[*choice].frame + 1; // the bridge ran the checkpoint input
+		while (next < fight && !pbd::replay_viewer::seek_finished(1, fight, 1, true, next))
+			++next;
+		check(next == fight && pbd::replay_viewer::round_forward_finished(1, 2, 1, true, 2, true));
+	}
+	const std::vector<point> fallback{{3840, 2, 2840, 1}, pin};
+	check(restore_choice(fallback, 1, fight, false, 2) == 1u);
+	check(!restore_choice(fallback, 1, fight, true, 2));
+	check(restore_choice(fallback, 1, 0, false, 2) == 1u);
+	// An ordinary frame seek still chooses the newest eligible image, including at zero.
+	const std::vector<point> opening{{10, 1, 0, 1, true}, {11, 1, 0, 1}};
+	check(restore_choice(opening, 1, 0) == 1u);
+	check(restore_choice(opening, 1, 0, false, 1) == 0u);
 }
 
 PBD_TEST(PbdReplayRewind, WorkerCompressionRetainsExactPagesAndFirstWriteImages)
@@ -105,6 +154,68 @@ PBD_TEST(PbdReplayRewind, WorkerCompressionRetainsExactPagesAndFirstWriteImages)
 	check(pages == expected_pages && journal == expected_journal);
 	sealed->pages.bytes.resize(3);
 	check(!sealed->pages.expand(pages));
+}
+
+PBD_TEST(PbdReplayRewind, AFailedIndexAppendLeavesNoUnpairedImage)
+{
+	pbd::replay_checkpoint::page_journal before, newer;
+	before.prepare();
+	// Leave the bitmap and image storage ready. Only the address append needs to allocate.
+	std::vector<std::uint32_t>{}.swap(before.pages);
+	newer.pages = {4096};
+	newer.bytes.resize(4096, 5);
+	bool failed = false;
+	try
+	{
+		const pbd::test::failing_allocations fail;
+		before.fold(newer);
+	}
+	catch (const std::bad_alloc&)
+	{
+		failed = true;
+	}
+	check(failed && before.bytes.empty() && before.pages.empty());
+	before.fold(newer);
+	check(before.pages == newer.pages && before.bytes == newer.bytes);
+}
+
+PBD_TEST(PbdReplayRewind, FoldingRejectsAnIncompletePageBeforeAppending)
+{
+	pbd::replay_checkpoint::page_journal before, newer;
+	newer.pages = {0, 4096};
+	newer.bytes.resize(8192, 5);
+	before.fold(newer);
+	check(!before.overflow && before.pages == newer.pages && before.bytes == newer.bytes);
+	newer.bytes.pop_back();
+	before.fold(newer);
+	check(before.overflow && before.pages.size() == 2 && before.bytes.size() == 8192);
+}
+
+PBD_TEST(PbdReplayRewind, FailedPlanningCannotRestoreOrEvictFromAPrefix)
+{
+	const std::vector<point> held{{0, 1}, {60, 1}, {120, 1}, {180, 1}};
+	const auto partial = plan_list<point>([&](auto& out)
+		{
+			out.assign(held.begin(), held.end() - 1);
+			throw std::bad_alloc{};
+		});
+	check(!restore_choice(partial, 1, 0) && !eviction_choice(partial, 2, 1));
+	const auto collect = [&](bool fail)
+	{
+		return plan_list<u32>([&](auto& list)
+			{
+				journal_coverage coverage;
+				for (const auto& p : held)
+				{
+					if (fail && list.size() == 2)
+						throw std::bad_alloc{};
+					if (coverage.include(std::array{p.index}))
+						list.push_back(p.index);
+				}
+			});
+	};
+	check(collect(true).empty());
+	check(collect(false) == std::vector<u32>{0, 60, 120, 180}, "the same checkpoints remain usable");
 }
 
 PBD_TEST(PbdReplayRewind, RepeatedPageImagesDoNotRequireDecodingEveryCheckpoint)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Emu/PBD/core/peer/pbd_auto_delay.h"
 #include "Emu/PBD/core/peer/pbd_peer_endpoint.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 #include <optional>
@@ -16,7 +17,8 @@
 //   peer.throwBreak                        throwBreakAtBind  spectatorFromStart
 //   peer.delayRules                        delayRulesAtBind  inputDelay and predictionBound
 //
-// The next new field comes as a required one of pbd-match-bind-2, so the shapes of a number stay countable.
+// pbd-match-bind-2 additionally requires peer.autoDelay (autoDelayAtBind) and a numeric opening delay.
+// Version 1 keeps its closed shapes, including for a Custom seat playing against Auto.
 namespace pbd::match_bind
 {
 	inline constexpr std::string_view standby_schema = "pbd-match-standby-1";
@@ -46,6 +48,7 @@ namespace pbd::match_bind
 			std::uint32_t floor = 0;
 		};
 		std::optional<delay_rule_set> delay_rules;
+		std::optional<set_delay::auto_policy> auto_delay;
 	};
 	json::result<configuration> parse(std::string_view text, const identity& expected);
 	std::string ready_text(const identity& value, bool assigned_side_at_bind = false);

@@ -1,5 +1,6 @@
 #include "Emu/PBD/core/display/pbd_clip_hud.h"
 
+#include <atomic>
 #include <mutex>
 
 namespace pbd::clips::hud
@@ -10,6 +11,7 @@ namespace pbd::clips::hud
 		{
 			std::mutex mutex;
 			settings clips;
+			std::atomic<bool> available{false};
 			toast latest;
 		};
 
@@ -100,14 +102,13 @@ namespace pbd::clips::hud
 		return out;
 	}
 
-	events::result events::update(bool recording_now, std::string_view saved_now, std::uint64_t now_ms)
+	events::result events::update(bool recording_now, std::string_view recorded_now, std::string_view saved_now, std::uint64_t now_ms)
 	{
 		result out;
 		const bool started = recording_now && !recording, stopped = !recording_now && recording;
-		const bool new_file = !saved_now.empty() && saved_now != saved;
-		if (stopped && new_file)
+		if (stopped && !recorded_now.empty() && recorded_now != recorded)
 			out = {toast_kind::recording_saved, now_ms - started_ms};
-		else if (new_file)
+		else if (!saved_now.empty() && saved_now != saved && saved_now != recorded_now)
 			out = {toast_kind::clip_saved, 0};
 		if (started)
 		{
@@ -115,6 +116,7 @@ namespace pbd::clips::hud
 			out = {toast_kind::recording, 0};
 		}
 		recording = recording_now;
+		recorded = std::string(recorded_now);
 		saved = std::string(saved_now);
 		return out;
 	}
@@ -124,6 +126,12 @@ namespace pbd::clips::hud
 		auto& shared = state();
 		std::lock_guard lock(shared.mutex);
 		shared.clips = value;
+		shared.available.store(value.available, std::memory_order_relaxed);
+	}
+
+	bool available() noexcept
+	{
+		return state().available.load(std::memory_order_relaxed);
 	}
 
 	settings load()

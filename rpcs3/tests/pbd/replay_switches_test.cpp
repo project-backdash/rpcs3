@@ -75,8 +75,11 @@ PBD_TEST(PbdReplaySwitches, OnlyAnOptInOfOneLetsTestSwitchesThrough)
 
 PBD_TEST(PbdReplaySwitches, TheSwitchesOfThisProcessAreRead)
 {
-	pbd::test::test_switches process{{"PBD_TEST_STEER_STAGE", "1"}};
-	const bool refused = switches::first_refused(pbd::env::find) != nullptr;
+	pbd::test::test_switches process{{switches::opt_in.data(), std::nullopt}};
+	for (const auto name : switches::refused)
+		process.set(name.data(), std::nullopt);
+	process.set("PBD_TEST_STEER_STAGE", "1");
+	const bool refused = names(switches::first_refused(pbd::env::find), "PBD_TEST_STEER_STAGE");
 	process.set("PBD_TEST_REPLAY_DIAGNOSTICS", "1");
 	const bool opted_in = switches::first_refused(pbd::env::find) == nullptr;
 	check(refused, "a test switch set in the process is not refused");

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/rollback/pbd_checkpoint_write_plan.h"
 #include "Emu/PBD/core/rollback/pbd_undo_restore.h"
@@ -22,7 +22,7 @@ namespace pbd::session_runtime
 		pbd::checkpoint_memory::write_plan policy;
 		static bool write_guest(u32 address, std::span<const u8> bytes) noexcept
 		{
-			return vm::try_access(address, const_cast<u8*>(bytes.data()), static_cast<u32>(bytes.size()), true);
+			return pbd::guest_memory::access(address, const_cast<u8*>(bytes.data()), static_cast<u32>(bytes.size()), true);
 		}
 
 	public:
@@ -43,7 +43,7 @@ namespace pbd::session_runtime
 		bool write_pages_voice_guarded(ppu_thread& ppu, const std::vector<u32>& pages, std::vector<u8>& image, u64& written) noexcept;
 
 		// Non-excluded differing bytes; first 4,096 spans as [address,length].
-		std::string byte_differences(const std::vector<u32>& pages, const std::vector<u8>& a, const std::vector<u8>& b, u64& count, u64& excluded_count);
+		std::string byte_differences(const std::vector<u32>& pages, const std::vector<u8>& a, const std::vector<u8>& b, u64& count, u64& excluded_count, bool list = true) noexcept;
 	};
 
 	// A restore first waits until the game's lightweight mutexes (game_address::lwmutexes) and this kernel mutex are free, so

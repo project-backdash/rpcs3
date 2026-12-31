@@ -10,12 +10,15 @@ namespace pbd::session_runtime
 		const pbd::set_channel::command& command;
 		const bool next_set;
 		const pbd::set_channel::manifest& manifest;
+		// The result the command follows, as the caller saw it: the channel can fail at any moment, after which the driver
+		// no longer hands it out.
+		const pbd::lobby_set::sealed_game_result sealed;
 		bool repick = false;
 		u32 counter = 0;
-		std::optional<pbd::lobby_set::sealed_game_result> sealed;
 		std::optional<pbd::hidden_selection::tables> tables;
-		lobby_command_steps(lobby_session session, const pbd::set_channel::command& request, bool restart_set)
-			: lobby_session(session), command(request), next_set(restart_set), manifest(match.lobby.channel->identity()) {}
+		lobby_command_steps(lobby_session session, const pbd::set_channel::command& request, bool restart_set,
+			const pbd::lobby_set::sealed_game_result& result)
+			: lobby_session(session), command(request), next_set(restart_set), manifest(match.lobby.channel->identity()), sealed(result) {}
 		// True when the next game or set started.
 		bool run();
 		bool accept_continuation();

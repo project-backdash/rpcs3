@@ -254,4 +254,20 @@ namespace pbd::set_channel
 			return {{}, text.error};
 		return parse_manifest(*text.value, running);
 	}
+
+	std::optional<set_refusal> refuse_start(const manifest& set, const set_start& game) noexcept
+	{
+		if (!game.session_ready || game.peer_role != (set.local_side == side::left ? 0u : 1u))
+			return set_refusal{"lobby_session_unverified",
+				"The lobby requires a synchronized peer session, verified game settings and one shared in-game menu.", "lobby_session_unverified"};
+		if (!game.emulator_matches)
+			return set_refusal{"emulator_build_mismatch", "The running emulator does not match the admitted lobby build.", "lobby_emulator_build_mismatch"};
+		// The pre-selection needs both halves: the launcher's request and fixed picks to enter. One without the other refuses
+		// at start rather than choosing a fighter for a player.
+		const bool fixed_picks = !in_game(set);
+		if (game.preselect.value_or(fixed_picks) == fixed_picks)
+			return {};
+		return fixed_picks ? set_refusal{"lobby_preselect_required", "A set with fixed fighters and stage needs the automatic pre-selection.", "lobby_preselect_required"} :
+		                     set_refusal{"lobby_preselect_conflict", "The automatic pre-selection needs a set with fixed fighters and stage.", "lobby_preselect_conflict"};
+	}
 } // namespace pbd::set_channel

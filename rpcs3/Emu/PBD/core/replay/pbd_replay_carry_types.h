@@ -28,6 +28,15 @@ namespace pbd::replay_carry
 	struct previous_game_flow
 	{
 		std::array<std::uint32_t, 5> words{};
+
+		// The game indexes with some of these words, so a start holds no other values and a recording leaves them out.
+		constexpr bool in_range() const noexcept
+		{
+			for (std::size_t i = 0; i < words.size(); ++i)
+				if (words[i] > replay_memory::previous_game_flow_limits[i])
+					return false;
+			return true;
+		}
 	};
 	struct actor_planar_terms
 	{
@@ -158,6 +167,11 @@ namespace pbd::replay_carry
 	{
 		std::array<std::uint8_t, replay_memory::camera_block_bytes> bytes{};
 		std::uint32_t ko_variant = 0, fade_word = 0;
+
+		constexpr bool in_range() const noexcept
+		{
+			return ko_variant < replay_memory::ko_camera_variant_count;
+		}
 		bool operator==(const stage_camera&) const = default;
 	};
 	// Exact prior projection-distance bits; stock consumes this history before computing the current distance.

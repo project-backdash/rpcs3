@@ -40,10 +40,15 @@ namespace pbd::rank_screens
 			if (at.bytes == 1)
 			{
 				u8 byte = static_cast<u8>(at.value);
-				return vm::try_access(at.address, &byte, 1, true);
+				return pbd::guest_memory::access(at.address, &byte, 1, true);
 			}
 			be_t<u32> word = at.value;
-			return vm::try_access(at.address, &word, sizeof(word), true);
+			return pbd::guest_memory::access(at.address, &word, sizeof(word), true);
+		}
+
+		u64 held_bytes(const std::array<u32, 2>& ranks) noexcept
+		{
+			return static_cast<u64>(pbd::game_profile::rank_byte(ranks[0])) << 32 | static_cast<u64>(pbd::game_profile::rank_byte(ranks[1])) << 40;
 		}
 
 		std::array<u32, 2> held_ranks(u64 word)
@@ -74,9 +79,13 @@ namespace pbd::rank_screens
 			return static_cast<u64>(value < 0 ? 0 : (value + 1) & 0xff);
 		};
 		packed.store(static_cast<u64>(values.stake[0] & 0xff) | static_cast<u64>(values.stake[1] & 0xff) << 8 | rank(values.promote[0]) << 16 |
-						 rank(values.promote[1]) << 24 | static_cast<u64>(pbd::game_profile::rank_byte(held[0])) << 32 |
-						 static_cast<u64>(pbd::game_profile::rank_byte(held[1])) << 40,
+						 rank(values.promote[1]) << 24 | held_bytes(held),
 			std::memory_order_release);
+	}
+
+	void hold(const std::array<u32, 2>& held) noexcept
+	{
+		packed.store((packed.load(std::memory_order_relaxed) & 0xffff'ffffull) | held_bytes(held), std::memory_order_release);
 	}
 
 	pbd::rank_stakes::game_values armed() noexcept
@@ -119,13 +128,16 @@ namespace pbd::rank_screens
 		else
 		{
 			std::array<u8, 3> bytes{};
-			if (vm::try_access(pbd::game_profile::winner_bytes, bytes.data(), 3, false))
+			if (pbd::guest_memory::access(pbd::game_profile::winner_bytes, bytes.data(), 3, false))
 				winner = pbd::rank_stakes::winner_side(bytes);
 			plan = pbd::rank_stakes::promotion_writes(values, winner, held_ranks(packed.load(std::memory_order_acquire)));
 		}
 		bool written = true;
 		for (u32 i = 0; i < plan.count; ++i)
 			written = write(plan.writes[i]) && written;
+		static std::atomic<bool> setup_failed{false};
+		if (!written && address == after_battle_setup && !setup_failed.exchange(true))
+			pbd_rank_log.error("Rank screens: the stakes could not all be written; the game plays on with its own.");
 		if (address == after_match_bookkeeping && plan.count && match_ends.due(winner, written))
 			pbd_rank_log.notice("Rank screens: the match end names winner %s%s; %u write(s)%s.",
 				winner ? (*winner ? "right" : "left") : "none", g_pbd_replay_frame.load(std::memory_order_relaxed) ? " (re-executed)" : "",

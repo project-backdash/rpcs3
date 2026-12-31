@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/System.h"
 #include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/session/pbd_loader_observation.h"
 #include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
@@ -10,8 +11,9 @@
 #include "Emu/PBD/core/display/pbd_display_shape.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
 #include "Emu/PBD/core/session/pbd_supported_title.h"
+#include "Emu/PBD/core/display/pbd_held_presentation.h"
+#include "Emu/PBD/platform/pbd_setup_exit.h"
 #include "Emu/PBD/core/game/pbd_function_hook_config.h"
-#include "Emu/PBD/core/session/pbd_session_policy.h"
 #include "Emu/PBD/emulator/session/pbd_boot_request.h"
 #include "Emu/system_config.h"
 
@@ -22,7 +24,6 @@
 namespace pbd::fn_hook
 {
 	namespace random_core = pbd::supported_game::random_core;
-	namespace policy = pbd::session_policy;
 	namespace boot = pbd::boot_request;
 
 	using namespace detail;
@@ -44,18 +45,18 @@ namespace pbd::fn_hook
 			return pbd::configuration::current().path(name);
 		};
 		if (random.match_seed_set || !stage_sync_seed_missing(false, env_text, path))
-			require("PBD_MATCH_SEED", policy::reseed_hook);
+			require("PBD_MATCH_SEED", session_sites.reseed);
 		if (!path("PBD_BOOT_WITNESS").empty() || !env_text("PBD_BOOT_TARGET").empty())
 			for (u32 address : {pbd::supported_game::boundary_pc, boot::title_screen_entry, boot::mode_request_routine, boot::preference_routine,
 					 boot::select_screen_point, boot::select_wait_returns[0], boot::select_wait_returns[1], pbd::replay_memory::match_initialize,
 					 boot::match_initialize_points[0], boot::match_initialize_points[1], random_core::c_library, random_core::c_library_exit,
 					 random_core::passed_state, random_core::passed_state_exit, random_core::twister, random_core::twister_exit,
-					 policy::stage_check_end, policy::stage_check_start})
+					 session_sites.stage_check_end, session_sites.stage_check_start})
 				require("PBD_BOOT_WITNESS", address);
 		if (random.stage_sync)
 		{
-			require("PBD_SESSION_STAGE_SYNC", policy::stage_check_start);
-			require("PBD_SESSION_STAGE_SYNC", policy::stage_check_end);
+			require("PBD_SESSION_STAGE_SYNC", session_sites.stage_check_start);
+			require("PBD_SESSION_STAGE_SYNC", session_sites.stage_check_end);
 			if (stage_sync_seed_missing(random.match_seed_set, env_text, path))
 				errors.emplace_back("PBD_SESSION_STAGE_SYNC requires nonzero PBD_MATCH_SEED");
 		}
@@ -64,7 +65,7 @@ namespace pbd::fn_hook
 		if (env_text("PBD_SESSION_EXIT_GATE") == "1")
 		{
 			std::string missing;
-			const auto& gate = policy::gate_hooks;
+			const auto gate = session_sites.slot_steps();
 			for (u32 address : gate)
 				if (!c.sites().has_probe_at(address))
 					missing += fmt::format("%s0x%x", missing.empty() ? "" : ", ", address);
@@ -95,7 +96,15 @@ namespace pbd::fn_hook
 		reject_boot_launch("probe_configuration_rejected", 78, "probe configuration rejected");
 	}
 
-	[[noreturn]] void reject_boot_launch(std::string_view reason, int code, const char* description) noexcept
+	void end_hidden_game(std::string_view reason, std::string_view text) noexcept
+	{
+		if (!pbd::held_presentation::standing_by(pbd::held_presentation::output()))
+			return;
+		pbd_fn_log.error("Hidden game ended (%s): %s", reason, text);
+		reject_boot_launch(reason, 81, "hidden game ended", text.substr(0, text.find_first_of("\r\n")));
+	}
+
+	[[noreturn]] void reject_boot_launch(std::string_view reason, int code, const char* description, std::string_view detail) noexcept
 	{
 		// Returning a generic ELF failure opens a fatal window on savestate boot. The process records the reason and exits.
 		try
@@ -106,7 +115,10 @@ namespace pbd::fn_hook
 				const auto path = pbd::env::to_utf8(directory / "boot-refusal.json");
 				if (pbd::diagnostic_output out(path, fs::rewrite); out)
 				{
-					const auto text = pbd::json::object_writer{}.integer("schema", 1).string("reason", reason).integer("exit_code", code).line();
+					auto record = pbd::json::object_writer{}.integer("schema", 1).string("reason", reason).integer("exit_code", code);
+					if (!detail.empty())
+						record.string("detail", detail);
+					const auto text = record.line();
 					out.write(text.data(), text.size());
 					out.sync();
 				}
@@ -119,103 +131,29 @@ namespace pbd::fn_hook
 		std::fprintf(stderr, "PBD: %s (exit %d); see native log\n", description, code);
 		std::fflush(stderr);
 		logs::listener::sync_all();
-		std::_Exit(code);
+		// With a renderer loaded, an ordinary exit can hang in DLL teardown.
+		pbd::platform::exit_failed_setup(code);
 	}
 
 	bool requested() noexcept
 	{
-		return cfg().configured().requested();
+		return supported_title::running() && cfg().configured().requested();
 	}
 
-#ifdef PBD_DIAGNOSTIC_BUILD
-	u16 steer_stage_sample(u32 role, u32 tick, u16 raw) noexcept
+	bool observe_at(const executables::profile* image, u32 address) noexcept
 	{
-		auto& c = cfg().test;
-		if (!c.steer_stage || role > 1)
-			return raw;
-		// Test input starts neutral while the options handshake prepublishes its bootstrap ticks.
-		if (tick == 0)
-			return 0;
-		if (role != 1 || !vm::check_addr(pbd::supported_game::scene_address, vm::page_readable, 4) ||
-			vm::read32(pbd::supported_game::scene_address) != pbd::supported_game::scene::character_select)
-			return raw;
-		const u32 player = c.select_players + 0x78 * role;
-		if (!c.select_work || !c.select_players || !vm::check_addr(player, vm::page_readable, 0x78) ||
-			!vm::check_addr(c.select_work, vm::page_readable, 0x1b0) || vm::read8(player + 0x20) != 13)
-			return raw;
-		// State 13 dispatches to the stage choice input handler. Mode 1 is roulette,
-		// mode 0 the new stages, mode 2 the old stages. Only published local button words change.
-		const u32 work = c.select_work, mode = vm::read32(work + 0x104), cursor = vm::read32(work + 0xfc);
-		const u32 count = vm::read32(work + 0x110);
-		if (!count || count > 21 || mode > 2)
-			return 0;
-		u32 wanted = ~0u;
-		for (u32 i = 0; i < count; i++)
-			if (vm::read32(work + 0x118 + 4 * i) == c.steer_stage)
-				wanted = i;
-		// Final stage 0x23 normalizes to 0x25 in VS when the final boss is absent.
-		if (wanted == ~0u && c.steer_stage == 0x25)
-			for (u32 i = 0; i < count; i++)
-				if (vm::read32(work + 0x118 + 4 * i) == 0x23u)
-					wanted = i;
-		if (cursor != c.steer_last_cursor || mode != c.steer_last_mode)
-		{
-			pbd_fn_log.warning(
-				"Stage steering tick %u: target 0x%x work 0x%x mode %u cursor %u wanted %u count %u", tick, c.steer_stage, work, mode, cursor, wanted, count);
-			c.steer_last_cursor = cursor;
-			c.steer_last_mode = mode;
-		}
-		if (wanted == ~0u || tick % 24 >= 6)
-			return 0; // fail closed; six-tick press, eighteen-tick release
-		if (mode != 0)
-			return pad_bits::up; // From roulette -> new list; repeats from old -> roulette -> new
-		if (cursor >= count)
-			return 0;
-		if (cursor == wanted)
-			return pad_bits::cross;
-		return pad_bits::right; // Wraps through the stock list
-	}
-#endif
-
-	namespace
-	{
-		// Probe sites arm only for the supported title. For any other title the translator emits none and no compiled
-		// object's name lists one, whatever the configured lists hold; the loader checks those lists for that title alone.
-		bool armed_for_loaded_title() noexcept
-		{
-			return pbd::supported_title::running();
-		}
-	} // namespace
-
-	bool observe_at(u32 address) noexcept
-	{
-		if (!armed_for_loaded_title())
-			return false;
-		return cfg().configured().sites().observes(address);
+		return executables::native_driver(image) && cfg().configured().sites().observes(address);
 	}
 
-	bool skippable_at(u32 address) noexcept
+	bool skippable_at(const executables::profile* image, u32 address) noexcept
 	{
-		if (!armed_for_loaded_title())
-			return false;
-		return cfg().configured().sites().has_skip_path(address);
+		return executables::native_driver(image) && cfg().configured().sites().has_skip_path(address);
 	}
 
 	const std::string& variant() noexcept
 	{
-		return cfg().configured().tag;
-	}
-
-	const std::vector<u32>& emitted_observers() noexcept
-	{
-		static const std::vector<u32> none;
-		return armed_for_loaded_title() ? configured_observers() : none;
-	}
-
-	const std::vector<u32>& emitted_skippable() noexcept
-	{
-		static const std::vector<u32> none;
-		return armed_for_loaded_title() ? configured_skippable() : none;
+		static const std::string empty;
+		return supported_title::running() ? cfg().configured().tag : empty;
 	}
 
 	const std::vector<u32>& configured_observers() noexcept
@@ -239,20 +177,18 @@ namespace pbd::fn_hook
 
 	namespace
 	{
-		// Each display site's code is checked once: 0 unchecked, 1 matches, 2 differs (the site then changes nothing, so
+		// Each display site's code is checked once per image: 0 unchecked, 1 matches, 2 differs (the site then changes nothing, so
 		// the camera reads the flag as stored and the picture stays the game's).
 		template <std::size_t N>
-		bool display_code_matches(std::atomic<u8>& state, const code_digest::site<N>& code, u32 address) noexcept
+		bool display_code_matches(display_shape::code_check& state, const code_digest::site<N>& code, u32 address) noexcept
 		{
-			u8 value = state.load(std::memory_order_acquire);
-			if (!value)
-			{
-				value = static_cast<u8>(pbd::guest_code::matches(code) ? 1 : 2);
-				if (value == 2)
-					pbd_fn_log.error("Display shape: the code at 0x%x is not the supported game's; the site changes nothing.", address);
-				state.store(value, std::memory_order_release);
-			}
-			return value == 1;
+			return state.matches(static_cast<u64>(Emu.GetEmulationIdentifier()), [&]
+				{
+					const bool valid = pbd::guest_code::matches(code);
+					if (!valid)
+						pbd_fn_log.error("Display shape: the code at 0x%x is not the supported game's; the site changes nothing.", address);
+					return valid;
+				});
 		}
 
 		std::optional<u32> guest_word(u32 address) noexcept
@@ -319,7 +255,7 @@ namespace pbd::fn_hook
 		bool display_shape_event(ppu_thread& ppu, u32 address) noexcept
 		{
 			namespace shape = pbd::display_shape;
-			static std::atomic<u8> camera_state{0}, places_state{0}, hud_state{0}, view_state{0}, projection_state{0};
+			static shape::code_check camera_state, places_state, hud_state, view_state, projection_state;
 			const shape::standard_view& view = shape::values_of(shape::requested_view());
 			if (address == shape::camera_first_flag || address == shape::camera_second_flag)
 			{
@@ -377,10 +313,13 @@ namespace pbd::fn_hook
 
 	hook_action event(ppu_thread& ppu, u32 address) noexcept
 	{
+		const auto* image = supported_title::loaded();
+		if (!executables::native_driver(image))
+			return hook_action::continue_guest;
 		if (display_shape_event(ppu, address))
 			return hook_action::continue_guest;
 		// Read the actual syscall return and the byte the decoder poll loaded, never a second sample of the job.
-		if (ppu.id == pbd::supported_game::main_ppu_id)
+		if (ppu.id == image->sites.main_ppu_id)
 		{
 			if (address == pbd::loader_observation::reader_result)
 				pbd::loader_observation::pending.reader(static_cast<u32>(ppu.gpr[3]));

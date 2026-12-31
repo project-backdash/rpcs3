@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <string_view>
 
@@ -71,12 +72,14 @@ namespace pbd::configuration
 		"PBD_PEER_AUTH_PIPE",
 		"PBD_PEER_AUTH_REQUIRED",
 		"PBD_PEER_AUTH_SET_ID",
+		"PBD_PEER_AUTO_BOTH",
+		"PBD_PEER_AUTO_DEPTH",
+		"PBD_PEER_AUTO_EXTRA",
 		"PBD_PEER_DELAY",
 		"PBD_PEER_DELAY_FLOOR",
 		"PBD_PEER_DELAY_LOCKED",
 		"PBD_PEER_FIGHT_START",
 		"PBD_PEER_INPUT_DELAY",
-		"PBD_PEER_LEARN_ENDPOINT",
 		"PBD_PEER_LIVE",
 		"PBD_PEER_LOCAL_PORT",
 		"PBD_PEER_MAX_PREDICTION",
@@ -93,10 +96,8 @@ namespace pbd::configuration
 		"PBD_PRACTICE_DUMMY",
 		"PBD_PRACTICE_GLYPHS",
 		"PBD_PRACTICE_HINT",
-		"PBD_PRACTICE_LESSON_CHANNEL",
 		"PBD_PRACTICE_RESET",
 		"PBD_PRACTICE_REWIND",
-		"PBD_PRACTICE_REWIND_QUIET",
 		"PBD_PRACTICE_ROLLING",
 		"PBD_PRACTICE_STORE",
 		"PBD_PREPARE_FOR",
@@ -213,7 +214,6 @@ namespace pbd::configuration
 		"PBD_TEST_SKIP_GUARD_TAINT",
 		"PBD_TEST_STEER_STAGE",
 		"PBD_TEST_VOICE_CLAIM_DELAY_US",
-		"PBD_THROW_BREAK_TECH_ROLLS",
 		"PBD_TICK_BRANCH_RAW",
 		"PBD_TICK_CORRECT_AT",
 		"PBD_TICK_CORRECT_DEPTH",
@@ -258,4 +258,12 @@ namespace pbd::configuration
 		"PBD_SPECTATOR_NATIVE_2",
 		"PBD_VOICE_CLAIM_LOCK",
 	});
+	static_assert(std::ranges::all_of(fixed_names, [](std::string_view name)
+		{
+			unsigned matches = 0;
+			for (const auto candidate : names)
+				if (candidate.size() == name.size() && candidate == name)
+					++matches;
+			return matches == 1;
+		}));
 } // namespace pbd::configuration

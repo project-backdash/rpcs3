@@ -7,6 +7,7 @@
 #include "Emu/PBD/core/input/pbd_controller_takeover.h"
 #include "Emu/PBD/core/peer/pbd_set_delay.h"
 #include "pbd_test.h"
+#include <stdexcept>
 #include "test_switches.h"
 #include "Emu/PBD/core/rollback/pbd_checkpoint_compatibility.h"
 #include "Emu/PBD/core/session/pbd_fight_timing.h"
@@ -18,6 +19,10 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <latch>
+#include <memory>
+#include <mutex>
+#include <thread>
 using pbd::test::check;
 
 PBD_TEST(PbdMatchBind, ABindingNamesItsThrowBreakRule)
@@ -33,26 +38,132 @@ PBD_TEST(PbdMatchBind, ABindingNamesItsThrowBreakRule)
 	for (const bool enabled : {false, true})
 	{
 		const auto result =
-			pbd::match_bind::parse(make(std::string(",\"throwBreak\":{\"version\":2,\"enabled\":") + (enabled ? "true" : "false") + "}"), identity);
+			pbd::match_bind::parse(make(std::string(",\"throwBreak\":{\"version\":3,\"enabled\":") + (enabled ? "true" : "false") + "}"), identity);
 		check(result.value && result.value->throw_break == enabled);
 		const auto bound = pbd::json::json_parser(pbd::match_bind::bound_text(identity, "set-1", &*result.value)).parse();
 		check(bound.value && bound.value->find("throwBreak"));
 		const auto* rule = bound.value->find("throwBreak");
 		check(rule->find("enabled")->truth == enabled);
 		std::uint32_t version = 0;
-		check(pbd::json::number32(rule->find("version"), 2, 2, version));
+		check(pbd::json::number32(rule->find("version"), 3, 3, version));
 	}
-	for (const auto rule : {"null", "true", "{}", "{\"version\":1,\"enabled\":true}", "{\"version\":3,\"enabled\":true}",
-			 "{\"version\":2,\"enabled\":1}", "{\"version\":2,\"enabled\":null}", "{\"version\":2}",
-			 "{\"enabled\":true}", "{\"version\":2,\"enabled\":true,\"lookahead\":7}", "{\"version\":2,\"enabled\":true,\"enabled\":false}"})
+	for (const auto rule : {"null", "true", "{}", "{\"version\":1,\"enabled\":true}", "{\"version\":2,\"enabled\":true}", "{\"version\":4,\"enabled\":true}",
+			 "{\"version\":3,\"enabled\":1}", "{\"version\":3,\"enabled\":null}", "{\"version\":3}",
+			 "{\"enabled\":true}", "{\"version\":3,\"enabled\":true,\"lookahead\":7}", "{\"version\":3,\"enabled\":true,\"enabled\":false}"})
 		check(!pbd::match_bind::parse(make(std::string(",\"throwBreak\":") + rule), identity).value, rule);
-	check(!pbd::match_bind::parse(make(",\"throwBreak\":{\"version\":2,\"enabled\":true}", false), identity).value);
+	check(!pbd::match_bind::parse(make(",\"throwBreak\":{\"version\":3,\"enabled\":true}", false), identity).value);
 	const auto legacy = pbd::match_bind::parse(make("", false), identity);
 	check(legacy.value && !legacy.value->throw_break);
 	check(pbd::match_bind::bound_text(identity, "set-1", &*legacy.value).find("throwBreak") == std::string::npos);
 	const auto ready = pbd::json::json_parser(pbd::match_bind::ready_text(identity)).parse();
 	std::uint32_t version = 0;
-	check(ready.value && pbd::json::number32(ready.value->find("throwBreakAtBind"), 2, 2, version));
+	check(ready.value && pbd::json::number32(ready.value->find("throwBreakAtBind"), 3, 3, version));
+}
+
+PBD_TEST(PbdMatchBind, SleepingControllerCanWakeAfterTenSeconds)
+{
+	using namespace pbd::match_pad;
+	using namespace std::chrono_literals;
+	auto elapsed = 0s;
+	const auto connect = [&](auto wake)
+	{
+		elapsed = 0s;
+		return await_connection([&]
+			{
+				return elapsed >= wake;
+			},
+			[]
+			{
+				return false;
+			},
+			[&]
+			{
+				elapsed += 1s;
+			},
+			[](bool) {}, reconnect_limit, [&]
+			{
+				return elapsed;
+			});
+	};
+	check(connect(59s) == connection_result::ready && elapsed == 59s);
+	check(connect(61s) == connection_result::expired && elapsed == 60s);
+}
+
+PBD_TEST(PbdMatchBind, ReportsOnlyTheTimeSpentWaitingForTheAssignedPad)
+{
+	using namespace pbd::match_pad;
+	using namespace std::chrono_literals;
+	const auto run = [](auto wake, auto cancel, connection_result expected, std::string_view events)
+	{
+		auto elapsed = 0s;
+		std::string notices;
+		const auto result = await_connection([&]
+			{
+				return elapsed >= wake;
+			},
+			[&]
+			{
+				return elapsed >= cancel;
+			},
+			[&]
+			{
+				elapsed += 1s;
+			},
+			[&](bool wanted)
+			{
+				notices += wanted ? '+' : '-';
+			},
+			reconnect_limit, [&]
+			{
+				return elapsed;
+			});
+		check(result == expected);
+		check(notices == events);
+	};
+	run(0s, 61s, connection_result::ready, "");
+	run(59s, 61s, connection_result::ready, "+-");
+	run(59s, 59s, connection_result::cancelled, "+-");
+	run(61s, 61s, connection_result::expired, "+-");
+}
+
+PBD_TEST(PbdMatchBind, AMatchWaitsBrieflyForASleepingPadAndThenStarts)
+{
+	using namespace pbd::match_pad;
+	using namespace std::chrono_literals;
+	const auto run = [](auto wake, auto cancel, connection_result expected, std::chrono::seconds waited, std::string_view events)
+	{
+		auto elapsed = 0s;
+		std::string notices;
+		const auto result = await_player([]
+			{
+				return true;
+			},
+			[&]
+			{
+				return elapsed < wake;
+			},
+			[&]
+			{
+				return elapsed >= cancel;
+			},
+			[&]
+			{
+				elapsed += 1s;
+			},
+			[&](bool wanted)
+			{
+				notices += wanted ? '+' : '-';
+			},
+			[&]
+			{
+				return elapsed;
+			});
+		check(result == expected && elapsed == waited && notices == events);
+	};
+	run(0s, 61s, connection_result::ready, 0s, "");
+	run(4s, 61s, connection_result::ready, 4s, "+-");
+	run(90s, 61s, connection_result::ready, 10s, "+-");
+	run(90s, 3s, connection_result::cancelled, 3s, "+-");
 }
 
 PBD_TEST(PbdMatchBind, ControllerReconnectBeforeActivation)
@@ -70,7 +181,8 @@ PBD_TEST(PbdMatchBind, ControllerReconnectBeforeActivation)
 			  [&]
 			  {
 				  ++waits;
-			  }) == connection_result::ready);
+			  },
+			  [](bool) {}) == connection_result::ready);
 	check(polls == 3 && waits == 2);
 	polls = waits = 0;
 	check(await_connection([&]
@@ -85,7 +197,8 @@ PBD_TEST(PbdMatchBind, ControllerReconnectBeforeActivation)
 			  [&]
 			  {
 				  ++waits;
-			  }) == connection_result::cancelled);
+			  },
+			  [](bool) {}) == connection_result::cancelled);
 	check(!polls && !waits);
 	check(await_connection([]
 			  {
@@ -99,7 +212,7 @@ PBD_TEST(PbdMatchBind, ControllerReconnectBeforeActivation)
 			  {
 				  ++waits;
 			  },
-			  std::chrono::milliseconds(0)) == connection_result::expired);
+			  [](bool) {}, std::chrono::milliseconds(0)) == connection_result::expired);
 	check(!waits);
 }
 
@@ -342,6 +455,35 @@ PBD_TEST(PbdMatchBind, BoundTextNamesTheDelayRules)
 	check(rules && rules->fields.size() == 1 && rules->find("locked")->truth);
 }
 
+PBD_TEST(PbdMatchBind, APausedScanKeepsOnePortOrderAcrossARightSideBind)
+{
+	using namespace pbd::match_pad;
+	const auto device = std::make_shared<port>(port{true, false});
+	const auto neutral = std::make_shared<port>(port{false, true});
+	std::array ports{device, neutral};
+	std::mutex mutex;
+	std::latch scanning{1}, bound{1};
+	bool consistent = false;
+	std::thread scan([&]
+		{
+			const auto& view = snapshot(ports, mutex);
+			const auto first = view[0];
+			scanning.count_down();
+			bound.wait();
+			consistent = first == device && view[0] == first && view[1] == neutral;
+		});
+	scanning.wait();
+	assignment held;
+	{
+		std::lock_guard lock(mutex);
+		if (held.bind({{*ports[0], *ports[1]}}, 1) && held.swapped())
+			std::swap(ports[0], ports[1]);
+	}
+	bound.count_down();
+	scan.join();
+	check(consistent && snapshot(ports, mutex)[1] == device);
+}
+
 PBD_TEST(PbdMatchBind, AssignedSideKeepsTheConfiguredPhysicalDeviceAndRejectsAmbiguousPorts)
 {
 	using namespace pbd::match_pad;
@@ -386,9 +528,16 @@ PBD_TEST(PbdMatchBind, ABindingNeedsTheHeldGamesOwnIdentity)
 	const auto good = serialize(payload);
 	const auto accepted = pbd::match_bind::parse(good, expected);
 	check(accepted.value && accepted.value->seed == 7123 && accepted.value->role == 1 && accepted.value->set_id == "set-new");
+	const auto field = [](json_value& object, std::string_view name) -> json_value&
+	{
+		for (auto& [key, value] : object.fields)
+			if (key == name)
+				return value;
+		throw std::runtime_error(std::string(name));
+	};
 	auto equal_ports = payload;
-	equal_ports.fields[7].second.fields[3].second = json_value::number(5000);
-	equal_ports.fields[7].second.fields[4].second = json_value::string("127.0.0.2");
+	field(field(equal_ports, "peer"), "remotePort") = json_value::number(5000);
+	field(field(equal_ports, "peer"), "address") = json_value::string("127.0.0.2");
 	check(pbd::match_bind::parse(serialize(equal_ports), expected).value,
 		"a distinct endpoint may have the same numeric port during held admission");
 	const std::array<std::string, 10> refusals{"match_bind_identity_or_peer_invalid: nativeGeneration",
@@ -400,25 +549,25 @@ PBD_TEST(PbdMatchBind, ABindingNeedsTheHeldGamesOwnIdentity)
 	{
 		auto bad = payload;
 		if (variant == 0)
-			bad.fields[1].second = json_value::string("8");
+			field(bad, "nativeGeneration") = json_value::string("8");
 		if (variant == 1)
-			bad.fields[2].second = json_value::string(std::string(64, 'd'));
+			field(bad, "checkpointSha256") = json_value::string(std::string(64, 'd'));
 		if (variant == 2)
-			bad.fields[6].second = json_value::number(0);
+			field(bad, "seed") = json_value::number(0);
 		if (variant == 3)
-			bad.fields[7].second.fields[0].second = json_value::number(2);
+			field(field(bad, "peer"), "role") = json_value::number(2);
 		if (variant == 4)
-			bad.fields[7].second.fields[3].second = json_value::number(65536);
+			field(field(bad, "peer"), "remotePort") = json_value::number(65536);
 		if (variant == 5)
-			bad.fields[7].second.fields[4].second = json_value::string("localhost");
+			field(field(bad, "peer"), "address") = json_value::string("localhost");
 		if (variant == 6)
 			bad.fields.emplace_back("key", json_value::string("unexpected"));
 		if (variant == 7)
 			bad.fields.emplace_back("seed", json_value::number(7));
 		if (variant == 8)
-			bad.fields[7].second.fields[1].second = json_value::number(0);
+			field(field(bad, "peer"), "session") = json_value::number(0);
 		if (variant == 9)
-			bad.fields[5].second = json_value::string("set with spaces");
+			field(bad, "setId") = json_value::string("set with spaces");
 		const auto refused = pbd::match_bind::parse(serialize(bad), expected);
 		check(!refused.value && refused.error == refusals[variant], refusals[variant]);
 	}
@@ -437,17 +586,17 @@ PBD_TEST(PbdMatchBind, ABindingNeedsTheHeldGamesOwnIdentity)
 	for (const route_case& c : {route_case{"relay", route::relay, true}, route_case{"direct", route::direct, true}, route_case{"turn", route::unstated, false}})
 	{
 		auto routed = payload;
-		routed.fields[7].second.fields.emplace_back("route", json_value::string(c.value));
+		field(routed, "peer").fields.emplace_back("route", json_value::string(c.value));
 		const auto parsed = pbd::match_bind::parse(serialize(routed), expected);
 		check(static_cast<bool>(parsed.value) == c.valid, "route value");
 		if (parsed.value)
 			check(parsed.value->route == c.expected, "route reaches the admission");
 	}
 	auto numbered = payload;
-	numbered.fields[7].second.fields.emplace_back("route", json_value::number(1));
+	field(numbered, "peer").fields.emplace_back("route", json_value::number(1));
 	check(!pbd::match_bind::parse(serialize(numbered), expected).value, "a route that is no string is refused");
 	auto extra = payload;
-	extra.fields[7].second.fields.emplace_back("hint", json_value::string("relay"));
+	field(extra, "peer").fields.emplace_back("hint", json_value::string("relay"));
 	check(!pbd::match_bind::parse(serialize(extra), expected).value, "an unknown sixth peer field is refused");
 	const auto ready = json_parser(pbd::match_bind::ready_text(expected)).parse();
 	check(ready.value);

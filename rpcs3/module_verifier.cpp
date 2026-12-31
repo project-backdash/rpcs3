@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "module_verifier.hpp"
 
@@ -48,15 +49,23 @@ void WIN32_module_verifier::run_module_verification()
 	// The Vulkan loader belongs to the GPU driver and must always come from the Windows folder. A runtime DLL is accepted
 	// from exactly the executable's folder (a whole-folder, case-insensitive comparison, not a prefix), where the package
 	// puts it, and refused anywhere else.
-	WCHAR exe_path[MAX_PATH];
-	const DWORD exe_len = GetModuleFileName(nullptr, exe_path, MAX_PATH);
-	const std::wstring_view exe_folder = exe_len && exe_len < MAX_PATH ? folder_of(std::wstring_view(exe_path, exe_len)) : std::wstring_view{};
-
-	WCHAR windir[MAX_PATH];
-	if (!GetWindowsDirectory(windir, MAX_PATH))
+	constexpr DWORD capacity = 32768;
+	const auto module_path = [](HMODULE module)
 	{
-		report_fatal_error(fmt::format("WIN32_module_verifier: Failed to query WindowsDirectory"), false, true);
-	}
+		std::wstring path(capacity, L'\0');
+		const DWORD length = GetModuleFileNameW(module, path.data(), capacity);
+		if (!length || length >= capacity)
+			report_fatal_error("Could not read the full path of a loaded module.", false, true);
+		path.resize(length);
+		return path;
+	};
+	const auto exe_path = module_path(nullptr);
+	const auto exe_folder = folder_of(exe_path);
+	std::wstring windir(capacity, L'\0');
+	const DWORD length = GetWindowsDirectoryW(windir.data(), capacity);
+	if (!length || length >= capacity)
+		report_fatal_error("Could not read the Windows directory.", false, true);
+	windir.resize(length);
 
 	for (const auto& module : special_module_infos)
 	{
@@ -66,18 +75,12 @@ void WIN32_module_verifier::run_module_verification()
 			continue;
 		}
 
-		WCHAR wpath[MAX_PATH];
-		const auto len = GetModuleFileName(hModule, wpath, MAX_PATH);
-		if (!len)
+		const auto wpath = module_path(hModule);
+		if (::StrStrIW(wpath.c_str(), windir.c_str()) != wpath.c_str())
 		{
-			continue;
-		}
-
-		if (::StrStrI(wpath, windir) != wpath)
-		{
-			if (module.app_local && !exe_folder.empty() && len < MAX_PATH)
+			if (module.app_local && !exe_folder.empty())
 			{
-				const std::wstring_view module_folder = folder_of(std::wstring_view(wpath, len));
+				const auto module_folder = folder_of(wpath);
 				if (!module_folder.empty() &&
 					::CompareStringOrdinal(module_folder.data(), static_cast<int>(module_folder.size()), exe_folder.data(), static_cast<int>(exe_folder.size()), TRUE) == CSTR_EQUAL)
 				{

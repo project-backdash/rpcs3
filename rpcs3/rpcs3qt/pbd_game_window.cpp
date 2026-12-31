@@ -2,6 +2,9 @@
 #include "pbd_game_window.h"
 #include "pbd_game_window_settings.h"
 #include "pbd_game_host.h"
+#ifdef _WIN32
+#include "Emu/PBD/platform/windows/pbd_raw_keyboard.h"
+#endif
 #include "pbd_clips_controller.h"
 #include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
 #include "Emu/PBD/core/session/pbd_output_gain.h"
@@ -15,6 +18,7 @@
 #include "Emu/system_config.h"
 #include "Emu/IdManager.h"
 #include "Emu/PBD/core/display/pbd_game_overlay.h"
+#include "Emu/PBD/core/display/pbd_display_shape.h"
 #include "Emu/PBD/core/display/pbd_settings_run.h"
 #include "Emu/PBD/core/replay/pbd_replay_viewer_presentation.h"
 #include "Emu/PBD/core/practice/pbd_practice_presentation.h"
@@ -75,6 +79,9 @@ namespace pbd::game_window
 	{
 		const size2u dimensions{static_cast<u32>(std::max(frame.client_width(), 1)), static_cast<u32>(std::max(frame.client_height(), 1))};
 		const auto& avconf = g_fxo->get<rsx::avconf>();
+		// As the presenters place the picture (VKPresent.cpp, GLPresent.cpp).
+		if (pbd::display_shape::requested() == pbd::display_shape::shape::standard && pbd::supported_title::running())
+			return {dimensions, avconf.aspect_convert_region(avconf.video_frame_size(), dimensions, pbd::display_shape::standard_aspect)};
 		const auto viewport = g_cfg.video.stretch_to_display_area ? areau{0, 0, dimensions.width, dimensions.height} :
 		                                                            avconf.aspect_convert_region(avconf.video_frame_size(), dimensions);
 		return {dimensions, viewport};
@@ -161,7 +168,7 @@ namespace pbd::game_window
 		const auto* mouse = static_cast<QMouseEvent*>(ev);
 		const auto game = area(frame);
 		const auto [x, y] = pixels(frame, game, mouse->position());
-		// RSX draws the controls in physical pixels inside the aspect-correct game area.
+		// RSX draws the controls in physical pixels over the game's picture.
 		const auto position = pbd::replay_viewer::pointer_coordinates(x, y,
 			{static_cast<s32>(game.viewport.x1), static_cast<s32>(game.viewport.y1), static_cast<s32>(game.viewport.width()),
 				static_cast<s32>(game.viewport.height())});
@@ -204,7 +211,7 @@ namespace pbd::game_window
 			return;
 		const auto game = area(frame);
 		const auto [x, y] = pixels(frame, game, position);
-		// The menu is drawn in the game viewport; Qt coordinates also need the physical-pixel scale.
+		// The menu is drawn over the game's picture; Qt coordinates also need the physical-pixel scale.
 		pbd::practice::mouse::pointer(x, y, static_cast<float>(game.viewport.width()), static_cast<float>(game.viewport.height()), choose,
 			static_cast<float>(game.viewport.x1), static_cast<float>(game.viewport.y1));
 	}
@@ -482,6 +489,15 @@ namespace pbd::game_window
 
 bool gs_frame::nativeEvent(const QByteArray& event_type, void* message, qintptr* result)
 {
+#ifdef _WIN32
+	if (message && event_type == "windows_generic_MSG")
+	{
+		const auto& msg = *static_cast<const MSG*>(message);
+		if (msg.message == WM_KILLFOCUS || (msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST))
+			if (auto keys = pbd::raw_keyboard::shared_sink(false))
+				keys->fallback_message(msg);
+	}
+#endif
 	if (m_clips && m_clips->native_event(message))
 	{
 		*result = 0;

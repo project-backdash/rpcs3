@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/util/pbd_fnv1a.h"
 
 #include <bit>
+#include <array>
 #include <cstdio>
 
 namespace pbd::shader_build
@@ -119,16 +120,21 @@ namespace pbd::shader_build
 		return hash.value();
 	}
 
+	static std::array<char, 48> name_bytes(std::uint64_t options, std::uint64_t state_hash) noexcept
+	{
+		std::array<char, 48> name{};
+		std::snprintf(name.data(), name.size(), "%04llx-%016llx.bin", static_cast<unsigned long long>(options), static_cast<unsigned long long>(state_hash));
+		return name;
+	}
+
 	std::string record_name(std::uint64_t options, std::uint64_t state_hash)
 	{
-		char name[48];
-		std::snprintf(name, sizeof(name), "%04llx-%016llx.bin", static_cast<unsigned long long>(options), static_cast<unsigned long long>(state_hash));
-		return name;
+		return name_bytes(options, state_hash).data();
 	}
 
 	bool record_valid(const std::string& name, const record_header& header, std::uint64_t file_bytes, std::uint32_t vendor_id,
 		std::uint32_t device_id, const void* state, std::uint32_t state_bytes) noexcept
 	{
-		return header_valid(header, file_bytes, vendor_id, device_id, state_bytes) && name == record_name(header.options, hash_state(state, state_bytes));
+		return header_valid(header, file_bytes, vendor_id, device_id, state_bytes) && name == name_bytes(header.options, hash_state(state, state_bytes)).data();
 	}
 } // namespace pbd::shader_build

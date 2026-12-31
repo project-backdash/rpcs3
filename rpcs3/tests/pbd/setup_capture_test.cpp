@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "Emu/PBD/platform/pbd_probe_save.h"
 
 #include "Emu/PBD/core/session/pbd_setup_capture.h"
 #include "Emu/PBD/core/session/pbd_setup_capture_record.h"
@@ -9,18 +10,18 @@ namespace
 {
 	std::uint32_t seen_cia = 0, seen_lr = 0, calls = 0;
 
-	bool agree(std::uint32_t cia, std::uint32_t lr)
+	pbd::setup_capture::boundary_result agree(std::uint32_t cia, std::uint32_t lr)
 	{
 		seen_cia = cia;
 		seen_lr = lr;
 		calls++;
-		return true;
+		return {true, std::to_string(calls)};
 	}
 
-	bool refuse(std::uint32_t, std::uint32_t)
+	pbd::setup_capture::boundary_result refuse(std::uint32_t, std::uint32_t)
 	{
 		calls++;
-		return false;
+		return {};
 	}
 } // namespace
 
@@ -62,12 +63,12 @@ PBD_TEST(PbdSetupCapture, TheRequestersCheckRunsOnceAtTheBoundaryWithTheHeldPosi
 	calls = 0;
 	pbd::setup_capture::request(7, agree);
 	check(pbd::setup_capture::take(7));
-	check(pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr));
+	check(pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr).valid);
 	check(calls == 1 && seen_cia == pbd::supported_game::boundary_pc && seen_lr == pbd::supported_game::boundary_lr);
 	// The check belonged to that request; a later request without one saves on the position alone.
 	pbd::setup_capture::request(8);
 	check(pbd::setup_capture::take(8));
-	check(pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr));
+	check(pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr).valid);
 	check(calls == 1);
 }
 
@@ -76,7 +77,7 @@ PBD_TEST(PbdSetupCapture, AStateTheCheckRefusesIsNotSaved)
 	calls = 0;
 	pbd::setup_capture::request(7, refuse);
 	check(pbd::setup_capture::take(7));
-	check(!pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr));
+	check(!pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr).valid);
 	check(calls == 1);
 }
 
@@ -86,10 +87,10 @@ PBD_TEST(PbdSetupCapture, AThreadHeldAnywhereElseIsNotSavedAndTheCheckIsNotAsked
 	// 0x12f80 is the next probed address inside the frame: the position a late capture would leave the thread at.
 	pbd::setup_capture::request(7, agree);
 	check(pbd::setup_capture::take(7));
-	check(!pbd::setup_capture::confirm(0x12f80, pbd::supported_game::boundary_lr));
+	check(!pbd::setup_capture::confirm(0x12f80, pbd::supported_game::boundary_lr).valid);
 	pbd::setup_capture::request(7, agree);
 	check(pbd::setup_capture::take(7));
-	check(!pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, 0x12f84));
+	check(!pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, 0x12f84).valid);
 	check(calls == 0);
 }
 
@@ -147,11 +148,13 @@ PBD_TEST(PbdSetupCapture, RefusedSaveReleasesAndRetriesAtALaterBoundary)
 	calls = 0;
 	pbd::setup_capture::request(17, agree);
 	check(pbd::setup_capture::take(17));
-	check(pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr));
+	const auto first = pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr);
+	check(first.valid && first.verification == "1");
 	check(!pbd::setup_capture::take(17));
 	pbd::setup_capture::retry(17);
 	check(pbd::setup_capture::take(17));
-	check(pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr));
+	const auto second = pbd::setup_capture::confirm(pbd::supported_game::boundary_pc, pbd::supported_game::boundary_lr);
+	check(second.valid && second.verification == "2" && first.verification == "1");
 	check(calls == 2);
 }
 
@@ -216,4 +219,22 @@ PBD_TEST(PbdSetupCapture, PendingAdmissionIsNotGuessedFromElapsedTime)
 	check(attempts.begin(0));
 	check(attempts.answer(pbd::setup_capture::save_answer::pending, 100'000) == pbd::setup_capture::save_action::hold);
 	check(attempts.refusals == 0 && !attempts.exhausted);
+}
+
+PBD_TEST(PbdSetupCapture, ARefusedProbeClearsItsDestinationAndFinishesTheEvidence)
+{
+	struct log
+	{
+		std::string text;
+		bool closed = false;
+		std::size_t write_checked(const char* data, std::size_t size)
+		{
+			text.append(data, size);
+			return size;
+		}
+		bool close_checked() { closed = true; return true; }
+	} evidence;
+	bool cleared = false;
+	check(pbd::setup_capture::finish_probe(evidence, false, [&] { cleared = true; return true; }));
+	check(cleared && evidence.closed && evidence.text == "{\"event\":\"probe_saved\",\"success\":false}\n");
 }

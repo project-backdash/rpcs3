@@ -15,6 +15,9 @@ also looks for the emulator's names in core's code. --compile parses each core h
 source file. It does not establish template instantiation, link closure or independence from the guest layout.
 It needs MSVC's cl on PATH (a Visual Studio developer prompt).
 
+Every name a session can end with is also listed in docs/design/session-ends.md, which this compares with the sources:
+a name written at an ending has a row, a listed name is still in the code, and no ending at a guard goes unnamed.
+
 Exit code: 0 when core is clean, 1 on a finding, 2 when git or the compiler cannot run.
 """
 import argparse
@@ -53,10 +56,37 @@ EMULATOR_NAMES = (
 )
 # A file may name the standard library's filesystem `fs` for itself.
 OWN_FS = re.compile(r"\bnamespace\s+fs\s*=\s*std::filesystem\b")
-# Comments, raw strings, strings and character literals. A quote straight after a digit separates digits (1'000).
+# Read comments and literals together so // or /* in a string cannot hide the code after it.
+# A quote straight after a digit separates digits (1'000).
 NOT_CODE = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|R"([^()\s\\]{0,16})\(.*?\)\1"|"(?:\\.|[^"\\\n])*"|(?<![0-9A-Fa-f])'(?:\\.|[^'\\\n])*'""",
+    r"""//(?:\\\n|[^\n])*|/\*.*?\*/|R"([^()\s\\]{0,16})\(.*?\)\1"|"(?:\\.|[^"\\\n])*"|(?<![0-9A-Fa-f])'(?:\\.|[^'\\\n])*'""",
     re.S)
+
+ENDS = "docs/design/session-ends.md"
+EMULATOR = "rpcs3/Emu/PBD/"
+# Where an ending's name is written as a literal: the calls that end a session or refuse its setup, and a fault that a
+# later ending takes. Throw break's refuse() ends at a guard; other refuse() calls do not.
+END_NAMES = tuple(re.compile(pattern) for pattern in (
+    r'\b(?:end_at_guard|fail|terminal|refuse_replay_boot|refuse_history|end)\(\s*(?:[\w.]+,\s*[\w.]+,\s*)?"(\w+)"',
+    r'\bfault\s*=\s*"(\w+)"'))
+# Argument positions after the first comma. A timeout can have a callback after the reason.
+REASON_ARGUMENTS = {"require": (-1,), "optional_number": (-1,), "named_boundary": (-1,),
+                    "required_u32": (-2, -1), "expired": (0,), "wait_timeout": (2,)}
+REASON_CALL = re.compile(rf'\b({"|".join(REASON_ARGUMENTS)})\s*\(')
+ARGUMENT = re.compile(r'[(),]')
+MATCH_SETTINGS = CORE + "match/pbd_match_settings.cpp"
+# Setup parsers carry their refusal's name in the thrown error.
+ERROR_NAME = re.compile(r'\bupdate_script_error\{\s*"([^"]*)"')
+# The legacy replay reader returns its error to require() in pbd_replay_script.cpp.
+REPLAY_READER = CORE + "input/pbd_input_script_format.cpp"
+REPLAY_ERROR = re.compile(r'\b\w+\.error\s*=\s*"([^"]*)"')
+# Functions that return an ending's name for a caller to pass on.
+NAME_SOURCE = re.compile(r"\bwait_reason\([^;{)]*\)\s*\{.*?\n\t\}", re.S)
+RETURNED_NAME = re.compile(r'\breturn "([^"]*)"')
+THROW_BREAK_NAME = re.compile(r'\brefuse\("([a-z0-9_]+)"')
+# A guard's end that names nothing, or names it by hand instead of through end_at_guard().
+UNNAMED_END = re.compile(r"\bfinish\([^;]*\bguard_failed\s*\);|\bguard_(?:failure|detail)\.store\(")
+END_OWNER = "rpcs3/Emu/PBD/emulator/rollback/pbd_rollback_session.cpp"
 
 # The definitions of buildfiles/msvc/rpcs3_default.props that change what a header sees.
 DEFINES = ("NOMINMAX", "_ENABLE_EXTENDED_ALIGNED_STORAGE", "_SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING",
@@ -89,7 +119,8 @@ WINDOWS_CALLS = """
 WINDOWS_CALL_STARTS = "Co Create D3D Dwm Get MF Register SH Set Unregister Virtual WSA WaitFor".split()
 WINDOWS_CALL = re.compile(rf"(?<![.>\w])(?:(?:{'|'.join(WINDOWS_CALLS)})(?:Ex)?[AW]?|(?:{'|'.join(WINDOWS_CALL_STARTS)})[A-Z\d]\w*)\s*\(")
 # Functions of the emulator that such a start would catch.
-EMULATOR_METHODS = {"GetEmulationIdentifier", "GetGpr", "GetHandler", "GetInfo", "GetPads", "GetTitleID", "GetVr", "SetGpr", "SetVr"}
+EMULATOR_METHODS = {"GetEmulationIdentifier", "GetGpr", "GetHandler", "GetHookHits", "GetInfo", "GetPads", "GetTitleID",
+                    "GetVr", "SetContinuousMode", "SetGpr", "SetVr", "SetWriteCallback"}
 
 
 def windows_header(written):
@@ -102,7 +133,7 @@ def platform_findings(path, text):
     if path.startswith(ADAPTERS) or "/tests/" in path:
         return []
     found = []
-    for match in INCLUDE.finditer(text):
+    for match in INCLUDE.finditer(code_only(text, keep_strings=True)):
         written = match.group(1) or match.group(2)
         if windows_header(written):
             found.append((text.count("\n", 0, match.start()) + 1, "Windows-only header " + written))
@@ -128,7 +159,7 @@ def resolve(tracked, folder, written, quoted):
 def findings(tracked, path, text):
     """(line, include as written) for every include of `path` that leaves core."""
     found = []
-    for match in INCLUDE.finditer(text):
+    for match in INCLUDE.finditer(code_only(text, keep_strings=True)):
         written = match.group(1) or match.group(2)
         target = resolve(tracked, posixpath.dirname(path), written, quoted=match.group(1) is not None)
         if target.startswith(CORE) or target in ALLOWED or target.startswith("3rdparty/") or target not in tracked:
@@ -137,9 +168,15 @@ def findings(tracked, path, text):
     return found
 
 
-def code_only(text):
-    """`text` with its comments and its string and character literals blanked. Every line stays on its line."""
-    return NOT_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match.group(0)), text)
+def code_only(text, keep_strings=False):
+    """Blank comments and literals in place. Includes and reason codes need ordinary quoted strings."""
+    def replace(match):
+        token = match.group()
+        if keep_strings and token.startswith('"'):
+            return token
+        return re.sub(r"[^\n]", " ", token)
+
+    return NOT_CODE.sub(replace, text)
 
 
 def uses(text):
@@ -151,6 +188,75 @@ def uses(text):
         match = None if own_fs and pattern is FS_NAME else pattern.search(code)
         if match:
             found.append((code.count("\n", 0, match.start()) + 1, what))
+    return sorted(found)
+
+
+def call_names(code, masked):
+    """Read the reason arguments even when a condition contains a lambda or a quoted setting name."""
+    for call in REASON_CALL.finditer(masked):
+        depth = 1
+        commas = []
+        for token in ARGUMENT.finditer(masked, call.end()):
+            if token.group() == "(":
+                depth += 1
+            elif token.group() == ")":
+                depth -= 1
+                if not depth:
+                    break
+            elif depth == 1:
+                commas.append(token.start())
+        if depth or not commas:
+            continue
+        arguments = list(zip(commas, commas[1:] + [token.start()]))
+        seen = set()
+        for index in REASON_ARGUMENTS[call[1]]:
+            if not -len(arguments) <= index < len(arguments):
+                continue
+            start, end = arguments[index]
+            # Also cover a parser's fallback, e.g. error ? error : "session_replay_invalid".
+            name = re.search(r'(?:^|:)\s*"([^"]*)"\s*$', code[start + 1:end])
+            if name and name[1] not in seen:
+                seen.add(name[1])
+                yield name[1], call.start()
+
+
+def end_findings(sources, table):
+    """(path, line, what) for the differences between the endings in `sources` (path -> text) and the table."""
+    listed = {}
+    for number, row in enumerate(table.splitlines(), 1):
+        if row.startswith("| `"):
+            for name in re.findall(r"`(\w+)`", row.split("|")[1]):
+                listed.setdefault(name, number)
+    found = []
+    written = set()
+    for path, text in sources.items():
+        code = code_only(text, keep_strings=True)
+        masked = code_only(text)
+        written.update(re.findall(r'"(\w+)"', code))
+        if path.startswith(EMULATOR + "core/"):
+            # Core ends nothing itself; only its setup refusals and faults name an end.
+            patterns = END_NAMES[1:]
+            if path == REPLAY_READER:
+                patterns += (REPLAY_ERROR,)
+            if path == MATCH_SETTINGS:
+                patterns += (RETURNED_NAME,)
+        else:
+            patterns = END_NAMES + ((THROW_BREAK_NAME,) if path.endswith("pbd_throw_break_steps.cpp") else ())
+        names = [(match.group(1), match.start()) for pattern in patterns + (ERROR_NAME,)
+                 for match in pattern.finditer(code) if not masked[match.start()].isspace()]
+        names.extend(call_names(code, masked))
+        names += [(match.group(1), source.start() + match.start())
+                  for source in NAME_SOURCE.finditer(code) for match in RETURNED_NAME.finditer(source.group(0))]
+        for name, start in names:
+            line = code.count("\n", 0, start) + 1
+            if name not in listed:
+                found.append((path, line, f"ends as {name}, which {ENDS} does not list"))
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+                found.append((path, line, f"ends as {name}, which is not a lowercase reason code"))
+        if path != END_OWNER:
+            for match in UNNAMED_END.finditer(masked):
+                found.append((path, code.count("\n", 0, match.start()) + 1, "ends at a guard without end_at_guard()"))
+    found += [(ENDS, number, f"lists {name}, which the code no longer has") for name, number in listed.items() if name not in written]
     return sorted(found)
 
 
@@ -191,19 +297,18 @@ def compile_alone(root, headers, jobs, compiler_name="cl", strict=False):
 def added_lines(patch):
     result = {}
     path = ""
-    line = 0
-    for row in patch.splitlines():
-        if row.startswith("+++ b/"):
-            path = row[6:]
-        elif row.startswith("+++ "):
-            path = ""
-        elif row.startswith("@@"):
-            line = int(re.search(r"\+(\d+)", row).group(1))
-        elif row.startswith("+") and path:
-            result.setdefault(path, set()).add(line)
+    line = left = 0
+    for row in patch.split("\n"):
+        hunk = re.match(r"^@@ -\S+ \+(\d+)(?:,(\d+))?", row)
+        if hunk:
+            line, left = int(hunk.group(1)), int(hunk.group(2) or 1)
+        elif not left and row.startswith("+++ "):
+            path = row[6:] if row.startswith("+++ b/") else ""
+        elif left and row.startswith(("+", " ")):
+            if row.startswith("+") and path:
+                result.setdefault(path, set()).add(line)
             line += 1
-        elif not row.startswith("-"):
-            line += 1
+            left -= 1
     return result
 
 
@@ -234,6 +339,12 @@ def main():
         for line, what in uses(text):
             print(f"{path}:{line}: uses {what}, which only the emulator declares")
             total += 1
+    sources = {path: (root / path).read_text(encoding="utf-8", errors="replace")
+               for path in sorted(tracked) if path.startswith(EMULATOR) and CPP.search(path)}
+    table = (root / ENDS).read_text(encoding="utf-8") if (root / ENDS).is_file() else ""
+    for path, line, what in end_findings(sources, table):
+        print(f"{path}:{line}: {what}")
+        total += 1
     production = sorted(name for name in tracked if name.startswith("rpcs3/") and CPP.search(name) and "pbd" in name.lower())
     for path in production:
         text = (root / path).read_text(encoding="utf-8", errors="replace")

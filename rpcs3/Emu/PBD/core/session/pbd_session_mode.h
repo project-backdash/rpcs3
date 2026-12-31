@@ -125,7 +125,8 @@ namespace pbd::session_mode
 
 	inline bool offline_versus() noexcept
 	{
-		return offline_play() && !customize();
+		const auto& mode = detail::started();
+		return mode.offline_play && !mode.customize;
 	}
 
 	// The game window sets this just before it stops the emulator for the player's close, so a lobby set can read that stop

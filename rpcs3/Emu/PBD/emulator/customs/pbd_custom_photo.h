@@ -1,8 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -66,5 +69,29 @@ namespace pbd::custom_photo
 	inline channel pending;
 	std::vector<u8> encode_png(const frame& value);
 	std::vector<u8> encode_jpeg(const frame& value, u32 side = 0);
+	// Publish only a complete picture, without replacing an existing one.
+	bool save_picture(const std::filesystem::path& target, std::span<const u8> bytes);
+	namespace detail
+	{
+		struct job
+		{
+			frame value;
+			u32 side;
+			std::vector<std::filesystem::path> targets;
+		};
+
+		class writer
+		{
+			struct state;
+			std::shared_ptr<state> data;
+			std::chrono::milliseconds drain;
+
+		public:
+			explicit writer(std::function<void(const job&)> save, std::chrono::milliseconds grace = std::chrono::milliseconds(100));
+			writer(const writer&) = delete;
+			~writer();
+			bool add(job picture);
+		};
+	} // namespace detail
 	bool save_async(frame value, u32 side, std::vector<std::filesystem::path> targets);
 } // namespace pbd::custom_photo

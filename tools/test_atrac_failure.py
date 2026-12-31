@@ -6,7 +6,7 @@ import struct
 import tempfile
 import unittest
 
-from atrac_failure_packet import MARKER, export, records, validate
+from atrac_failure_packet import MARKER, export, records, selected_record, validate
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tools/testdata/atrac_failure_error.txt"
@@ -40,6 +40,15 @@ class FailurePacket(unittest.TestCase):
             self.assertEqual(out.read_bytes(), expected + bytes(i % 256 for i in range(688)))
             with self.assertRaises(FileExistsError):
                 export(self.row, out)
+
+    def test_only_the_selected_record_must_be_complete(self):
+        metadata = json.dumps({"type": "atrac_failure", "schema": 3, "record": 2})
+        text = "\n".join([json.dumps(self.row), metadata, json.dumps(self.row)])
+        self.assertEqual(selected_record(text, 1), self.row)
+        self.assertEqual(selected_record(text, 3), self.row)
+        for index in (0, 2, 4):
+            with self.assertRaises(ValueError):
+                selected_record(text, index)
 
     def test_incomplete_or_invalid_packet_is_refused(self):
         for key, value in [("packet_hex", "01"), ("packet_hex", "GG" * 688), ("packet_complete", False),

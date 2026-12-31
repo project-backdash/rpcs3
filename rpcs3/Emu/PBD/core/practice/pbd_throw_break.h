@@ -11,7 +11,7 @@
 namespace pbd::throw_break
 {
 	// PBD_THROW_BREAK turns the rule on in Practice and peer sessions; replays and watchers follow the recording.
-	// PBD_THROW_BREAK_TECH_ROLLS also reads tech rolls ahead.
+	// The tech-roll setting is kept for compatibility. Only version 2 playback advances a landing.
 	enum class setting : u8
 	{
 		unset,
@@ -34,7 +34,7 @@ namespace pbd::throw_break
 	{
 		// `playback`: a replay or a watched game, whose rows carry each tick's L from the recording or the stream.
 		bool on = false, peer = false, playback = false;
-		// Landing options count as escapes; this match's movesets were compared.
+		// Only old recordings can move landing options; this match's movesets were compared.
 		bool tech_rolls = false, movesets_checked = false;
 		// Peer sessions: whether the words L ticks ahead are at hand (the push model fixes each local word D ticks ahead, and
 		// the other PC's words count once they arrive), L per port once the agreed delay is applied, and whether it is.
@@ -49,8 +49,8 @@ namespace pbd::throw_break
 
 		// A delay fixed at configure applies at once; an automatic one, or a fixed one below 4 (which opens at 4), applies
 		// at input_delay_applied. Local words beyond the applied delay are not fixed before that.
-		void configure_peer(setting value, setting tech, bool fixed_ahead, std::optional<u32> fixed_delay) noexcept;
-		void configure_practice(setting value, setting tech) noexcept;
+		void configure_peer(setting value, bool fixed_ahead, std::optional<u32> fixed_delay) noexcept;
+		void configure_practice(setting value) noexcept;
 		// A replay or watch takes L and the tech-roll switch per tick from the recording or stream, so no local switch
 		// changes it.
 		void configure_playback(bool recorded) noexcept;
@@ -60,7 +60,7 @@ namespace pbd::throw_break
 		// L per port at the executing tick. Practice delays only the player's port, by what the tick's word waited.
 		std::array<u32, 2> lookahead_of(const std::array<port_record, 2>& row) const noexcept;
 		// What a peer session's recording and its watchers' stream carry from here on: L per side once the agreed delay is
-		// applied, and the tech-roll switch. Nothing with the rule off or L 0, which record and stream as before the rule.
+		// applied. Nothing with the rule off or L 0, which record and stream as before the rule.
 		lookahead_setting recorded() const noexcept;
 		// A match start or end. A peer match that starts before the delay is applied would run with a provisional L.
 		const char* match_changed(bool started) noexcept;

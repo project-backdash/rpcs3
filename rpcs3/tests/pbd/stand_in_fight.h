@@ -1,6 +1,6 @@
 #pragma once
 
-// A fight against another PC, played on one thread through the session's own callbacks.
+// A fight against another PC, played on one game thread through the session's own callbacks.
 //
 // The game is a small stand-in. Its frame loop calls the session at the addresses where the game's code calls it, in the
 // same order and with the same registers, and stores to guest memory between the calls. All it knows is in that memory and
@@ -17,6 +17,7 @@
 #include <array>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -48,6 +49,14 @@ namespace pbd::test
 			bool operator==(const played_tick&) const = default;
 		};
 
+		// The pad reader writes once, before or after the game stores its masks on the same page.
+		struct pad_write
+		{
+			static constexpr u32 address = 0x10099f38;
+			u32 tick, value;
+			bool first;
+		};
+
 		struct setup
 		{
 			u32 role = 0;
@@ -57,6 +66,8 @@ namespace pbd::test
 			std::vector<arrival> arrivals;         // each of the other PC's words once
 			// The rows of the other PC, from which it reports the state it has confirmed.
 			const std::vector<session_runtime::trace_snapshot>* reported = nullptr;
+			std::function<bool(const session_runtime::trace_snapshot&)> write_trace;
+			std::optional<pad_write> reader;
 		};
 
 		using battle = std::function<void(const std::array<u32, 2>& held, const std::array<u32, 2>& pressed)>;

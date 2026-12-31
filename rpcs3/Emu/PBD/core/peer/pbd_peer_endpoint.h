@@ -36,6 +36,55 @@ namespace pbd::peer_endpoint
 	// Only 127.0.0.1 and ::1 select a loopback bind; other addresses in 127/8 do not.
 	bool is_loopback(const endpoint& value) noexcept;
 
+	// The host supplies the socket calls. Both families use the same local port in network byte order.
+	// A loopback peer binds only loopback. A LAN peer must accept traffic on the real interface.
+	template <typename V6Only, typename Source, typename Bind, typename Report>
+	const char* bind_socket(const endpoint& remote, std::uint16_t port, V6Only v6_only, Source source, Bind bind_local, Report report)
+	{
+		const bool loopback = is_loopback(remote);
+		endpoint local{remote.kind, {}, port};
+		if (loopback)
+			local.address = remote.address;
+		if (remote.kind == family::v4)
+		{
+			if (local == remote)
+				return "peer_self_endpoint";
+			return bind_local(local) ? nullptr : "peer_bind_failed";
+		}
+		if (remote.kind != family::v6)
+			return "peer_address_invalid";
+		// Never accept IPv4-mapped traffic on the IPv6 socket.
+		if (!v6_only())
+			return "peer_v6only_failed";
+
+		// Bind the source the launcher's handshake used. Otherwise a new temporary IPv6 address
+		// mid-set can move sends to a source the other PC's firewall drops. If that address
+		// is unavailable, bind the zero address and let the system choose per send.
+		bool pinned = false;
+		if (!loopback)
+		{
+			if (const auto chosen = source())
+			{
+				local.address = *chosen;
+				pinned = true;
+			}
+		}
+		bool bound = bind_local(local);
+		if (!bound && pinned)
+		{
+			local.address = {};
+			pinned = false;
+			bound = bind_local(local);
+		}
+		if (local == remote)
+			return "peer_self_endpoint";
+		if (!bound)
+			return "peer_bind_failed";
+		if (!loopback)
+			report(local, pinned);
+		return nullptr;
+	}
+
 	// What the launcher says of the way to the other PC. The relay is a port on this PC that forwards to it, so a loopback
 	// address alone does not tell where the other game runs.
 	enum class route : std::uint8_t

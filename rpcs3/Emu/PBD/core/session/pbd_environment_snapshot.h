@@ -5,6 +5,7 @@
 #include <atomic>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -34,9 +35,11 @@ namespace pbd::session_mode
 		bool spectator_paired_start = false;  // PBD_SPECTATOR_NATIVE_3=1: a start paired with the players' game
 		bool offline_play = false;
 		bool customize = false;
-		bool battle_clock = false;               // PBD_BATTLE_CLOCK is set and not 0
-		bool measured = true;                    // PBD_MEASUREMENT is anything but 0
-		bool rollback_input = false;             // PBD_UPDATE_TAPE or PBD_UPDATE_TRACE
+		bool battle_clock = false;   // PBD_BATTLE_CLOCK is set and not 0
+		bool measured = true;        // PBD_MEASUREMENT is anything but 0
+		bool rollback_input = false; // PBD_UPDATE_TAPE or PBD_UPDATE_TRACE
+		bool fight_timing = false;
+		bool queue_tags = false;
 		std::optional<std::string> game_host;    // PBD_GAME_HOST as given
 		std::optional<std::string> quiet_window; // PBD_QUIET_WINDOW as given
 		std::filesystem::path ordinary_output;   // PBD_ORDINARY_OUTPUT
@@ -54,8 +57,6 @@ namespace pbd::configuration
 		std::map<std::string, std::wstring, std::less<>> wide;
 #endif
 		session_mode::launch decoded;
-		// The snapshot this one replaced, so every snapshot stays reachable until exit.
-		[[maybe_unused]] const environment* older = nullptr;
 
 		template <typename Find>
 		void read(std::span<const std::string_view> keys, Find find)
@@ -92,7 +93,16 @@ namespace pbd::configuration
 		}
 #endif
 		// The process environment: every catalogued switch, and the replay refusal list with its opt-in.
-		explicit environment(const environment* replaced = nullptr);
+		environment();
+		// Native paths and their narrow spellings both belong to the snapshot, including present-empty values.
+		bool operator<(const environment& other) const
+		{
+#ifdef _WIN32
+			if (narrow == other.narrow)
+				return wide < other.wide;
+#endif
+			return narrow < other.narrow;
+		}
 		environment(const environment&) = delete;
 		environment& operator=(const environment&) = delete;
 
@@ -120,6 +130,15 @@ namespace pbd::configuration
 			return find(name);
 #endif
 		}
+		bool dump_match() const noexcept
+		{
+#ifdef PBD_DIAGNOSTIC_BUILD
+			const auto* value = find_native("PBD_SESSION_DUMP_MATCH");
+			return value && env::is(value, "1");
+#else
+			return false;
+#endif
+		}
 		// Text and paths crossing a host boundary use UTF-8, as pbd::env::read_utf8 reads them.
 		std::optional<std::string> read_utf8(std::string_view name) const;
 		// A path keeps every native code unit, as pbd::env::path reads it.
@@ -142,7 +161,7 @@ namespace pbd::configuration
 		inline published_environment published;
 	} // namespace detail
 
-	// Reads the process environment into a new snapshot and makes it current(). pbd::env::set_utf8 and set_wide call it
+	// Reads the process environment and makes the snapshot with those exact values current(). pbd::env::set_utf8 and set_wide call it
 	// after every change, so current() answers as a read of the live environment would.
 	const environment& capture();
 
@@ -176,6 +195,7 @@ namespace pbd::configuration
 			T value;
 			const answer* older;
 		};
+		std::atomic<const answer*> m_history{nullptr};
 		std::atomic<const answer*> m_last{nullptr};
 
 	public:
@@ -186,10 +206,29 @@ namespace pbd::configuration
 			const auto* last = m_last.load(std::memory_order_acquire);
 			if (last && last->from == &switches)
 				return last->value;
-			auto* fresh = new answer{&switches, decode(switches), last};
-			while (!m_last.compare_exchange_weak(fresh->older, fresh, std::memory_order_release, std::memory_order_relaxed))
-				; // another thread answered first: link behind its answer
-			return fresh->value;
+			auto* head = m_history.load(std::memory_order_acquire);
+			const answer* checked = nullptr;
+			std::unique_ptr<answer> fresh;
+			for (;;)
+			{
+				// A returning held game can reuse any earlier answer, not just the last one read.
+				for (auto* item = head; item != checked; item = item->older)
+					if (item->from == &switches)
+					{
+						m_last.store(item, std::memory_order_release);
+						return item->value;
+					}
+				checked = head;
+				if (!fresh)
+					fresh.reset(new answer{&switches, decode(switches), head});
+				fresh->older = head;
+				if (m_history.compare_exchange_strong(head, fresh.get(), std::memory_order_acq_rel, std::memory_order_acquire))
+				{
+					const auto* item = fresh.release();
+					m_last.store(item, std::memory_order_release);
+					return item->value;
+				}
+			}
 		}
 	};
 } // namespace pbd::configuration

@@ -3,23 +3,14 @@
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/emulator/customs/pbd_custom_photo.h"
 
-#include <array>
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+
+#include <algorithm>
+#include <condition_variable>
+#include <thread>
 
 namespace pbd::costume_panel
 {
-	std::string_view fighter_name(u32 row)
-	{
-		constexpr std::array<std::string_view, supported_game::character_count> names{
-			"Paul Phoenix", "Marshall Law", "Lei Wulong", "King", "Yoshimitsu", "Nina Williams", "Hwoarang",
-			"Ling Xiaoyu", "Christie Monteiro", "Jin Kazama", "Julia Chang", "Kuma", "Bryan Fury", "Heihachi Mishima",
-			"Kazuya Mishima", "Lee Chaolan", "Steve Fox", "Craig Marduk", "Mokujin", "JACK-5", "Roger Jr.",
-			"Anna Williams", "Wang Jinrei", "Ganryu", "Asuka Kazama", "Bruce Irvin", "Baek Doo San", "Devil Jin",
-			"Raven", "Feng Wei", "Armor King", "Lili", "Sergei Dragunov", "Eddy Gordo", "Jinpachi Mishima"};
-		const auto* entry = custom_look::catalogue_row(row);
-		return row == 31 ? "Panda" : entry && entry->fighter < names.size() ? names[entry->fighter] :
-		                                                                      "";
-	}
-
 	std::string label(const costume_select::card& card)
 	{
 		const auto* row = custom_look::catalogue_row(card.look.row);
@@ -42,57 +33,193 @@ namespace pbd::costume_panel
 				if (label.row == card.look.row && label.slot == (card.slot ? *card.slot + 1 : 0))
 				{
 					card.display_name = label.name;
-					card.picture = label.picture;
+					card.picture_path = label.picture_path;
 				}
 	}
 
 	namespace detail
 	{
-		void picture_cache::decorate(snapshot& value, const std::filesystem::path& file)
+		struct picture_cache::state
 		{
-			if (!file.is_absolute() || file.filename() != "picture-looks.json")
-				return;
-			std::vector<custom_wire::drawn> keys;
-			for (const auto& card : value.cards)
-				keys.push_back({card.slot ? *card.slot + 1 : 0, custom_wire::pack(card.look)});
-			const auto saved = custom_photo::published_pictures.load(std::memory_order_acquire);
-			// Reload on opening, identity changes or atomic publication, keeping disk reads out of ordinary pad samples.
-			if (file != index || generation != value.generation || saved != revision || keys != identities || (value.open && !open))
+			std::mutex mutex;
+			std::condition_variable changed;
+			snapshot current;
+			cards pictures;
+			std::filesystem::path index;
+			u64 saved = 0, requested = 0, finished = 0;
+			bool stopping = false, started = false, reading = false;
+			reader read;
+			std::atomic<u64> serial{0};
+
+			void run();
+		};
+
+		picture_cache::picture_cache(reader source) : data(std::make_shared<state>())
+		{
+			data->read = std::move(source);
+		}
+
+		picture_cache::~picture_cache()
+		{
+			// A blocked file read owns the row and the signal until it returns.
+			std::lock_guard lock(data->mutex);
+			data->stopping = true;
+			data->changed.notify_all();
+		}
+
+		u64 picture_cache::revision() const
+		{
+			return data->serial.load(std::memory_order_acquire);
+		}
+
+		void picture_cache::state::run()
+		{
+			std::unique_lock lock(mutex);
+			for (;;)
 			{
-				custom_files::read_card_pictures(file, value.cards);
-				pictures.clear();
-				for (const auto& card : value.cards)
-					pictures.push_back(card.picture);
-				index = file;
-				generation = value.generation;
-				revision = saved;
-				identities = std::move(keys);
+				changed.wait(lock, [this]
+					{
+						return stopping || finished != requested;
+					});
+				if (stopping)
+					return;
+				const auto ticket = requested;
+				try
+				{
+					auto row = current.cards;
+					const auto file = index;
+					reading = true;
+					changed.notify_all();
+					lock.unlock();
+					read(file, row);
+					lock.lock();
+					if (ticket == requested && std::equal(row.begin(), row.end(), current.cards.begin(), current.cards.end(),
+												   [](const auto& a, const auto& b)
+												   {
+													   return a.look == b.look && a.slot == b.slot && a.picture_path == b.picture_path;
+												   }))
+					{
+						pictures = std::move(row);
+						serial.fetch_add(1, std::memory_order_release);
+					}
+				}
+				catch (...)
+				{
+					// The cards and their controls still work without portraits.
+					if (!lock.owns_lock())
+						lock.lock();
+				}
+				reading = false;
+				if (ticket == requested)
+					finished = ticket;
+				changed.notify_all();
 			}
-			else
-				for (std::size_t i = 0; i < value.cards.size(); ++i)
-					value.cards[i].picture = pictures[i];
-			open = value.open;
+		}
+
+		void picture_cache::publish(snapshot value, const std::filesystem::path& file, const cards* borrowed)
+		{
+			const auto published = custom_photo::published_pictures.load(std::memory_order_acquire);
+			std::lock_guard lock(data->mutex);
+			const auto& current = data->current;
+			const bool different = file != data->index || value.generation != current.generation ||
+			                       (borrowed ? *borrowed : value.cards) != current.cards;
+			if (!different && data->saved == published && value.visible == current.visible && value.open == current.open &&
+				value.side == current.side && value.focus == current.focus)
+				return;
+			if (borrowed)
+				value.cards = *borrowed;
+			const bool reload = different || data->saved != published || (value.open && !data->current.open);
+			if (different)
+				data->pictures.clear();
+			data->current = std::move(value);
+			data->serial.fetch_add(1, std::memory_order_release);
+			if (!reload)
+				return;
+
+			data->saved = published;
+			data->index = file;
+			++data->requested;
+			if (data->current.cards.empty() || (data->index.empty() && std::none_of(data->current.cards.begin(), data->current.cards.end(),
+																		   [](const auto& card)
+																		   {
+																			   return card.picture_path != nullptr;
+																		   })))
+			{
+				data->finished = data->requested;
+				return;
+			}
+			if (!data->started)
+			{
+				try
+				{
+					std::thread(&state::run, data).detach();
+					data->started = true;
+				}
+				catch (...)
+				{
+					data->finished = data->requested;
+					return;
+				}
+			}
+			data->changed.notify_all();
+		}
+
+		snapshot picture_cache::load()
+		{
+			std::lock_guard lock(data->mutex);
+			auto view = data->current;
+			for (std::size_t i = 0; i < data->pictures.size(); ++i)
+				view.cards[i].picture = data->pictures[i].picture;
+			return view;
+		}
+
+		bool picture_cache::wait_for_read()
+		{
+			std::unique_lock lock(data->mutex);
+			data->changed.wait(lock, [this]
+				{
+					return data->reading || data->finished == data->requested;
+				});
+			return data->reading;
+		}
+
+		void picture_cache::wait()
+		{
+			std::unique_lock lock(data->mutex);
+			data->changed.wait(lock, [this]
+				{
+					return data->finished == data->requested;
+				});
+		}
+
+		picture_cache& panel()
+		{
+			static picture_cache value;
+			return value;
 		}
 	} // namespace detail
 
+	void publish_row(u64 generation, u32 side, const costume_select::row& menu) noexcept
+	{
+		pbd::try_optional([&]
+			{
+				detail::panel().publish({generation, side < 2 && !menu.choices().empty(), menu.open(), side, menu.focus(), {}},
+					configuration::current().path("PBD_CUSTOM_PICTURES"), &menu.choices());
+			});
+	}
+
 	void publish(snapshot value)
 	{
-		std::lock_guard lock(detail::mutex);
-		detail::local_pictures.decorate(value, configuration::current().path("PBD_CUSTOM_PICTURES"));
-		if (value == detail::current)
-			return;
-		detail::current = std::move(value);
-		detail::serial.fetch_add(1, std::memory_order_release);
+		detail::panel().publish(std::move(value), configuration::current().path("PBD_CUSTOM_PICTURES"));
 	}
 
 	snapshot load()
 	{
-		std::lock_guard lock(detail::mutex);
-		return detail::current;
+		return detail::panel().load();
 	}
 
 	u64 revision()
 	{
-		return detail::serial.load(std::memory_order_acquire);
+		return detail::panel().revision();
 	}
 } // namespace pbd::costume_panel

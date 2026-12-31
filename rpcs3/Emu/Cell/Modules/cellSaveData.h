@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "util/types.hpp"
@@ -363,3 +364,19 @@ public:
 
 	virtual s32 ShowSaveDataList(const std::string& base_dir, std::vector<SaveDataEntry>& save_entries, s32 focused, u32 op, vm::ptr<CellSaveDataListSet> listSet, bool enable_overlay) = 0;
 };
+
+namespace savedata_callback
+{
+	constexpr bool blocked(bool read_only, bool setting_parameters, u32 operation)
+	{
+		return read_only && (setting_parameters || operation != CELL_SAVEDATA_FILEOP_READ);
+	}
+
+	template <class Remove>
+	u32 delete_result(bool opened, bool missing, Remove remove)
+	{
+		if (!opened)
+			return missing ? CELL_SAVEDATA_ERROR_NODATA : CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+		return remove() ? 0u : static_cast<u32>(CELL_SAVEDATA_ERROR_ACCESS_ERROR);
+	}
+}

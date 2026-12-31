@@ -5,6 +5,8 @@
 #include "Emu/PBD/core/session/pbd_setup_digest.h"
 #include "Emu/PBD/core/match/pbd_set_notices_layout.h"
 
+#include "Emu/RSX/Overlays/overlay_frame.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -159,6 +161,13 @@ PBD_TEST(PbdDisplayShape, TheStepGlidesWithTheGamesFrames)
 	check(equal(at(facing(5000, 2000, 20000)), 800), "another fight starts afresh");
 	auto knock_out = facing(4900, 2000, 20001);
 	knock_out.shot = 6;
+	for (auto frame : {19999u, 20000u})
+	{
+		knock_out.frame = frame;
+		check(at(knock_out) == 0);
+		check(equal(at(facing(5000, 2000, 20000)), 800));
+	}
+	knock_out.frame = 20001;
 	check(at(knock_out) == 0, "a shot placed by the game stands alike in both");
 }
 
@@ -283,7 +292,8 @@ PBD_TEST(PbdDisplayShape, LobbyNoticesStayInsideTheFourThreePicture)
 		return std::find_if(shape::arcade_hud.begin(), shape::arcade_hud.end(), [&](const auto& group)
 			{
 				return group.first == row;
-			})->place;
+			})
+		    ->place;
 	};
 	const auto& arcade = at::picture(shape::shape::standard, shape::view::arcade);
 	const float across = arcade.width() / 1620.f, down = 720.f / 1080.f;
@@ -309,4 +319,62 @@ PBD_TEST(PbdDisplayShape, ClipsKeepThePictureShape)
 	check(plain.width == 1920 && plain.buffer_left == 0, "16:9 clips compose over the buffer itself");
 	const auto small = shape::clip_canvas(shape::shape::standard, 1280);
 	check(small.buffer_left == 213 && small.width == 1706, "other buffer widths round to whole columns");
+}
+
+PBD_TEST(PbdDisplayShape, AGraphWithOneHundredFramesUsesOnlyTheWorstForOnePercent)
+{
+	using rsx::overlays::one_percent_count;
+	check(one_percent_count(0) == 0 && one_percent_count(1) == 1);
+	check(one_percent_count(99) == 1 && one_percent_count(100) == 1);
+	check(one_percent_count(101) == 2 && one_percent_count(200) == 2);
+}
+
+PBD_TEST(PbdDisplayShape, ARecordedFlipAdvancesTheOverlayOnce)
+{
+	struct counter
+	{
+		int frames = 0;
+		void update(int)
+		{
+			++frames;
+		}
+	} view;
+	int ticks = 0;
+	const auto clock = [&]
+	{
+		return ++ticks;
+	};
+	rsx::overlays::finish_pass(view, true, clock);
+	check(view.frames == 0);
+	rsx::overlays::finish_pass(view, false, clock);
+	check(view.frames == 1 && ticks == 1);
+}
+
+PBD_TEST(PbdDisplayShape, RoundedBackgroundsUseTheSameVerticalAxisAsThePass)
+{
+	struct area
+	{
+		int y1, y2;
+		area flipped_vertical() const
+		{
+			return {y2, y1};
+		}
+	};
+	const auto capture = rsx::overlays::gl_sdf_viewport(area{15, 735}, true);
+	const auto screen = rsx::overlays::gl_sdf_viewport(area{15, 735}, false);
+	check(capture.y1 == 15 && capture.y2 == 735);
+	check(screen.y1 == 735 && screen.y2 == 15);
+}
+
+PBD_TEST(PbdDisplayShape, CodeVerdictsExpireWithTheImageInBothDirections)
+{
+	pbd::display_shape::code_check site;
+	unsigned reads = 0;
+	for (unsigned generation = 0; generation < 3; ++generation)
+	{
+		const bool expected = generation != 1;
+		for (unsigned visit = 0; visit < 2; ++visit)
+			pbd::test::check(site.matches(generation, [&] { ++reads; return expected; }) == expected);
+		pbd::test::check(reads == generation + 1);
+	}
 }

@@ -18,8 +18,11 @@ namespace pbd::custom_editor
 	{
 		return address == select_rank_update && caller == select_rank_return;
 	}
-	inline std::atomic<bool> save_blocked{false};
-	inline std::atomic<std::uint64_t> save_generation{0};
+	namespace detail
+	{
+		inline std::atomic<bool> save_blocked{false};
+		inline std::atomic<std::uint64_t> save_generation{0};
+	} // namespace detail
 	bool blocks_saves(std::uint64_t generation) noexcept;
 	// The PS3 user of the launcher's separate Customize boot.
 	inline constexpr u32 editor_user = 3;
@@ -58,7 +61,12 @@ namespace pbd::custom_editor
 		std::uint16_t m_held = 0xffff;
 
 	public:
-		action step(const observation& value, std::uint16_t pad = 0) noexcept;
+		// Applied after the step, so even a long wait for the parent leaves the original timer for the entry snapshot.
+		bool renew_timer() const noexcept
+		{
+			return m_entered && !m_finished;
+		}
+		action step(const observation& value, std::uint16_t pad = 0, bool settings_owns = false) noexcept;
 	};
 
 	// Everything costumes do at the game's boundary: Practice's pick, the picture of a worn look and the launcher's editor.

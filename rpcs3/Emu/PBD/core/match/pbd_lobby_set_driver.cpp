@@ -1,11 +1,15 @@
 #include "Emu/PBD/core/match/pbd_lobby_set_driver.h"
+#include "Emu/PBD/core/match/pbd_set_leave.h"
+#include "Emu/PBD/core/match/pbd_stage_rule.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 
 #include "Emu/PBD/core/match/pbd_paired_game_start.h"
 #include "Emu/PBD/core/practice/pbd_throw_break_record.h"
-#include "Emu/PBD/core/util/pbd_base64.h"
 #include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <algorithm>
+#include <new>
 #include <utility>
 
 namespace pbd::lobby_set
@@ -34,37 +38,17 @@ namespace pbd::lobby_set
 		}
 	} // namespace
 
-	void driver::confirmed_inputs::add(const input_records& words, bool customs, std::size_t own_side, const sync_facts& shown)
-	{
-		const auto append = [](std::vector<std::uint8_t>& records, const auto& record)
-		{
-			records.insert(records.end(), record.begin(), record.end());
-		};
-		for (std::size_t port = 0; port < words.raw.size(); ++port)
-		{
-			auto pad = pad_record(words.raw[port]);
-			pad[2] = customs ? static_cast<std::uint8_t>(words.look_slots[port]) : 0;
-			append(both, pad);
-			if (port == own_side)
-				append(own, pad);
-		}
-		for (const auto word : words.applied)
-			append(applied, pad_record(word));
-		append(facts, sync_record(shown));
-		++count;
-	}
-
-	void driver::confirmed_inputs::clear()
-	{
-		for (auto* records : {&own, &both, &applied, &facts})
-			records->clear();
-		count = 0;
-	}
-
 	bool driver::event(std::string_view type, json_value value)
 	{
-		if (failed || !output.write_event(type, std::move(value)))
+		if (failed)
+			return false;
+		if (!output.write_event(type, std::move(value)))
 		{
+			if ((type == "game_preparing" || type == "game_started") && active() && output.output_failed())
+			{
+				end_stream("the set event channel could not be written");
+				return true;
+			}
 			failed = true;
 			return false;
 		}
@@ -85,12 +69,12 @@ namespace pbd::lobby_set
 		if (!observed || !observed->verified)
 			return {};
 		const auto& p = *observed;
-		pbd::rematch::sealed_state value{output.identity().game_number, end_frame, rematch_epoch,
+		pbd::rematch::sealed_state value{output.identity().game_number, end_frame, current_load ? current_load->epoch : 0,
 			{{p.left_row, p.right_row}, p.stage}, {p.rounds, p.time_index, p.handicap}};
 		return pbd::rematch::valid(value) ? std::optional{value} : std::nullopt;
 	}
 
-	json_value driver::input_policy() const
+	json_value driver::input_policy(bool preparing) const
 	{
 		auto policy = json_value::object({{"sessionStartSkip", json_value::boolean(clean.start_skip)},
 			{"exitGate", json_value::boolean(clean.exit_gate)}, {"keyedDraws", json_value::boolean(false)}, // a rule that is gone
@@ -99,13 +83,14 @@ namespace pbd::lobby_set
 			{"battleClockVersion", json_value::number(clean.battle_clock_version)}, {"menuHashMask", json_value::number(clean.menu_hash_mask)}});
 		if (clean.direct_start)
 			policy.fields.emplace_back("directStart", json_value::boolean(true));
-		// Watchers run the rule as the players' games do; a start before the delay is applied names none yet.
-		if (clean.throw_break.any())
+		// A selection origin precedes the delay decision, even on a rematch. Only the round witness
+		// can fill the rule in for a watcher. It cannot replace last game's L once published.
+		if (!preparing && clean.throw_break.any())
 			policy.fields.emplace_back(std::string(pbd::throw_break::record_key), pbd::throw_break::record_json(clean.throw_break));
 		return policy;
 	}
 
-	json_value driver::start_payload(const context* round) const
+	json_value driver::start_payload(bool preparing, const context* round) const
 	{
 		auto start = json_value::object({{"encoding", json_value::string("pbd-spectator-start-v1")},
 			{"kind", json_value::string(clean.natural ? "natural_vs" : "clean_character_select")},
@@ -114,8 +99,10 @@ namespace pbd::lobby_set
 			{"originBoundary", json_value::number(game_origin)}, {"originCounter", json_value::number(clean.counter)},
 			{"syncEncoding", json_value::string(sync_encoding)}, {"syncDefinition", json_value::string(sync_definition)},
 			{"pairedEncoding", json_value::string("pbd-paired-pad-v1")}, {"appliedEncoding", json_value::string("pbd-applied-pad-v1")},
-			{"inputPolicy", input_policy()}});
-		if (clean.publish_from_start)
+			{"inputPolicy", input_policy(preparing)}});
+		if (segment_base)
+			start.fields.emplace_back("segmentBase", json_value::number(segment_base));
+		if (clean.stream == stream_start::from_selection)
 			start.fields.emplace_back("roundWitnessRequired", json_value::boolean(true));
 		if (current_load)
 			start.fields.emplace_back("load", pbd::rematch::load_json(*current_load));
@@ -143,41 +130,32 @@ namespace pbd::lobby_set
 	{
 		rank_values = std::exchange(next_rank_values, std::nullopt);
 		// Selection can be replayed from this verified origin. Its actual round call is still checked and published later.
-		return !clean.publish_from_start || event("game_preparing", start_payload());
+		bool written = true;
+		if (clean.stream == stream_start::from_selection)
+			stream([&]
+				{
+					written = event("game_preparing", start_payload(true));
+				});
+		return written;
 	}
 
-	json_value driver::inputs_payload(std::size_t first, std::size_t count) const
+	void driver::count_load(u32 scene)
 	{
-		const auto append = [&](json_value& to, const std::vector<std::uint8_t>& records)
-		{
-			const auto size = records.size() / unsent.count; // of one update's record
-			const auto from = records.begin() + static_cast<std::ptrdiff_t>(first * size);
-			const std::vector<std::uint8_t> part(from, from + static_cast<std::ptrdiff_t>(count * size));
-			to.fields.emplace_back("data", json_value::string(pbd::base64::encode(part, pbd::base64::alphabet::url)));
-			to.fields.emplace_back("digest", json_value::string(digest(part)));
-		};
-		const auto& m = output.identity();
-		auto payload = json_value::object({{"gameNumber", json_value::number(m.game_number)},
-			{"side", json_value::string(m.local_side == side::left ? "left" : "right")}, {"firstFrame", json_value::number(chunk_first + first)},
-			{"frameCount", json_value::number(count)}, {"encoding", json_value::string("pbd-pad-v1")}});
-		auto both = json_value::object({{"encoding", json_value::string("pbd-paired-pad-v1")}});
-		auto applied = json_value::object({{"encoding", json_value::string("pbd-applied-pad-v1")}});
-		auto facts = json_value::object({{"encoding", json_value::string(sync_encoding)}, {"definition", json_value::string(sync_definition)}});
-		append(payload, unsent.own);
-		append(both, unsent.both);
-		append(applied, unsent.applied);
-		append(facts, unsent.facts);
-		payload.fields.emplace_back("pairedData", std::move(both));
-		payload.fields.emplace_back("appliedData", std::move(applied));
-		payload.fields.emplace_back("syncFacts", std::move(facts));
-		return payload;
+		constexpr auto maximum = 60 * (peer_recovery::exit_gate.load_us / 1'000'000);
+		const bool straight_to_vs = current_load ? !current_load->repick : clean.direct_start;
+		if (straight_to_vs && scene == supported_game::scene::mode_init && init_frames < maximum)
+			++init_frames;
+		if (scene == supported_game::scene::pre_vs_load && vs_load_frames < maximum)
+			++vs_load_frames;
+		if (scene == supported_game::scene::pre_battle_load && battle_load_frames < maximum)
+			++battle_load_frames;
 	}
 
 	void driver::end_stream(const char* why)
 	{
-		if (!std::exchange(stream_lost, true) && stream_ended)
+		if (unsent && stream_ended)
 			stream_ended(why);
-		unsent.clear();
+		unsent.reset();
 	}
 
 	void driver::flush()
@@ -186,18 +164,26 @@ namespace pbd::lobby_set
 		static_assert(
 			(2 * pbd::set_channel::max_selection_seconds * 60 + presentation_margin_frames) / confirmed_chunk_frames + pbd::numbered_files::reserved_files <=
 			pbd::numbered_files::queued_files);
-		if (!unsent.count || (!started && !clean.publish_from_start))
+		if (!unsent || unsent->empty() || (!started && clean.stream != stream_start::from_selection))
 			return;
-		const bool wanted = stream_enabled && output.identity().publish_confirmed_inputs;
-		for (std::size_t first = 0; wanted && first < unsent.count; first += confirmed_chunk_frames)
-			if (!output.offer_event("confirmed_inputs", inputs_payload(first, std::min<std::size_t>(confirmed_chunk_frames, unsent.count - first)),
-					pbd::numbered_files::reserved_files))
+		stream([&]
 			{
-				end_stream("its inputs could not be queued");
-				return;
-			}
-		unsent.clear();
-		chunk_first = frame;
+				const auto& m = output.identity();
+				const bool wanted = stream_enabled && m.publish_confirmed_inputs;
+				const std::span<const spectator_frame> frames = *unsent;
+				for (std::size_t first = 0; wanted && first < frames.size(); first += confirmed_chunk_frames)
+				{
+					const auto part = frames.subspan(first, std::min<std::size_t>(confirmed_chunk_frames, frames.size() - first));
+					if (!output.offer_event("confirmed_inputs", encode_spectator_chunk(m.game_number, m.local_side, chunk_first + first, part, digest),
+							pbd::numbered_files::reserved_files))
+					{
+						end_stream("its inputs could not be queued");
+						return;
+					}
+				}
+				unsent.emplace();
+				chunk_first = frame;
+			});
 	}
 
 	std::optional<json_value> driver::own_start_record(u32 observed_boundary) const
@@ -243,15 +229,19 @@ namespace pbd::lobby_set
 	{
 		const auto& m = output.identity();
 		const auto& o = value.phase;
-		const auto& p = value.picks;
+		auto p = value.picks;
+		// Missing evidence leaves admission open. The next eligible confirmed sample gets its own readback.
+		if (!p.verified)
+			return true;
+		p.stage = pbd::stage_rule::played(p.stage);
 		if (in_game(m))
 		{
 			// The players chose in the stock select: what the game applied is the game's picks, within the native tables,
 			// under the set's three-round rule. Both games applied the same values: their battle states are hash-checked.
-			if (!p.verified || p.rounds != m.rounds_per_game || p.stage > max_stage_id || p.left_row > max_character_row || p.right_row > max_character_row)
+			if (p.rounds != m.rounds_per_game || p.stage > max_stage_id || p.left_row > max_character_row || p.right_row > max_character_row)
 				return refuse("applied_selection_unverified", "The fighters, stage and three-round rule the game applied could not be read.");
 		}
-		else if (!p.verified || p.stage != m.stage_id || p.left_row != m.left.row || p.right_row != m.right.row || p.rounds != m.rounds_per_game)
+		else if (p.stage != m.stage_id || p.left_row != m.left.row || p.right_row != m.right.row || p.rounds != m.rounds_per_game)
 			return refuse("applied_selection_mismatch", "The game did not apply the agreed fighters, stage and three-round rule.");
 		if (!m.allow_jinpachi && (p.left_row >= character_rule::first_jinpachi_row || p.right_row >= character_rule::first_jinpachi_row))
 			return refuse("applied_character_rule_mismatch", "The game did not apply the character rule.");
@@ -265,10 +255,11 @@ namespace pbd::lobby_set
 			return refuse("rematch_applied_state_changed", "The game did not apply the frozen Rematch choices.");
 		// Only a watcher's game starts from the round call.
 		const bool witnessed = p.round_verified && p.pending_phase == supported_game::battle_phase::round_call && p.round_ordinal <= 8;
-		if (clean.require_round_state && !witnessed)
+		if (clean.stream != stream_start::any_intro && !witnessed)
 			end_stream("the round call and its random words could not be read");
 		auto payload = picks();
-		auto identity = start_payload(clean.require_round_state && witnessed ? &p : nullptr);
+		// A missing witness ends the stream alone. The game record still names the applied rule.
+		auto identity = start_payload(false, clean.stream != stream_start::any_intro && witnessed ? &p : nullptr);
 		for (auto& field : identity.fields)
 			if (field.first != "gameNumber") // picks() names it
 				payload.fields.push_back(std::move(field));
@@ -311,6 +302,15 @@ namespace pbd::lobby_set
 		const bool drawn = row.outcome == winner::draw;
 		if (row.outcome != winner::left && row.outcome != winner::right && !drawn)
 			return refuse("native_result_unverified", "The native match phases or result could not be verified.");
+		if (!started)
+		{
+			// The fight reached its natural exit without readable picks. Neither a result nor a continuation has an identity.
+			constexpr auto reason = "the applied picks could not be read during the fight";
+			if (!unsent && start_record_lost)
+				start_record_lost(reason);
+			end_stream(reason);
+			return refuse("applied_selection_unverified", reason);
+		}
 		flush();
 		const auto rematch_state = state_at(frame);
 		if (!rematch_state)
@@ -331,8 +331,8 @@ namespace pbd::lobby_set
 		}
 		else if (!event("between_games_ready", json_value::object({{"gameNumber", json_value::number(m.game_number)}})))
 			return false;
-		// Only a confirmed observation reaches here, with its records accepted in order; the background writer
-		// publishes them.
+		// Only a confirmed observation reaches here. Keep the local seal while its exact records wait
+		// in order. No successor can use it until both records are on disk.
 		const bool chosen = in_game(m) && observed;
 		sealed = sealed_game_result{.game_number = m.game_number,
 			.end_boundary = row.boundary,
@@ -352,13 +352,20 @@ namespace pbd::lobby_set
 		return decided_game{sealed->rows, sealed->outcome == winner::left ? side::left : side::right};
 	}
 
+	bool driver::can_start_at(const pbd::match_recording::observation& observed_phase) const
+	{
+		using pbd::match_recording::phase;
+		const auto at = lifecycle.resolve(observed_phase).native_phase;
+		return !started && (clean.stream != stream_start::any_intro ? at == phase::round_intro :
+																	  (at == phase::character_intro || at == phase::round_intro || at == phase::fight));
+	}
+
 	bool driver::consume(const sample& value)
 	{
 		using namespace pbd::match_recording;
-		const auto& o = value.phase;
-		if (!started &&
-			(clean.require_round_state ? o.native_phase == phase::round_intro :
-										 (o.native_phase == phase::character_intro || o.native_phase == phase::round_intro || o.native_phase == phase::fight)))
+		const auto o = lifecycle.resolve(value.phase);
+		in_fight = !outside_battle(o);
+		if (can_start_at(o))
 		{
 			if (!start_game(value))
 				return false;
@@ -384,7 +391,7 @@ namespace pbd::lobby_set
 		std::function<std::shared_ptr<const std::string>()> start_record, std::string source_emulator,
 		std::function<std::optional<pbd::fight_timing::result>(u32, u32)> performance, std::function<void(const char*)> record_lost,
 		std::function<void(const char*)> stream_end)
-		: output(target), games(target.identity().games), digest(std::move(hash)), read_start_record(std::move(start_record)),
+		: output(target), unsent(std::in_place), games(target.identity().games), digest(std::move(hash)), read_start_record(std::move(start_record)),
 		  start_emulator(std::move(source_emulator)), read_performance(std::move(performance)), start_record_lost(std::move(record_lost)),
 		  stream_ended(std::move(stream_end))
 	{
@@ -398,32 +405,63 @@ namespace pbd::lobby_set
 	std::optional<pbd::session_health::progress> driver::confirmed_progress() const
 	{
 		const auto wins = lifecycle.round_wins();
-		if (!started || !active() || !wins)
+		if (!started || held || !active() || !wins)
 			return {};
 		return pbd::session_health::progress{output.identity().game_number, *wins};
 	}
 
 	std::optional<sealed_game_result> driver::sealed_game() const
 	{
-		return healthy() ? sealed : std::nullopt;
+		return healthy() && !output.ending_pending() ? sealed : std::nullopt;
 	}
 
 	bool driver::refuse(std::string_view code, std::string_view detail)
 	{
-		if (!failed)
-			output.write_event(
-				"contract_error", json_value::object({{"code", json_value::string(std::string(code))}, {"detail", json_value::string(std::string(detail))}}));
-		failed = true;
+		if (failed || held)
+			return false;
+		held.emplace(code, detail);
+		if (started && in_fight && output.valid())
+			end_stream("the set was refused");
+		else
+			write_refusal();
 		return false;
+	}
+
+	bool driver::write_refusal()
+	{
+		if (!held || std::exchange(failed, true))
+			return true;
+		try
+		{
+			return output.write_event(
+				"contract_error", json_value::object({{"code", json_value::string(held->first)}, {"detail", json_value::string(held->second)}}));
+		}
+		catch (const std::bad_alloc&)
+		{
+			return false;
+		}
+	}
+
+	bool driver::play_out(u32 through)
+	{
+		while (!pending.empty() && pending.begin()->first <= through)
+		{
+			const bool left = outside_battle(pending.begin()->second.phase);
+			pending.erase(pending.begin());
+			if (left)
+			{
+				write_refusal();
+				return false;
+			}
+		}
+		return true;
 	}
 
 	bool driver::begin(u32 origin, u32 counter, clean_start identity)
 	{
-		if (begun || failed)
+		if (lifecycle.active() || lifecycle.complete() || failed)
 			return false;
 		clean = std::move(identity);
-		if (clean.publish_from_start && !clean.require_round_state)
-			return refuse("native_round_start_required", "Watching from selection needs the native round start check.");
 		if (!clean.verified)
 			return refuse("clean_start_unverified", "A fresh verified checkpoint and synchronized seed are required.");
 		if (clean.ban_jinpachi != !output.identity().allow_jinpachi)
@@ -433,7 +471,6 @@ namespace pbd::lobby_set
 		const auto rows = lifecycle.begin(output.identity().game_number, origin, counter, output.identity().rounds_per_game, true);
 		if (rows.refused != pbd::match_recording::refusal::none)
 			return refuse("clean_start_unverified", "The native clean-start rule was refused.");
-		begun = true;
 		return prepare_stream();
 	}
 
@@ -442,9 +479,15 @@ namespace pbd::lobby_set
 		if (!active())
 			return healthy();
 		if (phase.boundary < next)
-			return refuse("confirmed_observation_changed", "An already confirmed update changed.");
-		if (pending.size() >= 4096 && !pending.contains(phase.boundary))
-			return refuse("confirmation_window_exceeded", "The confirmed-input window exceeded its bound.");
+		{
+			refuse("confirmed_observation_changed", "An already confirmed update changed.");
+			return !failed;
+		}
+		if (pending.size() >= confirmation_window && !pending.contains(phase.boundary))
+		{
+			refuse("confirmation_window_exceeded", "The confirmed-input window exceeded its bound.");
+			return !failed;
+		}
 		pending.insert_or_assign(phase.boundary, sample{phase, applied});
 		return true;
 	}
@@ -461,7 +504,7 @@ namespace pbd::lobby_set
 
 	bool driver::apply_stream_status(const command& value)
 	{
-		if (value.kind != command_kind::stream_status || !healthy())
+		if (value.kind != command_kind::stream_status || !can_continue())
 			return false;
 		flush();
 		// Publication pressure changes only this side's spectator stream, never its peer input or game progression.
@@ -473,20 +516,26 @@ namespace pbd::lobby_set
 
 	bool driver::leave_seat(std::string_view cause)
 	{
-		if (!healthy())
+		if (output.retrying() || output.ending_pending())
 			return false;
-		return event("leave", json_value::object({{"action", json_value::string("leave_seat")}, {"cause", json_value::string(std::string(cause))}}));
+		return healthy() && publish_leave(output, [&]
+								{
+									return event("leave", json_value::object({{"action", json_value::string("leave_seat")}, {"cause", json_value::string(std::string(cause))}}));
+								});
 	}
 
 	bool driver::leave_peer_wait()
 	{
-		if (!healthy())
-			return false;
-		return event("leave", json_value::object({{"action", json_value::string("peer_wait")}}));
+		return healthy() && publish_leave(output, [&]
+								{
+									return event("leave", json_value::object({{"action", json_value::string("peer_wait")}}));
+								});
 	}
 
-	bool driver::continue_game(const command& value, u32 origin, u32 counter)
+	bool driver::continue_game(const command& value, u32 origin, u32 counter, u32 segment)
 	{
+		if (output.ending_pending())
+			return false;
 		// After a draw the only continuation is the replay of the same game number with the score it had; after a decided game it
 		// is the next number with the score that game made. A replay marker after a decided game, or none after a draw, is refused.
 		const bool drawn = sealed && sealed->outcome == pbd::match_recording::winner::draw;
@@ -510,13 +559,13 @@ namespace pbd::lobby_set
 		if (!output.continue_naturally(value, decided()))
 			return refuse("natural_continuation_channel_failed", "The next game could not be acknowledged.");
 		current_load = value.rematch;
-		if (current_load)
-			rematch_epoch = current_load->epoch;
-		return begin_natural(value.game_number, origin, counter, "natural_continuation_unverified");
+		return begin_natural(value.game_number, origin, counter, segment, "natural_continuation_unverified");
 	}
 
-	bool driver::next_set(const command& value, u32 origin, u32 counter)
+	bool driver::next_set(const command& value, u32 origin, u32 counter, u32 segment)
 	{
+		if (output.ending_pending())
+			return false;
 		if (!healthy() || !complete() || !sealed || !sealed->terminal || origin != sealed->end_boundary ||
 			value.kind != command_kind::next_set || value.game_number != 1 || value.games.left || value.games.right)
 			return refuse("next_set_unverified", "The next set does not follow a completed set.");
@@ -529,22 +578,23 @@ namespace pbd::lobby_set
 			return refuse("next_set_channel_failed", "The next set could not be acknowledged.");
 		games = {};
 		current_load = value.rematch;
-		rematch_epoch = current_load ? current_load->epoch : 0;
-		return begin_natural(1, origin, counter, "next_set_unverified");
+		return begin_natural(1, origin, counter, segment, "next_set_unverified");
 	}
 
-	bool driver::begin_natural(u32 game, u32 origin, u32 counter, std::string_view refusal)
+	bool driver::begin_natural(u32 game, u32 origin, u32 counter, u32 segment, std::string_view refusal)
 	{
 		lifecycle = {};
 		pending.clear();
-		unsent.clear();
+		unsent.emplace();
 		sealed.reset();
 		observed.reset();
 		clean.natural = true;
+		segment_base = stream_segment_base(segment);
 		clean.counter = counter;
 		next = game_origin = origin;
 		frame = chunk_first = 0;
-		started = stream_lost = false;
+		init_frames = vs_load_frames = battle_load_frames = 0;
+		started = in_fight = false;
 		const auto rows = lifecycle.begin(game, origin, counter, output.identity().rounds_per_game, true);
 		if (rows.refused != pbd::match_recording::refusal::none)
 			return refuse(refusal, "The natural VS origin could not be admitted.");

@@ -11,8 +11,9 @@
 #include "Emu/PBD/emulator/customs/pbd_practice_costume.h"
 #include "Emu/PBD/emulator/input/pbd_scripted_pad.h"
 #ifdef PBD_DIAGNOSTIC_BUILD
-#include "Emu/PBD/emulator/input/pbd_pad_synth.h"
+#include "Emu/PBD/emulator/diagnostics/pbd_pad_synth.h"
 #endif
+#include "Emu/PBD/emulator/match/pbd_versus_model.h"
 #include "Emu/PBD/emulator/match/pbd_versus_native.h"
 #include "Emu/PBD/emulator/rollback/pbd_session_hooks.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
@@ -53,24 +54,22 @@ namespace pbd::pad_read
 			return pbd::session_mode::practice_rewind();
 		}
 
+		constexpr std::array<std::pair<u32, u16>, 4> d1_pressure = {{{CELL_PAD_BTN_OFFSET_PRESS_RIGHT, CELL_PAD_CTRL_RIGHT},
+			{CELL_PAD_BTN_OFFSET_PRESS_LEFT, CELL_PAD_CTRL_LEFT}, {CELL_PAD_BTN_OFFSET_PRESS_UP, CELL_PAD_CTRL_UP},
+			{CELL_PAD_BTN_OFFSET_PRESS_DOWN, CELL_PAD_CTRL_DOWN}}};
+		constexpr std::array<std::pair<u32, u16>, 8> d2_pressure = {{{CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE, CELL_PAD_CTRL_TRIANGLE},
+			{CELL_PAD_BTN_OFFSET_PRESS_CIRCLE, CELL_PAD_CTRL_CIRCLE}, {CELL_PAD_BTN_OFFSET_PRESS_CROSS, CELL_PAD_CTRL_CROSS},
+			{CELL_PAD_BTN_OFFSET_PRESS_SQUARE, CELL_PAD_CTRL_SQUARE}, {CELL_PAD_BTN_OFFSET_PRESS_L1, CELL_PAD_CTRL_L1},
+			{CELL_PAD_BTN_OFFSET_PRESS_R1, CELL_PAD_CTRL_R1}, {CELL_PAD_BTN_OFFSET_PRESS_L2, CELL_PAD_CTRL_L2},
+			{CELL_PAD_BTN_OFFSET_PRESS_R2, CELL_PAD_CTRL_R2}}};
+
 		// The pad's accumulated state (not the possibly "no change" record just written): digital words as the device
-		// reports them, the left stick folded into directions when the handler provides one (0/0 = no analog data).
+		// reports them, the left stick folded into directions when the handler provides one. Full up-left is 0/0.
 		void canonical_record(const port_read& r, const Pad& pad)
 		{
 			const CellPadData& live = pad.ldd ? pad.ldd_data : pad.data;
 			u16 digital1 = live.button[CELL_PAD_BTN_OFFSET_DIGITAL1], digital2 = live.button[CELL_PAD_BTN_OFFSET_DIGITAL2];
-			const u16 lx = live.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X], ly = live.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
-			if (!pad.ldd && (lx || ly))
-			{
-				if (lx < 64)
-					digital1 |= CELL_PAD_CTRL_LEFT;
-				if (lx > 192)
-					digital1 |= CELL_PAD_CTRL_RIGHT;
-				if (ly < 64)
-					digital1 |= CELL_PAD_CTRL_UP;
-				if (ly > 192)
-					digital1 |= CELL_PAD_CTRL_DOWN;
-			}
+			digital1 |= stick_directions(pad);
 #ifdef PBD_DIAGNOSTIC_BUILD
 			if (!pad.ldd)
 				synthesize_pad(r.port, digital1, digital2);
@@ -101,14 +100,16 @@ namespace pbd::pad_read
 			}
 		}
 
-		// Every guest reader receives neutral words while Practice owns the paused frame, or while the in-game Settings menu
-		// holds this PC's controllers in Practice or offline play (until their buttons are released after it closes),
-		// including the second port.
-		void neutral_for_menus(const port_read& r)
+		// Every guest reader receives neutral words while Practice owns the paused frame or Settings is open
+		// in Practice or offline play, including the second port.
+		void neutral_for_menus(const port_read& r, bool settings)
 		{
-			const bool menu_owns_ports = practice_owns_input() || pbd::session_mode::offline_play();
-			if (pbd::practice::input_claim().load(std::memory_order_acquire) ||
-				(menu_owns_ports && pbd::settings_menu::claimed()))
+			if (settings && pbd::session_mode::offline_play())
+			{
+				hold_offline_pad(r.data, r.config.port_setting[r.port], r.handler.GetPads()[r.port]->m_buffer_cleared);
+				return;
+			}
+			if (pbd::practice::input_claim().load(std::memory_order_acquire) || (practice_owns_input() && settings))
 			{
 				for (u32 offset = CELL_PAD_BTN_OFFSET_DIGITAL1; offset < std::min<u32>(r.data.len, CELL_PAD_MAX_CODES); ++offset)
 					r.data.button[offset] = offset >= CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X && offset <= CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y ? 128 : 0;
@@ -121,7 +122,7 @@ namespace pbd::pad_read
 		// port therefore gets a whole record each read, and once it is let go the pad resends its own state.
 		void versus(const port_read& r)
 		{
-			if (!pbd::session_mode::offline_play() || r.port >= 2 || pbd::settings_menu::claimed())
+			if (!pbd::session_mode::offline_play() || r.port >= 2)
 				return;
 			static std::array<bool, 2> holding{};
 			const auto given = pbd::versus::at_read(r.port);
@@ -148,16 +149,14 @@ namespace pbd::pad_read
 			if (given.hidden || given.added)
 			{
 				const u16 digital1 = r.data.button[CELL_PAD_BTN_OFFSET_DIGITAL1], digital2 = r.data.button[CELL_PAD_BTN_OFFSET_DIGITAL2];
+				// The R1 taken here may reach the director at the next step only. Report it again, or a held one is never Triangle.
+				if (digital2 & given.hidden & pbd::versus::r1)
+					r.handler.GetPads()[r.port]->m_buffer_cleared = true;
 				r.data.button[CELL_PAD_BTN_OFFSET_DIGITAL1] = ((digital1 & ~(given.hidden >> 8)) | (given.added >> 8)) & 0xff;
 				r.data.button[CELL_PAD_BTN_OFFSET_DIGITAL2] = ((digital2 & ~given.hidden) | given.added) & 0xff;
-				if (r.data.len > CELL_PAD_BTN_OFFSET_PRESS_L1)
-				{
-					// The pressure bytes follow the buttons the game now gets: Triangle's is the press L1 gave it.
-					const u16 l1 = r.data.button[CELL_PAD_BTN_OFFSET_PRESS_L1];
-					r.data.button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = (given.added & CELL_PAD_CTRL_TRIANGLE) ? (l1 ? l1 : u16{255}) : u16{0};
-					if (given.hidden & CELL_PAD_CTRL_L1)
-						r.data.button[CELL_PAD_BTN_OFFSET_PRESS_L1] = 0;
-				}
+				if (r.data.len > CELL_PAD_BTN_OFFSET_PRESS_R1)
+					pbd::versus::match_pressure(r.data.button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE], r.data.button[CELL_PAD_BTN_OFFSET_PRESS_R1],
+						given.hidden, given.added);
 			}
 		}
 
@@ -196,6 +195,24 @@ namespace pbd::pad_read
 		}
 	} // namespace
 
+	u16 stick_directions(const Pad& pad)
+	{
+		if (pad.ldd || pad.m_class_type == CELL_PAD_PCLASS_TYPE_SKATEBOARD)
+			return 0;
+		u16 directions = 0;
+		const u16 lx = pad.data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X], ly = pad.data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
+		for (const auto& stick : pad.m_sticks_external)
+		{
+			if (stick.m_offset == CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X)
+				directions |= lx < 64 ? CELL_PAD_CTRL_LEFT : lx > 192 ? CELL_PAD_CTRL_RIGHT :
+				                                                        0;
+			if (stick.m_offset == CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)
+				directions |= ly < 64 ? CELL_PAD_CTRL_UP : ly > 192 ? CELL_PAD_CTRL_DOWN :
+				                                                      0;
+		}
+		return directions;
+	}
+
 	void fill_canonical(CellPadData& out, u32 setting, u16 digital1, u16 digital2,
 		const std::array<u8, 4>& sticks)
 	{
@@ -210,14 +227,6 @@ namespace pbd::pad_read
 			out.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X + i] = sticks[i];
 		if (setting & CELL_PAD_SETTING_PRESS_ON)
 		{
-			constexpr std::array<std::pair<u32, u16>, 4> d1_pressure = {{{CELL_PAD_BTN_OFFSET_PRESS_RIGHT, CELL_PAD_CTRL_RIGHT},
-				{CELL_PAD_BTN_OFFSET_PRESS_LEFT, CELL_PAD_CTRL_LEFT}, {CELL_PAD_BTN_OFFSET_PRESS_UP, CELL_PAD_CTRL_UP},
-				{CELL_PAD_BTN_OFFSET_PRESS_DOWN, CELL_PAD_CTRL_DOWN}}};
-			constexpr std::array<std::pair<u32, u16>, 8> d2_pressure = {{{CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE, CELL_PAD_CTRL_TRIANGLE},
-				{CELL_PAD_BTN_OFFSET_PRESS_CIRCLE, CELL_PAD_CTRL_CIRCLE}, {CELL_PAD_BTN_OFFSET_PRESS_CROSS, CELL_PAD_CTRL_CROSS},
-				{CELL_PAD_BTN_OFFSET_PRESS_SQUARE, CELL_PAD_CTRL_SQUARE}, {CELL_PAD_BTN_OFFSET_PRESS_L1, CELL_PAD_CTRL_L1},
-				{CELL_PAD_BTN_OFFSET_PRESS_R1, CELL_PAD_CTRL_R1}, {CELL_PAD_BTN_OFFSET_PRESS_L2, CELL_PAD_CTRL_L2},
-				{CELL_PAD_BTN_OFFSET_PRESS_R2, CELL_PAD_CTRL_R2}}};
 			for (const auto& [offset, bit] : d1_pressure)
 				out.button[offset] = digital1 & bit ? 255 : 0;
 			for (const auto& [offset, bit] : d2_pressure)
@@ -230,6 +239,38 @@ namespace pbd::pad_read
 			out.button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = DEFAULT_MOTION_Z;
 			out.button[CELL_PAD_BTN_OFFSET_SENSOR_G] = DEFAULT_MOTION_G;
 		}
+	}
+
+	void mask_buttons(CellPadData& out, u16 mask)
+	{
+		if (out.len < CELL_PAD_LEN_CHANGE_DEFAULT)
+			return;
+		const u16 first = mask >> 8;
+		out.button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~first;
+		out.button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~mask;
+		auto& x = out.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
+		auto& y = out.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
+		if (first & (x < 128 ? CELL_PAD_CTRL_LEFT : CELL_PAD_CTRL_RIGHT))
+			x = 128;
+		if (first & (y < 128 ? CELL_PAD_CTRL_UP : CELL_PAD_CTRL_DOWN))
+			y = 128;
+		if (out.len >= CELL_PAD_LEN_CHANGE_PRESS_ON)
+		{
+			for (const auto& [offset, bit] : d1_pressure)
+				if (first & bit)
+					out.button[offset] = 0;
+			for (const auto& [offset, bit] : d2_pressure)
+				if (mask & bit)
+					out.button[offset] = 0;
+		}
+	}
+
+	void hold_offline_pad(CellPadData& out, u32 setting, bool& resend)
+	{
+		// A zero-length report would leave the last direction held. Ask for a fresh report
+		// on every covered read so the first uncovered one restores the physical pad.
+		fill_canonical(out, setting, 0, 0);
+		resend = true;
 	}
 
 	void note_read([[maybe_unused]] u32 port)
@@ -252,8 +293,18 @@ namespace pbd::pad_read
 			canonical_record(r, *pad);
 		const bool scripted = scripted_input(r);
 		neutral_for_viewer(r, *pad, scripted);
-		neutral_for_menus(r);
-		versus(r);
+		const bool settings = pbd::settings_menu::claimed();
+		neutral_for_menus(r, settings);
+		// A legacy pad has no filter ahead of the game's ring. Even a press released before the next
+		// boundary would survive there as a tap. Never alter virtual ports or scripted words.
+		if (!scripted && !pad->ldd)
+		{
+			const u16 mask = pbd::settings_menu::legacy_pad_mask(settings && pbd::session_mode::has_peer_role());
+			if (mask)
+				mask_buttons(r.data, mask);
+		}
+		if (!settings)
+			versus(r);
 		practice_start_select(r);
 		// Character select reads pads without entering the battle input callback.
 		if (r.data.len > CELL_PAD_BTN_OFFSET_DIGITAL2)

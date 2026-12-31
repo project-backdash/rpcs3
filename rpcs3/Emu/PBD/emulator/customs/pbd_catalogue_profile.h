@@ -18,18 +18,20 @@ namespace pbd::custom_catalogue
 		if (!path.is_absolute() || path.filename() != "catalogue.bin" || directory.filename() != "custom-catalogue")
 			return false;
 		std::error_code ec;
-		if (files::canonical(profile, ec) != profile || ec)
+		// The way to the profile may lead through a link of the player's system. The folder and the file may not be links.
+		const auto wanted = files::canonical(profile, ec) / directory.filename();
+		if (ec)
 			return false;
 		const auto folder = files::symlink_status(directory, ec);
 		if (folder.type() != files::file_type::not_found &&
-			(!files::is_directory(folder) || files::canonical(directory, ec) != directory || ec))
+			(!files::is_directory(folder) || files::canonical(directory, ec) != wanted || ec))
 			return false;
 		const auto target = files::symlink_status(path, ec);
 		if (target.type() != files::file_type::not_found && !files::is_regular_file(target))
 			return false;
 		const auto bytes = generate();
 		files::create_directory(directory, ec);
-		if (ec || files::canonical(directory, ec) != directory || ec)
+		if (ec || files::canonical(directory, ec) != wanted || ec)
 			return false;
 		fs::pending_file out(env::to_utf8(path));
 		return out.file && out.file.write_checked(bytes.data(), bytes.size()) == bytes.size() &&

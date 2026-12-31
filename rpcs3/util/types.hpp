@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-22.
 #pragma once // No BOM and only basic ASCII in this header, or a neko will die
 
 #include <cstdint>

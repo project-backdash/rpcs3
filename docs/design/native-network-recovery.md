@@ -1,6 +1,6 @@
 # Packets between the two games, and recovering a lost path
 
-Two games of a set exchange UDP packets. Every packet is signed with a key that only the two games have. When packets stop arriving, the
+Two games of a set exchange UDP packets. They authenticate packets with a shared key. When packets stop arriving, the
 game waits and the launcher can move the connection to another path. The game, its rollback history and the key stay as they are.
 
 | Part | File in `rpcs3/Emu/PBD/` |
@@ -12,7 +12,7 @@ game waits and the launcher can move the connection to another path. The game, i
 | Counters | `core/peer/pbd_peer_diagnostics.h` |
 | Receiving | `emulator/peer/pbd_peer_receiver.cpp`, `emulator/peer/pbd_peer_poll.cpp` |
 
-The launcher finds the path, runs the relay and writes the path commands. It belongs to another repository.
+The launcher's `src/lobby/lobbyPathRecovery.ts` coordinates relay changes with the games.
 
 ## Packets
 
@@ -40,7 +40,7 @@ The offset of every field is a named constant in `pbd_peer_message.h`, and `rpcs
 message with another version, another size than its input count gives, a button word above 65,535 or a costume slot above 10 is refused as a
 whole.
 
-## When recovery starts and ends
+## Recovery start and end
 
 Recovery exists for a lobby set with a key, while live input is on.
 
@@ -50,26 +50,29 @@ Recovery exists for a lobby set with a key, while live input is on.
 | The other game's packets show that it receives none of ours | 500 ms | Recovery starts |
 | A valid input arrives, and it answers ours | | Recovery ends |
 | Recovery lasts | 90 s | The set ends: `peer_recovery_timeout` |
-| One blocked wait after the other game was heard | 90 s | The set ends: `peer_recovery_timeout` |
-| No valid input, in a set that has no recovery | 10 s | The set ends: `peer_silence_timeout` |
+| A blocked input or start digest after the other game was heard | 90 s from wait entry or first contact, whichever is later | The set ends: `peer_recovery_timeout` |
+| A [scene barrier](netcode-segment-barrier.md#scene-alignment) after contact | 120 s from entry | The set ends: `session_barrier_timeout` |
+| A [loading-screen exit](netcode-session-digests.md#loading-screen-exit) after contact | 120 s from the first hold | The set ends: `session_exit_gate_timeout` |
+| No valid input, in a set that has no recovery | 60 s | The set ends: `peer_silence_timeout` |
 
-- Nothing starts before the other game's first valid input under the current key. Until then it may still be loading.
-- The packets that the game repeats while it waits do not extend a limit.
+- Recovery starts only after the other game's first valid input under the current key. Before that the start digest has
+  180 s, a scene barrier 120 s, a loading-screen exit 60 s, the opening input hold 300 s and a later input hold 60 s.
+- A load and a recovery run on separate clocks. The first limit reached ends the wait. Repeated packets do not extend a limit.
 - An end message, an invalid input, a state difference or the player's own Leave ends the set as at any other time.
 
-The player sees a waiting panel:
+The waiting panel and Leave button use separate timers.
 
 | Situation | Panel after | Leave after |
 | --- | --- | --- |
-| The path is being recovered, or the fight has not begun | 500 ms | 30 s |
-| The other game is heard but sends no inputs | 5 s in all | 30 s |
+| Recovery or an input hold through the opening boundary (`window_begin`) | 500 ms or the stall rule below, whichever comes first | 30 s |
+| Later input hold without recovery | 5 s total with at least 100 ms in the current wait | 10 s |
 
 Waits add up until the game has run 30 frames with less than one second of waiting. Leave is Circle, held for two seconds. The picture is
 refreshed while the panel shows; the game itself does not advance.
 
 ## Status
 
-The health record of the session holds `network`. It is written once a second and at every change.
+The session writer samples `network` on a one-second pulse or a sequence change. One snapshot can cover several changes.
 
 | Field | Value | Meaning |
 | --- | --- | --- |
@@ -91,7 +94,7 @@ The health record of the session holds `network`. It is written once a second an
 | `observedRtt` | `us`, `at`, optional | A round trip in microseconds and its time. Left out while a path is being recovered or tried. |
 | `socket` | object | Counters, below |
 
-The counters stop at 4294967295:
+Event counts stop at 4,294,967,295. `firstDatagramUs` is a timestamp and `lastSendError` is an error code.
 
 | Counter | Counts |
 | --- | --- |
@@ -108,7 +111,7 @@ The address of the other player is in none of these fields.
 ## Path commands
 
 The launcher writes `network-path-<serial>.json` into the folder of the [set channel](set-channel.md). The first serial is 1. The emulator
-reads only the next one, so the launcher waits for `commandSerial` before it writes another. A file is at most 4,096 bytes.
+reads only the next serial. Check `commandSerial` for acknowledgment. A file is at most 4,096 bytes.
 
 | Field | Value | Meaning and limits |
 | --- | --- | --- |
@@ -131,7 +134,7 @@ and uses up its serial.
 Rules:
 
 - A staged path is proven only by a valid input that came from exactly that address in the last second.
-- The launcher commits after both games have proven the path. It closes the old path after both have switched to it.
+- Both games must prove the candidate path before the launcher requests a switch. The old path can remain available during handover.
 - For 60 seconds after a commit the old address still delivers and still gets packets, because the other game may switch later.
 - With a staged and an old path at once the extra packets take turns. More than two for each step would push slow packets out of the window of
   64.
@@ -145,11 +148,11 @@ Rules:
 - A game that uses a public IPv6 address opens a second socket on `::1` for that relay. Both use the same key and the same window. If it cannot
   open, `relayLocalPort` is 0 and the relay cannot be used from that game.
 
-## What the launcher does with it
+## Relay fallback
 
-The launcher keeps a relay ready at the start of a set. When neither game hears the other for three seconds after both have started to send, or
-when `recovering` is true, both launchers exchange a relayed address through the lobby and run `stage` and `commit` on both sides. A first
-connection that this does not open within 12 seconds ends the set as a failed launch. These limits are the launcher's own.
+If a relay is available, the launchers can exchange addresses and stage it beside a silent direct path.
+The initial 12-second recovery limit depends on traffic evidence. See `src/lobby/lobbyRecoveryState.ts`
+in the launcher for the conditions that allow more time.
 
 ## Tests
 

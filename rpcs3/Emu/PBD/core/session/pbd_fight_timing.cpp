@@ -2,20 +2,28 @@
 
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 
-#include <string_view>
+#include <new>
 #include <utility>
 
 namespace pbd::fight_timing
 {
 	bool requested() noexcept
 	{
-		static pbd::configuration::decoded_switch<bool> decoded;
-		return decoded.get([](const auto& switches)
-			{
-				const auto* live = switches.find("PBD_PEER_LIVE");
-				const auto& launch = switches.launch();
-				return launch.session && live && std::string_view(live) == "1" && (launch.lobby_set || launch.match_standby);
-			});
+		return pbd::configuration::current().launch().fight_timing;
+	}
+
+	// At a session's first boundary, so no fight frame allocates; pages are touched only as frames arrive. Without the
+	// memory the session plays on and its games have no timing.
+	void counter::prepare() noexcept
+	{
+		try
+		{
+			m_frames.reserve(maximum_frames);
+			m_clocks.reserve(reserved_spans);
+		}
+		catch (const std::bad_alloc&)
+		{
+		}
 	}
 
 	void counter::forward(std::uint64_t epoch, std::uint32_t boundary, bool fighting)
@@ -25,9 +33,11 @@ namespace pbd::fight_timing
 		{
 			m_frames.clear();
 			m_clocks.clear();
+			m_gaps = {};
 			m_epoch = epoch;
 			m_span = m_ordinal = 0;
 			m_fighting = m_overflow = false;
+			prepare();
 		}
 		m_current_boundary = boundary;
 		if (!fighting)
@@ -37,12 +47,6 @@ namespace pbd::fight_timing
 		}
 		if (!m_fighting)
 		{
-			// Set up before the first fight frame, so no frame allocates; pages are touched only as frames arrive.
-			if (m_frames.capacity() < maximum_frames)
-			{
-				m_frames.reserve(maximum_frames);
-				m_clocks.reserve(reserved_spans);
-			}
 			++m_span;
 			m_ordinal = 0;
 			m_fighting = true;
@@ -57,12 +61,19 @@ namespace pbd::fight_timing
 		const auto place = frame_at(boundary);
 		if (place != m_frames.end() && place->boundary == boundary)
 			return;
-		if (m_frames.size() >= maximum_frames)
+		if (m_frames.size() >= maximum_frames || m_frames.size() == m_frames.capacity())
 		{
 			m_overflow = true;
 			return;
 		}
 		m_frames.insert(place, frame{m_span, m_ordinal++, boundary});
+	}
+
+	void counter::unlabelled(std::uint64_t epoch, std::uint32_t boundary)
+	{
+		std::lock_guard lock(m_mutex);
+		if (epoch == m_epoch && boundary == m_current_boundary && m_fighting)
+			m_overflow = true;
 	}
 
 	void counter::delivered(std::uint64_t epoch, std::uint32_t boundary, std::uint64_t now_ns, bool live, bool proved, bool visible)
@@ -88,7 +99,10 @@ namespace pbd::fight_timing
 		{
 			// One delivered frame anchors each fight span; it supplies no interval measurement itself.
 			value.measured = false;
-			m_clocks.insert(prior, clock{value.span, now_ns, now_ns, value.ordinal});
+			if (m_clocks.size() == m_clocks.capacity())
+				m_overflow = true;
+			else
+				m_clocks.insert(prior, clock{value.span, now_ns, now_ns, value.ordinal});
 			return;
 		}
 		auto& previous = *prior;
@@ -123,6 +137,7 @@ namespace pbd::fight_timing
 		}
 		m_frames.erase(from, to);
 		m_fighting = false;
+		m_gaps.incomplete = m_overflow;
 		m_overflow = false;
 		m_last_gaps = std::exchange(m_gaps, {});
 		return available && delivered && counts.fight_frames ? std::optional{counts} : std::nullopt;

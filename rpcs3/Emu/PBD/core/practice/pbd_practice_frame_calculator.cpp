@@ -30,9 +30,12 @@ namespace pbd::practice::frames
 		{
 			out.advantage.reset();
 			out.alternative.reset();
+			out.guard_advantage.reset();
 			if (out.attacker_ready && out.defender_ready)
 				out.advantage = static_cast<std::int32_t>(*out.defender_ready - *out.attacker_ready);
 			out.defender_chooses = out.defender_ready && chooses(out.defender_state);
+			if (out.advantage && out.defender_guard && !out.defender_chooses && *out.defender_guard < *out.defender_ready)
+				out.guard_advantage = static_cast<std::int32_t>(*out.defender_guard - *out.attacker_ready);
 			if (out.defender_chooses)
 			{
 				if (out.defender_alt && out.attacker_ready)
@@ -153,6 +156,22 @@ namespace pbd::practice::frames
 		return chose;
 	}
 
+	void calculator::update_recovery(calculated& own, const move_commit& c)
+	{
+		own.ready = c.ready;
+		own.alt = c.alt;
+		own.state = c.state;
+		if (own.defender_ready)
+		{
+			own.attacker_ready = c.ready;
+			own.attacker_alt = c.alt;
+			own.attacker_state = c.state;
+			evaluate(own);
+			if (!own.defender_chooses)
+				own.taken = branch::none;
+		}
+	}
+
 	bool calculator::apply_reaction(const move_commit& c, bool reaction)
 	{
 		bool reacted = false;
@@ -163,6 +182,25 @@ namespace pbd::practice::frames
 			if (reaction)
 			{
 				reacted = true;
+				if (wait.hit && c.reading)
+				{
+					// A crumple escape reaches a guarding move after the command executes. A floor escape is a tech roll.
+					auto& first = guard_from[c.side];
+					first = absolute(c.origin, c.reading->guard);
+					if (c.state == ready_state::stun && c.alt && (!first || *c.alt < *first))
+						first = c.alt;
+				}
+				remember(c.side, c.origin, c.reading);
+				defends[c.side] = !wait.replaced;
+				drives[c.side] = false;
+				// In a trade each attacker's recovery is the reaction to the other hit. Either reaction can arrive first.
+				if (auto& own = latest[c.side]; own.contacted && own.impact == wait.at)
+				{
+					update_recovery(own, c);
+					own.revision = ++revision;
+				}
+				if (wait.replaced)
+					return true;
 				out.reaction = c.move;
 				out.attacker_ready = out.ready;
 				out.attacker_alt = out.alt;
@@ -170,12 +208,13 @@ namespace pbd::practice::frames
 				out.defender_ready = c.ready;
 				out.defender_alt = c.alt;
 				out.defender_state = c.state;
+				// The reaction's flags alone read as a fall. Its loaded path has the crumple's break.
+				if (c.state == ready_state::stun && (out.label == outcome_label::launch || out.label == outcome_label::knockdown))
+					out.label = outcome_label::none;
+				out.defender_guard = c.reading && c.reading->guard ? std::optional(c.origin + *c.reading->guard - 1) : std::nullopt;
 				out.taken = branch::none;
 				evaluate(out);
 				out.revision = ++revision;
-				remember(c.side, c.origin, c.reading);
-				defends[c.side] = true;
-				drives[c.side] = false;
 			}
 		}
 		return reacted;
@@ -188,7 +227,9 @@ namespace pbd::practice::frames
 		{
 			out.label = outcome_label::wall;
 			out.advantage.reset();
+			out.guard_advantage.reset();
 			out.defender_ready.reset();
+			out.defender_guard.reset();
 			out.revision = ++revision;
 		}
 	}
@@ -196,7 +237,8 @@ namespace pbd::practice::frames
 	void calculator::start_attack(const move_commit& c, std::optional<std::uint32_t> last_active, std::optional<std::uint32_t> startup)
 	{
 		auto& own = latest[c.side];
-		pending[c.side] = {};
+		// A string's next hit can start on the frame the last one's reaction does, before it.
+		pending[c.side].replaced = true;
 		struck[c.side] = false;
 		own = {c.move, 0, ++revision};
 		own.startup = startup;
@@ -211,35 +253,30 @@ namespace pbd::practice::frames
 		defends[c.side] = defends[1 - c.side] = false;
 	}
 
-	void calculator::continue_move(const move_commit& c, bool reacted, bool chose)
+	bool calculator::follows_path(const move_commit& c) const
 	{
-		auto& own = latest[c.side];
-		if (reacted || chose)
-			return;
 		// The plain path's own next moves (a landing, a stance's loop) follow by themselves and are not cancels.
 		if (const auto& mine = readings[c.side]; mine.valid)
 			for (std::uint32_t index = 0; index < mine.data.path_count && index < mine.data.path.size(); ++index)
 				if (mine.data.path[index] == c.move)
-					return;
+					return true;
+		return false;
+	}
+
+	void calculator::continue_move(const move_commit& c, bool reacted, bool chose)
+	{
+		auto& own = latest[c.side];
+		// Once it was hit or thrown, its moves are no longer cancels of its own attack.
+		if (reacted || chose || struck[c.side] || follows_path(c))
+			return;
 		// A move entered before the attack that lets the attacker act again changes the shown advantage; moves from
 		// the first free frame on do not.
 		if (!own.move || !own.ready || c.at >= *own.ready)
 			return;
-		own.ready = c.ready;
-		own.alt = c.alt;
-		own.state = c.state;
+		update_recovery(own, c);
 		remember(c.side, c.origin, c.reading);
 		drives[c.side] = true;
 		defends[c.side] = false;
-		if (own.defender_ready)
-		{
-			own.attacker_ready = c.ready;
-			own.attacker_alt = c.alt;
-			own.attacker_state = c.state;
-			evaluate(own);
-			if (!own.defender_chooses)
-				own.taken = branch::none;
-		}
 		if (own.whiff)
 		{
 			own.whiff = whiff_recovery(own);
@@ -254,7 +291,9 @@ namespace pbd::practice::frames
 		motions = {};
 		startups = {};
 		pending = {};
+		guard_from = {};
 		struck = {};
+		walled = {};
 		latest = {};
 		previews = {};
 		shown = {};
@@ -323,7 +362,7 @@ namespace pbd::practice::frames
 
 	void calculator::commit_reading(unsigned side, std::uint32_t move, tick now, std::uint32_t cursor, const std::optional<readiness_reading>& data,
 		bool attack, std::optional<std::uint32_t> last_active, std::optional<std::uint32_t> startup, bool wall,
-		bool windup)
+		bool windup, bool own)
 	{
 		if (side > 1)
 			return;
@@ -347,6 +386,14 @@ namespace pbd::practice::frames
 		attacking[side] = attack;
 		const move_commit c{side, move, cursor, at, origin, reading, ready, alt, state};
 		const bool chose = choose_reading(c, attack, after_attack);
+		// A new input can take the fighter straight from recovery to movement. An automatic continuation
+		// or a roll taken during a fall does not establish a chance to guard.
+		if (own && struck[side] && !reaction && !wall && !chose && !follows_path(c))
+		{
+			const auto& mine = readings[side];
+			if ((!mine.ready || at >= *mine.ready || attack) && (!guard_from[side] || at < *guard_from[side]))
+				guard_from[side] = at;
+		}
 		// An attack out of a stance can prove the preceding move was already free. Use that observed frame before
 		// deciding whether the attack continues its startup sequence.
 		if (reaction)
@@ -357,7 +404,13 @@ namespace pbd::practice::frames
 			latest[side].startup.reset();
 		const bool reacted = apply_reaction(c, reaction);
 		if (wall && struck[side])
+		{
+			// The wall replaces the reaction before this tick's contact check. Only a past opening still counts.
+			if (guard_from[side] && at <= *guard_from[side])
+				guard_from[side].reset();
+			walled[side] = true;
 			apply_wall(side);
+		}
 		if (attack)
 		{
 			start_attack(c, last_active, measured);
@@ -368,7 +421,10 @@ namespace pbd::practice::frames
 
 	void calculator::throw_connected(unsigned side)
 	{
-		if (side > 1 || !latest[side].move)
+		if (side > 1)
+			return;
+		guard_from = {};
+		if (!latest[side].move)
 			return;
 		auto& own = latest[side];
 		if (!own.startup)
@@ -378,14 +434,21 @@ namespace pbd::practice::frames
 		own.level = throw_level;
 		own.whiff.reset();
 		struck[1 - side] = true;
+		walled[1 - side] = false;
 		own.revision = ++revision;
 	}
 
-	void calculator::boundary(tick now)
+	void calculator::boundary(tick now, std::array<bool, 2> guards)
 	{
 		for (unsigned side = 0; side < 2; ++side)
+		{
+			// The impact row can still show the old stance until the queued reaction takes over.
+			auto& first = guard_from[side];
+			if (guards[side] && struck[side] && latest[1 - side].impact != now && !reacting(side, now) && (!first || now < *first))
+				first = now;
 			if (previews[side] && now > previews[side]->commits && now - previews[side]->commits > 1)
 				clear_preview(side);
+		}
 		for (auto& out : latest)
 		{
 			if (!out.move || out.contacted || out.whiff || !out.last_active || static_cast<std::int64_t>(now) <= *out.last_active)
@@ -400,7 +463,8 @@ namespace pbd::practice::frames
 				settle(side, branch::primary);
 	}
 
-	void calculator::applied_contact(unsigned attacker, contact kind, tick now, outcome_label label, std::uint32_t level)
+	void calculator::applied_contact(unsigned attacker, contact kind, tick now, outcome_label label, std::uint32_t level,
+		bool blockable, bool grounded)
 	{
 		if (attacker > 1)
 			return;
@@ -412,7 +476,13 @@ namespace pbd::practice::frames
 		out.impact = now;
 		out.label = label;
 		out.level = level;
+		out.blockable = blockable;
+		out.grounded = grounded;
+		auto& first = guard_from[1 - attacker];
+		out.escapable = kind == contact::hit && first && now >= *first;
+		first.reset();
 		struck[1 - attacker] = true;
+		walled[1 - attacker] = false;
 		startups[1 - attacker].reset();
 		out.reaction = 0;
 		out.advantage.reset();
@@ -423,7 +493,9 @@ namespace pbd::practice::frames
 		pending[attacker] = {};
 		out.attacker_alt.reset();
 		out.defender_alt.reset();
+		out.defender_guard.reset();
 		out.alternative.reset();
+		out.guard_advantage.reset();
 		out.whiff_alternative.reset();
 		out.attacker_state = out.defender_state = ready_state::stand;
 		out.defender_chooses = false;
@@ -440,7 +512,7 @@ namespace pbd::practice::frames
 		// The attacker must still be in the attack the panel shows; a contact from anything else has no number.
 		if (kind == contact::unavailable || !own.known || own.move != out.move)
 			return;
-		pending[attacker] = {true, now};
+		pending[attacker] = {true, now, kind == contact::hit};
 	}
 
 	void calculator::reread(unsigned attacker, std::uint32_t move, const std::optional<readiness_reading>& reading)

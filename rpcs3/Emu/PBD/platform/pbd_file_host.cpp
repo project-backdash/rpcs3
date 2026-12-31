@@ -1,4 +1,4 @@
-#include "Emu/PBD/core/util/pbd_file_host.h"
+#include "Emu/PBD/platform/pbd_directory_sync.h"
 #include "Emu/PBD/core/util/pbd_numbered_files.h"
 #include <array>
 #include <chrono>
@@ -14,6 +14,12 @@
 #include <windows.h>
 #include <io.h>
 #else
+#include <cerrno>
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 namespace pbd::file_host
@@ -31,13 +37,14 @@ namespace pbd::file_host
 		{
 			open,
 			write,
-			publish
+			publish,
+			directory
 		};
 		struct publication
 		{
-			std::optional<publication_step> failed; // Nothing once the destination holds the text.
+			std::optional<publication_step> failed; // A directory failure leaves the new name visible.
 			bool denied = false;                    // Another program held a file; a moment later it may not.
-			bool collision = false;                 // The destination was there already.
+			bool collision = false;                 // The destination or temporary name was there already.
 		};
 
 		// Writes `text` to `temporary` and gives it the name `destination`, so a reader sees a whole file or none. When it fails,
@@ -52,7 +59,7 @@ namespace pbd::file_host
 			const auto failure = [](publication_step step, DWORD error) -> publication
 			{
 				return {step, error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION || error == ERROR_ACCESS_DENIED,
-					step == publication_step::publish && (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)};
+					(step == publication_step::publish || step == publication_step::open) && (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)};
 			};
 			const HANDLE file =
 				CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, replaces ? CREATE_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -80,7 +87,7 @@ namespace pbd::file_host
 #else
 			auto* file = std::fopen(temporary.c_str(), replaces ? "wb" : "wbx");
 			if (!file)
-				return {publication_step::open};
+				return {publication_step::open, false, errno == EEXIST};
 			const bool wrote = std::fwrite(text.data(), 1, text.size(), file) == text.size() &&
 			                   (!flushes || (std::fflush(file) == 0 && ::fsync(fileno(file)) == 0));
 			if (std::fclose(file) != 0 || !wrote)
@@ -94,10 +101,33 @@ namespace pbd::file_host
 			else
 				// A hard-link publication is atomic and refuses an existing destination on hosts whose rename would replace it.
 				std::filesystem::create_hard_link(temporary, destination, error);
+#if defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+			// Some filesystems lack hard links. Only a no-replace rename has the same collision guarantee.
+			// A successful move consumed our temporary name. Another writer can already own it.
+			if (!replaces && move_if_link_unsupported(error, [&]() -> std::error_code
+								 {
+									 if (::syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) != 0)
+										 return {errno, std::generic_category()};
+									 return {};
+								 }))
+				return {};
+#endif
 			if (error || !replaces)
 				::unlink(temporary.c_str());
 			if (error)
 				return {publication_step::publish, false, error == std::errc::file_exists};
+#ifdef __linux__
+			if (!directory_saved(through, [&]
+					{
+						const auto parent = destination.parent_path();
+						const int fd = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+						if (fd < 0)
+							return false;
+						const bool saved = ::fsync(fd) == 0;
+						return ::close(fd) == 0 && saved;
+					}))
+				return {publication_step::directory};
+#endif
 			return {};
 #endif
 		}
@@ -107,11 +137,17 @@ namespace pbd::file_host
 	{
 		// The launcher consumes the final name immediately, even if the file is empty.
 		auto temporary = destination;
+		// A portrait has one fixed final name. It cannot advance to the next serial if
+		// an interrupted save left its temporary behind. Event serials keep their claim.
+		if (destination.extension() == ".jpg" || destination.extension() == ".png")
+			temporary += "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
 		temporary += ".tmp";
 		const auto result = write_and_publish(destination, temporary, text, existing_files::kept, kept_through::process_end);
 		if (!result.failed)
 			return serial_publication::published;
-		return result.collision || *result.failed == publication_step::open ? serial_publication::next_serial : serial_publication::failed;
+		// A temporary file that another program holds blocks this name alone.
+		const bool held = result.failed == publication_step::open && result.denied;
+		return result.collision || held ? serial_publication::next_serial : serial_publication::failed;
 	}
 
 	std::string utc_now()
@@ -137,7 +173,18 @@ namespace pbd::file_host
 	bool publish_replacing(const std::filesystem::path& destination, const std::filesystem::path& temporary, std::string_view text,
 		kept_through through)
 	{
-		return !write_and_publish(destination, temporary, text, existing_files::replaced, through).failed;
+		return !replace_file([&]
+			{
+				return write_and_publish(destination, temporary, text, existing_files::replaced, through);
+			},
+			through, [](std::chrono::milliseconds wait)
+			{
+				std::this_thread::sleep_for(wait);
+			},
+			[]
+			{
+				return std::chrono::steady_clock::now();
+			}).failed;
 	}
 
 	numbered_files::publication_result publish_once(const std::filesystem::path& destination, const std::filesystem::path& temporary, const std::string& text)

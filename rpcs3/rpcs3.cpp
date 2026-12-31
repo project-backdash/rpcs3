@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 // Qt6 frontend implementation for rpcs3. Known to work on Windows, Linux, Mac
 // by Sacha Refshauge, Megamouse and flash-fire
 
@@ -21,6 +22,7 @@
 #include "rpcs3qt/pbd_qt_shell.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/session/pbd_stop_request.h"
+#include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "rpcs3qt/curl_handle.h"
 #include "rpcs3qt/main_window.h"
 #include "rpcs3qt/uuid.h"
@@ -186,6 +188,8 @@ std::set<std::string> get_one_drive_paths()
 
 	if (!s_is_error_launch)
 	{
+		pbd::fn_hook::end_hidden_game("fatal_error", _text);
+
 		buf = std::string(_text);
 
 		// Check if thread id is in string
@@ -385,6 +389,8 @@ public:
 #endif
 			if (msg == logs::level::fatal)
 			{
+				pbd::fn_hook::end_hidden_game("fatal_error", std::string_view(_msg).substr(rpcs3_prefix.size()));
+
 				if (g_cfg.misc.show_fatal_error_hints)
 				{
 					std::string overlay_msg = "Fatal error: " + _msg.substr(rpcs3_prefix.size());
@@ -580,7 +586,7 @@ void run_platform_sanity_checks()
 #endif
 }
 
-static QString install_path(const wchar_t* option, const QString& fallback)
+static QString command_path(const wchar_t* option, const QString& fallback)
 {
 #ifdef _WIN32
 	int count = 0;
@@ -589,7 +595,7 @@ static QString install_path(const wchar_t* option, const QString& fallback)
 	std::vector<std::wstring_view> args;
 	args.reserve(count);
 	for (int i = 0; i < count; ++i) args.emplace_back(words[i]);
-	const auto value = pbd::install_argument(args, option);
+	const auto value = option ? pbd::install_argument(args, option) : pbd::barrier_path(args);
 	const QString path = value ? QString::fromWCharArray(value->data(), static_cast<qsizetype>(value->size())) : fallback;
 	LocalFree(words);
 	return path;
@@ -1282,8 +1288,8 @@ int run_rpcs3(int argc, char** argv)
 	// Force install firmware or pkg first if specified through command-line
 	if (parser.isSet(arg_installfw) || parser.isSet(arg_installpkg))
 	{
-		const QString firmware_path = install_path(L"--installfw", parser.value(installfw_option));
-		const QString package_path = install_path(L"--installpkg", parser.value(installpkg_option));
+		const QString firmware_path = command_path(L"--installfw", parser.value(installfw_option));
+		const QString package_path = command_path(L"--installpkg", parser.value(installpkg_option));
 		if (auto gui_app = qobject_cast<gui_application*>(app.data()))
 		{
 			if (s_no_gui)
@@ -1316,18 +1322,37 @@ int run_rpcs3(int argc, char** argv)
 			bool installed = true;
 			if (parser.isSet(arg_installfw))
 			{
-				main_window::InstallPup(nullptr, firmware_path);
+				installed = main_window::InstallPup(nullptr, firmware_path);
 			}
 
 			if (parser.isSet(arg_installpkg))
 			{
-				installed = main_window::InstallPackages(nullptr, {package_path});
+				installed = main_window::InstallPackages(nullptr, {package_path}) && installed;
 			}
 
 			Emu.Quit(true);
 			return installed ? 0 : 1;
 		}
 	}
+
+	const auto install_boot_watch = [&]
+	{
+		// Idle until a boot with PBD_STOP_FILE starts it, here or when a held game is booted again; it stops once that boot's
+		// session takes STOP, so nothing polls for it during play.
+		s_boot_stop_watch = new QTimer(app.data());
+		s_boot_stop_watch->setInterval(25);
+		QObject::connect(s_boot_stop_watch, &QTimer::timeout, app.data(), []()
+			{
+				answer_boot_stop();
+			});
+		pbd::stop_request::watch_starter().store(+[]()
+			{
+				QMetaObject::invokeMethod(s_boot_stop_watch, []()
+					{
+						s_boot_stop_watch->start();
+					});
+			});
+	};
 
 	if (parser.isSet(arg_savestate) || parser.isSet(arg_last_savestate))
 	{
@@ -1351,11 +1376,15 @@ int run_rpcs3(int argc, char** argv)
 			report_fatal_error(fmt::format("No savestate file found or savestate not compatible: path='%s'", savestate_path));
 		}
 
+		install_boot_watch();
 		Emu.CallFromMainThread([path = savestate_path]()
 		{
 			Emu.SetForceBoot(true);
 
-			if (const game_boot_result error = Emu.BootGame(path); error != game_boot_result::no_errors)
+			const auto error = Emu.BootGame(path);
+			if (answer_boot_stop())
+				return;
+			if (error != game_boot_result::no_errors)
 			{
 				sys_log.error("Booting savestate '%s' failed: reason: %s", path, error);
 
@@ -1392,7 +1421,8 @@ int run_rpcs3(int argc, char** argv)
 	else if (const QStringList args = parser.positionalArguments(); (!args.isEmpty() || !emu_argv.empty()) && !is_updating && !parser.isSet(arg_installfw) && !parser.isSet(arg_installpkg))
 	{
 		u32 emu_argv_pos = 0;
-		std::string spath = (args.isEmpty() ? emu_argv[emu_argv_pos++] : ::at32(args, 0).toStdString());
+		const QString target = args.isEmpty() ? command_path(nullptr, QString::fromUtf8(emu_argv[emu_argv_pos++])) : ::at32(args, 0);
+		std::string spath = target.toStdString();
 
 		if (spath.starts_with(Emulator::vfs_boot_prefix))
 		{
@@ -1477,24 +1507,10 @@ int run_rpcs3(int argc, char** argv)
 
 		if (!spath.starts_with("%RPCS3_"))
 		{
-			spath = QFileInfo(::at32(args, 0)).absoluteFilePath().toStdString();
+			spath = QFileInfo(target).absoluteFilePath().toStdString();
 		}
 
-		// Idle until a boot with PBD_STOP_FILE starts it, here or when a held game is booted again; it stops once that boot's
-		// session takes STOP, so nothing polls for it during play.
-		s_boot_stop_watch = new QTimer(app.data());
-		s_boot_stop_watch->setInterval(25);
-		QObject::connect(s_boot_stop_watch, &QTimer::timeout, app.data(), []()
-			{
-				answer_boot_stop();
-			});
-		pbd::stop_request::watch_starter().store(+[]()
-			{
-				QMetaObject::invokeMethod(s_boot_stop_watch, []()
-					{
-						s_boot_stop_watch->start();
-					});
-			});
+		install_boot_watch();
 
 		// Postpone startup to main event loop
 		Emu.CallFromMainThread([path = std::move(spath), rpcs3_argv = std::move(rpcs3_argv), config_path = std::move(config_path)]() mutable

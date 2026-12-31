@@ -159,7 +159,8 @@ namespace rsx::overlays::pbd_ui
 	// side edges.
 	void panel_frame(layer& out, f32 x0, f32 y0, f32 x1, f32 y1);
 
-	// Behind a pause menu: the game under a 55% dim, and the shade that keeps the help line and the control bar legible.
+	// Behind a pause menu: the game under a 55% dim, and the shade that keeps the help line and the control bar legible. What
+	// the layer draws next is placed as the menu is.
 	void menu_background(layer& out);
 
 	// A pause menu's panel as wide as the control bar, its title over a rule.

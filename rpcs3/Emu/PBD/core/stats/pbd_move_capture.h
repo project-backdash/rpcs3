@@ -2,12 +2,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
+#include <thread>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // The rows of confirmed ticks, handed from the game thread to one writer thread.
 //
@@ -15,8 +21,8 @@
 // tick and the ones after it again with corrected inputs, and finally confirms ticks once both players' inputs for them
 // are known. A row is taken when the tick after it starts, and stamped with its tick. When the session restores the
 // start of a tick, every unconfirmed row of that tick and later is dropped, since its execution is being replaced. Rows
-// below the confirmed tick are final and become readable by the writer. So the writer sees each confirmed tick's row
-// exactly once, from its last execution, and never a prediction that was rolled back.
+// below the confirmed tick are final and become readable by the writer. The writer sees only the last execution of
+// each confirmed tick, once if its row was complete and never if it was unreadable.
 //
 // The game thread only copies into preallocated slots and moves indices; it never allocates, locks or waits.
 namespace pbd::move_capture
@@ -26,13 +32,20 @@ namespace pbd::move_capture
 	inline constexpr u32 tick_word = 1;
 
 	// The file a session's rows go to: its id, which only letters, digits, '-' and '_' may spell, and .rows.
-	inline std::optional<std::string> trace_name(std::string_view session_id)
+	inline bool valid_id(std::string_view session_id) noexcept
 	{
 		if (session_id.empty() || session_id.size() > 64)
-			return std::nullopt;
+			return false;
 		for (const char c : session_id)
 			if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'))
-				return std::nullopt;
+				return false;
+		return true;
+	}
+
+	inline std::optional<std::string> trace_name(std::string_view session_id)
+	{
+		if (!valid_id(session_id))
+			return std::nullopt;
 		return std::string(session_id) + ".rows";
 	}
 
@@ -42,7 +55,47 @@ namespace pbd::move_capture
 	// back are never named.
 	inline bool records_from_start(std::string_view reader_name, bool watch, bool held_or_set)
 	{
-		return !watch && !held_or_set && trace_name(reader_name).has_value();
+		return !watch && !held_or_set && valid_id(reader_name);
+	}
+
+	// The writer owns the sink through its final report. Retirement only signals it, even if
+	// opening the file or closing an earlier session is still blocked in the filesystem. A writer that gives up on its own
+	// tells the sink first, so that its producer stops reading rows that nothing will take.
+	template <typename Sink>
+	void start_writer(std::shared_ptr<Sink> sink)
+	{
+		std::thread([sink]
+			{
+				try
+				{
+					if (!sink->open())
+					{
+						sink->abandon();
+						return sink->close(true);
+					}
+					const auto stop = sink->stopping.get_token();
+					std::condition_variable_any wake;
+					std::mutex mutex;
+					std::unique_lock lock(mutex);
+					while (!stop.stop_requested())
+					{
+						wake.wait_for(lock, stop, std::chrono::milliseconds(100), []
+							{
+								return false;
+							});
+						if (!stop.stop_requested())
+							sink->drain();
+					}
+					sink->drain();
+				}
+				catch (...)
+				{
+					sink->abandon();
+					return sink->close(true);
+				}
+				sink->close(false);
+			})
+			.detach();
 	}
 
 	// Records of any fixed size whose word `tick_word` is the tick that produced them.
@@ -70,16 +123,18 @@ namespace pbd::move_capture
 			return true;
 		}
 
-		// Game thread: keeps one record. Returns false when the writer has fallen a whole ring behind; the capture is
-		// then lost.
-		bool append(const Record& value) noexcept
+		// Game thread: keep only complete records. A missing tick leaves a gap in the tick numbers, so a reader can
+		// refuse just the game that spans it. Returns false when the writer has fallen a whole ring behind.
+		template <typename Sample>
+		bool append(Sample&& sample, u32 tick)
 		{
 			if (m_head - m_taken.load(std::memory_order_acquire) > m_mask)
 			{
 				m_lost.store(true, std::memory_order_relaxed);
 				return false;
 			}
-			slot(m_head++) = value;
+			if (const std::optional<Record> record = sample(tick))
+				slot(m_head++) = *record;
 			return true;
 		}
 
@@ -144,7 +199,7 @@ namespace pbd::move_capture
 	// The game-thread side of a capture: the tick being executed and the rows of the ticks that have run. A tick has
 	// several session callbacks; the first one of a later tick means the tick before it has run, so its row is taken
 	// then. An earlier tick means the session went back to its start. A row is made ready once its tick is confirmed and
-	// the tick after it has started, so the ring's confirmed tick never names a row that has not been taken.
+	// the tick after it has started. Confirmation advances even when the sample failed and there is no row to publish.
 	template <typename Row>
 	class recorder
 	{
@@ -158,10 +213,12 @@ namespace pbd::move_capture
 		template <typename Sample>
 		void boundary(u32 tick, Sample&& sample)
 		{
+			if (m_abandoned.load(std::memory_order_relaxed))
+				return;
 			if (m_started && tick < m_tick)
 				return restored(tick);
 			if (m_started && tick > m_tick)
-				m_rows.append(sample(m_tick));
+				m_rows.append(sample, m_tick);
 			m_started = true;
 			m_tick = tick;
 			m_rows.confirm(std::min(m_confirmed, m_tick));
@@ -183,6 +240,12 @@ namespace pbd::move_capture
 				m_rows.confirm(std::min(m_confirmed, m_tick));
 		}
 
+		// Writer thread: it has given up, so no further row is sampled.
+		void abandon() noexcept
+		{
+			m_abandoned.store(true, std::memory_order_relaxed);
+		}
+
 		basic_ring<Row>& rows() noexcept
 		{
 			return m_rows;
@@ -192,5 +255,26 @@ namespace pbd::move_capture
 		basic_ring<Row> m_rows;
 		u32 m_tick = 0, m_confirmed = 0;
 		bool m_started = false;
+		std::atomic<bool> m_abandoned{false};
 	};
+
+	// Writer thread: appends the confirmed rows to `output`, numbering them in file order in their first word. False when a
+	// write stops short: `written` then counts the whole rows in the file, which takes no more, and no further row is sampled.
+	template <typename Row, typename Output>
+	bool write_rows(recorder<Row>& game, Output& output, std::vector<Row>& batch, std::uint64_t& written)
+	{
+		for (std::size_t n; (n = game.rows().drain(batch.data(), batch.size())) != 0;)
+		{
+			for (std::size_t i = 0; i < n; ++i)
+				batch[i][0] = static_cast<u32>(written + i);
+			const std::uint64_t bytes = output.write_checked(batch.data(), n * sizeof(Row));
+			written += bytes / sizeof(Row);
+			if (bytes != n * sizeof(Row))
+			{
+				game.abandon();
+				return false;
+			}
+		}
+		return true;
+	}
 } // namespace pbd::move_capture

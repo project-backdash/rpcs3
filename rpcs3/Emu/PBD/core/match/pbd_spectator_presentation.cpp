@@ -65,6 +65,6 @@ namespace pbd::spectator
 	bool broadcast_active(u64 generation)
 	{
 		std::lock_guard lock(surface_mutex);
-		return generation && surface_generation == generation && surface.active && surface.broadcast;
+		return generation && surface_generation == generation && surface.active && surface.mode == view_mode::broadcast;
 	}
 } // namespace pbd::spectator

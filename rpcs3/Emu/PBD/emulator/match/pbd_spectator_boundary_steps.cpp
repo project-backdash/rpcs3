@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/match/pbd_spectator_boundary_steps.h"
 #include "Emu/PBD/emulator/match/pbd_profile_steps.h"
 #include "Emu/PBD/emulator/match/pbd_rank_screens.h"
@@ -17,7 +18,7 @@
 
 namespace pbd::session_runtime
 {
-	bool spectator_boundary_steps::run()
+	bool spectator_boundary_steps::run(const match_pass& view)
 	{
 		if (prepare_channel())
 			return true;
@@ -39,20 +40,23 @@ namespace pbd::session_runtime
 			}
 			if (engine.next_index == anchor)
 			{
-				engine.session.segments.number = channel.identity().source_segment;
+				engine.session.segments.number = channel.identity().session_segment();
 				pbd::fn_hook::current_segment.store(engine.session.segments.number);
 			}
 		}
 		if (wait_input())
 			return true;
-		return apply_frame();
+		return apply_frame(view);
 	}
 
 	void spectator_boundary_steps::terminal(const char* reason)
 	{
 		if (!channel.stopped())
 			channel.refuse(reason);
-		finish(channel.stopped() ? user_stopped : guard_failed);
+		if (channel.stopped())
+			finish(user_stopped);
+		else
+			end_at_guard(reason, guard_record::detail);
 	}
 
 	bool spectator_boundary_steps::prepare_channel()
@@ -63,7 +67,7 @@ namespace pbd::session_runtime
 			u32 counter = 0;
 			const auto identity = Emu.PBDGetCheckpointBootIdentity();
 			if (!start_clean() || channel.identity().recipe != pbd::configuration::current().find("PBD_MATCH_REPLAY_RECIPE_SHA256") ||
-				!read_word(pbd::supported_game::frame_counter, counter) ||
+				!pbd::guest_memory::read_word(pbd::supported_game::frame_counter, counter) ||
 				(!engine.direct_match.live_inputs() && (!engine.session.generator_syncs || !engine.session.random_panel_syncs)) ||
 				!channel.prepare(engine.generation, ppu.id, engine.next_index, counter, identity->sha256, channel.identity().emulator))
 			{
@@ -87,23 +91,65 @@ namespace pbd::session_runtime
 		return false;
 	}
 
+	bool spectator_boundary_steps::stop_requested()
+	{
+		// The boundary's own look for STOP comes only after a frame, and none may be coming.
+		if (!engine.stop_file.written())
+			return false;
+		finish(user_stopped);
+		return true;
+	}
+
+	void spectator_boundary_steps::read_pad()
+	{
+		// The watcher reads the same physical buttons as Settings, before the game controller's filter.
+		const bool claimed = pbd::settings_menu::claimed();
+		const u16 closing = pbd::settings_menu::closing_buttons();
+		channel.read_pad(static_cast<u16>(pbd_spectator_pad_word() & ~closing), claimed, (pbd_spectator_dpad_word() & ~closing & pbd::pad_bits::up) != 0);
+	}
+
+	void spectator_boundary_steps::wait_poll(u32 polls)
+	{
+		if (polls % 20 == 0)
+			rsx::set_native_ui_flip();
+		sleep_unlocked(ppu, std::chrono::milliseconds(5));
+	}
+
+	bool spectator_boundary_steps::wait_round()
+	{
+		wait_from = session_clock::now();
+		u32 polls = 0;
+		const auto service = [&](bool idle)
+		{
+			if (stop_requested() || check_input_deadline())
+				return false;
+			read_pad();
+			if (idle)
+				wait_poll(polls++);
+			return true;
+		};
+		if (channel.await_round(service, session_clock::now))
+			return false;
+		if (engine.reason.load() == collecting)
+			terminal("spectator_control_refused");
+		return true;
+	}
+
 	bool spectator_boundary_steps::wait_input()
 	{
-		// Nothing for 60 s ends the watch, unless the launcher's waiting control says the source is between games or in its next
+		// Nothing for 130 s ends the watch, unless the launcher's waiting control says the source is between games or in its next
 		// game's select; a real stall still ends with its own reason.
 		wait_from = session_clock::now();
 		wait_game = channel.games_begun();
 		for (u32 polls = 0; !spectator.frame; ++polls)
 		{
-			// The boundary's own look for STOP comes only after a frame, and none may be coming.
-			if (engine.stop_file.written())
-			{
-				finish(user_stopped);
+			if (stop_requested())
 				return true;
-			}
-			pbd::rematch::options rematch_options;
-			const bool options_read = pbd::rematch::capture_options(ppu, rematch_options);
-			if (!channel.poll_control(options_read ? &rematch_options : nullptr) || !channel.healthy())
+			const auto read_options = [this](pbd::rematch::options& rules)
+			{
+				return pbd::rematch::capture_options(ppu, rules);
+			};
+			if (!channel.poll_control(read_options) || !channel.healthy())
 			{
 				terminal("spectator_control_refused");
 				return true;
@@ -122,8 +168,7 @@ namespace pbd::session_runtime
 				wait_game = channel.games_begun();
 				wait_from = session_clock::now();
 			}
-			// Watcher controls stay responsive while waiting; the shared menu keeps its controller claim.
-			channel.read_pad(pbd_spectator_pad_word(), pbd::settings_menu::claimed(), (pbd_spectator_dpad_word() & pbd::pad_bits::up) != 0);
+			read_pad();
 			if (observe_game_end())
 				return true;
 			if (!channel.poll_input([](const std::uint8_t* bytes, std::size_t size)
@@ -141,42 +186,49 @@ namespace pbd::session_runtime
 				break;
 			if (check_input_deadline())
 				return true;
-			if (polls % 20 == 0)
-				rsx::set_native_ui_flip();
-			sleep_unlocked(ppu, std::chrono::milliseconds(5));
+			wait_poll(polls);
 		}
 
 		return false;
 	}
 
+	static std::optional<pbd::spectator::local_channel::final_score> read_final_score()
+	{
+		u32 left = 0, right = 0;
+		std::array<be_t<s16>, 2> left_result{}, right_result{};
+		std::array<u8, 3> winner{};
+		if (!read_word(game_address::actor_pointers[0], left) || !read_word(game_address::actor_pointers[1], right) ||
+			left != game_address::actor(0) || right != game_address::actor(1) ||
+			!pbd::guest_memory::access(left + actor_field::result, left_result.data(), sizeof(left_result), false) ||
+			!pbd::guest_memory::access(right + actor_field::result, right_result.data(), sizeof(right_result), false) ||
+			!pbd::guest_memory::access(pbd::game_profile::winner_bytes, winner.data(), winner.size(), false))
+			return {};
+		return pbd::spectator::local_channel::final_score{{left_result[0], right_result[0]}, pbd::rank_stakes::winner_side(winner)};
+	}
+
 	bool spectator_boundary_steps::observe_game_end()
 	{
-		if (channel.awaiting_end())
+		if (!channel.awaiting_end())
+			return false;
+		// Only a verified intro can put the channel in play. A final score is meaningful only after
+		// the game has left that battle, never while the scene is unknown.
+		using exit_state = pbd::spectator::local_channel::exit_state;
+		u32 scene = 0;
+		auto state = exit_state::unread;
+		if (read_word(pbd::supported_game::scene_address, scene))
+			state = pbd::supported_game::battle_scene(scene) ? exit_state::in_battle : exit_state::left_battle;
+		const auto score = state == exit_state::left_battle ? read_final_score() : std::nullopt;
+		if (!channel.finish_game(engine.next_index, state, score))
 		{
-			u32 scene = 0, left = 0, right = 0;
-			std::array<be_t<s16>, 2> left_result{}, right_result{};
-			std::array<u8, 3> winner{};
-			const bool left_fight = spectator.was_battle && (!read_word(pbd::supported_game::scene_address, scene) || !pbd::supported_game::battle_scene(scene));
-			const bool read = read_word(game_address::actor_pointers[0], left) && read_word(game_address::actor_pointers[1], right) &&
-			                  left == game_address::actor(0) && right == game_address::actor(1) &&
-			                  vm::try_access(left + actor_field::result, left_result.data(), sizeof(left_result), false) &&
-			                  vm::try_access(right + actor_field::result, right_result.data(), sizeof(right_result), false) &&
-			                  vm::try_access(pbd::game_profile::winner_bytes, winner.data(), winner.size(), false);
-			std::optional<pbd::spectator::local_channel::final_score> score;
-			if (read)
-				score = {{left_result[0], right_result[0]}, pbd::rank_stakes::winner_side(winner)};
-			else if (left_fight)
-				pbd_session_log.warning("Spectator: the score of game %u could not be read at boundary %u; the watch goes on.", channel.game(), engine.next_index);
-			if (!channel.finish_game(engine.next_index, left_fight, score))
-			{
-				terminal("natural_end_unverified");
-				return true;
-			}
-			if (channel.drawn())
-				pbd_session_log.notice("Spectator: game %u was drawn at boundary %u.", channel.game(), engine.next_index);
-			spectator.was_battle = false;
-			spectator.intro_seen = false;
+			terminal("natural_end_unverified");
+			return true;
 		}
+		if (state == exit_state::unread)
+			pbd_session_log.warning("Spectator: game %u exhausted the source at boundary %u; local exit unread.", channel.game(), engine.next_index);
+		else if (!score)
+			pbd_session_log.warning("Spectator: the score of game %u could not be read at boundary %u; the watch goes on.", channel.game(), engine.next_index);
+		else if (channel.drawn())
+			pbd_session_log.notice("Spectator: game %u was drawn at boundary %u.", channel.game(), engine.next_index);
 		return false;
 	}
 
@@ -212,7 +264,7 @@ namespace pbd::session_runtime
 		return next >= engine.next_index && next - engine.next_index <= max_updates / 2 && next < engine.rows.extent();
 	}
 
-	bool spectator_boundary_steps::apply_frame()
+	bool spectator_boundary_steps::apply_frame(const match_pass& view)
 	{
 		const auto& frame = *spectator.frame;
 		const u32 native_boundary = channel.watch_native_boundary(frame.boundary);
@@ -242,22 +294,17 @@ namespace pbd::session_runtime
 													   0u,
 			std::memory_order_release);
 		// Peer alignment holes are explicit native coordinates, never neutral filler rows.
-		engine.next_index = native_boundary;
+		engine.align_boundary(native_boundary);
 		playback.replay.sync[frame.segment] = frame.counter;
 		match.lobby.look_slots = frame.look_slots;
-		if (scene == pbd::supported_game::scene::resource_load)
-			profiles().write_custom_looks(engine.next_index, scene);
+		if (scene == pbd::supported_game::scene::resource_load && !profiles().write_custom_looks(engine.next_index, scene))
+		{
+			terminal("custom_catalogue_rejected");
+			return true;
+		}
 		pbd::fn_hook::gate_hold.store(frame.gate_hold, std::memory_order_release);
-		if (spectator.game != channel.games_begun())
-		{
-			spectator.game = channel.games_begun();
-			spectator.intro_seen = false;
-		}
 		// Read the watched game's pending phase for the watcher's own screen.
-		{
-			u32 pending = 0;
-			channel.observe_phase(scene, read_word(game_address::pending_phase, pending) ? std::optional{pending} : std::nullopt);
-		}
+		channel.observe_phase(scene, view.pending_phase());
 		// The watched players' names and ranks drawn from the game's records. Display only.
 		std::array<u32, 2> rows{~0u, ~0u};
 		read_word(game_address::selected_rows[0], rows[0]);
@@ -288,6 +335,8 @@ namespace pbd::session_runtime
 			if (vs || match.lobby.vs_cards_shown)
 			{
 				match.lobby.vs_cards_shown = vs;
+				if (!vs)
+					return pbd::vs_cards::hide(engine.generation);
 				pbd::vs_cards::set_view set;
 				set.names = {channel.display().left_name, channel.display().right_name};
 				if (channel.has_rank_profiles())
@@ -304,8 +353,13 @@ namespace pbd::session_runtime
 				set.first_to = watch_screen->first_to;
 				// Over a cover the cards keep the names; over the stock VS screen its portraits show them.
 				set.over_cover = pbd::vs_cards::watch_over_cover(pbd::spectator::watch_capable(), channel.visible());
-				pbd::vs_cards::publish(engine.generation, pbd::vs_cards::compose(set, scene));
+				pbd::vs_cards::publish_view(engine.generation, set, scene);
 			}
+		}
+		else if (match.lobby.vs_cards_shown)
+		{
+			match.lobby.vs_cards_shown = false;
+			pbd::vs_cards::hide(engine.generation);
 		}
 	}
 } // namespace pbd::session_runtime

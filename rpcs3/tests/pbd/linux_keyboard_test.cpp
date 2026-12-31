@@ -4,6 +4,13 @@
 #include "Emu/PBD/platform/linux/pbd_keyboard.h"
 #include "Emu/PBD/platform/qt/pbd_game_host_keys.h"
 
+PBD_TEST(PbdLinuxKeyboard, KeypadEnterHasItsOwnBinding)
+{
+	using namespace pbd::linux_keyboard;
+	pbd::test::check(code("Num+Enter") == (keypad | Qt::Key_Enter));
+	pbd::test::check(code("Return") == Qt::Key_Return);
+}
+
 PBD_TEST(PbdLinuxKeyboard, FullscreenOverridesTheWindowRecordingShortcut)
 {
 	using pbd::test::check;
@@ -69,6 +76,29 @@ PBD_TEST(PbdLinuxKeyboard, TheReplayKeysReachTheReplay)
 	check(word_of(Qt::Key_A) == 0 && keyboard_word() == 0);
 }
 
+PBD_TEST(PbdLinuxKeyboard, AReleaseDropsOnlyTheSymbolHeldAtThatPosition)
+{
+	using namespace pbd::linux_keyboard;
+	using pbd::test::check;
+	const auto send = [](QEvent::Type type, int key, unsigned scan)
+	{
+		QKeyEvent event(type, key, Qt::NoModifier, scan, 0, 0);
+		observe(&event);
+	};
+	for (const unsigned other : {0u, 31u})
+	{
+		send(QEvent::KeyPress, Qt::Key_A, 30);
+		send(QEvent::KeyPress, Qt::Key_A, other);
+		send(QEvent::KeyPress, Qt::Key_B, 32);
+		send(QEvent::KeyRelease, Qt::Key_B, 30);
+		check(pressed("A") && pressed("B"));
+		send(QEvent::KeyRelease, Qt::Key_A, other);
+		check(!pressed("A") && pressed("B"));
+		send(QEvent::KeyRelease, Qt::Key_B, 32);
+		check(!pressed("B"));
+	}
+}
+
 PBD_TEST(PbdLinuxKeyboard, PositionBindingsKeepTheScanAcrossAChangedSymbol)
 {
 	using pbd::test::check;
@@ -88,6 +118,14 @@ PBD_TEST(PbdLinuxKeyboard, PositionBindingsKeepTheScanAcrossAChangedSymbol)
 	pbd::linux_keyboard::observe(&up);
 	check(!pbd::linux_keyboard::pressed("Scan:3:e9"));
 	check(!pbd::linux_keyboard::pressed("É"), "a release that names another character still lets the key go");
+	// Many layouts call the right Alt key AltGr.
+	const auto alt = scan + 97;
+	QKeyEvent alt_down(QEvent::KeyPress, Qt::Key_AltGr, Qt::NoModifier, alt, 0, 0);
+	pbd::linux_keyboard::observe(&alt_down);
+	check(pbd::linux_keyboard::pressed("Alt Right") && !pbd::linux_keyboard::pressed("Alt Left"));
+	QKeyEvent alt_up(QEvent::KeyRelease, Qt::Key_AltGr, Qt::NoModifier, alt, 0, 0);
+	pbd::linux_keyboard::observe(&alt_up);
+	check(!pbd::linux_keyboard::pressed("Alt Right"));
 	QEvent lost(QEvent::FocusOut);
 	pbd::linux_keyboard::observe(&lost);
 }

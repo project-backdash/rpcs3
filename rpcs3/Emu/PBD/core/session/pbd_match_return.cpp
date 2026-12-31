@@ -41,7 +41,8 @@ namespace pbd::match_return
 				return {{}, "return_environment_invalid"};
 			out.environment.emplace(name, value.text);
 		}
-		if (out.environment["PBD_MATCH_STANDBY_CHANNEL"] != out.channel ||
+		const auto channel = out.environment.find("PBD_MATCH_STANDBY_CHANNEL");
+		if (channel == out.environment.end() || channel->second != out.channel ||
 			out.environment.contains("PBD_PEER_ROLE") || out.environment.contains("PBD_MATCH_SEED") ||
 			out.environment.contains("PBD_SET_CHANNEL") || out.environment.contains("PBD_SPECTATOR_CHANNEL"))
 			return {{}, "return_not_standby"};

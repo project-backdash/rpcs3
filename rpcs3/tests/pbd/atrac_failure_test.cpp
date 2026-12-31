@@ -1,5 +1,5 @@
 #include "pbd_test_directory.h"
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/rollback/pbd_rewind_ranges.h"
 #include "Emu/PBD/core/session/pbd_atrac_failure.h"
 
 #include <algorithm>
@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
@@ -174,6 +175,15 @@ PBD_TEST(PbdAtracFailure, RecordFailureNeverChangesTheDecoderErrorOrRetries)
 	check(!r.claim(1, 1, 2, 100));
 }
 
+PBD_TEST(PbdAtracFailure, MetadataHasNoPacketFields)
+{
+	auto s = rejected_unit();
+	s.packet_hex.clear();
+	const auto line = json({}, s);
+	check(line.find("\"packet_length\":688") != std::string::npos && line.find("\"ffmpeg_error\":") != std::string::npos);
+	check(line.find("packet_hex") == std::string::npos && line.find("packet_complete") == std::string::npos);
+}
+
 PBD_TEST(PbdAtracFailure, ShortAndExceptionalRecordsAreExplicit)
 {
 	auto s = rejected_unit();
@@ -294,4 +304,29 @@ PBD_TEST(PbdAtracFailure, RunFolderMatchesPlayerCaptureAndExplicitProbePolicies)
 	check(run_folder({}, {}, "relative.jsonl").empty());
 	check(run_folder("relative.bin", folder.path, trace).empty());
 	check(run_folder(pages, "relative", trace).empty());
+}
+
+PBD_TEST(PbdAtracFailure, TheDecoderCanFinishWhileTheFileJobIsHeld)
+{
+	const pbd::test::temporary_directory folder;
+	std::function<void()> drain;
+	unsigned launches = 0;
+	const auto hold = [&](auto work)
+	{
+		++launches;
+		drain = std::move(work);
+	};
+	{
+		queued_writer files;
+		check(!files.offer(7, folder.path, "lost", [](auto)
+			{
+				throw std::bad_alloc{};
+			}));
+		for (unsigned i = 0; i < record_limit; ++i)
+			check(files.offer(7, folder.path, std::to_string(i), hold));
+		check(!files.offer(8, folder.path, "overflow", hold));
+		check(launches == 1 && drain && !std::filesystem::exists(folder.path / file_name));
+	}
+	drain();
+	check(read(folder.path) == "0\n1\n2\n3\n", "the drain owns complete rows after decoder teardown");
 }

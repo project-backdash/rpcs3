@@ -79,7 +79,18 @@ namespace pbd
 		return input_sequence;
 	}
 
-	std::optional<input_script_output> pad_input_script::next(std::uint32_t port)
+	bool pad_input_script::admit_checkpoint(bool practice)
+	{
+		// Practice saves and verifies the first track to finish. Only port zero owns the checkpoint.
+		if (practice && !supplies_only_port(0))
+		{
+			*this = {};
+			return false;
+		}
+		return true;
+	}
+
+	std::optional<input_script_output> pad_input_script::next(std::uint32_t port, bool verify_release)
 	{
 		if (m_fight_anchor || port >= m_events.size() || m_events[port].empty() || m_finished[port])
 			return std::nullopt;
@@ -89,11 +100,13 @@ namespace pbd
 		const auto previous_index = index;
 		while (index + 1 < events.size() && events[index + 1].poll <= poll)
 			++index;
-		const bool final = poll == events.back().poll;
+		// A verified save needs a neutral poll before observing the result of the last release.
+		const bool settle = verify_release && events.back().completed_action;
+		const bool final = poll == events.back().poll + (settle ? 1 : 0);
 		m_finished[port] = final;
 		// Report the prior completed action once, after its neutral wait and immediately before the next input transition.
-		// The required trailing neutral event observes the last action without injecting another button.
-		const auto completed_action = index != previous_index ? events[previous_index].completed_action : 0;
+		const auto completed_action = index != previous_index ? events[previous_index].completed_action :
+		                              settle && final ? events.back().completed_action : 0;
 		return input_script_output{events[index].sample, poll, final, index, completed_action, m_completed_actions[port]};
 	}
 

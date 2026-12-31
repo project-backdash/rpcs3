@@ -128,11 +128,42 @@ namespace rsx::overlays::pbd_ui
 		return find_sprite(token);
 	}
 
+	void layer::fit_across(f32 line)
+	{
+		m_fit = pbd::overlay_canvas::across(pbd::display_shape::requested(), line);
+	}
+
+	void layer::natural()
+	{
+		m_fit = {};
+	}
+
+	void layer::place(compiled_resource::command& cmd, usz first) const
+	{
+		if (m_fit == pbd::overlay_canvas::fit{})
+			return;
+		for (usz i = first; i < cmd.verts.size(); ++i)
+		{
+			cmd.verts[i].x() = m_fit.x(cmd.verts[i].x());
+			cmd.verts[i].y() = m_fit.y(cmd.verts[i].y());
+		}
+	}
+
+	void layer::shade(bucket b, color4f c)
+	{
+		const auto fit = std::exchange(m_fit, {});
+		rect(b, c, 0.f, 0.f, pbd::overlay_canvas::width, pbd::overlay_canvas::height);
+		m_fit = fit;
+	}
+
 	void layer::rect(bucket b, color4f c, f32 x, f32 y, f32 w, f32 h)
 	{
 		if (w <= 0.f || h <= 0.f || c.a <= 0.f)
 			return;
-		push(find(b, image_resource_id::none, nullptr, nullptr, c), x, y, x + w, y + h, 0.f, 0.f, 1.f, 1.f);
+		auto& cmd = find(b, image_resource_id::none, nullptr, nullptr, c);
+		const usz first = cmd.verts.size();
+		push(cmd, x, y, x + w, y + h, 0.f, 0.f, 1.f, 1.f);
+		place(cmd, first);
 	}
 
 	void layer::image(bucket b, const image_info_base* img, color4f tint, f32 x0, f32 y0, f32 x1, f32 y1,
@@ -145,6 +176,7 @@ namespace rsx::overlays::pbd_ui
 		push(cmd, x0, y0, x1, y1, u0, v0, u1, v1);
 		for (usz i = first; i < cmd.verts.size(); ++i)
 			cmd.verts[i].x() += (y1 - cmd.verts[i].y()) * slant;
+		place(cmd, first);
 	}
 
 	void layer::polygon(bucket b, const image_info_base* img, color4f tint, std::span<const shape_point> corners, f32 x0, f32 y0, f32 x1, f32 y1,
@@ -153,6 +185,7 @@ namespace rsx::overlays::pbd_ui
 		if (corners.size() < 3 || x1 <= x0 || y1 <= y0 || tint.a <= 0.f)
 			return;
 		auto& cmd = img ? find(b, image_resource_id::raw_image, img, nullptr, tint) : find(b, image_resource_id::none, nullptr, nullptr, tint);
+		const usz first = cmd.verts.size();
 		const auto corner = [&](const shape_point& p)
 		{
 			cmd.verts.emplace_back(p.x, p.y, u0 + (p.x - x0) / (x1 - x0) * (u1 - u0), v0 + (p.y - y0) / (y1 - y0) * (v1 - v0));
@@ -164,6 +197,7 @@ namespace rsx::overlays::pbd_ui
 			corner(corners[i + 1]);
 			corner(corners[i + 1]);
 		}
+		place(cmd, first);
 	}
 
 	void layer::polygon(bucket b, color4f c, std::span<const shape_point> corners)
@@ -187,14 +221,22 @@ namespace rsx::overlays::pbd_ui
 	{
 		if (!f || s.empty())
 			return 0.f;
+		const f32 full = text_width(f, s) * scale;
+		draw_text(f, c, x, base, s, scale, slant);
+		return full;
+	}
+
+	void layer::draw_text(font* f, color4f c, f32 x, f32 base, std::u32string_view s, f32 scale, f32 slant)
+	{
+		if (!f || s.empty())
+			return;
 		// render_text drops spaces at the start of a line, so a segment such as " restarts here" after a glyph
 		// would sit flush against it. Advance past the leading spaces here and render the rest.
 		usz lead = 0;
 		while (lead < s.size() && s[lead] == U' ')
 			lead++;
-		const f32 full = text_width(f, s) * scale;
 		if (lead == s.size())
-			return full;
+			return;
 		x += text_width(f, s.substr(0, lead)) * scale;
 		const std::u32string copy(s.substr(lead));
 		auto verts = f->render_text(copy.c_str());
@@ -206,26 +248,18 @@ namespace rsx::overlays::pbd_ui
 				v.x() = x + (v.x() - v.y() * slant) * scale;
 				v.y() = base + v.y() * scale;
 			}
+			const usz first = cmd.verts.size();
 			cmd.verts.insert(cmd.verts.end(), verts.begin(), verts.end());
+			place(cmd, first);
 		}
-		return full;
 	}
 
-	void layer::text_band(font* f, color4f c, f32 x, f32 base, std::u32string_view s, f32 scale, f32 slant, f32 y0, f32 y1)
+	void layer::text_quads(font* f, color4f c, f32 x, f32 base, std::span<const vertex> verts, f32 scale, f32 slant, f32 y0, f32 y1)
 	{
-		if (!f || s.empty() || c.a <= 0.f || y1 <= y0)
-			return;
-		usz lead = 0;
-		while (lead < s.size() && s[lead] == U' ')
-			lead++;
-		if (lead == s.size())
-			return;
-		x += text_width(f, s.substr(0, lead)) * scale;
-		const std::u32string copy(s.substr(lead));
-		auto verts = f->render_text(copy.c_str());
-		if (verts.empty())
+		if (verts.empty() || c.a <= 0.f)
 			return;
 		auto& cmd = find(b_text, image_resource_id::font_file, nullptr, f, c);
+		const usz first = cmd.verts.size();
 		for (usz q = 0; q + 3 < verts.size(); q += 4)
 		{
 			std::array<vertex, 4> quad{verts[q], verts[q + 1], verts[q + 2], verts[q + 3]};
@@ -233,6 +267,11 @@ namespace rsx::overlays::pbd_ui
 			{
 				v.x() = x + (v.x() - v.y() * slant) * scale;
 				v.y() = base + v.y() * scale;
+			}
+			if (y0 == y1)
+			{
+				cmd.verts.insert(cmd.verts.end(), quad.begin(), quad.end());
+				continue;
 			}
 			const f32 top = quad[0].y(), bottom = quad[2].y();
 			const f32 cut_top = std::max(top, y0), cut_bottom = std::min(bottom, y1);
@@ -252,14 +291,27 @@ namespace rsx::overlays::pbd_ui
 			cmd.verts.push_back(at(quad[0], quad[2], cut_bottom));
 			cmd.verts.push_back(at(quad[1], quad[3], cut_bottom));
 		}
+		place(cmd, first);
 	}
 
 	void layer::flush(compiled_resource& out)
 	{
+		const f32 left = pbd::overlay_canvas::shown(pbd::display_shape::requested()).left;
 		for (auto& list : m_buckets)
 			for (auto& cmd : list)
-				if (!cmd.verts.empty())
+			{
+				if (cmd.verts.empty())
+					continue;
+				if (left == 0.f)
+				{
 					out.append(cmd);
+					continue;
+				}
+				auto moved = cmd;
+				for (auto& v : moved.verts)
+					v.x() -= left;
+				out.append(moved);
+			}
 	}
 
 	compiled_resource::command& layer::find(bucket b, u8 texture, const void* external, font* f, color4f c)

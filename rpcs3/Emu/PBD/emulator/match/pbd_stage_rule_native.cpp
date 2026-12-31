@@ -23,21 +23,27 @@ namespace pbd::stage_rule
 		return generation && applied_generation.load(std::memory_order_acquire) == generation;
 	}
 
-	bool apply(ppu_thread& owner, u64 generation) noexcept
+	const char* apply(ppu_thread& owner, u64 generation) noexcept
 	{
 		try
 		{
 			if (applied(generation))
-				return true;
-			if (!generation || generation != static_cast<u64>(Emu.GetEmulationIdentifier()) ||
-				owner.id != supported_game::main_ppu_id || get_current_cpu_thread() != &owner || owner.gpr[2] != supported_game::toc)
-				return false;
+				return nullptr;
+			if (!generation || generation != static_cast<u64>(Emu.GetEmulationIdentifier()))
+				return "the emulation generation is not current";
+			if (owner.id != supported_game::main_ppu_id || get_current_cpu_thread() != &owner)
+				return "the main PPU thread is not current";
+			if (owner.gpr[2] != supported_game::toc)
+				return "the main PPU table of contents differs";
 			u8 value = 0;
-			if (!vm::try_access(stage_list_byte, &value, 1, false))
-				return false;
-			const observation seen{pbd::hidden_selection::pinned_binary(), guest_memory::word(save_object_slot), guest_memory::word(stage_list_pointer),
-				value};
-			if (!open_stages(
+			if (!pbd::guest_memory::access(stage_list_byte, &value, 1, false))
+				return "the stage list byte is unreadable";
+			observation seen{pbd::hidden_selection::pinned_binary(), 0, 0, value};
+			if (!guest_memory::read_word(save_object_slot, seen.save_slot))
+				return "the save object slot is unreadable";
+			if (!guest_memory::read_word(stage_list_pointer, seen.pointer))
+				return "the stage list pointer is unreadable";
+			if (const auto* reason = open_stages(
 					seen,
 					[]
 					{
@@ -49,17 +55,16 @@ namespace pbd::stage_rule
 					}))
 			{
 				pbd_stage_log.error(
-					"The stage list is not where it is expected: executable known %u, save slot 0x%x, pointer 0x%x", seen.pinned, seen.save_slot, seen.pointer);
-				return false;
+					"Stage list check failed (%s), executable known %u, save slot 0x%x, pointer 0x%x", reason, seen.pinned, seen.save_slot, seen.pointer);
+				return reason;
 			}
 			applied_generation.store(generation, std::memory_order_release);
 			pbd_stage_log.notice("Original stages available: stage-list byte 0x%02x -> 0x%02x", value, *stage_list_value(seen));
-			return true;
+			return nullptr;
 		}
 		catch (...)
 		{
-			pbd_stage_log.error("Original stages could not be made available");
-			return false;
+			return "an exception occurred during stage setup";
 		}
 	}
 } // namespace pbd::stage_rule

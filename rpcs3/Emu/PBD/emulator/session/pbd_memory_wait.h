@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 
 class cpu_thread;
 
@@ -24,7 +25,14 @@ namespace pbd
 		memory_wait(const memory_wait&) = delete;
 		memory_wait& operator=(const memory_wait&) = delete;
 
+		// Observations on this thread must be taken afresh after any wait, even inside one callback.
+		static std::uint64_t generation() noexcept
+		{
+			return s_generation;
+		}
+
 	private:
+		inline static thread_local std::uint64_t s_generation = 0;
 		cpu_thread& m_thread;
 		const bool m_released;
 	};

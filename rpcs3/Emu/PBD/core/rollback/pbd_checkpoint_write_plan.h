@@ -47,6 +47,7 @@ namespace pbd::checkpoint_memory
 		// `exclusions` are [begin, end) and come on top of the ranges that no checkpoint writes.
 		void build(const std::vector<u32>& pages, std::vector<std::pair<u64, u64>> exclusions = {});
 
+		// Use the same page order as build(). Addresses are already in restore_runs. Only the image extent is checked here.
 		template <typename Write>
 		bool write_pages_except(const std::vector<u32>& pages, std::vector<u8>& image, u64& written, Write&& write) const noexcept
 		{

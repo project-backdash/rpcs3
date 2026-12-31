@@ -140,7 +140,17 @@ namespace pbd::sound_options
 		std::uint32_t setters_completed = 0;
 	};
 
-	// A refusal keeps the stock values and play goes on; only an owner thread that could not be put back ends it.
+	// A restored thread does not imply that earlier mixer or preference changes were undone.
+	inline const char* refusal_summary(const application_result& result) noexcept
+	{
+		if (!result.setters_completed)
+			return "No sound setters completed";
+		if (result.setters_completed < bindings.size())
+			return "Sound settings may be partially applied";
+		return "Sound settings could not be verified";
+	}
+
+	// Only an owner thread that could not be put back ends play.
 	inline bool play_continues(const application_result& result) noexcept
 	{
 		return result.status != application_status::refused || result.context_preserved;

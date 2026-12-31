@@ -1,7 +1,9 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "../Overlays/overlay_compile_notification.h"
 #include "../Overlays/Shaders/shader_loading_dialog_native.h"
 #include "GLGSRender.h"
+#include "util/video_provider.h"
 #include "GLCompute.h"
 #include "GLDMA.h"
 #include "GLResolveHelper.h"
@@ -302,6 +304,7 @@ void GLGSRender::on_init()
 
 	if (!gl_caps.ARB_buffer_storage_supported)
 	{
+		g_fxo->get<utils::video_provider>().disable_async_capture();
 		rsx_log.warning("Forcing use of legacy OpenGL buffers because ARB_buffer_storage is not supported");
 		// TODO: do not modify config options
 		g_cfg.video.renderdoc_compatiblity.from_string("true");
@@ -360,7 +363,8 @@ void GLGSRender::on_init()
 		m_instancing_ring_buffer->create(gl::buffer::target::ssbo, 128 * 0x100000);
 	}
 
-	if (shadermode == shader_mode::async_with_interpreter || shadermode == shader_mode::interpreter_only)
+	if (gl_caps.ARB_bindless_texture_supported &&
+		(shadermode == shader_mode::async_with_interpreter || shadermode == shader_mode::interpreter_only))
 	{
 		ensure(gl_caps.ARB_shader_storage_buffer_object_supported);
 		m_vertex_instructions_buffer->create(gl::buffer::target::ssbo, 16 * 0x100000);
@@ -1310,7 +1314,7 @@ void GLGSRender::on_invalidate_memory_range(rsx::context* ctx, const utils::addr
 
 void GLGSRender::on_semaphore_acquire_wait()
 {
-	if (!work_queue.empty() ||
+	if (m_flush_pending.load() ||
 		RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested))
 	{
 		RSX(m_ctx)->do_local_task(rsx::FIFO::state::lock_wait);
@@ -1319,11 +1323,12 @@ void GLGSRender::on_semaphore_acquire_wait()
 
 bool GLGSRender::on_local_task(rsx::FIFO::state state)
 {
-	if (!work_queue.empty())
+	if (m_flush_pending.load())
 	{
 		std::lock_guard lock(queue_guard);
 
 		work_queue.remove_if([](auto &q) { return q.received.load(); });
+		m_flush_pending.store(!work_queue.empty());
 
 		for (auto& q : work_queue)
 		{
@@ -1359,6 +1364,7 @@ gl::work_item& GLGSRender::post_flush_request(rsx::context* ctx, u32 address, gl
 	result.ctx = ctx;
 	result.address_to_flush = address;
 	result.section_data = std::move(flush_data);
+	m_flush_pending.store(true);
 	return result;
 }
 

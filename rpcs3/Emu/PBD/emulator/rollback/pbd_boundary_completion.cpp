@@ -1,5 +1,6 @@
 // The end of a boundary's tick: which rows are confirmed now, and whether the run ends with this one.
 #include "stdafx.h"
+#include "Emu/PBD/core/peer/pbd_peer_inputs.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_session.h"
 #include "Emu/PBD/emulator/rollback/pbd_confirmed_rows.h"
@@ -42,7 +43,7 @@ void pbd::session_runtime::boundary::complete_corrected_row(update_sample& row)
 	}
 	else
 	{
-		// The whole window has now run with confirmed input: publish it.
+		// Another remote word can still be missing. Publish only the prefix that cannot change.
 		engine.reexecution.end();
 		engine.pacing.skip_draws.store(0u, std::memory_order_relaxed);
 		engine.correction.window.finish_ticks();
@@ -59,7 +60,7 @@ u32 pbd::session_runtime::boundary::corrected_rows_end()
 	// The window's first row ran again with every word usable at the correction's boundary, but a peer row is final only
 	// once it is confirmed: its own word, or a word its remote fighter read ahead, may still be predicted.
 	if (match.peer.enabled)
-		return std::min(window.first() + 1, readiness().first_unconfirmed(window.at()));
+		return peer_inputs::corrected_end(window.first(), readiness().first_unconfirmed(window.at()));
 	if (diagnostic_hooks::ledger_delay(engine))
 		return window.first() + 1;
 	return window.at();
@@ -91,7 +92,7 @@ void pbd::session_runtime::boundary::complete_live_row(u32 index, update_sample&
 		practice.completed_input(index, engine.session.in_match, row.raw);
 	engine.next_index = index + 1;
 	// The rollback depth this PC reports to the other seat covers the current and the previous 120 boundaries.
-	if (match.peer.delay.per_seat && ++match.peer.prediction.depth_window >= 120)
+	if (match.peer.delay.opponent_delay && ++match.peer.prediction.depth_window >= 120)
 	{
 		match.peer.prediction.depth_previous = std::exchange(match.peer.prediction.depth_current, 0u);
 		match.peer.prediction.depth_window = 0;
@@ -113,7 +114,8 @@ void pbd::session_runtime::boundary::complete_live_row(u32 index, update_sample&
 		for (u32 k = 0; k < 10; k++)
 		{
 			peer().send(index);
-			sleep_unlocked(ppu, std::chrono::milliseconds(5));
+			const memory_wait away{ppu};
+			match.peer.link.wait_between_notices(std::chrono::milliseconds(5));
 		}
 	}
 	if (row.completed)

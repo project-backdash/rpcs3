@@ -97,6 +97,17 @@ PBD_TEST(PbdMemoryDump, ARangeStartsAtThePageThatHoldsItsBeginning)
 	check(pbd::bytes::load<std::uint32_t>(out.bytes, record_offset(0)) == 0x1009a000, "The record's address is not the page's start");
 }
 
+PBD_TEST(PbdMemoryDump, SeveralFieldsOnOnePageWriteOneIndexEntry)
+{
+	buffer out;
+	const std::array<range, 3> fields{{{0x1009a010, 0x1009a020}, {0x1009907c, 0x10099080}, {0x10099070, 0x10099074}}};
+	check(pbd::memory_dump::write(fields, read_guest, out) == 2u);
+	const auto count = page_count(out.bytes, out.bytes.size());
+	check(count == 2u);
+	const auto pages = index_pages(addresses_of(out.bytes, *count));
+	check(pages && pages->contains(0x10099000) && pages->contains(0x1009a000));
+}
+
 PBD_TEST(PbdMemoryDump, AFailedWriteIsReportedAsNoDump)
 {
 	buffer out;

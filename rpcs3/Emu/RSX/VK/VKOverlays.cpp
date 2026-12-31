@@ -1,4 +1,6 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-27.
 #include "VKOverlays.h"
+#include "Emu/RSX/Overlays/overlay_frame.h"
 #include "VKRenderTargets.h"
 #include "VKFramebuffer.h"
 #include "VKResourceManager.h"
@@ -726,7 +728,7 @@ namespace vk
 			overlay_pass::run(cmd, viewport, target, image_views, render_pass);
 		}
 
-		ui.update(get_system_time());
+		rsx::overlays::finish_pass(ui, capture, [] { return get_system_time(); });
 	}
 
 	attachment_clear_pass::attachment_clear_pass()

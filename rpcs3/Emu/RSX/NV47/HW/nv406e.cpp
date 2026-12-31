@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "nv406e.h"
 #include "nv47_sync.hpp"
@@ -67,10 +68,7 @@ namespace rsx
 			// a correction only notes it in its row.
 			const bool pbd_handshake = pbd::supported_title::running() && addr == ctx->fw.label_addr + 0xFD0;
 			if (pbd_handshake)
-			{
 				RSX(ctx)->pbd_pacing.handshake_waits.fetch_add(1, std::memory_order_relaxed);
-				RSX(ctx)->pbd_pacing.handshake_parked.store(1, std::memory_order_release);
-			}
 			const auto pbd_unpark = [&]()
 			{
 				if (pbd_handshake)
@@ -93,6 +91,8 @@ namespace rsx
 							rsx_log.warning("nv406e::semaphore_acquire: frame handshake already passed (expected=0x%x value=0x%x); continuing", arg, u32{sema});
 						break;
 					}
+					// Only now: a renderer still behind the guest's presents goes on drawing, and a restore must not take it for idle.
+					RSX(ctx)->pbd_pacing.handshake_parked.store(1, std::memory_order_release);
 				}
 
 				if (RSX(ctx)->test_stopped())

@@ -1,5 +1,6 @@
 #include "Emu/PBD/core/match/pbd_vs_cards.h"
 #include "Emu/PBD/core/match/pbd_drawn_value.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 namespace pbd::vs_cards
 {
@@ -22,13 +23,18 @@ namespace pbd::vs_cards
 		if (!vs_scene(scene) || set.local > 1 || !set.game_number)
 			return out;
 		for (u32 side = 0; side < 2; side++)
-			out.cards[side] = {set.names[side], set.characters[side], set.plates[side], stake_of(set, side)};
+			out.cards[side] = {std::string(set.names[side]), std::string(set.characters[side]), set.plates[side], stake_of(set, side)};
 		out.visible = true;
 		out.local = set.local;
 		out.games = set.games;
 		out.first_to = set.first_to;
 		out.over_cover = set.over_cover;
 		return out;
+	}
+
+	bool publish_view(u64 generation, const set_view& set, u32 scene) noexcept
+	{
+		return pbd::try_optional([&] { publish(generation, compose(set, scene)); });
 	}
 
 	void publish(u64 generation, snapshot value)

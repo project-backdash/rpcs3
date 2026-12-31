@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/platform/display/pbd_clip_controls.h"
 #include "rpcs3qt/pbd_clips_controller.h"
 #include "rpcs3qt/gs_frame.h"
 #include "util/pbd_clips.h"
@@ -9,11 +10,14 @@
 #include "Emu/system_config.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
+#include "Emu/PBD/core/display/pbd_clip_buffer.h"
+#include "Emu/PBD/platform/display/pbd_clip_checks.h"
 #include "Emu/PBD/core/display/pbd_clip_button.h"
 #include "Emu/PBD/core/display/pbd_clip_hud.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include <QFile>
+#include <QDebug>
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -22,6 +26,8 @@
 #include <QTimer>
 #include <QWindow>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <utility>
 
 #ifdef _WIN32
@@ -80,11 +86,12 @@ namespace pbd::clips
 		gs_frame* window;
 		QTimer timer;
 		QString configuration = environment("PBD_CLIPS_CONFIG_FILE"), output = environment("PBD_CLIPS_STATUS_FILE");
-		QByteArray previous;
+		settings_file config_file;
 		std::shared_ptr<updates> update = std::make_shared<updates>();
 		std::shared_ptr<recorder> capture;
 		std::shared_ptr<atomic_t<u32>> red_dot;
 		QString saved;
+		bool status_failed = false;
 		QByteArray status_text; // what the status file should hold
 		u64 errors_told = 0;
 		bool worked = false; // the recorder ran in this game; one that never could says so in the Clips settings alone
@@ -96,7 +103,7 @@ namespace pbd::clips
 #ifdef _WIN32
 		static constexpr int save_id = 0x5042, record_id = 0x5043;
 		HWND registered_window = nullptr;
-		bool save_registered = false, record_registered = false, keys_warned = false, keys_shown = false;
+		bool save_registered = false, record_registered = false, keys_warned = false, keys_held = false;
 		QJsonObject key_settings;
 		// Delivery stays on Qt's thread, but visibility and foreground ownership belong to the actual render HWND.
 		// A parked game or another program in front must never lose keys to a background recorder.
@@ -104,6 +111,16 @@ namespace pbd::clips
 		{
 			const auto handle = static_cast<GSFrameBase*>(window)->handle();
 			return window_visible() && GetForegroundWindow() == GetAncestor(handle, GA_ROOT);
+		}
+		// Without a working recorder the keys stay with whatever else uses them.
+		bool keys_wanted() const
+		{
+			{
+				std::lock_guard lock(update->mutex);
+				if (!update->latest.available)
+					return false;
+			}
+			return window_shown();
 		}
 		void release_keys()
 		{
@@ -113,13 +130,14 @@ namespace pbd::clips
 				UnregisterHotKey(registered_window, record_id);
 			registered_window = nullptr;
 		}
-		// Both keys anew: after a change of the settings, and when the game comes to the front or leaves it.
+		// Both keys anew: after a change of the settings, when the game comes to the front or leaves it, and when the recorder
+		// starts or stops working.
 		void hotkeys(const QJsonObject& settings)
 		{
 			key_settings = settings;
 			release_keys();
-			keys_shown = window_shown();
-			if (keys_shown)
+			keys_held = keys_wanted();
+			if (keys_held)
 				register_missing_keys();
 		}
 		// Only the keys that another program had last time. One that is registered stays so, and no press of it is lost.
@@ -129,14 +147,21 @@ namespace pbd::clips
 			if (registered_window != handle)
 				release_keys();
 			registered_window = handle;
-			const auto take = [&](bool& registered, int id, const QString& key)
+			const auto take = [&](int id, const QString& key)
 			{
 				const auto [modifiers, code] = shortcut(key);
-				registered = registered || (code && RegisterHotKey(handle, id, modifiers, code));
+				return code && RegisterHotKey(handle, id, modifiers, code);
 			};
-			take(save_registered, save_id, key_settings.value("saveKey").toString(hud::default_save_key));
-			take(record_registered, record_id, key_settings.value("recordKey").toString(hud::default_record_key));
-			const bool missing = !save_registered || !record_registered;
+			save_registered = sync_save_key(config.background, save_registered, [&]
+				{
+					return take(save_id, key_settings.value("saveKey").toString(hud::default_save_key));
+				},
+				[&]
+				{
+					UnregisterHotKey(handle, save_id);
+				});
+			record_registered = record_registered || take(record_id, key_settings.value("recordKey").toString(hud::default_record_key));
+			const bool missing = (config.background && !save_registered) || !record_registered;
 			if (missing && !keys_warned)
 				rsx::overlays::queue_message(std::string("A Clips key is already in use. Choose another in Settings."), 2'000'000);
 			keys_warned = missing;
@@ -152,17 +177,19 @@ namespace pbd::clips
 			return window->isVisible() && !(window->windowStates() & Qt::WindowMinimized);
 #endif
 		}
-		QJsonObject settings()
+		std::optional<std::string> read_settings(QJsonObject& result)
 		{
 			QFile file(configuration);
-			if (configuration.isEmpty() || !file.open(QIODevice::ReadOnly) || file.size() > 16384)
+			if (configuration.isEmpty() || !file.open(QIODevice::ReadOnly))
 				return {};
-			const auto bytes = file.readAll();
+			const auto bytes = file.read(16385);
+			if (file.error() != QFileDevice::NoError || bytes.size() > 16384)
+				return {};
 			const auto document = QJsonDocument::fromJson(bytes);
 			if (!document.isObject())
 				return {};
-			previous = bytes;
-			return document.object();
+			result = document.object();
+			return bytes.toStdString();
 		}
 		void configure(const QJsonObject& settings)
 		{
@@ -177,6 +204,14 @@ namespace pbd::clips
 			config.label = settings.value("label").toString().toUtf8().toStdString();
 			save_key = settings.value("saveKey").toString(hud::default_save_key);
 			record_key = settings.value("recordKey").toString(hud::default_record_key);
+			if (capture)
+			{
+				publish_controls(settings);
+				capture->configure(config);
+			}
+		}
+		void publish_controls(const QJsonObject& settings)
+		{
 			{
 				std::lock_guard lock(update->mutex);
 				publish_hud(update->latest.available);
@@ -187,9 +222,9 @@ namespace pbd::clips
 			if (!registered_window || settings.value("saveKey") != key_settings.value("saveKey") ||
 				settings.value("recordKey") != key_settings.value("recordKey"))
 				hotkeys(settings);
+			else if (keys_held && config.background != save_registered)
+				register_missing_keys();
 #endif
-			if (capture)
-				capture->configure(config);
 		}
 		void publish_hud(bool available) const
 		{
@@ -197,6 +232,8 @@ namespace pbd::clips
 		}
 		explicit impl(gs_frame* parent) : window(parent)
 		{
+			// A press left over from the game before this one asks nothing of it.
+			take_requests();
 			switch (g_cfg.audio.provider)
 			{
 			case audio_provider::none: config.channels = 0; break;
@@ -209,14 +246,24 @@ namespace pbd::clips
 				config.channels = g_fxo->get<rsx_audio_backend>().get_channel_count();
 				break;
 			}
-			configure(settings());
+			QJsonObject initial;
+			config_file.changed(read_settings(initial));
+			configure(initial);
 			const auto state = update;
-			capture = std::make_shared<recorder>(config, [state](status value)
-				{
-					std::lock_guard lock(state->mutex);
-					state->latest = std::move(value);
-					state->changed = true;
-				});
+			if (!start_capture([&]
+					{
+						capture = std::make_shared<recorder>(config, [state](status value)
+							{
+								std::lock_guard lock(state->mutex);
+								state->latest = std::move(value);
+								state->changed = true;
+							});
+					},
+					[&]
+					{
+						publish_controls(initial);
+					}))
+				return;
 			auto& provider = g_fxo->get<utils::video_provider>();
 			if (provider.set_video_sink(capture, recording_mode::rpcs3))
 			{
@@ -231,13 +278,15 @@ namespace pbd::clips
 		}
 		~impl()
 		{
+			if (!capture)
+				return;
 			timer.stop();
 #ifdef _WIN32
 			release_keys();
 #endif
 			if (red_dot)
 				*red_dot = 0;
-			// Finishes a recording or a clip under way, whose file the launcher shows from the last status.
+			// Report only completed saves. A slow writer can outlive the window.
 			capture->stop();
 			hud::publish({});
 			std::lock_guard lock(update->mutex);
@@ -261,6 +310,11 @@ namespace pbd::clips
 			if (ready())
 				capture->toggle_recording();
 		}
+		void set_recording(bool on)
+		{
+			if (ready())
+				capture->set_recording(on);
+		}
 		// Writes the status file only when it does not hold the status: after a change, and again when the launcher had the
 		// file open at that moment or another game has written over it.
 		void write_status()
@@ -270,11 +324,10 @@ namespace pbd::clips
 			if (QFile held(output); held.open(QIODevice::ReadOnly) && held.read(status_text.size() + 1) == status_text)
 				return;
 			QSaveFile file(output);
-			if (file.open(QIODevice::WriteOnly))
-			{
-				file.write(status_text);
-				file.commit();
-			}
+			if (file.open(QIODevice::WriteOnly) && file.write(status_text) == status_text.size() && file.commit())
+				status_failed = false;
+			else if (!std::exchange(status_failed, true))
+				qWarning() << "Could not save clip status" << file.errorString();
 		}
 		void report(const status& state)
 		{
@@ -290,12 +343,13 @@ namespace pbd::clips
 		// The launcher's settings, looked at once a second, and the keys once more where another program had them.
 		void follow_settings()
 		{
-			const auto before = previous;
-			const auto latest = settings();
-			if (before != previous)
+			QJsonObject latest;
+			auto bytes = read_settings(latest);
+			const bool unreadable = !bytes && QFileInfo::exists(configuration);
+			if (config_file.changed(std::move(bytes), unreadable))
 				configure(latest);
 #ifdef _WIN32
-			else if (keys_shown)
+			else if (keys_held)
 				register_missing_keys();
 #endif
 			write_status();
@@ -334,19 +388,19 @@ namespace pbd::clips
 		{
 			publish_hud(state.available);
 			const auto now_ms = steady_ms();
-			const auto happened = toast_events.update(state.recording, state.saved, now_ms);
+			const auto happened = toast_events.update(state.recording, state.recorded, state.saved, now_ms);
 			hud::show(happened.kind, now_ms, happened.length_ms);
 			show_red_dot(state.recording);
 			worked |= state.available;
-			if (worked && !state.error.empty() && errors_told != state.errors)
-				rsx::overlays::queue_message(state.error, 2'000'000, {}, rsx::overlays::message_pin_location::top_right);
+			if (worked && errors_told != state.errors)
+				rsx::overlays::queue_message(state.last_error, 2'000'000, {}, rsx::overlays::message_pin_location::top_right);
 			errors_told = state.errors;
 			report(state);
 		}
 		void tick()
 		{
 #ifdef _WIN32
-			if (window_shown() != keys_shown)
+			if (keys_wanted() != keys_held)
 				hotkeys(key_settings);
 #endif
 			static constexpr unsigned reload_interval = 10;
@@ -373,6 +427,10 @@ namespace pbd::clips
 	{
 		m->record();
 	}
+	void controller::set_recording(bool on)
+	{
+		m->set_recording(on);
+	}
 	bool controller::available() const
 	{
 		std::lock_guard lock(m->update->mutex);
@@ -389,7 +447,7 @@ namespace pbd::clips
 		const auto* event = static_cast<MSG*>(message);
 		if (event->message == WM_HOTKEY && event->wParam == impl::save_id)
 		{
-			if (m->window_shown())
+			if (m->save_registered && m->config.background && m->window_shown())
 				save();
 			return true;
 		}

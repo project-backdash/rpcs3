@@ -1,14 +1,19 @@
 #include "pbd_test.h"
+#include "Emu/PBD/platform/pbd_directory_sync.h"
+#include "release_on_exit.h"
 #include "pbd_test_directory.h"
 
+#include "Emu/PBD/core/util/pbd_file_host.h"
 #include "Emu/PBD/core/util/pbd_numbered_files.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <semaphore>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -17,6 +22,134 @@
 
 using pbd::test::check;
 using namespace pbd::numbered_files;
+
+PBD_TEST(PbdNumberedFiles, AReplacementRetriesOnlyOneTransientDenial)
+{
+	struct outcome
+	{
+		bool denied;
+	};
+	for (const bool transient : {true, false})
+	{
+		unsigned calls = 0;
+		auto attempt = [&]
+		{
+			++calls;
+			return outcome{calls == 1 && transient};
+		};
+		const auto result = pbd::file_host::replace_file(attempt);
+		check(calls == (transient ? 2u : 1u) && !result.denied);
+	}
+	unsigned calls = 0;
+	pbd::file_host::replace_file([&]
+		{
+			++calls;
+			return outcome{true};
+		});
+	check(calls == 2);
+}
+
+PBD_TEST(PbdNumberedFiles, OnlyADeniedPlayerSaveWaitsForTheReaderToClose)
+{
+	using namespace std::chrono_literals;
+	using pbd::file_host::kept_through;
+	struct outcome
+	{
+		bool denied;
+	};
+	for (const auto hold : {0ms, 1ms, 5ms, 20ms, 45ms, 100ms})
+		for (const auto through : {kept_through::power_loss, kept_through::process_end})
+		{
+			auto elapsed = 0ms;
+			unsigned attempts = 0;
+			const auto result = pbd::file_host::replace_file([&]
+				{
+					++attempts;
+					return outcome{elapsed < hold};
+				},
+				through, [&](auto wait)
+				{
+					check(wait > 0ms);
+					elapsed += wait;
+				},
+				[&]
+				{
+					return elapsed;
+				});
+			if (through == kept_through::process_end || hold == 0ms)
+				check(elapsed == 0ms && attempts == (hold == 0ms ? 1u : 2u) && result.denied == (hold != 0ms));
+			else
+				check(result.denied == (hold > 50ms) && elapsed >= std::min(hold, 50ms) && elapsed <= 50ms);
+		}
+}
+
+PBD_TEST(PbdNumberedFiles, TimeSpentWritingAlsoCountsAgainstTheSaveRetryBudget)
+{
+	using namespace std::chrono_literals;
+	struct outcome
+	{
+		bool denied, failed;
+	};
+	for (const auto cost : {0ms, 43ms, 51ms})
+	{
+		auto elapsed = 0ms;
+		unsigned attempts = 0;
+		const auto result = pbd::file_host::replace_file([&]
+			{
+				check(elapsed <= 50ms);
+				++attempts;
+				elapsed += cost;
+				return outcome{attempts == 1, true};
+			},
+			pbd::file_host::kept_through::power_loss, [&](auto wait)
+			{
+				elapsed += wait;
+				check(elapsed <= 50ms);
+			},
+			[&]
+			{
+				return elapsed;
+			});
+		check(result.failed && attempts == (cost > 50ms ? 1u : 2u));
+	}
+	auto late = 0ms;
+	const auto denied = pbd::file_host::replace_file([&]
+		{
+			check(late == 0ms, "a late wakeup cannot start another write");
+			return outcome{true, true};
+		},
+		pbd::file_host::kept_through::power_loss, [&](auto)
+		{
+			late += 60ms;
+		},
+		[&]
+		{
+			return late;
+		});
+	check(denied.failed && late == 60ms);
+}
+
+PBD_TEST(PbdNumberedFiles, OnlyANoReplaceMoveCanSubstituteForMissingHardLinks)
+{
+	for (const auto failure : {std::errc::operation_not_supported, std::errc::operation_not_permitted,
+			 std::errc::file_exists, std::errc::io_error})
+	{
+		const bool unsupported = failure == std::errc::operation_not_supported || failure == std::errc::operation_not_permitted;
+		for (const bool taken : {false, true})
+		{
+			auto error = std::make_error_code(failure);
+			bool attempted = false;
+			const bool moved = pbd::file_host::move_if_link_unsupported(error, [&]
+				{
+					attempted = true;
+					return taken ? std::make_error_code(std::errc::file_exists) : std::error_code{};
+				});
+			check(attempted == unsupported && moved == (unsupported && !taken));
+			check(!unsupported ? error == failure : taken ? error == std::errc::file_exists :
+															!error);
+		}
+	}
+}
 
 PBD_TEST(PbdNumberedFiles, SlowReadsNeverHoldTheGameOrReturnAnotherSerial)
 {
@@ -50,7 +183,7 @@ PBD_TEST(PbdNumberedFiles, SlowReadsNeverHoldTheGameOrReturnAnotherSerial)
 	check(entered.load());
 	// The filesystem reader stays blocked throughout these production polls.
 	for (unsigned i = 0; i < 10000; ++i)
-		check(reader.poll(1).error == "unavailable");
+		check(reader.poll(1).error == "pending");
 	release.store(true);
 	const auto await = [&](std::uint64_t serial, std::string_view error = {})
 	{
@@ -115,25 +248,21 @@ PBD_TEST(PbdNumberedFiles, SlowPublicationNeverHoldsTheProducerOrOvertakesASeria
 PBD_TEST(PbdNumberedFiles, AnIdleWriterWakesForEveryRowAndForItsEnd)
 {
 	// The writer waits without a time limit, so a row or an end that did not wake it would never be seen.
-	for (unsigned pause = 0; pause < 3; ++pause)
+	std::vector<std::uint64_t> published;
 	{
-		std::vector<std::uint64_t> published;
-		{
-			background_writer<4> writer([&](std::uint64_t serial, const std::string&)
-				{
-					published.push_back(serial);
-					return publication_result{true, false, nullptr};
-				});
-			for (std::uint64_t serial = 1; serial <= 20; ++serial)
+		background_writer<4> writer([&](std::uint64_t serial, const std::string&)
 			{
-				check(writer.submit(serial, "row") && writer.flush(serial));
-				if (serial % 5 == 0)
-					std::this_thread::sleep_for(std::chrono::milliseconds(pause));
-			}
-			check(published.size() == 20 && writer.submit(21, "last"));
+				published.push_back(serial);
+				return publication_result{true, false, nullptr};
+			});
+		for (std::uint64_t serial = 1; serial <= 60; ++serial)
+		{
+			check(writer.submit(serial, "row") && writer.flush(serial));
+			check(published.size() == serial && published.back() == serial);
 		}
-		check(published.size() == 21 && published.back() == 21, "the end publishes what is still queued");
+		check(writer.submit(61, "last"));
 	}
+	check(published.size() == 61 && published.back() == 61, "the end publishes what is still queued");
 	background_writer<> unused([](std::uint64_t, const std::string&)
 		{
 			return publication_result{true, false, nullptr};
@@ -157,6 +286,18 @@ PBD_TEST(PbdNumberedFiles, FailedBackgroundPublicationCannotPublishALaterResult)
 	check(!writer.submit(4, "next result"));
 }
 
+PBD_TEST(PbdNumberedFiles, ASharingDenialRetriesTheInputsBeforeEndingTheStream)
+{
+	std::vector<std::string> attempts;
+	background_writer<> writer([&](std::uint64_t, const std::string& text)
+		{
+			attempts.push_back(text);
+			return attempts.size() == 1 ? publication_result{false, true} : publication_result{true, false, nullptr};
+		});
+	check(writer.submit(1, "inputs", 0, "stream end") && writer.flush(1));
+	check((attempts == std::vector<std::string>{"inputs", "inputs"}));
+}
+
 PBD_TEST(PbdNumberedFiles, AFileThatMayBeLostLeavesItsSerialToItsStandIn)
 {
 	std::vector<std::pair<std::uint64_t, std::string>> published;
@@ -175,16 +316,150 @@ PBD_TEST(PbdNumberedFiles, AFileThatMayBeLostLeavesItsSerialToItsStandIn)
 	check(!writer.flush(3) && std::string_view(writer.error()) == "event_write_failed" && published.size() == 2);
 }
 
+namespace
+{
+	struct drain_clock
+	{
+		static inline std::atomic<bool> flushing{false};
+		static inline std::chrono::steady_clock::time_point time{};
+		static auto now()
+		{
+			return time;
+		}
+		static void pause(std::chrono::milliseconds delay)
+		{
+			if (delay == std::chrono::milliseconds(1))
+			{
+				flushing.store(true);
+				flushing.notify_one();
+			}
+			else
+				time += delay;
+		}
+	};
+} // namespace
+
+PBD_TEST(PbdNumberedFiles, ASetKeepsTheExactBlockedSerialPastPatienceAndTheFinalDrain)
+{
+	using namespace std::chrono_literals;
+	for (const bool during_exit : {false, true})
+	{
+		drain_clock::time = {};
+		std::vector<std::pair<std::uint64_t, std::string>> written;
+		bool open = false;
+		{
+			background_writer<2, std::string, drain_clock> writer([&](std::uint64_t serial, const std::string& text)
+				{
+					if (!open)
+						return publication_result{false, false};
+					written.emplace_back(serial, text);
+					return publication_result{true};
+				},
+				until_stop, false);
+			check(writer.submit(4, "result"));
+			drain_clock::time += 24h;
+			writer.poll();
+			check(!writer.flush(4) && writer.retrying() && !writer.error() && written.empty());
+			check(writer.submit(5, "ready") && !writer.published(4));
+			open = true;
+			if (!during_exit)
+			{
+				writer.poll();
+				check(writer.published(4) && !writer.published(5));
+				check(writer.flush(5) && writer.flush(5));
+			}
+		}
+		check((written == decltype(written){{4, "result"}, {5, "ready"}}));
+	}
+}
+
+PBD_TEST(PbdNumberedFiles, AnOwnerPollCannotRestartTheHeadSerialDeadline)
+{
+	using namespace std::chrono_literals;
+	drain_clock::time = {};
+	unsigned attempts = 0;
+	background_writer<2, std::string, drain_clock> writer([&](std::uint64_t serial, const std::string& text)
+		{
+			++attempts;
+			check(serial == 1 && text == "receipt");
+			return publication_result{false, true, "denied"};
+		},
+		60s, false);
+	check(writer.submit(1, "receipt") && writer.submit(2, "consumed"));
+	check(attempts == 1 && !writer.error());
+	drain_clock::time += 59s;
+	writer.poll();
+	check(attempts == 2 && !writer.error());
+	drain_clock::time += 1s;
+	writer.poll();
+	check(writer.error() && std::string_view(writer.error()) == "denied" && attempts == 3);
+	check(!writer.flush(2));
+}
+
+PBD_TEST(PbdNumberedFiles, FinalDeliverySharesOneGraceAcrossReceiptsLeaveAndClose)
+{
+	using namespace std::chrono_literals;
+	for (const bool lasting : {false, true})
+	{
+		drain_clock::flushing = false;
+		drain_clock::time = {};
+		std::vector<std::string> written;
+		background_writer<2, std::string, drain_clock> writer([&](std::uint64_t serial, const std::string& text)
+			{
+				drain_clock::flushing.wait(false);
+				const auto elapsed = drain_clock::now().time_since_epoch();
+				if (elapsed < (serial == 1 ? 50ms : 100ms) || (serial == 2 && lasting))
+					return publication_result{false, true};
+				written.push_back(text);
+				return publication_result{true};
+			},
+			60s);
+		pbd::test::release_on_exit unblock([]
+			{
+				drain_clock::flushing.store(true);
+				drain_clock::flushing.notify_all();
+			});
+		check(writer.submit(1, "received") && writer.submit(2, lasting ? "leave" : "stopped"));
+		check(writer.flush(2) == !lasting);
+		check(written.size() == (lasting ? 1u : 2u) && written.front() == "received");
+		check(drain_clock::now().time_since_epoch() == (lasting ? final_grace : 100ms));
+	}
+}
+
+PBD_TEST(PbdNumberedFiles, ABlockedRetryKeepsItsSerialWhileTheNextRowQueues)
+{
+	using namespace std::chrono_literals;
+	using row = std::pair<std::uint64_t, std::string>;
+	std::vector<row> attempts;
+	std::binary_semaphore retrying{0}, resume{0};
+	background_writer<2> writer([&](std::uint64_t serial, const std::string& text)
+		{
+			attempts.emplace_back(serial, text);
+			if (attempts.size() == 1)
+				return publication_result{false, false, "event_publish_failed"};
+			if (attempts.size() == 2)
+			{
+				retrying.release();
+				resume.acquire();
+			}
+			return publication_result{true, false, nullptr};
+		},
+		60s);
+	check(writer.submit(1, "received"));
+	const bool tried_again = retrying.try_acquire_for(5s);
+	const bool queued = writer.submit(2, "consumed");
+	resume.release();
+	check(tried_again && queued && writer.flush(2));
+	check((attempts == std::vector<row>{{1, "received"}, {1, "received"}, {2, "consumed"}}));
+}
+
 PBD_TEST(PbdNumberedFiles, TransientPublicationKeepsTheAppliedCommand)
 {
 	auto now = std::chrono::steady_clock::time_point{};
 	unsigned attempts = 0, published = 0;
-	const std::string pending = "same command_applied serial and payload";
-	std::vector<std::string> writes;
 	const auto result = retry_publication([&]() -> publication_result
 		{
 			++attempts;
-			writes.push_back(pending);
 			if (attempts == 1)
 				return {false, true, "event_publish_failed"};
 			++published;
@@ -199,7 +474,6 @@ PBD_TEST(PbdNumberedFiles, TransientPublicationKeepsTheAppliedCommand)
 			return now;
 		});
 	check(result.published && attempts == 2 && published == 1);
-	check(writes.size() == 2 && writes[0] == writes[1]);
 	attempts = 0;
 	const auto failed = retry_publication([&]() -> publication_result
 		{
@@ -238,15 +512,15 @@ PBD_TEST(PbdNumberedFiles, ASeriesIsReadInTheOrderItWasWritten)
 		const auto next = [&]
 		{
 			const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-			auto text = received.next(std::chrono::steady_clock::now());
+			auto text = received.next();
 			while (text.error == "unavailable" && std::chrono::steady_clock::now() < until)
 			{
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-				text = received.next(std::chrono::steady_clock::now());
+				text = received.next();
 			}
 			return text;
 		};
-		check(received.next(std::chrono::steady_clock::now()).error == "unavailable" && received.taken() == 0);
+		check(received.next().error == "unavailable" && received.taken() == 0);
 		check(!sent.send("one") && !sent.send("two") && sent.sent() == 2 && sent.flush() && !sent.error());
 		check(std::filesystem::is_regular_file(folder.path / "note-2.txt"));
 		check(next().value == "one" && next().value == "one", "a file is returned until it is taken");
@@ -270,21 +544,107 @@ PBD_TEST(PbdNumberedFiles, AFileThatIsThereAlreadyIsKeptAndItsNumberIsNotUsed)
 	check(left == 1, "the unpublished text is not left behind");
 }
 
-PBD_TEST(PbdNumberedFiles, AFileIsDeniedForASecondBeforeItCountsAsUnreadable)
+PBD_TEST(PbdNumberedFiles, AFileAnotherProgramHoldsIsNotThereYet)
 {
 	const pbd::test::temporary_directory folder;
 	incoming_series received({folder.path, "note"}, false, 4);
-	const std::chrono::steady_clock::time_point start{};
 	// A folder under the file's name is denied to the reader on every system.
 	check(std::filesystem::create_directory(folder.path / "note-1.json"));
-	check(received.next(start).error == "unavailable" && received.next(start + std::chrono::milliseconds(999)).error == "unavailable");
-	check(received.next(start + std::chrono::seconds(1)).error == "read_failed");
+	check(received.next().error == "unavailable" && received.next().error == "unavailable");
 	check(std::filesystem::remove(folder.path / "note-1.json"));
 	std::ofstream(folder.path / "note-1.json") << "five5";
-	check(received.next(start + std::chrono::seconds(1)).error == "file_too_large");
+	check(received.next().error == "file_too_large");
 	std::ofstream(folder.path / "note-1.json") << "four";
-	check(received.next(start + std::chrono::seconds(1)).value == "four");
+	check(received.next().value == "four");
 	received.take();
 	check(std::filesystem::create_directory(folder.path / "note-2.json"));
-	check(received.next(start + std::chrono::seconds(5)).error == "unavailable", "the next file has a second of its own");
+	check(received.next().error == "unavailable");
+}
+
+PBD_TEST(PbdNumberedFiles, OnlyBackgroundSavesNeedADurableDirectoryEntry)
+{
+	using namespace pbd::file_host;
+	unsigned calls = 0;
+	const auto sync = [&]
+	{
+		return ++calls == 2;
+	};
+	check(directory_saved(kept_through::process_end, sync) && calls == 0);
+	check(!directory_saved(kept_through::power_loss, sync) && calls == 1);
+	check(directory_saved(kept_through::power_loss, sync) && calls == 2);
+}
+
+PBD_TEST(PbdNumberedFiles, AStalePortraitTemporaryDoesNotClaimTheFinalName)
+{
+	using namespace pbd::file_host;
+	const pbd::test::temporary_directory directory;
+	check(publish_serial(directory.path / "missing" / "event.pbd", "data") == serial_publication::failed);
+	const auto target = directory.path / "costume-77.jpg";
+	const auto stale = directory.path / "costume-77.jpg.tmp";
+	std::ofstream(stale) << "unfinished";
+	check(publish_serial(target, "first") == serial_publication::published);
+	check(publish_serial(target, "second") != serial_publication::published);
+	std::string text;
+	check((std::ifstream(target) >> text) && text == "first");
+	check((std::ifstream(stale) >> text) && text == "unfinished");
+	std::ofstream(directory.path / "event.pbd.tmp") << "pending";
+	check(publish_serial(directory.path / "event.pbd", "later") == serial_publication::next_serial);
+}
+
+namespace
+{
+	// How many files the launcher finds, and whether the inputs were among them, when the first `denied` writes are refused
+	// because another program holds the file. One write already repeats for 16 ms by itself (retry_publication).
+	std::vector<std::string> published_after(unsigned denied)
+	{
+		std::vector<std::string> out;
+		unsigned attempts = 0;
+		background_writer<> writer([&](std::uint64_t, const std::string& text)
+			{
+				if (++attempts <= denied)
+					return publication_result{false, true, "event_publish_failed"};
+				out.push_back(text);
+				return publication_result{true, false, nullptr};
+			},
+			std::chrono::seconds(60));
+		check(writer.submit(1, "inputs", 0, "stream end") && writer.submit(2, "game_result"));
+		// Not flush(): that is the end of a game, which cuts the patience short.
+		while (writer.available() != 256 && !writer.error())
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		check(!writer.error());
+		return out;
+	}
+} // namespace
+
+PBD_TEST(PbdNumberedFiles, AFileHeldForAMomentNeverEndsTheWatchersStream)
+{
+	// Held longer (three refusals and more) the inputs already arrive. Two refusals must not cost what three do not.
+	for (const unsigned denied : {0u, 1u, 2u, 3u, 4u})
+		check(published_after(denied) == std::vector<std::string>{"inputs", "game_result"}, "the inputs reach the watchers");
+}
+
+PBD_TEST(PbdNumberedFiles, AHardFailureAfterADenialStillAllowsTheStreamEnd)
+{
+	using namespace std::chrono_literals;
+	for (const bool sharing : {false, true})
+	{
+		drain_clock::time = {};
+		std::vector<std::pair<std::uint64_t, std::string>> written;
+		unsigned attempts = 0;
+		background_writer<2, std::string, drain_clock> writer([&](std::uint64_t serial, const std::string& text)
+			{
+				if (++attempts <= 2)
+					return publication_result{false, sharing};
+				if (text == "inputs")
+					return publication_result{false, false, "event_write_failed"};
+				written.emplace_back(serial, text);
+				return publication_result{true};
+			},
+			60s, false);
+		check(writer.submit(1, "inputs", 0, "stream end") && writer.submit(2, "game_result"));
+		check(written.empty() && attempts == 2);
+		drain_clock::time += 10ms;
+		check(writer.flush(2) && !writer.error());
+		check((written == std::vector<std::pair<std::uint64_t, std::string>>{{1, "stream end"}, {2, "game_result"}}));
+	}
 }

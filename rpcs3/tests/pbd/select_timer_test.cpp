@@ -2,7 +2,10 @@
 
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/match/pbd_select_timer.h"
+#include <map>
+#include <string>
 #include <string_view>
+#include <utility>
 
 using pbd::test::check;
 
@@ -55,6 +58,26 @@ namespace
 	};
 } // namespace
 
+PBD_TEST(PbdSelectTimer, DirectionsStayOutUntilTheQueuedPickReachesTheGame)
+{
+	const auto choosing = in_select(state_character, state_character);
+	for (u32 lead = 12; lead <= 36; ++lead)
+	{
+		for (const bool repick : {false, true})
+		{
+			timer pick;
+			check(repick ? pick.begin_repick(30, 0, 0) : pick.begin(30, 15, 0));
+			check(!pick.sample(0, choosing, 0));
+			// The lead can rise on the same boundary, after the filter has seen the press.
+			check(pick.sample(1, choosing, cross) == cross);
+			check(!pick.sample(2, choosing, 0, lead));
+			check(!pick.sample(1 + lead, choosing, left, lead));
+			check(!pick.sample(2 + lead, in_select(state_handicap, state_character), left, lead));
+			check(!pick.refusal());
+		}
+	}
+}
+
 PBD_TEST(PbdSelectTimer, InvalidCountdownsAreRefused)
 {
 	timer t;
@@ -64,14 +87,14 @@ PBD_TEST(PbdSelectTimer, InvalidCountdownsAreRefused)
 
 PBD_TEST(PbdSelectTimer, TheCharacterCountdownStartsAtTheSelectAndPressesAtZero)
 {
-	// Nothing counts before the select. The loading into it runs neutral input, so its samples are neutral too; an unverified
-	// or non-VS view passes the word through.
+	// Nothing counts before the select. The loading into it runs neutral input, so its samples are neutral too; an unreadable
+	// record cannot admit directions. A verified non-VS view passes the word through.
 	two_pcs p;
 	check(p.status(0, in_scene(2)).current == phase::waiting);
 	check((p.sample(0, in_scene(2), {left, right}) == std::array<u16, 2>{0, 0}));
 	view unread = in_select(3, 3);
 	unread.verified = false;
-	check((p.sample(1, unread, {left, right}) == std::array<u16, 2>{left, right}));
+	check((p.sample(1, unread, {left, right}) == std::array<u16, 2>{0, 0}));
 	view other = in_select(9, 9);
 	other.vs_mode = false;
 	check((p.sample(2, other, {left, right}) == std::array<u16, 2>{left, right}));
@@ -184,6 +207,24 @@ PBD_TEST(PbdSelectTimer, DirectionsStayOutWhileACostumePressIsInFlight)
 	// A held button is no new press: it opens no second window.
 	check(p.sample(20, in_select(3, 3), {square, 0})[0] == square);
 	check(p.sample(20 + confirm_flight_samples, in_select(3, 3), {square | right, 0})[0] == (square | right));
+}
+
+PBD_TEST(PbdSelectTimer, AConfirmationWithoutBothRecordsStillGuardsTheHandicap)
+{
+	timer clock;
+	check(clock.begin(30, 15, 0));
+	const auto grid = in_select(3, 3);
+	check(clock.sample(0, grid, 0, 20) == 0);
+	check(clock.sample(1, {}, cross | l1, 20) == cross);
+	check(clock.sample(2, grid, 0, 20) == 0);
+	check(clock.sample(18, grid, left, 20) == 0);
+	check(clock.sample(24, grid, left, 20) == 0);
+	check(clock.sample(25, grid, 0, 20) == 0);
+	check(clock.sample(26, grid, left, 20) == left);
+	check(clock.sample(27, {}, right, 20) == 0);
+	check(clock.sample(28, grid, right, 20) == 0);
+	check(clock.sample(29, grid, 0, 20) == 0);
+	check(clock.sample(30, grid, right, 20) == right);
 }
 
 PBD_TEST(PbdSelectTimer, TheStageCountdownPressesForTheStageOwnerOnly)
@@ -408,18 +449,22 @@ PBD_TEST(PbdSelectTimer, L1NeverReachesTheSelect)
 	check(r.pcs[0].begin_repick(30, 0, 1) && r.pcs[1].begin_repick(30, 1, 1));
 	check(r.sample(0, in_select(3, 3))[1] == 0);
 	check(r.sample(1, in_select(3, 3), {0, up | l1})[1] == up);
-	// A select scene whose records could not be verified passes the word through, without L1.
+	// Keep L1 and physical directions out even if the entire view or a handicap record is unavailable.
 	two_pcs u;
 	view unread = in_select(3, 3);
 	unread.verified = false;
 	unread.vs_mode = false;
-	check((u.sample(0, unread, {left | l1, l1}) == std::array<u16, 2>{left, 0}));
+	check(u.sample(0, in_select(3, 3))[0] == 0);
+	check((u.sample(1, {}, {left | l1, square | l1}) == std::array<u16, 2>{0, square}));
+	unread.state[0] = state_handicap;
+	check((u.sample(2, unread, {left | l1, right}) == std::array<u16, 2>{0, 0}));
+	check((u.sample(3, in_scene(17), {left | l1, l1}) == std::array<u16, 2>{left | l1, l1}));
 }
 
 PBD_TEST(PbdSelectTimer, ANewPressOfTheChooserWaitsForTheCostumePress)
 {
 	// A costume press still in flight: the chooser's next press stays out, as it could land in a later state of the select;
-	// the held press goes on. In any other selection that press reaches the game.
+	// the held press goes on. The same applies to an ordinary fighter pick.
 	two_pcs p;
 	check(p.pcs[0].begin_repick(30, 0, 0) && p.pcs[1].begin_repick(30, 1, 0));
 	check(p.sample(0, in_select(3, 3))[0] == 0);
@@ -431,7 +476,7 @@ PBD_TEST(PbdSelectTimer, ANewPressOfTheChooserWaitsForTheCostumePress)
 	check(p.sample(2 + confirm_flight_samples, in_select(3, 3), {circle, 0})[0] == circle);
 	two_pcs q;
 	check(q.sample(0, in_select(3, 3))[0] == 0);
-	check(q.sample(1, in_select(3, 3), {square, 0})[0] == square && q.sample(3, in_select(3, 3), {cross, 0})[0] == cross);
+	check(q.sample(1, in_select(3, 3), {square, 0})[0] == square && q.sample(3, in_select(3, 3), {cross, 0})[0] == 0);
 	// The even handicap still binds the kept player's record too.
 	view changed = in_select(3, 9);
 	changed.handicap[1] = 90;
@@ -460,4 +505,50 @@ PBD_TEST(PbdSelectTimer, TheSelectAfterAPlainRematchHasAFreshTimer)
 	clock.reset();
 	check(!arm_select(clock, 0, 15, 0) && !clock->selecting());
 	check(!arm_select(clock, 30, 15, 2) && !clock->selecting());
+}
+
+namespace
+{
+	// The Right player's select: each word runs `lead` boundaries after its sample, and a fresh Cross moves the state on.
+	// Returns the boundary at which the stage was taken, and the one at which its countdown ends.
+	std::pair<u32, u32> stage_taken(u32 lead, bool picks_fighter)
+	{
+		timer clock;
+		check(clock.begin(30, 15, 1));
+		std::map<u32, u16> queued;
+		u32 state = state_character;
+		u16 held = 0;
+		for (u32 source = 0; source < 6000; ++source)
+		{
+			view now;
+			now.verified = now.vs_mode = true;
+			now.scene = pbd::supported_game::scene::character_select;
+			now.state = {12, state};
+			now.stage_open = state == state_stage;
+			now.stage_owner = 1;
+			const u16 physical = picks_fighter && source >= 100 && source < 104 ? cross : u16{0};
+			queued[source + lead] = clock.sample(source, now, physical, lead);
+			const u16 word = queued.contains(source) ? queued[source] : u16{0};
+			if (word & ~held & cross)
+			{
+				if (state == state_stage)
+					return {source, *clock.stage_deadline()};
+				state = state == state_character ? state_handicap : state_stage;
+			}
+			held = word;
+		}
+		return {0, 1};
+	}
+} // namespace
+
+// Character select may queue up to 30 boundaries plus the throw break rule's own (pbd_phase_input.cpp).
+PBD_TEST(PbdSelectTimer, TheTimersOwnPressesNeverTakeTheStageBeforeItsCountdown)
+{
+	for (u32 lead = 0; lead <= 36; ++lead)
+		for (const bool picks_fighter : {true, false})
+		{
+			const auto [taken, deadline] = stage_taken(lead, picks_fighter);
+			check(taken >= deadline, "lead " + std::to_string(lead) + (picks_fighter ? ", own pick" : ", timed out") + ": taken at " +
+										 std::to_string(taken) + ", countdown ends at " + std::to_string(deadline));
+		}
 }

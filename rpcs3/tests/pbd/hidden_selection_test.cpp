@@ -1,7 +1,9 @@
 #include "pbd_test.h"
 
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
-#include "Emu/PBD/emulator/match/pbd_hidden_selection.h"
+#include "Emu/PBD/core/match/pbd_character_rule.h"
+#include "Emu/PBD/core/match/pbd_select_steering.h"
+#include "Emu/PBD/core/match/pbd_selection_reader.h"
 #include "Emu/PBD/core/display/pbd_game_overlay.h"
 #include "select_tables_fixture.h"
 
@@ -109,6 +111,7 @@ PBD_TEST(PbdHiddenSelection, NoRouteLeadsThroughABannedBoss)
 
 PBD_TEST(PbdHiddenSelection, RowsAndNeighborsTheTablesLackAreRefused)
 {
+	// One PC still has Jinpachi locked. The broken grid and missing costume below simulate inconsistent game tables.
 	const auto mapping = pbd::test::select_tables();
 	const auto boss_locked = locked_boss_tables();
 	auto unsupported = boss_locked;
@@ -218,6 +221,7 @@ PBD_TEST(PbdHiddenSelection, TheStageOwnerIsSteeredToTheStage)
 
 PBD_TEST(PbdHiddenSelection, AnUnexpectedRecordStateStopsTheSelection)
 {
+	// These are injected record bytes outside the supported route. No player command is known to reach them here.
 	const auto mapping = pbd::test::select_tables();
 	for (const auto bad_state : {2u, 7u, 16u, 17u, 18u, 19u, 20u, 23u})
 	{
@@ -231,6 +235,7 @@ PBD_TEST(PbdHiddenSelection, AnUnexpectedRecordStateStopsTheSelection)
 
 PBD_TEST(PbdHiddenSelection, LoadingScenesPassAndAnotherStageIsRefused)
 {
+	// The lobby agreed on stage 17 but the fight actually loaded stage 18.
 	const auto mapping = pbd::test::select_tables();
 	driver test;
 	check(test.begin({12, 32, 17, 3, 0}, mapping, 0));
@@ -252,6 +257,7 @@ PBD_TEST(PbdHiddenSelection, LoadingScenesPassAndAnotherStageIsRefused)
 
 PBD_TEST(PbdHiddenSelection, AnUnexpectedSceneStopsTheSelection)
 {
+	// The game left the VS route before the agreed fight. These scene IDs are synthetic, including a pending-scene sentinel.
 	const auto mapping = pbd::test::select_tables();
 	for (const auto scene : {15u, 18u, 39u, 44u})
 	{
@@ -265,17 +271,48 @@ PBD_TEST(PbdHiddenSelection, AnUnexpectedSceneStopsTheSelection)
 
 PBD_TEST(PbdHiddenSelection, AStageMissingFromTheListIsRefused)
 {
+	// Simulate a truncated list during a fixed pick. A normal boss-stage repick has 0x23 and succeeds below.
 	const auto mapping = pbd::test::select_tables();
 	driver test;
 	check(test.begin({12, 32, 0x25, 3, 0}, mapping, 0));
 	auto now = selecting();
 	now.state = 13;
+	now.new_stages = {17, 18};
+	check(test.sample(0, now, 0xffff) == 0 && !test.healthy());
+	check(std::string_view(test.error()) == "selection_stage_unavailable");
+}
+
+PBD_TEST(PbdHiddenSelection, ACharacterChangeOnTheBossStageTakesItFromTheList)
+{
+	// The list holds the boss stage as 0x23.
+	const auto mapping = pbd::test::select_tables();
+	driver test;
+	check(test.begin({81, 32, 0x25, 3, 1, 0u}, mapping, 0));
+	auto now = selecting(1);
+	now.state = 13;
+	now.stage_owner = 1;
 	now.new_stages = {17, 18, 0x23};
-	check(test.sample(0, now, 0xffff) == 0 && !test.healthy()); // a stage missing from the list is not guessed at
+	now.stage_cursor = 1;
+	check(test.sample(0, now, 0) == pbd::pad_bits::right && test.healthy());
+	now.stage_cursor = 2;
+	check(test.sample(24, now, 0) == pbd::pad_bits::cross && test.healthy());
+	now.scene = 17;
+	now.applied_verified = true;
+	now.applied_left = 81;
+	now.applied_right = 32;
+	now.applied_rounds = 3;
+	for (const u32 stage : {0x23u, 0x25u, 17u})
+	{
+		auto loaded = test;
+		now.applied_stage = stage;
+		check(loaded.sample(25, now, 0) == 0);
+		check(loaded.healthy() == (stage != 17) && loaded.complete() == (stage != 17));
+	}
 }
 
 PBD_TEST(PbdHiddenSelection, AnotherFighterThanPickedIsRefused)
 {
+	// The left player chose row 12 in the lobby but the game committed row 13.
 	const auto mapping = pbd::test::select_tables();
 	driver test;
 	check(test.begin({12, 32, 17, 3, 0}, mapping, 0));
@@ -291,6 +328,7 @@ PBD_TEST(PbdHiddenSelection, AnotherFighterThanPickedIsRefused)
 
 PBD_TEST(PbdHiddenSelection, ASelectThatNeverEndsTimesOut)
 {
+	// The fixed picker keeps sending buttons but the native cursor never advances.
 	const auto mapping = pbd::test::select_tables();
 	driver test;
 	check(test.begin({12, 32, 17, 3, 0}, mapping, 0));
@@ -300,6 +338,7 @@ PBD_TEST(PbdHiddenSelection, ASelectThatNeverEndsTimesOut)
 
 PBD_TEST(PbdHiddenSelection, ALoadThatNeverEndsTimesOut)
 {
+	// A fixed pick never reaches battle. Only a repick receives the additional VS load credits below.
 	const auto mapping = pbd::test::select_tables();
 	driver test;
 	check(test.begin({12, 32, 17, 3, 0}, mapping, 0));
@@ -309,8 +348,76 @@ PBD_TEST(PbdHiddenSelection, ALoadThatNeverEndsTimesOut)
 	check(test.sample(3601, now, 0xffff) == 0 && !test.healthy() && !test.complete());
 }
 
+PBD_TEST(PbdHiddenSelection, TheLastLoadingTickCanDeliverTheAgreedFight)
+{
+	for (const bool correct : {true, false})
+	{
+		driver test;
+		check(test.begin({12, 32, 17, 3, 0}, pbd::test::select_tables(), 0));
+		auto now = selecting();
+		now.scene = pbd::supported_game::scene::round_load;
+		check(test.sample(selection_samples, now, 0xffff) == 0 && test.healthy() && !test.complete());
+		now.scene = pbd::supported_game::scene::round_play;
+		now.applied_verified = true;
+		now.applied_left = 12;
+		now.applied_right = 32;
+		now.applied_stage = correct ? 17u : 18u;
+		now.applied_rounds = 3;
+		check(test.sample(selection_samples + 1, now, 0xffff) == 0);
+		check(test.complete() == correct && test.healthy() == correct);
+	}
+}
+
+PBD_TEST(PbdHiddenSelection, BothSidesOfARepickCanWaitThroughTheLoadsAroundTheVSScreen)
+{
+	const auto mapping = pbd::test::select_tables();
+	constexpr u32 first = 5700, countdown = 30 * 60, wait = 120 * 60;
+	for (const u32 role : {0u, 1u})
+	{
+		driver test;
+		check(test.begin({12, 32, 17, 3, role, 1u, selection_samples + countdown}, mapping, first));
+		auto now = selecting(role);
+		test.sample(first, now, 0, &mapping);
+		u32 source = first + countdown;
+		for (const auto scene : {pbd::supported_game::scene::pre_vs_load, pbd::supported_game::scene::pre_battle_load})
+		{
+			now.scene = scene;
+			check(test.sample(source, now, 0xffff) == 0 && test.healthy());
+			source += wait;
+			check(test.sample(source, now, 0xffff) == 0 && test.healthy(), "the selector ended a load before the gate");
+			now.scene = pbd::supported_game::scene::none;
+			check(test.sample(++source, now, 0xffff) == 0 && test.healthy());
+			++source;
+		}
+		now.scene = pbd::supported_game::scene::round_play;
+		now.applied_verified = true;
+		now.applied_left = 12;
+		now.applied_right = 77;
+		now.applied_stage = 17;
+		now.applied_rounds = 3;
+		check(test.sample(source, now, 0xffff) == 0 && test.complete());
+	}
+}
+
+PBD_TEST(PbdHiddenSelection, RevisitingTheSameGateDoesNotRenewARepick)
+{
+	// Simulate a loader cycling through the same screen after a character change.
+	driver test;
+	constexpr u32 wait = 120 * 60, limit = selection_samples + 30 * 60;
+	check(test.begin({12, 32, 17, 3, 0, 1u, limit}, pbd::test::select_tables(), 0));
+	auto now = selecting();
+	now.scene = pbd::supported_game::scene::pre_vs_load;
+	check(test.sample(0, now, 0xffff) == 0 && test.healthy());
+	now.scene = pbd::supported_game::scene::none;
+	check(test.sample(wait, now, 0xffff) == 0 && test.healthy());
+	now.scene = pbd::supported_game::scene::pre_vs_load;
+	check(test.sample(wait + 1, now, 0xffff) == 0 && test.healthy());
+	check(test.sample(wait + limit + 1, now, 0xffff) == 0 && std::string_view(test.error()) == "selection_timeout");
+}
+
 PBD_TEST(PbdHiddenSelection, TheTimeLimitCountsFromTheFirstSource)
 {
+	// A later game stalls in the loader. Earlier games must spend none of this selection allowance.
 	const auto mapping = pbd::test::select_tables();
 	driver test;
 	check(test.begin({12, 32, 17, 3, 0}, mapping, 8624));
@@ -463,6 +570,7 @@ PBD_TEST(PbdHiddenSelection, TheChooserCannotLoadASave)
 
 PBD_TEST(PbdHiddenSelection, ARepickNeedsAKeptRowARealSideAndTime)
 {
+	// The opponent must be able to keep their fighter. Side 2 and a zero budget are malformed requests, outside normal play.
 	const auto mapping = pbd::test::select_tables();
 	// Only the kept row must resolve, and only a real side can choose.
 	driver unavailable_kept;
@@ -473,4 +581,61 @@ PBD_TEST(PbdHiddenSelection, ARepickNeedsAKeptRowARealSideAndTime)
 	check(std::string_view(outside.error()) == "selection_request_unsupported");
 	driver no_time;
 	check(!no_time.begin({12, 32, 17, 3, 0, 1u, 0}, mapping, 0));
+}
+
+// A second layout keeps the two cursors together and writes the result in stage, right, left order.
+PBD_TEST(PbdHiddenSelection, ACompactLayoutSteersAndVerifiesTheSamePicks)
+{
+	struct compact_reader
+	{
+		std::array<u32, 2> cursors{14, 23};
+		std::array<u32, 3> result{17, 31, 12};
+		bool fighting = false;
+
+		std::optional<observation> operator()(u32 role) const
+		{
+			observation seen;
+			seen.verified = true;
+			seen.mode = 4;
+			seen.grid_mode = 1;
+			seen.subscene = 44;
+			seen.pad_role = role;
+			if (!fighting)
+			{
+				seen.scene = 3;
+				seen.state = 3;
+				seen.cursor = cursors[role];
+				seen.base_character = role ? 11 : 5;
+			}
+			else
+			{
+				seen.scene = 17;
+				seen.applied_verified = true;
+				seen.applied_stage = result[0];
+				seen.applied_right = result[1];
+				seen.applied_left = result[2];
+				seen.applied_rounds = 3;
+			}
+			return seen;
+		}
+	};
+	const auto mapping = pbd::test::select_tables();
+	for (bool wrong : {false, true})
+	{
+		driver test;
+		check(test.begin({12, 31, 17, 3, 1}, mapping, 0));
+		compact_reader layout;
+		observation_pass<compact_reader> select;
+		check(!select.get(2));
+		const auto* right = select.get(1);
+		check(right && test.sample(0, *right, 0, &mapping) == pbd::pad_bits::cross);
+		layout.fighting = true;
+		if (wrong)
+			layout.result[1] = 32;
+		check(select.get(1, layout) == right && right->scene == 3);
+		observation_pass<compact_reader> fight;
+		const auto* applied = fight.get(1, layout);
+		check(applied && test.sample(1, *applied, 0xffff) == 0);
+		check(test.complete() == !wrong && test.healthy() == !wrong);
+	}
 }

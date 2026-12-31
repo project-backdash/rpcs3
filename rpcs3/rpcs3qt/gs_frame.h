@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-27.
 #pragma once
 
 #include "shortcut_handler.h"
@@ -124,6 +125,9 @@ protected:
 	void mouseDoubleClickEvent(QMouseEvent* ev) override;
 
 	display_handle_t handle() const override;
+#ifdef HAVE_X11
+	unsigned long x11_window_id() const override { return static_cast<unsigned long>(winId()); }
+#endif
 
 	void flip(draw_context_t context, bool skip_frame = false) override;
 	int client_width() override;

@@ -85,6 +85,7 @@ namespace pbd::correction_journal
 	public:
 		void copy(std::uint64_t at, std::string_view part) noexcept
 		{
+			assert(part.size() <= Capacity);
 			if (part.empty())
 				return;
 			const auto offset = static_cast<std::size_t>(at % Capacity);
@@ -96,6 +97,7 @@ namespace pbd::correction_journal
 
 		record_view view(std::uint64_t at, std::size_t size) const noexcept
 		{
+			assert(size <= Capacity);
 			const auto offset = static_cast<std::size_t>(at % Capacity);
 			const auto n = std::min(size, Capacity - offset);
 			return {{bytes.data() + offset, n}, {bytes.data(), size - n}};

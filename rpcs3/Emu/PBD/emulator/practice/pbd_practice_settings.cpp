@@ -8,6 +8,29 @@ namespace practice_rows = pbd::practice::practice_rows;
 namespace restart_rows = pbd::practice::restart_rows;
 using pbd::practice::training_mode;
 
+namespace pbd::session_runtime
+{
+	// The rows of both training modes: Training Mode and Input Delay Frames.
+	struct shared_page
+	{
+		dummy_settings settings;
+		pbd::practice::training_mode& training_mode;
+		pbd::practice::input_delay& input_delay;
+		practice_menu_state& menu;
+		const bool& pause_valid;
+		const u32 row;
+
+		std::optional<settings_line> find() const;
+
+	private:
+		choice_list training_mode_choices();
+		void choose_training_mode(u32 option);
+		std::string training_mode_waits();
+		choice_list input_delay_choices();
+		void choose_input_delay(u32 option);
+	};
+} // namespace pbd::session_runtime
+
 namespace
 {
 	// Restart Position's choices in menu order; the placement enum also has the round-start value the menu never offers.
@@ -137,9 +160,9 @@ auto pbd::session_runtime::restart_page::find() const -> std::optional<settings_
 	static constexpr page_line<restart_page> rows[]{
 		{restart_rows::position, "Restart Position", "Where Restart puts both fighters.",
 			&restart_page::position_choices, &restart_page::choose_position},
-		{restart_rows::dummy_direction, "Dummy Direction", "Which way the dummy faces after every Restart.",
+		{restart_rows::dummy_direction, "Dummy Direction", "Which way the dummy faces on Restart, except at a remembered position.",
 			&restart_page::direction_choices, &restart_page::choose_direction},
-		{restart_rows::switch_positions, "Switch Positions", "Whether you and the dummy trade places at every Restart.",
+		{restart_rows::switch_positions, "Switch Positions", "Whether you and the dummy trade places on Restart, except at a remembered position.",
 			&restart_page::switch_choices, &restart_page::choose_switch},
 	};
 	return find_line(*this, rows);

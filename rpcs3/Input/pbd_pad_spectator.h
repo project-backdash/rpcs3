@@ -12,6 +12,45 @@ class PadHandlerBase;
 
 namespace pbd::pads
 {
+	struct watch_focus
+	{
+		bool focused = false;
+		u16 withheld = 0, dpad_withheld = 0;
+
+		std::pair<u16, u16> sample(bool active, u16 word, u16 dpad)
+		{
+			if (!active)
+			{
+				focused = false;
+				return {};
+			}
+			if (!focused)
+			{
+				focused = true;
+				withheld = word;
+				dpad_withheld = dpad;
+			}
+			withheld &= word;
+			dpad_withheld &= dpad;
+			return {static_cast<u16>(word & ~withheld), static_cast<u16>(dpad & ~dpad_withheld)};
+		}
+	};
+
+	struct watch_pad
+	{
+		watch_focus focus;
+		std::pair<u16, u16> last{};
+
+		std::pair<u16, u16> sample(bool connected, bool fresh, std::pair<u16, u16> shown)
+		{
+			if (!connected)
+				*this = {};
+			else if (fresh)
+				last = focus.sample(true, shown.first, shown.second);
+			return last;
+		}
+	};
+
 	// Spectating (Emu/PBD/core/match/pbd_spectator_ui.h): the watcher's controllers, polled through handler instances of its own
 	// (player_handlers, pbd_pad_takeover.h), each read with its handler's default
 	// mapping. The session input callback reads the word for the watcher's screen only; the spectator's game ports stay virtual and
@@ -46,13 +85,12 @@ namespace pbd::pads
 				std::vector<std::string> devices;
 				// What each listed pad showed at its last read with data: a pad with nothing new since (SDL between two of its events)
 				// still holds it, so a held button never reads as a release and then as a second press.
-				std::map<std::string, std::pair<u16, u16>> held;
+				std::map<std::string, watch_pad> held;
 			};
 			std::vector<family> families;
 			bool ready = false;
 			// Whether the game window had the focus at the last poll, and the buttons held when it took it, kept out until released.
-			bool focused = false;
-			u16 withheld = 0, dpad_withheld = 0;
+			watch_focus focus;
 			u64 next_poll_ms = 0, next_list_ms = 0;
 		};
 		void prepare_handlers();

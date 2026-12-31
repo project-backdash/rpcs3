@@ -1,8 +1,8 @@
 #include "stdafx.h"
 #include "pbd_function_hook_event.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/PBD/core/game/pbd_random_caller.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
-#include "Emu/PBD/core/session/pbd_session_policy.h"
 #include "Emu/PBD/emulator/game/pbd_supported_executable.h"
 
 namespace pbd::fn_hook::detail
@@ -75,9 +75,12 @@ namespace pbd::fn_hook::detail
 						value = vm::read64(at);
 						return true;
 					});
-				if (c.mt_in_fight[caller]++ == 0)
-					pbd_fn_log.error(
-						"Mersenne Twister drawn in a fight (tick %u, caller 0x%x): its state differs between PCs by design", current_tick.load(), caller);
+				pbd::try_optional([&]
+					{
+						if (c.mt_in_fight[caller]++ == 0)
+							pbd_fn_log.error(
+								"Mersenne Twister drawn in a fight (tick %u, caller 0x%x): its state differs between PCs by design", current_tick.load(), caller);
+					});
 			}
 		}
 	}
@@ -94,7 +97,7 @@ namespace pbd::fn_hook::detail
 
 	void random_event::seed_mobs()
 	{
-		if (address == pbd::session_policy::stage_check_end && c.stage_sync && c.match_seed_set)
+		if (address == session_sites.stage_check_end && c.stage_sync && c.match_seed_set)
 		{
 			initialize_wolf_motion(ppu);
 			// Mob batch sync (see random_state::epoch). Only outside the battle; an unreadable scene counts as the battle.
@@ -107,8 +110,11 @@ namespace pbd::fn_hook::detail
 			}
 			const u32 tick = current_tick.load();
 			const libc_random generator(ppu);
-			if (!pbd::supported_game::battle_scene(scene) && stage_controllers.size() < 4096)
-				stage_controllers.push_back(static_cast<u32>(ppu.gpr[3]));
+			if (!pbd::supported_game::battle_scene(scene) && !running.controllers_incomplete)
+				running.controllers_incomplete = stage_controllers.size() >= 4096 || !pbd::try_optional([&]
+					{
+						stage_controllers.push_back(static_cast<u32>(ppu.gpr[3]));
+					});
 			if (const u32 batch = !pbd::supported_game::battle_scene(scene) && generator.writable() ? c.epoch.mobs.open(tick) : 0u)
 			{
 				const u32 seed = pbd::stage_sync::mob_batch_seed(c.match_seed_base, c.epoch.match_seeds, batch);
@@ -120,7 +126,7 @@ namespace pbd::fn_hook::detail
 
 	void random_event::seed_stage()
 	{
-		if (address == pbd::session_policy::stage_check_start && c.stage_sync && c.match_seed_set)
+		if (address == session_sites.stage_check_start && c.stage_sync && c.match_seed_set)
 		{
 			// Stage sync (see random_state::stage_sync). Only on the exit frame of the load before the battle.
 			const u32 scene = word_or(pbd::supported_game::scene_address, pbd::supported_game::scene::none);
@@ -140,7 +146,7 @@ namespace pbd::fn_hook::detail
 
 	void random_event::reseed_match()
 	{
-		if (address == pbd::session_policy::reseed_hook)
+		if (address == session_sites.reseed)
 		{
 			// Match seed (see random_state::match_seed_set), at the stock match-start reseed; `kind` is the mode reseeding (VS 2, arcade 8).
 			const u32 kind = static_cast<u32>(ppu.gpr[26]);

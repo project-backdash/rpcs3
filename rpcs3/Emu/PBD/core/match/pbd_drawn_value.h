@@ -30,6 +30,7 @@ namespace pbd
 		{
 			return m_revision.load(std::memory_order_acquire);
 		}
+		// The callback holds this object's lock. It must neither reenter the object nor retain a reference to its value.
 		// What `from` takes out of the value, without a copy of the rest.
 		template <typename Take>
 		auto read(Take&& from) const

@@ -5,11 +5,13 @@
 #include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_session.h"
 #include "Emu/PBD/emulator/practice/pbd_dummy_move_runtime.h"
-#include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
 #include "Emu/PBD/core/practice/pbd_practice_frame_calculator.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_start.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/emulator/session/pbd_emulation_stop.h"
+#include "Emu/PBD/core/util/pbd_json.h"
+
+#include <string>
 
 using namespace pbd::session_runtime;
 
@@ -31,7 +33,7 @@ replay_control_result pbd::session_runtime::boundary::practice_controls_at(u32 i
 	steps.observe_frame();
 	steps.practice.dummy.stop_full_take(index);
 	steps.read_pad();
-	if (end_failed_restore())
+	if (end_failed_restore() || engine.session.pending_end == user_stopped)
 		return replay_control_result::stopped;
 	// Offense with a Movement: the dummy moves on its own, all the time or after the counted contacts; a chosen Dummy
 	// Action plays instead.
@@ -50,7 +52,6 @@ replay_control_result pbd::session_runtime::boundary::practice_controls_at(u32 i
 	if (guest_called)
 		practice.left_boundary(read_practice_pause());
 	steps.report_walls();
-	steps.lesson_boundary();
 	steps.update_dummy_moves();
 	if (practice.dummy.audio_muted)
 	{
@@ -133,43 +134,6 @@ void pbd::session_runtime::practice_control_steps::log_select(u32 index)
 	}
 }
 
-void pbd::session_runtime::practice_control_steps::trace_pad(u16 host, u16 pad, u16 pressed)
-{
-	if (!practice.quiet && (host != practice.host_pad_prev || pad != practice.dummy.pad_prev))
-		practice.dummy.log(pbd::practice::pad::trace({index, host, pad, pressed, static_cast<u32>(practice.dummy.state),
-			practice.menu.open, pbd::practice::input_claim().load(std::memory_order_acquire), run.overlay.claim,
-			practice.dummy.ignore_until_release, run.ignore_pad_until_release,
-			replays.playback.takeover.keyframe.valid, run.in_match}));
-	practice.host_pad_prev = host;
-}
-
-void pbd::session_runtime::practice_control_steps::log_health()
-{
-	if (session_clock::now() < practice.health_next || practice.quiet)
-		return;
-	practice.health_next = session_clock::now() + std::chrono::seconds(1);
-	const auto observed = read_practice_pause();
-	u32 mode = 0, battle_counter = 0;
-	read_word(pbd::supported_game::game_mode_address, mode);
-	read_word(battle_counter_addresses[battle_counter::inputs_used], battle_counter);
-	practice.dummy.log(practice_row("practice_health", index)
-			.integer("pause_word", observed.paused ? 1u : 0u)
-			.boolean("pause_read", observed.valid)
-			.integer("session_mode", mode)
-			.integer("native_pause_state", observed.blocked)
-			.integer("native_pause_request", observed.request)
-			.integer("native_menu_state", observed.menu)
-			.integer("practice_counter", observed.counter)
-			.integer("battle_counter", battle_counter)
-			.boolean("in_match", run.in_match)
-			.integer("menu_page", practice.menu.page)
-			.integer("dummy_state", static_cast<u32>(practice.dummy.state))
-			.integer("dummy_pending_frames", static_cast<u32>(practice.dummy.pending.words.size()))
-			.integer("input_leaks", practice.input_leaks)
-			.integer_array("history", std::array{practice.view.inputs[0].count, practice.view.inputs[1].count})
-			.line());
-}
-
 // Ends Practice: keeps what its memory holds, closes the menu and the game.
 void pbd::session_runtime::practice_control_steps::leave()
 {
@@ -180,13 +144,25 @@ void pbd::session_runtime::practice_control_steps::leave()
 	close_practice_game();
 }
 
+void pbd::session_runtime::practice_control_steps::report_fault(const char* reason)
+{
+	if (run.overlay.enabled && !practice_store::commit_fault(run.overlay.dir, reason))
+		pbd_session_log.warning("Practice: could not write practice-ended.json (%s).", reason);
+}
+
 // Runs the calls into the game that Practice's menu has queued, its sounds before its one request, while the game stands in the
 // pause Practice asked for. guest_called tells whether any ran. Stops the run when a stage load began and could not go on.
 std::optional<replay_control_result> pbd::session_runtime::practice_control_steps::native_calls(bool& guest_called)
 {
 	const bool owned = practice.menu.open || practice.dummy.state == dummy_state::confirm ||
 	                   practice.dummy.ignore_until_release || practice.pause.resume_native || store().holds_pause();
-	return game_call_runner{practice.native, pause_menu(), ppu}.run(owned, guest_called);
+	const auto result = game_call_runner{practice.native, pause_menu(), ppu, practice.reactions}.run(owned, guest_called);
+	if (result == replay_control_result::stopped)
+	{
+		report_fault("stage_load_partial");
+		close_practice_game();
+	}
+	return result;
 }
 
 // The dummy's row in the game's table of characters and costumes. The dummy is always the second fighter, because Practice is
@@ -211,7 +187,7 @@ std::optional<std::array<u32, pbd::practice::game_option_count>> pbd::session_ru
 	for (u32 i = 0; i < values.size(); ++i)
 		if (!read_word(native.practice + game_address::practice_option::committed[i], values[i]) || values[i] > pbd::practice::game_option_maximum[i])
 			return std::nullopt;
-	if (game.route.controlled && values[0] == game.route.written[0])
+	if (game.route.controlled() && values[0] == game.route.written[0])
 		values[0] = game.route.action[0];
 	if (reactions.counter_hit.random)
 		values[1] = 0;

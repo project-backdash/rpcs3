@@ -42,7 +42,7 @@ namespace pbd::replay_carry
 	bool read_com_bank(u32 slot, u32& bank, u16& style);
 	bool read_opponent_com_bank(u32 side, u32& bank, u16& style);
 	// Both active banks as seen from one side, plus the verified fixed images that stay resident behind an alternate image.
-	replay_bank_offset::banks read_bank_bases(u32 side);
+	replay_bank_offset::banks read_bank_bases(u32 side, u32 reaction_field = 0);
 	std::optional<game_values> capture_game_values(ppu_thread& owner, u64 generation) noexcept;
 	bool read_descriptor_derived_flag(ppu_thread& owner, u64 generation, u8& out) noexcept;
 	bool apply_descriptor_derived_flag(ppu_thread& owner, u64 generation, u8 saved) noexcept;

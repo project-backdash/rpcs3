@@ -117,29 +117,24 @@ namespace pbd::practice::dummy_move
 			return true;
 		}
 
-		// The launcher's move picker reads the list and the moves that are on from a file, and writes its choice to another.
+		// The launcher takes a list older than four seconds for one of a game that has stopped, so it is written again even
+		// when nothing changed.
 		void publish_picker(runtime& current, practice_store::writer& files)
 		{
 			const auto root = pbd::configuration::current().local_path("PBD_MENU_CHANNEL");
 			if (root.empty())
 				return;
-			current.link.root = root.parent_path() / "moves";
 			const auto now = std::chrono::steady_clock::now();
-			if (now >= current.next_poll)
-			{
-				current.next_poll = now + std::chrono::milliseconds(100);
-				if (current.link.poll(current.picker))
-					current.next_publish = {};
-			}
 			if (now >= current.next_publish)
 			{
 				current.next_publish = now + std::chrono::milliseconds(500);
 				const auto player_row = guest_memory::halfword(game_address::actor(1 - current.identity.port) + pbd::actor_field::row);
-				const auto text = current.link.status(current.picker, player_row);
-				files.submit(current.link.root / "status.json", [text]
+				const auto text = picker_status(current.picker, current.reactions, player_row);
+				files.submit(root.parent_path() / "moves" / "status.json", [text]
 					{
 						return text;
-					});
+					},
+					practice_store::commit_text);
 			}
 		}
 
@@ -235,12 +230,12 @@ namespace pbd::practice::dummy_move
 		if (!current.live || defender != current.identity.port)
 			return;
 		current.contacts.applied(counter, guard);
-		if (!current.react_allowed || !current.link.reactions.enabled())
+		if (!current.react_allowed || !current.reactions.enabled())
 			return;
 		current.play.stop();
 		current.recovery.reset();
 		current.contact_counter = counter;
-		current.selections.applied_contact(counter, guard ? contact::guard : contact::hit, current.link.reactions, [&](u32 id)
+		current.selections.applied_contact(counter, guard ? contact::guard : contact::hit, current.reactions, [&](u32 id)
 			{
 				return lookup(current, id);
 			},
@@ -281,7 +276,7 @@ namespace pbd::practice::dummy_move
 	{
 		// Contact callbacks use the latest gate even when no readable Practice boundary follows.
 		current.requested_gate = requested_gate;
-		if (!files || !now.live || now.port > 1 || !pbd::practice::native::boundary_readable(ppu))
+		if (!now.live || now.port > 1 || !pbd::practice::native::boundary_readable(ppu))
 		{
 			current.live = false;
 			current.play.stop();
@@ -316,12 +311,14 @@ namespace pbd::practice::dummy_move
 		current.counter = now.counter;
 		current.live = true;
 		current.react_allowed = now.react_allowed;
-		if (current.play.active() && now.counter - current.contact_counter > stale_contact_frames)
+		// A reaction the game has taken plays to its end, however long its recording is.
+		if (current.play.stale(now.counter - current.contact_counter, stale_contact_frames))
 			reset_playback(current);
-		publish_picker(current, *files);
-		if (current.configured != current.link.reactions || current.configured_gate != current.requested_gate)
+		if (files)
+			publish_picker(current, *files);
+		if (current.configured != current.reactions || current.configured_gate != current.requested_gate)
 		{
-			current.configured = current.link.reactions;
+			current.configured = current.reactions;
 			current.configured_gate = current.requested_gate;
 			reset_playback(current);
 		}

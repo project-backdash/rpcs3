@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10.
 #pragma once
 
 #include "Emu/Audio/AudioBackend.h"

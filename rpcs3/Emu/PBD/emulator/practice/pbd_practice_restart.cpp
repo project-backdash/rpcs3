@@ -1,9 +1,9 @@
 #include "stdafx.h"
+#include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/emulator/session/pbd_host_entropy.h"
-#include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/emulator/session/pbd_json_words.h"
 
@@ -15,7 +15,6 @@ namespace pbd::session_runtime
 	struct pending_restart
 	{
 		practice_restart_state& restart;
-		pbd::practice::lesson::channel& lessons;
 		practice_view& view;
 		practice_dummy& dummy;
 		const bool& in_match;
@@ -45,7 +44,7 @@ std::optional<replay_control_result> pbd::session_runtime::practice_control_step
 	if (!practice.restart.reset_request)
 		return std::nullopt;
 	const auto observed = read_practice_pause();
-	pending_restart pending{practice.restart, practice.lessons, practice.view, practice.dummy, run.in_match, index};
+	pending_restart pending{practice.restart, practice.view, practice.dummy, run.in_match, index};
 	// A restart that cannot run is dropped with a log line and a toast, and the fight continues; it is never dropped
 	// without the player seeing it.
 	if (!run.in_match)
@@ -66,12 +65,10 @@ std::optional<replay_control_result> pbd::session_runtime::practice_control_step
 	auto command = *practice.restart.reset_request;
 	practice.restart.reset_request.reset();
 	const auto receipt = pbd::game_lifecycle::execute(ppu, command);
-	if (practice.lessons.reset == command.request_id && (receipt.completed || receipt.attempted))
-		practice.lessons.finish(receipt.completed ? "complete" : "not_ready");
 	pending.log_receipt(command, receipt);
-	if (!receipt.completed && receipt.attempted)
+	if (receipt.attempted && !receipt.preserved)
 	{
-		// The game began the reset and did not finish it, so the fight may be half-way through one: Practice ends, since trying
+		// The game's own reset did not run to its end, so the fight may be half-way through one: Practice ends, since trying
 		// again could not put that right.
 		practice.dummy.log(pbd::json::object_writer{}
 				.string("type", "practice_reset_retired")
@@ -81,10 +78,11 @@ std::optional<replay_control_result> pbd::session_runtime::practice_control_step
 				.line());
 		pbd_session_log.error("Practice: Restart %u failed inside the native reset (%s) at boundary %u; ending Practice.",
 			receipt.request_id, receipt.reason, index);
+		report_fault("reset_failed");
 		leave();
 		return replay_control_result::stopped;
 	}
-	if (receipt.completed)
+	if (receipt.attempted)
 		complete_reset(command, receipt);
 	else
 		pending.retry(command, receipt);
@@ -119,7 +117,7 @@ void pbd::session_runtime::practice_control_steps::remember_position()
 		}
 	}
 	practice.view.show_notice(token ? fmt::format("Position remembered\t%s restarts here", pbd::practice::controls::return_buttons(practice.button_map)) :
-								 "Couldn't remember this position",
+									  "Couldn't remember this position",
 		std::chrono::seconds(3));
 	practice.dummy.log(practice_row("practice_placement_capture", index)
 			.boolean("saved", token.has_value())
@@ -142,7 +140,7 @@ bool pbd::session_runtime::practice_control_steps::refresh_remembered_moment()
 		{
 			replays.forget_takeover();
 		});
-	return current && replays.playback.takeover.keyframe.valid;
+	return current && replays.playback.takeover.keyframe.checkpoint.valid;
 }
 
 // Goes back to the whole remembered fight, not only its position: the game's state at that boundary is restored at once.
@@ -181,7 +179,7 @@ void pbd::session_runtime::practice_control_steps::queue_reset(pbd::game_lifecyc
 	if (!pbd::game_lifecycle::placement_available(target, lifecycle_scope(), practice.restart.placement))
 	{
 		practice.view.show_notice(target == pbd::game_lifecycle::placement::remembered ? "Remember a position first" :
-																					"This Restart Position isn't available here",
+																						 "This Restart Position isn't available here",
 			std::chrono::seconds(3));
 		practice.dummy.ignore_until_release = true;
 		return;
@@ -191,7 +189,9 @@ void pbd::session_runtime::practice_control_steps::queue_reset(pbd::game_lifecyc
 	command.lifetime = lifecycle_scope();
 	command.target = target;
 	command.remembered = practice.restart.placement;
-	command.variant = variant;
+	// Both fighters return to a remembered position as they stood there.
+	if (target != pbd::game_lifecycle::placement::remembered)
+		command.variant = variant;
 	if (target == pbd::game_lifecycle::placement::random)
 		command.random_seed = host_random_word();
 	// A request still pending is replaced whole, with a fresh retry allowance; its resume is already under way.
@@ -265,8 +265,6 @@ void pbd::session_runtime::pending_restart::retry(const pbd::game_lifecycle::pra
 
 void pbd::session_runtime::pending_restart::abandon(const char* reason)
 {
-	if (lessons.reset == restart.reset_request->request_id)
-		lessons.finish("not_ready");
 	dummy.log(pbd::json::object_writer{}
 			.string("type", "practice_reset_abandoned")
 			.integer("request_id", restart.reset_request->request_id)
@@ -329,7 +327,10 @@ void pbd::session_runtime::practice_control_steps::complete_reset(
 {
 	practice.begin_placement();
 	capture().capture_mark("restart", index);
-	if (command.target >= pbd::game_lifecycle::placement::left_wall)
+	// The game reset the fight, but the fighters may not stand where they were asked to: the fight goes on from there.
+	if (!receipt.completed)
+		practice.view.show_notice("The restart didn't run\tTry it again", std::chrono::seconds(3));
+	else if (command.target >= pbd::game_lifecycle::placement::left_wall)
 	{
 		practice.restart.sides = {receipt.request_id, static_cast<u32>(command.target), 0, false, receipt.provisional_placement};
 		if (receipt.phase_sides)
@@ -387,7 +388,7 @@ void pbd::session_runtime::wall_log::report(const pbd::game_lifecycle::scope& li
 	if (!walls.read && ++survey.attempts < 20)
 		return;
 	survey.reported = true;
-	write(lifetime.stage, walls, write_polygons(lifetime.stage, walls));
+	write(lifetime.stage, walls, pbd::configuration::current().dump_match() ? write_polygons(lifetime.stage, walls) : std::string{});
 }
 
 void pbd::session_runtime::wall_log::write(u32 stage, const pbd::game_lifecycle::wall_report& report, const std::string& polygon_file)
@@ -398,8 +399,8 @@ void pbd::session_runtime::wall_log::write(u32 stage, const pbd::game_lifecycle:
 		return report.available[at] ? "yes" : "no";
 	};
 	pbd_session_log.notice("Practice walls: stage %u at boundary %u, collision %s: %u polygons, %u walls, %u floors; "
-							   "skipped %u inactive, %u malformed, %u sloped, %u misshapen, %u off the floor, %u facing away (kept as obstacles); "
-							   "path %s%s%s; Left Wall %s, Right Wall %s, Foreground Wall %s, Background Wall %s%s%s.",
+						   "skipped %u inactive, %u malformed, %u sloped, %u misshapen, %u off the floor, %u facing away (kept as obstacles); "
+						   "path %s%s%s; Left Wall %s, Right Wall %s, Foreground Wall %s, Background Wall %s%s%s.",
 		stage, index, report.read ? "read" : "not read", count.polygons, count.walls, count.floors,
 		count.inactive, count.malformed, count.sloped, count.shape, count.off_floor, count.facing_away,
 		report.path, *report.reason ? " - " : "", report.reason, offered(0), offered(1), offered(2), offered(3),
@@ -491,8 +492,7 @@ std::string pbd::session_runtime::wall_log::write_polygons(u32 stage, const pbd:
 		if (!out)
 			return {};
 		const auto text = wall_polygons_json(stage, report);
-		out.write(text.data(), text.size());
-		return name;
+		return out.write(text.data(), text.size()) == text.size() ? name : std::string();
 	}
 	catch (...)
 	{
@@ -502,6 +502,8 @@ std::string pbd::session_runtime::wall_log::write_polygons(u32 stage, const pbd:
 
 void pbd::session_runtime::practice_state::change_arena()
 {
+	found.punish_word.reset();
+	view.indicators = {};
 	restart.placement.reset();
 	restart.reset_request.reset();
 	restart.position = pbd::practice_store::kept_restart(restart.position);

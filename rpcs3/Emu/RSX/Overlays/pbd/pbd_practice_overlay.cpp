@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "pbd_overlays.h"
 #include "pbd_overlay_drawing.h"
+#include "Emu/PBD/platform/display/pbd_controller_glyphs.h"
 #include "Emu/System.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
 
@@ -38,6 +39,7 @@ namespace rsx
 				// The session sends no control bar while Control Hints or Training Overlay is Hide; the scrim goes with it.
 				if (snap.hud_visible && snap.prompts.count)
 				{
+					out.fit_across(pbd::overlay_canvas::foot_line);
 					bar_scrim(out);
 					prompt_bar(out, atlas, type.caption, control_bar::left, control_bar::centre, control_bar::right, snap.prompts.shown());
 				}
@@ -45,12 +47,13 @@ namespace rsx
 
 			void history()
 			{
-				if (snap.hud_visible)
+				if (snap.hud_visible && (shown.command_history[0] || shown.command_history[1]))
 				{
 					// Command history: no panel, columns at the screen edges, newest on top (shared with Replay and Analyze). Each
 					// side has its own Display Settings row. Arrows are the screen directions the stick was pushed; the attack buttons
 					// are the face buttons of the player's controller, for the dummy's column too.
-					const auto faces = face_diamond_for(pbd::controllers::read_display());
+					out.fit_across(pbd::overlay_canvas::history_line);
+					const auto faces = pbd::controllers::with_display(atlas.shown, face_diamond_for);
 					for (usz side = 0; side < 2; side++)
 					{
 						if (!shown.command_history[side])
@@ -69,13 +72,15 @@ namespace rsx
 			{
 				if (snap.hud_visible && snap.fight_live && (shown.attack_info || shown.frame_data))
 				{
-					// Attack Info beside Frame Data along the bottom (pbd::practice::place_panels): P1's attacks at the left, P2's at
+					// Attack Info and Frame Data along the bottom (pbd::practice::place_panels): P1's attacks at the left, P2's at
 					// the right, clear of the game's combo counter and of the command history columns, on screen for as long as
 					// Display Settings has them on. A value that is not known reads "---".
+					out.fit_across(pbd::overlay_canvas::readout_line);
 					for (usz side = 0; side < 2; side++)
 					{
 						const auto& fighter = snap.fighters[side];
-						const auto placed = pbd::practice::place_panels(side, shown.command_history[side], shown.attack_info, shown.frame_data);
+						const auto placed = pbd::practice::place_panels(side, shown.command_history[side], shown.attack_info, shown.frame_data, pbd::practice::panels_bottom,
+							pbd::display_shape::requested());
 						if (placed.attack_info)
 							pbd_panel(out, type.caption, *placed.attack_info, pbd::practice::attack_info_text(fighter));
 						if (placed.frame_data)
@@ -90,6 +95,7 @@ namespace rsx
 				if (!snap.toast.empty() && !pbd::clips::hud::toast_showing(pbd::steady_ms()))
 				{
 					// Toast: a short top-centre band; title, then an optional detail after a thin separator.
+					out.fit_across(pbd::overlay_canvas::toast_line);
 					std::string title = snap.toast, detail;
 					for (auto& c : title)
 						if (c == '\n')
@@ -122,6 +128,7 @@ namespace rsx
 			{
 				// Recording band, top centre: status dot, state, timer and the slot.
 				// Ready to record shows the full 30 s and the control tag before the take starts; only recording blinks and drains.
+				out.fit_across(pbd::overlay_canvas::band_line);
 				const bool recording = snap.dummy == pbd::practice::dummy_state::recording;
 				const auto state = utf8_to_u32string(recording ? "Recording" : "Ready to Record");
 				const auto slot = utf8_to_u32string(snap.dummy_slot);
@@ -148,7 +155,8 @@ namespace rsx
 				// Progress along the band's bottom edge, between the ramps; it drains as the 30 s run out.
 				out.rect(layer::b_lines, rgb(0xE9EEED, .16f), at.text(), 128.f, content, 2.f);
 				out.rect(layer::b_lines, crimson, at.text(), 128.f, content * (limit - frames) / limit, 2.f);
-				pbd_ui::tag(out, type.caption, crimson, white, 1252.f, true, 124.f, U"You control P2");
+				out.fit_across(pbd::overlay_canvas::history_line);
+				pbd_ui::tag(out, type.caption, crimson, white, 1252.f, true, pbd::practice::control_tag_top(pbd::display_shape::requested()), U"You control P2");
 			}
 
 			void draw(compiled_resource& compiled, bool band, u64 timestamp_us)
@@ -178,7 +186,7 @@ namespace rsx
 			static const fonts type = preload_fonts();
 			// One device snapshot keeps every glyph and label in this frame in the same family during a takeover.
 			const auto device = pbd::controllers::read_display();
-			auto atlas = atlas_ref::pick(m_output_scale, pbd_xbox_glyphs(device));
+			auto atlas = atlas_ref::pick(m_output_scale * fitted_scale(), pbd_xbox_glyphs(device));
 			atlas.shown = &device;
 			practice_hud_drawing draw{m_snapshot, type, atlas};
 			draw.draw(m_compiled, band, timestamp_us);

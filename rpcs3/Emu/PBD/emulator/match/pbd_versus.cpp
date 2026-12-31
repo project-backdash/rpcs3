@@ -12,6 +12,13 @@ namespace pbd::versus
 		std::mutex published_mutex;
 		view published;
 		std::uint64_t published_revision = 0;
+
+		// Both players chose a visible character and costume. Loading skips handicap and stage navigation.
+		bool locked(const pbd::hidden_selection::observation& now)
+		{
+			return now.verified && now.committed_row <= supported_game::max_character_row &&
+			       (now.state == handicap || now.state == stage || now.state == stage_done);
+		}
 	} // namespace
 
 	void director::release_all()
@@ -70,8 +77,17 @@ namespace pbd::versus
 	{
 		m_plan.reset();
 		release_all();
+		// The rows can still be locked, so the next load waits for each player to choose again.
+		m_rechoose.fill(true);
 		m_notice = "The game could not be started. Choose your characters.";
 		m_notice_until = m_tick + notice_frames;
+	}
+
+	bool director::load_refused(bool partly_set)
+	{
+		if (!partly_set)
+			load_failed();
+		return !partly_set;
 	}
 
 	void director::run_plan(bool at_select, u16 pressed, output& out)
@@ -110,19 +126,35 @@ namespace pbd::versus
 		{
 			const auto& now = f.players[i];
 			auto& panel = m_setup[i];
+			// A new occupant may already be holding a button. Drop the previous device's editor and wait for release.
+			if (panel.open && m_setup_device[i] != f.devices[i])
+			{
+				panel = {};
+				m_release[i] = f.words[i] != 0;
+				out.words[i] = u16{0};
+				continue;
+			}
 			if (panel.open)
 			{
+				const auto before = panel.current;
 				const auto effect = versus::step(panel, f.words[i]);
 				if (effect == setup_effect::changed)
-					out.changed[i] = panel.current;
+				{
+					if (f.submit_layout && !f.submit_layout({f.devices[i], panel.current}))
+						panel.current = before;
+					else
+						out.changed[i] = panel.current;
+				}
 				if (effect == setup_effect::closed)
 					m_release[i] = true;
 				out.words[i] = u16{0};
 				continue;
 			}
-			if ((pressed[i] & triangle) && !f.devices[i].empty() && now.verified && now.state != stage)
+			if (!m_release[i] && (pressed[i] & triangle) && !f.devices[i].empty() && now.verified && now.state != stage)
 			{
-				open_setup(panel, f.names[i], f.layouts[i], f.words[i]);
+				m_setup_device[i] = f.devices[i];
+				const auto& buttons = f.read_layout ? f.read_layout(f.devices[i], i) : f.layouts[i];
+				open_setup(panel, f.names[i], buttons, f.words[i]);
 				out.words[i] = u16{0};
 				continue;
 			}
@@ -141,12 +173,10 @@ namespace pbd::versus
 	{
 		++m_tick;
 		output out;
-		const bool holding = f.versus && std::any_of(f.words.begin(), f.words.end(), [](u16 w)
-											 {
-												 return (w & leave_chord) == leave_chord;
-											 });
-		m_leave_hold = holding ? m_leave_hold + 1 : 0;
-		out.leave = m_leave_hold == leave_frames;
+		for (unsigned i = 0; i < sides; ++i)
+			m_leave_hold[i] = f.versus && (f.words[i] & leave_chord) == leave_chord ? m_leave_hold[i] + 1 : 0;
+		// Once, for the player who has held it longest.
+		out.leave = std::max(m_leave_hold[0], m_leave_hold[1]) == leave_frames;
 		std::array<u16, sides> pressed{};
 		for (unsigned i = 0; i < sides; ++i)
 		{
@@ -161,6 +191,8 @@ namespace pbd::versus
 			m_menu = {};
 			m_plan.reset();
 			m_played = m_known = false;
+			m_loser.reset();
+			m_rechoose = {};
 			for (unsigned i = 0; i < sides; ++i)
 				if (m_release[i])
 					out.words[i] = u16{0};
@@ -169,6 +201,7 @@ namespace pbd::versus
 		if (f.scene == supported_game::scene::round_play)
 		{
 			m_played = true;
+			m_loser.reset();
 			const auto& left = f.players[0];
 			if (left.applied_verified)
 			{
@@ -176,7 +209,13 @@ namespace pbd::versus
 				m_known = pbd::rematch::valid(m_previous);
 			}
 		}
-		const bool at_select = f.scene == supported_game::scene::character_select && f.subscene == supported_game::scene::nothing_pending;
+		const bool selecting = f.scene == supported_game::scene::character_select;
+		// The native streaks are cleared on the first verified select, even when the screen is still settling.
+		if (selecting && m_played && !m_loser && f.wins_verified)
+			m_loser = f.wins[0] ? 1u : 0u;
+		const bool at_select = selecting && f.subscene == supported_game::scene::nothing_pending && (!m_played || m_loser);
+		if (supported_game::battle_scene(f.scene))
+			m_rechoose = {};
 		if (!at_select)
 		{
 			for (unsigned i = 0; i < sides; ++i)
@@ -208,7 +247,8 @@ namespace pbd::versus
 		if (m_played)
 		{
 			m_played = false;
-			m_menu = {true, 0, f.words, f.wins[0] ? 1u : 0u};
+			m_menu = {true, 0, f.words, *m_loser};
+			m_loser.reset();
 			m_menu_from = m_tick + menu_settle;
 			m_setup = {};
 		}
@@ -217,13 +257,10 @@ namespace pbd::versus
 			run_menu(f, out);
 			return out;
 		}
-		// Both players chose a visible character and costume. Loading skips handicap and stage navigation.
-		const auto locked = [](const auto& now)
-		{
-			return now.verified && now.committed_row <= supported_game::max_character_row &&
-			       (now.state == handicap || now.state == stage || now.state == stage_done);
-		};
-		if (!m_setup[0].open && !m_setup[1].open && locked(f.players[0]) && locked(f.players[1]))
+		for (unsigned i = 0; i < sides; ++i)
+			if ((f.players[i].verified && f.players[i].state == choosing) || (!m_release[i] && !m_setup[i].open && (pressed[i] & cross)))
+				m_rechoose[i] = false;
+		if (!m_rechoose[0] && !m_rechoose[1] && !m_setup[0].open && !m_setup[1].open && locked(f.players[0]) && locked(f.players[1]))
 		{
 			m_plan = plan{next::rematch_random_stage, {{f.players[0].committed_row, f.players[1].committed_row}, draw_stage(f.random)}, false, true};
 			m_load_from = m_tick;
@@ -232,6 +269,10 @@ namespace pbd::versus
 			return out;
 		}
 		run_setups(f, pressed, out);
+		// A locked pad is otherwise held back. Circle reaches the game so that a player can give up the fighter.
+		for (unsigned i = 0; i < sides; ++i)
+			if (m_rechoose[i] && !m_release[i] && !m_setup[i].open && locked(f.players[i]))
+				out.words[i] = static_cast<u16>(f.words[i] & circle);
 		return out;
 	}
 
@@ -274,12 +315,13 @@ namespace pbd::versus
 		}
 		if (m_tick < m_notice_until && at_select)
 			out.banner = m_notice;
-		if (m_leave_hold >= leave_shown)
+		for (unsigned i = 0; i < sides; ++i)
+			if (at_select && !out.menu && !m_plan && m_rechoose[i] && locked(f.players[i]))
+				out.banner = "The game could not be started. Press Cross to try again.";
+		if (const unsigned longest = m_leave_hold[1] > m_leave_hold[0] ? 1 : 0; m_leave_hold[longest] >= leave_shown)
 		{
 			out.banner = "Leaving Versus";
-			for (unsigned i = 0; i < sides; ++i)
-				if ((f.words[i] & leave_chord) == leave_chord)
-					out.leave_player = i;
+			out.leave_player = longest;
 		}
 		return out;
 	}

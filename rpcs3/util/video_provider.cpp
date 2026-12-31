@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "video_provider.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
@@ -67,6 +68,8 @@ namespace utils
 
 		m_type = sink ? type : recording_mode::stopped;
 		m_video_sink = sink;
+		if (!m_async_supported && sink && sink->asynchronous_capture())
+			sink->readback_unavailable();
 		m_active = (m_type != recording_mode::stopped);
 
 		if (!m_active)
@@ -105,6 +108,15 @@ namespace utils
 		return g_recording_mode;
 	}
 
+	// The renderer and the window can start in either order. Never join the encoder on the renderer.
+	void video_provider::disable_async_capture()
+	{
+		std::lock_guard lock(m_video_mutex);
+		m_async_supported = false;
+		if (m_video_sink && m_video_sink->asynchronous_capture())
+			m_video_sink->readback_unavailable();
+	}
+
 	bool video_provider::can_consume_frame()
 	{
 		if (!m_active)
@@ -123,7 +135,7 @@ namespace utils
 		// the next flips. Every presented frame is read back; present_frame places it on the sink's frame grid.
 		if (m_video_sink->asynchronous_capture())
 		{
-			return true;
+			return m_async_supported;
 		}
 
 		const usz elapsed_us = get_system_time() - m_start_time_us;
@@ -210,7 +222,7 @@ namespace utils
 		}
 	}
 
-	void video_provider::present_samples(const u8* buf, u32 sample_count, u16 channels)
+	void video_provider::present_samples(const u8* buf, u32 sample_count, u16 channels, u64 capture_time_us)
 	{
 		if (!buf || !sample_count || !channels || !m_active)
 		{
@@ -229,7 +241,7 @@ namespace utils
 			return;
 		}
 
-		const u64 current_time_us = get_system_time();
+		const u64 current_time_us = capture_time_us ? capture_time_us : get_system_time();
 
 		if (m_start_time_us.compare_and_swap_test(umax, current_time_us))
 		{

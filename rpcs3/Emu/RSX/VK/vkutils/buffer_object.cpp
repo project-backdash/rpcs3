@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-29 to 2026-12-30.
 #include "buffer_object.h"
 #include "device.h"
 #include "shared.h"
@@ -40,6 +41,20 @@ namespace vk
 		return false;
 	}
 
+	bool buffer::create(bool nullable)
+	{
+		VkBuffer handle = VK_NULL_HANDLE;
+		const auto result = vkCreateBuffer(m_device, &info, nullptr, &handle);
+		if (result != VK_SUCCESS)
+		{
+			if (!nullable || !out_of_memory(result))
+				die_with_error(result);
+			return false;
+		}
+		value = handle;
+		return true;
+	}
+
 	buffer::buffer(
 		const vk::render_device& dev,
 		u64 size,
@@ -48,7 +63,7 @@ namespace vk
 		VkBufferUsageFlags usage,
 		VkBufferCreateFlags flags,
 		vmm_allocation_pool allocation_pool)
-		: m_device(dev)
+		: buffer(dev)
 	{
 		const bool nullable = !!(flags & VK_BUFFER_CREATE_ALLOW_NULL_RPCS3);
 		const bool no_vmem_recovery = !!(flags & VK_BUFFER_CREATE_IGNORE_VMEM_PRESSURE_RPCS3);
@@ -59,7 +74,8 @@ namespace vk
 		info.usage = usage;
 		info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-		CHECK_RESULT(vkCreateBuffer(m_device, &info, nullptr, &value));
+		if (!create(nullable))
+			return;
 
 		// Allocate vram for this buffer
 		VkMemoryRequirements memory_reqs;
@@ -68,6 +84,11 @@ namespace vk
 		memory_type_info allocation_type_info = memory_type.get(dev, access_flags, memory_reqs.memoryTypeBits);
 		if (!allocation_type_info)
 		{
+			if (nullable)
+			{
+				vkDestroyBuffer(m_device, std::exchange(value, VK_NULL_HANDLE), nullptr);
+				return;
+			}
 			fmt::throw_exception("No compatible memory type was found!");
 		}
 
@@ -85,17 +106,18 @@ namespace vk
 		if (auto device_memory = memory->get_vk_device_memory();
 			device_memory != VK_NULL_HANDLE)
 		{
-			vkBindBufferMemory(dev, value, device_memory, memory->get_vk_device_memory_offset());
-			return;
+			const auto bound = vkBindBufferMemory(dev, value, device_memory, memory->get_vk_device_memory_offset());
+			if (bound == VK_SUCCESS)
+				return;
+			if (!nullable || !out_of_memory(bound))
+				die_with_error(bound);
 		}
 
-		ensure(nullable);
-		vkDestroyBuffer(m_device, value, nullptr);
-		value = VK_NULL_HANDLE;
+		vkDestroyBuffer(m_device, std::exchange(value, VK_NULL_HANDLE), nullptr);
 	}
 
 	buffer::buffer(const vk::render_device& dev, VkBufferUsageFlags usage, void* host_pointer, u64 size)
-		: m_device(dev)
+		: buffer(dev)
 	{
 		info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 		info.flags = 0;
@@ -109,7 +131,8 @@ namespace vk
 		ex_info.pNext = nullptr;
 
 		info.pNext = &ex_info;
-		CHECK_RESULT(vkCreateBuffer(m_device, &info, nullptr, &value));
+		if (!create(false))
+			return;
 
 		auto& memory_map = dev.get_memory_mapping();
 		ensure(_vkGetMemoryHostPointerPropertiesEXT);

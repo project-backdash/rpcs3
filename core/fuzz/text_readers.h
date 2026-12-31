@@ -18,6 +18,15 @@ namespace pbd::fuzz
 		match_bind,
 		set_channel,
 		network_path,
+		search_badge,
+		replay_set,
+		match_return,
+		customize,
+		capsule_looks,
+		placements,
+		rank_values,
+		rank_table,
+		stakes_word,
 		count
 	};
 } // namespace pbd::fuzz

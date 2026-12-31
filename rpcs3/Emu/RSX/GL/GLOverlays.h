@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-21.
 #pragma once
 
 #include "Emu/system_config_types.h"

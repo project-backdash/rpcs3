@@ -1,6 +1,7 @@
 #include "Emu/PBD/core/input/pbd_controller_display.h"
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 
 namespace pbd::controllers
@@ -9,6 +10,7 @@ namespace pbd::controllers
 	{
 		std::mutex display_mutex;
 		display current_display;
+		std::atomic<std::uint64_t> revision{0};
 		std::array<display, 2> current_players{};
 	} // namespace
 
@@ -24,7 +26,21 @@ namespace pbd::controllers
 	void publish(display value)
 	{
 		std::lock_guard lock(display_mutex);
+		if (current_display == value)
+			return;
 		current_display = std::move(value);
+		revision.fetch_add(1, std::memory_order_release);
+	}
+
+	std::uint64_t display_revision() noexcept
+	{
+		return revision.load(std::memory_order_acquire);
+	}
+
+	bool display_active() noexcept
+	{
+		std::lock_guard lock(display_mutex);
+		return current_display.active;
 	}
 
 	display read_display()
@@ -36,7 +52,10 @@ namespace pbd::controllers
 	void publish_players(std::array<display, 2> value)
 	{
 		std::lock_guard lock(display_mutex);
+		if (current_players == value)
+			return;
 		current_players = std::move(value);
+		revision.fetch_add(1, std::memory_order_release);
 	}
 
 	std::array<display, 2> read_players()
@@ -75,6 +94,18 @@ namespace pbd::controllers
 		return result;
 	}
 
+	static unsigned dpad_action(char c)
+	{
+		switch (c)
+		{
+		case 'u': return up;
+		case 'd': return down;
+		case 'l': return left;
+		case 'r': return right;
+		default: return count;
+		}
+	}
+
 	std::vector<std::string> prompt_tokens(std::string_view token, const display& d)
 	{
 		if (!d.active || d.family == "keyboard")
@@ -91,9 +122,9 @@ namespace pbd::controllers
 			bool changed = false;
 			for (const char c : token.substr(5))
 			{
-				const unsigned a = c == 'u' ? up : c == 'd' ? down :
-				                               c == 'l'     ? left :
-				                                              right;
+				const unsigned a = dpad_action(c);
+				if (a == count)
+					return {std::string(token)};
 				changed |= !d.bindings[a].empty();
 				parts.push_back(physical(a));
 			}
@@ -149,9 +180,9 @@ namespace pbd::controllers
 				std::string text;
 				for (const char c : token.substr(5))
 				{
-					const unsigned a = c == 'u' ? up : c == 'd' ? down :
-					                               c == 'l'     ? left :
-					                                              right;
+					const unsigned a = dpad_action(c);
+					if (a == count)
+						return {};
 					if (!text.empty())
 						text += '/';
 					text += d.keys[a].empty() ? "Unbound" : d.keys[a];

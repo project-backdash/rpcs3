@@ -1,5 +1,5 @@
 #include "stdafx.h"
-#include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
+#include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "pbd_function_hook_state.h"
 #include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/PBD/core/util/pbd_json.h"
@@ -25,39 +25,17 @@ namespace pbd::fn_hook
 		}
 
 		constexpr u32 voice_restore_bit = 0x80000000u;
-		thread_local u32 voice_depth = 0;
-		thread_local bool voice_owned = false;
-		thread_local u32 voice_slot = 0;
-		thread_local u32 allocation_depth = 0;
-		thread_local bool allocation_succeeded = false;
+		static thread_local u32 voice_depth = 0;
+		static thread_local bool voice_owned = false;
+		static thread_local u32 voice_slot = 0;
+		static thread_local u32 allocation_depth = 0;
+		static thread_local bool allocation_succeeded = false;
 
 		// False when the thread has to stop: the wait then ends without a result, which is no fault of the voices.
 		bool voice_yield(ppu_thread& ppu) noexcept
 		{
 			sys_timer_usleep(ppu, 100);
 			return !ppu.check_state();
-		}
-
-		void voice_fault_stop(voice_state& c, const char* reason, u32 thread, u32 owner) noexcept
-		{
-			c.faults.fetch_add(1);
-			pbd_fn_log.fatal("voice fault (%s): thread 0x%x owner 0x%x tick %u; scheduling no-save termination",
-				reason, thread, owner, current_tick.load());
-			try
-			{
-				const u64 emulation = static_cast<u64>(Emu.GetEmulationIdentifier());
-				Emu.CallFromMainThread([emulation]
-					{
-						if (static_cast<u64>(Emu.GetEmulationIdentifier()) == emulation)
-							Emu.Kill(true, false);
-					},
-					nullptr, false);
-				c.fail_stops.fetch_add(1);
-			}
-			catch (...)
-			{
-				pbd_fn_log.fatal("could not schedule the no-save voice fault stop");
-			}
 		}
 
 		// Caller holds lease_mutex, where the audio threads and the main thread meet: this counts and keeps the newest event,
@@ -68,7 +46,7 @@ namespace pbd::fn_hook
 			c.foreign_last = {ppu.id, current_tick.load(), current_pass.load(), slot, leave};
 		}
 
-		void voice_enter(ppu_thread& ppu) noexcept
+		bool voice_enter(ppu_thread& ppu, bool (*yield)(ppu_thread&) noexcept) noexcept
 		{
 			auto& c = voice_runtime();
 			if (voice_depth++)
@@ -78,7 +56,7 @@ namespace pbd::fn_hook
 					std::lock_guard lock(c.lease_mutex);
 					note_foreign_claim(c, ppu, false, 0);
 				}
-				return; // Nested claims share the outer lease, but each event is still counted.
+				return true; // Nested claims share the outer lease, but each event is still counted.
 			}
 			voice_slot = 0;
 			u32 state = c.activity.load();
@@ -97,11 +75,16 @@ namespace pbd::fn_hook
 					}
 				}
 				// A restore contains only bounded memory writes; it must finish before another claim can enter.
-				voice_yield(ppu);
+				if (!yield(ppu))
+				{
+					--voice_depth;
+					return false;
+				}
 				state = c.activity.load();
 			}
 			c.claims.fetch_add(1);
-			const auto until = hook_clock::now() + std::chrono::microseconds(c.timeout_us);
+			// A host pause says nothing about ownership. Give the holder its guest scheduler
+			// slot until it releases the allocator or this PPU is stopped.
 			bool contended = false;
 			for (;;)
 			{
@@ -109,21 +92,18 @@ namespace pbd::fn_hook
 				if (c.owner.compare_exchange_strong(free, ppu.id))
 				{
 					voice_owned = true;
-					break;
+					return true;
 				}
 				if (!contended)
 				{
 					c.contentions.fetch_add(1);
 					contended = true;
 				}
-				if (hook_clock::now() >= until)
+				if (!yield(ppu))
 				{
-					c.timeouts.fetch_add(1);
-					voice_fault_stop(c, "claim_timeout", ppu.id, c.owner.load());
-					break; // lease stays counted until safe termination; no restore may overlap it
+					voice_leave(ppu);
+					return false;
 				}
-				if (!voice_yield(ppu))
-					break;
 			}
 		}
 
@@ -160,13 +140,15 @@ namespace pbd::fn_hook
 			}
 			c.activity.fetch_sub(1);
 		}
-		void voice_actions(ppu_thread& ppu, u32 address)
+		bool voice_actions(ppu_thread& ppu, u32 address)
 		{
 			auto& c = voice_runtime();
 			trace_voice(ppu, address);
 			const bool claim_return = address == game_code::voice_claim_returns[0] || address == game_code::voice_claim_returns[1];
 			if (address == game_code::voice_claim)
 			{
+				if (c.lock && !voice_enter(ppu))
+					return false;
 				if (!allocation_depth++)
 					allocation_succeeded = false;
 			}
@@ -187,38 +169,15 @@ namespace pbd::fn_hook
 
 			if (c.lock)
 			{
-				if (address == game_code::voice_claim)
-					voice_enter(ppu);
-				else if (claim_return)
+				if (claim_return)
 					voice_leave(ppu);
 				else if (address == game_code::voice_chosen)
 					voice_slot = static_cast<u32>(ppu.gpr[3]);
 			}
 			// All claimers participate, including the music feeder (before the owner-only filter).
 			delay_free_check(ppu, address);
+			return true;
 		}
-
-#ifdef PBD_DIAGNOSTIC_BUILD
-		// Widens the game's free-check/claim window.
-		void delay_free_check(ppu_thread& ppu, u32 address) noexcept
-		{
-			auto& t = cfg().test;
-			if (address != game_code::voice_chosen || !t.voice_delay_us)
-				return;
-			const u32 voice = static_cast<u32>(ppu.gpr[3]);
-			const auto n = t.voice_delays.fetch_add(1) + 1;
-			// A guest-aware sleep releases the PPU scheduler slot; a host mutex/sleep alone can starve the other claimer.
-			sys_timer_usleep(ppu, t.voice_delay_us);
-			if (!ppu.check_state() && vm::check_addr(voice + 0x40, vm::page_readable, 1) && vm::read8(voice + 0x40))
-			{
-				t.voice_stale.fetch_add(1);
-				pbd_fn_log.error(
-					"stale voice claim: thread 0x%x voice 0x%x tick %u after free-check delay %u us", ppu.id, voice, current_tick.load(), t.voice_delay_us);
-			}
-			if (n <= 4)
-				pbd_fn_log.warning("voice delay: thread 0x%x voice 0x%x tick %u (%u us)", ppu.id, voice, current_tick.load(), t.voice_delay_us);
-		}
-#endif
 
 	} // namespace detail
 
@@ -237,14 +196,21 @@ namespace pbd::fn_hook
 		auto& c = voice_runtime();
 		if (!c.lock)
 			return true;
-		std::lock_guard lock(c.lease_mutex);
-		if (token == c.foreign_sequence)
-			return true;
+		u64 sequence;
+		voice_leases::claim_event last;
+		{
+			std::lock_guard lock(c.lease_mutex);
+			sequence = c.foreign_sequence;
+			if (token == sequence)
+				return true;
+			// The last slot is diagnostic only. Earlier claims, nested allocations and writes to shared
+			// pool state cannot be ruled out by comparing that address to a page list.
+			last = c.foreign_last;
+		}
 		c.foreign_claim_rewound.fetch_add(1);
-		const auto& last = c.foreign_last;
 		pbd_fn_log.error(
 			"voice_foreign_claim_rewound: refusing restore %u -> %u, snapshot token 0x%x current sequence %u; last %s: thread 0x%x tick %u replay %u slot 0x%x",
-			from, target, token, c.foreign_sequence, last.leave ? "leave" : "enter", last.thread, last.tick, last.replay, last.slot);
+			from, target, token, sequence, last.leave ? "leave" : "enter", last.thread, last.tick, last.replay, last.slot);
 		return false; // A detector is not permission to overwrite/exclude foreign-owned slots.
 	}
 
@@ -255,59 +221,31 @@ namespace pbd::fn_hook
 			return true;
 		std::lock_guard lock(c.lease_mutex);
 		const u32 active = c.activity.load() & ~voice_restore_bit;
-		const bool ok = active >= c.foreign_active && active - c.foreign_active == (voice_depth ? 1u : 0u) && voice_depth == 0;
+		const bool ok = voice_depth == 0 && active == c.foreign_active;
 		if (!ok && c.balance_errors.fetch_add(1) == 0)
 			pbd_fn_log.error(
 				"voice lease imbalance: activity %u foreign %u owner depth %u tick %u", active, c.foreign_active, voice_depth, current_tick.load());
 		return ok;
 	}
 
-	struct voice_trace_file
+	void detail::configure_voice_trace() noexcept
 	{
-		pbd::diagnostic_output output;
-		std::mutex mutex;
-		std::atomic<u64> sequence{0};
-		std::atomic<bool> enabled{false};
-		voice_trace_file()
+		// Open the configured output before any voice allocator callback can hold a claim.
+		auto& trace = voice_runtime().trace;
+		const auto incomplete = []() noexcept
 		{
-			static_cast<void>(open_environment_path());
-		}
-		bool open_environment_path() noexcept
-		{
-			try
-			{
-				const auto* path = pbd::configuration::current().find_native("PBD_VOICE_TRACE");
-				if (!path || !*path)
-					return true;
-				if (!std::filesystem::path(path).is_absolute())
-					return false;
-				const auto utf8 = pbd::env::to_utf8(path);
-				const bool opened = output.open(utf8, fs::write_new + fs::isfile);
-				enabled.store(opened, std::memory_order_relaxed);
-				return opened;
-			}
-			catch (...)
-			{
-				pbd_fn_log.warning("Voice trace unavailable: %s", pbd::current_exception_text());
-				enabled.store(false, std::memory_order_relaxed);
-				return false;
-			}
-		}
-		u64 next() noexcept
-		{
-			return ++sequence;
-		}
-		void write(const std::string& text) noexcept
-		{
-			std::lock_guard lock(mutex);
-			if (enabled.load(std::memory_order_relaxed) && output.write(text.data(), text.size()) != text.size())
-				enabled.store(false, std::memory_order_relaxed);
-		}
-	};
-	voice_trace_file& voice_trace() noexcept
-	{
-		static voice_trace_file value;
-		return value;
+			pbd_fn_log.warning("Voice trace incomplete.");
+		};
+		if (!pbd::try_optional([&]
+				{
+					const auto* path = pbd::configuration::current().find_native("PBD_VOICE_TRACE");
+					if (!path || !*path || trace)
+						return;
+					if (!std::filesystem::path(path).is_absolute() || !trace.emplace().file.open(pbd::env::to_utf8(path)) ||
+						!trace->file.start(pbd::diagnostics::cancel_write, {}, incomplete))
+						incomplete();
+				}))
+			incomplete();
 	}
 
 	bool voice_restore_begin(ppu_thread& ppu) noexcept
@@ -315,7 +253,12 @@ namespace pbd::fn_hook
 		auto& c = voice_runtime();
 		if (!c.lock)
 			return true;
-		const auto until = hook_clock::now() + std::chrono::microseconds(c.timeout_us);
+		// A thread cannot release its own claim while restoring.
+		if (voice_depth)
+		{
+			c.restore_refused.fetch_add(1);
+			return false;
+		}
 		bool waited = false;
 		for (;;)
 		{
@@ -329,12 +272,6 @@ namespace pbd::fn_hook
 			{
 				c.restore_waits.fetch_add(1);
 				waited = true;
-			}
-			if (hook_clock::now() >= until)
-			{
-				c.restore_refused.fetch_add(1);
-				voice_fault_stop(c, "restore_timeout", ppu.id, c.owner.load());
-				return false;
 			}
 			if (!voice_yield(ppu))
 				return false;
@@ -352,27 +289,32 @@ namespace pbd::fn_hook
 		// Trace only (PBD_VOICE_TRACE=<absolute path>): every voice-claim probe event by every thread,
 		// with the session tick and whether the main thread is re-executing, so a missing or repeated voice can be located.
 		const auto& probes = game_code::voice_probes;
-		if (std::find(probes.begin(), probes.end(), address) != probes.end() && voice_trace().enabled.load(std::memory_order_relaxed))
+		auto& trace = voice_runtime().trace;
+		if (trace && trace->file && std::find(probes.begin(), probes.end(), address) != probes.end())
 		{
 			const bool replaying = g_pbd_replay_frame.load(std::memory_order_relaxed);
-			const u64 sequence = voice_trace().next();
+			std::lock_guard lock(trace->mutex);
+			const u64 sequence = ++trace->sequence;
 			const u32 tick = current_tick.load();
 			const auto hex = [](u32 value)
 			{
 				return fmt::format("0x%x", value);
 			};
-			voice_trace().write(pbd::json::object_writer{}
-					.integer("seq", sequence)
-					.string("pc", hex(address))
-					.string("thread", hex(ppu.id))
-					.boolean("main", ppu.id == pbd::supported_game::main_ppu_id)
-					.integer("tick", tick)
-					.boolean("replay", replaying)
-					.string("r3", hex(static_cast<u32>(ppu.gpr[3])))
-					.string("r4", hex(static_cast<u32>(ppu.gpr[4])))
-					.string("r5", hex(static_cast<u32>(ppu.gpr[5])))
-					.string("lr", hex(static_cast<u32>(ppu.lr)))
-					.line());
+			trace->file.write_line([&]
+				{
+					return pbd::json::object_writer{}
+				        .integer("seq", sequence)
+				        .string("pc", hex(address))
+				        .string("thread", hex(ppu.id))
+				        .boolean("main", ppu.id == pbd::supported_game::main_ppu_id)
+				        .integer("tick", tick)
+				        .boolean("replay", replaying)
+				        .string("r3", hex(static_cast<u32>(ppu.gpr[3])))
+				        .string("r4", hex(static_cast<u32>(ppu.gpr[4])))
+				        .string("r5", hex(static_cast<u32>(ppu.gpr[5])))
+				        .string("lr", hex(static_cast<u32>(ppu.lr)))
+				        .line();
+				});
 		}
 	}
 

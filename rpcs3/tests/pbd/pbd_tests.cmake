@@ -63,6 +63,7 @@ set(PBD_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/prediction_limit_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/setup_capture_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/character_rule_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/controller_reconnect_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/controller_takeover_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/controller_mapper_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/controller_prompts_test.cpp
@@ -81,6 +82,7 @@ set(PBD_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/clip_hud_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/frame_copy_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/display_shape_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/overlay_fit_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/background_speed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/corner_chat_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/overlay_text_pages_test.cpp
@@ -99,6 +101,7 @@ set(PBD_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/env_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/frame_tags_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fight_timing_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/failing_allocations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/present_pacing_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/replay_pacing_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game_host_test.cpp
@@ -118,6 +121,7 @@ set(PBD_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/memory_dump_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/output_gain_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/peer_message_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/exit_gate_rule_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/confirmed_hash_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/peer_message_conformance_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_controls_test.cpp
@@ -170,6 +174,7 @@ set(PBD_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/set_channel_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/set_records_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/set_notices_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/auto_delay_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/settings_menu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pause_menu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/button_layout_test.cpp
@@ -204,10 +209,11 @@ set(PBD_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/practice_wakeup_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_recording_guard_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_throw_escape_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/practice_lesson_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/advantage_tone_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_readiness_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/match_indicators_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_punish_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/practice_punish_popup_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_startup_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_restart_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/practice_input_delay_test.cpp

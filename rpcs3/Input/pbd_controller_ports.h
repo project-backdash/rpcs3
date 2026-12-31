@@ -6,8 +6,10 @@
 #include "util/types.hpp"
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace pbd::controllers
@@ -26,7 +28,7 @@ namespace pbd::pads
 
 	// This PC's controller through PBD's controller backend (pbd_controller_backend.h) on Player 1's port, and offline
 	// play's second player on Player 2's when the input config leaves that port empty. To the game each is one stable PS3
-	// pad; only the report underneath changes. Except poll(), callers hold the pad lock.
+	// pad; only the report underneath changes. Callers hold the pad lock except for poll() and release(), which take it internally.
 	class controller_ports
 	{
 	public:
@@ -53,14 +55,21 @@ namespace pbd::pads
 		ports choose(const std::function<bool(u32 port)>& is_virtual);
 		// Init: the chosen port's new pad becomes the PBD device's.
 		void bind(const ports& chosen, u32 port, const std::shared_ptr<Pad>& pad);
+		// As the last poll saw it (pbd_controller_backend.h). The game's own port stays connected either way.
+		bool controller_asleep() const
+		{
+			return m_controller_asleep.load(std::memory_order_acquire);
+		}
 		// How many ports a PBD device holds.
 		u32 connected() const;
 
+		// Input is no longer allowed: every port holds nothing until the next poll. Without the pad lock.
+		void release();
 		// After the copilots, without the pad lock: sample devices/settings, then lock only to apply the completed report.
 		void poll(const port_pads& pads, spectator_watch* watcher);
 		// This PC's controller as one reader that reads it once per frame sees it: the buttons held now and those pressed
-		// since that reader's previous read. 0 for any other pad.
-		u16 read_taps(input_taps::reader reader, const Pad& pad);
+		// since that reader's previous read. Empty for any other pad.
+		std::optional<u16> read_taps(input_taps::reader reader, const Pad& pad);
 		// After the game's read of a pad: the taps this PC's controller held for that read have been seen, so it shows the
 		// buttons held now until the next tap.
 		void game_read(const Pad& pad);
@@ -75,6 +84,7 @@ namespace pbd::pads
 		};
 		std::array<local_port, 2> m_ports;
 		std::string m_locked_controller;
+		std::atomic<bool> m_controller_asleep = false;
 
 		void apply_reports(const std::array<pbd::controllers::state, 2>& reports);
 		local_port* find(const Pad& pad);

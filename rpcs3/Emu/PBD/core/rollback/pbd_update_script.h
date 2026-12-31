@@ -15,6 +15,8 @@ namespace pbd
 	// Avoid STL exception inheritance across RPCS3's differing _HAS_EXCEPTIONS units.
 	struct update_script_error
 	{
+		// The setup refusal the launcher reads; the sentence is only logged.
+		const char* code;
 		const char* message;
 	};
 

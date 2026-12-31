@@ -1,6 +1,12 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
+#include "release_on_exit.h"
+#include "Emu/RSX/FIFOCheckpoint.h"
 
 #include "Emu/PBD/core/rollback/pbd_frame_tags.h"
+#include "Emu/PBD/core/rollback/pbd_tag_trace.h"
+
+#include <semaphore>
 
 #include <cstdint>
 
@@ -49,6 +55,107 @@ static pbd::frame_presentation::frame_tag_queue::record command_record(std::uint
 	r.live = context != queue::invalid;
 	r.buffer = buffer;
 	return r;
+}
+
+PBD_TEST(PbdFrameTags, MissingAddressStorageCannotShiftAFlipToALaterFrame)
+{
+	using queue = pbd::frame_presentation::frame_tag_queue;
+	queue q;
+	const auto tag = command_record(1, 0x10001000, 67);
+	queue::record rejected;
+	{
+		const pbd::test::failing_allocations fail;
+		rejected = q.push_record(1, 67, 1, true, &tag);
+	}
+	check(!rejected.accepted && !rejected.live && q.snapshot().faults == 1);
+	check(!q.push_record(1, 68, 2, true, &tag).accepted);
+	check(q.pop_command(1, tag.entry_current, fifo_walk).context == queue::invalid);
+	q.reset();
+	check(q.push_record(1, 69, 3, true, &tag).accepted);
+	{
+		const pbd::test::failing_allocations fail;
+		rejected = q.pop_command(1, tag.entry_current, fifo_walk);
+	}
+	check(!rejected.live && q.snapshot().faults == 1);
+	q.reset();
+	check(q.push_record(1, 70, 4, true, &tag).accepted);
+	check(q.pop_command(1, tag.entry_current, fifo_walk).context == 70);
+}
+
+PBD_TEST(PbdFrameTags, StalledTraceKeepsTheSubmissionOrderAndClockAndReportsLoss)
+{
+	using namespace pbd::frame_presentation;
+	static std::binary_semaphore entered{0}, release{0}, closed{0};
+	static std::string saved;
+	static std::atomic<unsigned> failures{0};
+	static const auto caller = std::this_thread::get_id();
+	struct file
+	{
+		~file() { closed.release(); }
+		bool open(const std::string&)
+		{
+			return std::this_thread::get_id() != caller;
+		}
+		std::size_t write(const void* bytes, std::size_t size)
+		{
+			if (saved.empty())
+			{
+				entered.release();
+				release.acquire();
+			}
+			saved.append(static_cast<const char*>(bytes), size);
+			return size;
+		}
+	};
+	const auto incomplete = []() noexcept
+	{
+		++failures;
+	};
+	for (const bool overflow : {false, true})
+	{
+		saved.clear();
+		failures = 0;
+		bool blocked = false, submitted = true;
+		{
+			bool created = false;
+			pbd::test::release_on_exit finished([&] { if (created) closed.acquire(); });
+			tag_output<file, 512> trace;
+			created = true;
+			check(trace.start("trace", incomplete));
+			pbd::test::release_on_exit unblock([] { release.release(); });
+			blocked = entered.try_acquire_for(std::chrono::seconds(2));
+			frame_tag_queue tags;
+			auto entry = command_record(1, 0x10000200, 5);
+			const auto produced = tags.push_record(1, 5, 5, true, &entry);
+			std::uint64_t now = 100;
+			const auto submit = [&](const char* type, const frame_tag_queue::record& record)
+			{
+				return trace.submit([&](auto& row)
+					{
+						row.string("type", type).integer("sequence", record.sequence);
+					},
+					[&]
+					{
+						return now;
+					});
+			};
+			submitted &= submit("produce", produced);
+			now = 200;
+			const auto consumed = tags.pop_command(1, entry.entry_current, fifo_walk);
+			submitted &= submit("consume", consumed);
+			now = 300;
+			if (overflow)
+				submitted &= !trace.submit([](auto& row)
+								 {
+									 row.string("type", std::string(512, 'x'));
+								 }) &&
+				             !trace;
+			unblock.finish();
+		}
+		check(blocked && submitted && failures == static_cast<unsigned>(overflow));
+		check(saved.ends_with("{\"ordinal\":1,\"type\":\"produce\",\"sequence\":1,\"steady_ns\":100}\n"
+							  "{\"ordinal\":2,\"type\":\"consume\",\"sequence\":1,\"steady_ns\":200}\n"));
+	}
 }
 
 PBD_TEST(PbdFrameTags, CommandsBeforeAlignmentFaultOnlyOnce)
@@ -215,4 +322,16 @@ PBD_TEST(PbdFrameTags, AnUnknownBufferIsRefused)
 	queue q;
 	q.push(8, 100);
 	check(q.snapshot().faults == 1 && q.snapshot().pending == 0);
+}
+
+PBD_TEST(PbdFrameTags, AWaitingPacketResumesAfterTheConsumedArgument)
+{
+	const auto waiting = rsx::FIFO::resume_at(0x1004, 1, false);
+	const auto retry = rsx::FIFO::resume_at(0x1004, 1, true);
+	const auto header = rsx::FIFO::resume_at(0x1000, 2, false);
+	const auto idle = rsx::FIFO::resume_at(0x100c, 0, false);
+	check(waiting.position == 0x1008 && waiting.count == 1);
+	check(retry.position == 0x1004 && retry.count == 2);
+	check(header.position == retry.position && header.count == retry.count);
+	check(idle.position == 0x100c && !idle.count);
 }

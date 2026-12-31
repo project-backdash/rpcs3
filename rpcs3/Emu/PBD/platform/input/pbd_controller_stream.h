@@ -2,11 +2,41 @@
 
 #include "Emu/PBD/core/input/pbd_controller_display.h"
 
+#include "Emu/PBD/core/util/pbd_env_parse.h"
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace pbd::controllers
 {
+	constexpr std::uint32_t stream_launcher_pid(std::string_view text)
+	{
+		std::uint32_t pid = 0;
+		return env::parse_u32_decimal(text, pid) ? pid : 0;
+	}
+
+	// The launcher can ask for the same report several times between background polls.
+	class stream_sample
+	{
+		std::optional<std::string> line;
+
+	public:
+		bool due(std::uint64_t elapsed_us, bool standalone, bool focused, bool was_focused)
+		{
+			if (focused == was_focused && elapsed_us < (focused || !standalone ? 2000u : 16000u))
+				return false;
+			line.reset();
+			return true;
+		}
+
+		const std::string& snapshot(auto build)
+		{
+			if (!line)
+				line = build();
+			return *line;
+		}
+	};
+
 	struct pad_report
 	{
 		std::string id, key, name;

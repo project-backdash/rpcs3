@@ -2,9 +2,10 @@
 #include "pbd_anchor_dump.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "pbd_memory_dump_native.h"
+#include "Emu/Memory/vm.h"
 #include "Emu/PBD/core/replay/pbd_replay_switches.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Utilities/File.h"
 
 #include <chrono>
@@ -42,8 +43,8 @@ namespace pbd::anchor_dump
 					pbd_anchor_log.error("Anchor paste refused: %s could not be read at offset %u", path, piece.offset);
 					return false;
 				}
-				if (!vm::try_access(piece.address, held.data(), piece.size, false) ||
-					!vm::try_access(piece.address, pasted.data(), piece.size, true))
+				if (!pbd::guest_memory::access(piece.address, held.data(), piece.size, false) ||
+					!pbd::guest_memory::access(piece.address, pasted.data(), piece.size, true))
 				{
 					stats.unwritable += piece.size;
 					continue;
@@ -105,6 +106,12 @@ namespace pbd::anchor_dump
 			const auto* folder = pbd::configuration::current().find_native("PBD_ANCHOR_DUMP");
 			if (!folder || !*folder)
 				return;
+			const auto room = diagnostics::file::binary_room(*diagnostics::run_budget(folder));
+			if (!dump::fits(anchor_ranges, room, [](u32 at) { return vm::check_addr(at, vm::page_readable); }))
+			{
+				pbd_anchor_log.warning("Anchor snapshot of %s game %u skipped: mapped pages exceed %u bytes available", side, game, room);
+				return;
+			}
 			const auto started = std::chrono::steady_clock::now();
 			for (u32 index = 1; index <= max_dumps_per_game; ++index)
 			{

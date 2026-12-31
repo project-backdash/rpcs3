@@ -1,4 +1,4 @@
-#include "Emu/PBD/core/replay/pbd_replay_viewer_controller.h"
+#include "Emu/PBD/core/replay/pbd_replay_viewer_model.h"
 
 namespace pbd::replay_viewer
 {
@@ -77,7 +77,7 @@ namespace pbd::replay_viewer
 		case option::take_left:
 		case option::take_right:
 			shut(held);
-			return {command::take_over, row == option::take_right ? 2 : 1};
+			return {command::take_over, row == option::take_right ? 2 : 1, 0, !menu_was_paused};
 		case option::speed:
 			enter(page::speed, held, static_cast<std::uint32_t>(std::clamp(c.speed, -2, 2) + 2));
 			return {};
@@ -90,7 +90,8 @@ namespace pbd::replay_viewer
 		case option::retry:
 		case option::return_replay:
 			shut(held);
-			return {row == option::retry ? command::retry : command::return_replay};
+			// If the restore cannot start, the closed menu must release only the pause it took.
+			return {row == option::retry ? command::retry : command::return_replay, 0, 0, !menu_was_paused};
 		case option::launcher:
 		case option::quit:
 			shut(held);

@@ -54,36 +54,47 @@ namespace pbd::numbered_files
 				});
 	}
 
-	result<std::string> incoming_series::next(std::chrono::steady_clock::time_point now)
+	result<std::string> incoming_series::next()
 	{
 		auto text = m_background ? m_background->poll(m_taken + 1) : m_files.read(m_taken + 1, m_limit);
-		if (text.value)
-			m_denied.clear();
-		else if (text.error == "read_failed" && !m_denied.lasts(now))
+		if (text.error == "pending" || text.error == "read_failed")
 			text.error = "unavailable";
 		return text;
 	}
 
-	outgoing_series::outgoing_series(series files, bool background, std::chrono::milliseconds patience)
+	outgoing_series::outgoing_series(series files, delivery mode, std::chrono::milliseconds patience)
 		: m_files(std::move(files))
 	{
-		if (background)
-			m_background = std::make_unique<background_writer<queued_files>>([destination = m_files](std::uint64_t serial, const std::string& text)
-				{
-					return destination.publish(serial, text);
-				},
-				patience);
+		if (mode != delivery::immediate)
+			start_writer(patience, mode == delivery::threaded);
 	}
 
-	const char* outgoing_series::send(std::string text, std::size_t reserve, std::optional<std::string> stand_in)
+	void outgoing_series::start_writer(std::chrono::milliseconds patience, bool threaded)
 	{
+		m_background = std::make_unique<background_writer<queued_files>>([destination = m_files](std::uint64_t serial, const std::string& text)
+			{
+				return destination.publish(serial, text);
+			},
+			patience, threaded);
+	}
+
+	const char* outgoing_series::send(std::string text, std::size_t reserve, std::optional<std::string> stand_in, bool retain)
+	{
+		if (!m_background)
+		{
+			const auto result = m_files.publish(m_sent + 1, text);
+			if (!result.published)
+			{
+				if (!retain)
+					return result.error;
+				start_writer(until_stop, false);
+			}
+		}
 		if (m_background)
 		{
 			if (!m_background->submit(m_sent + 1, std::move(text), reserve, std::move(stand_in)))
 				return "event_queue_full";
 		}
-		else if (const auto result = m_files.publish(m_sent + 1, text); !result.published)
-			return result.error;
 		++m_sent;
 		return nullptr;
 	}

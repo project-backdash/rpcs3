@@ -1,6 +1,5 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_session.h"
-#include "Emu/PBD/core/session/pbd_fight_tape.h"
 #include "Emu/PBD/core/util/pbd_json.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/emulator/input/pbd_local_input.h"
@@ -35,42 +34,41 @@ u16 pbd::session_runtime::peer_session::entry_value(u32 t, u32 back)
 		return u16{0};
 	const u32 source = t - back;
 	u16 value = engine.rows.entry_sample[source];
-	if (match.peer.live.entry_consumed_any && source > match.peer.live.entry_consumed_through + 1)
+	if (match.peer.live.entry_consumed_through && source > *match.peer.live.entry_consumed_through + 1)
 	{
 		u16 merged = 0;
-		for (u32 k = match.peer.live.entry_consumed_through + 1; k < source; k++)
+		for (u32 k = *match.peer.live.entry_consumed_through + 1; k < source; k++)
 			if (engine.rows.entry_sampled[k])
 				merged |= engine.rows.entry_sample[k] & pad_bits::buttons;
 		if (merged & ~value)
 		{
 			match.peer.live.entry_merged++;
-			const auto text = pbd::json::object_writer{}
-			                      .string("type", "sample_merge")
-			                      .integer("tick", t)
-			                      .integer("source", source)
-			                      .integer("skipped_from", match.peer.live.entry_consumed_through + 1)
-			                      .integer("value", value)
-			                      .integer("merged_bits", merged & ~value)
-			                      .line();
-			match.peer.file.write(text.data(), text.size());
+			match.peer.file.write_line([&]
+				{
+					return pbd::json::object_writer{}
+				        .string("type", "sample_merge")
+				        .integer("tick", t)
+				        .integer("source", source)
+				        .integer("skipped_from", *match.peer.live.entry_consumed_through + 1)
+				        .integer("value", value)
+				        .integer("merged_bits", merged & ~value)
+				        .line();
+				});
 		}
 		value |= merged;
 	}
-	if (!match.peer.live.entry_consumed_any || source > match.peer.live.entry_consumed_through)
-	{
+	if (source > match.peer.live.entry_consumed_through)
 		match.peer.live.entry_consumed_through = source;
-		match.peer.live.entry_consumed_any = true;
-	}
 	return value;
 }
 
 u32 pbd::session_runtime::peer_session::announced_delay()
 {
 	const u32 opening = match.peer.role == 0 ? match.peer.delay.announce : 0u;
-	const bool reports_seat = match.lobby.set || match.peer.delay.per_seat;
-	if (!reports_seat || (match.peer.delay.automatic && !match.peer.delay.applied))
+	const bool reports_seat = match.lobby.set || match.peer.delay.opponent_delay;
+	if (!reports_seat || match.peer.delay.opening == delay_opening::deciding)
 		return opening;
-	const u32 rollback = match.peer.delay.per_seat ? std::max(match.peer.prediction.depth_current, match.peer.prediction.depth_previous) + 1 : 0u;
+	const u32 rollback = match.peer.delay.opponent_delay ? std::max(match.peer.prediction.depth_current, match.peer.prediction.depth_previous) + 1 : 0u;
 	return pbd::set_delay::report(opening, match.peer.delay.input_delay, rollback);
 }
 
@@ -82,21 +80,24 @@ pbd::peer_message::input_message pbd::session_runtime::peer_session::outgoing_me
 	if (match.peer.confirmation.confirmed >= 0)
 		m.combat = engine.rows.tick_at(match.peer.confirmation.confirmed).combat;
 	// With a scheduled input delay D the owned values of ticks up to boundary + D are already fixed
-	// (device reads up to boundary - 1) and are published ahead; the 16-tick window ends at the last such tick.
+	// (device reads up to boundary - 1) and are published ahead in windows of up to 16 ticks.
 	append_outgoing_inputs(m, boundary);
 	const u64 now_us = session_us();
-	const u32 echo_held_us = match.peer.link.last_recv_send_us ? static_cast<u32>(std::min<u64>(now_us - match.peer.link.last_recv_at_us, 0xffffffffu)) : 0u;
+	const auto& link = match.peer.link;
+	const u32 echo_held_us = pbd::peer_message::echo_age(link.last_recv_send_us, link.last_recv_at_us, now_us, link.last_recv_backlog);
 	// This peer's boundary, the announced input delay and its smoothed advantage for time sync.
 	m.sync = {.session = match.peer.session,
 		.send_us = now_us,
 		.echo_us = match.peer.link.last_recv_send_us,
 		.echo_held_us = echo_held_us,
 		.boundary = boundary,
-		.delay_announce = announced_delay(),
+		.delay_announce = pbd::set_delay::with_capacity(announced_delay(), match.peer.delay.samples.replays.depth()),
 		.advantage_milli = static_cast<s32>(std::clamp(match.peer.sync.adv_ewma, -1000.0, 1000.0) * 1000.0),
-		.advantage_valid = match.peer.sync.adv_valid ? 1u : 0u};
+		.advantage_valid = match.peer.sync.adv_sampled_at ? 1u : 0u};
 	// The session segment this peer has entered and the one before it, so a one-boundary segment is not missed.
 	const auto& segments = engine.session.segments;
+	const u32 vote = pbd::supported_game::battle_scene(segments.scene) ? match.peer.delay.round.sending(m) : segments.delay_offer.code;
+	m.sync.delay_announce = pbd::set_delay::with_offers(m.sync.delay_announce, vote, segments.prev_delay_offer.code);
 	m.segment = {.number = segments.number,
 		.first_index = segments.index,
 		.scene = segments.scene,
@@ -124,7 +125,7 @@ void pbd::session_runtime::peer_session::send(u32 boundary)
 #if defined(_WIN32) || defined(__linux__)
 	// Local input sends a picked slot + 1, which the other PC's reader accepts up to this bound.
 	static_assert(pbd::costume_select::custom_slots == pbd::peer_message::max_look_slot);
-	follow_path_commands(match.peer, match.lobby.channel.get());
+	follow_path_commands(match.peer, match.lobby.channel.get(), engine.shown_stats());
 	const auto m = outgoing_message(boundary);
 	const u64 now_us = m.sync.send_us;
 	std::array<u8, pbd::peer_message::max_input_bytes> message;
@@ -140,10 +141,13 @@ void pbd::session_runtime::peer_session::send(u32 boundary)
 	}
 	const auto epoch = match.peer.link.auth.epoch();
 	match.peer.link.recovery.sent(epoch, now_us);
+	// A load may be silent for long, and the other PC allows it more time than a fight that stands still.
+	const bool fight = pbd::supported_game::battle_scene(engine.session.segments.scene);
+	match.peer.link.last_input.keep(std::span(message).first(fight ? size : 0), epoch, now_us);
 	match.peer.link.send(std::span(authenticated).first(sent_size), match.peer.link.target.load());
 	match.peer.link.sent++;
-	if (const auto candidate = pbd::peer_recovery::resend_target(match.peer.link.recovery.probe(epoch),
-			match.peer.link.recovery.previous(epoch, now_us), match.peer.link.path_probe_turn))
+	if (const auto candidate = match.peer.confirmation.windows.resend_target(match.peer.link.recovery.probe(epoch),
+			match.peer.link.recovery.previous(epoch, now_us)))
 	{
 		// Separate authenticated sequences let a staged route prove itself even while the old route is faster.
 		const auto probe_size = match.peer.link.auth.send(std::span(message).first(size), authenticated);
@@ -156,7 +160,7 @@ void pbd::session_runtime::peer_session::send(u32 boundary)
 #endif
 }
 
-void pbd::session_runtime::follow_path_commands(peer_state& peer, const pbd::set_channel::channel* lobby)
+void pbd::session_runtime::follow_path_commands(peer_state& peer, const pbd::set_channel::channel* lobby, pbd::live_stats::publisher* stats)
 {
 #if defined(_WIN32) || defined(__linux__)
 	auto& link = peer.link;
@@ -175,7 +179,7 @@ void pbd::session_runtime::follow_path_commands(peer_state& peer, const pbd::set
 	const auto text = link.path_reader->poll(next);
 	if (!text.value)
 	{
-		if (text.error != "unavailable" && text.error != "read_failed")
+		if (text.error != "unavailable" && text.error != "pending" && text.error != "read_failed")
 			link.recovery.refuse(next, "invalid_document");
 		return;
 	}
@@ -198,6 +202,9 @@ void pbd::session_runtime::follow_path_commands(peer_state& peer, const pbd::set
 		link.endpoint_changes++;
 		link.target_confirmed.store(true, std::memory_order_release);
 		link.target_heard_us = now;
+		// The relay is a port on this PC, and only a committed command moves a match to or from it.
+		if (stats)
+			stats->relayed(pbd::peer_endpoint::is_loopback(link.target.load()));
 	}
 #endif
 }
@@ -212,23 +219,12 @@ std::pair<u32, u32> pbd::session_runtime::peer_session::outgoing_ticks(u32 bound
 	if (!match.peer.live.enabled && (engine.session.mask_start || selecting))
 		last = std::min(last, boundary);
 	if (fixed_ahead)
-		last = std::min(std::max(boundary, match.peer.live.assigned_through), newest);
-	constexpr u32 reach = pbd::peer_message::max_inputs - 1; // from the first tick of a full message to its last
-	const u32 first = last >= reach ? last - reach : 0;
-	// A tick lost in all 16 datagrams would never be resent; when the other peer's confirmation stalls for 250 ms every
-	// other datagram carries the 16 ticks after it.
-	constexpr u64 stall_us = 250'000;
-	const s64 needed = s64{match.peer.confirmation.remote_confirmed} + 1;
-	const bool stalled = match.peer.confirmation.remote_confirmed_us && session_us() - match.peer.confirmation.remote_confirmed_us > stall_us;
-	if (stalled && needed < s64{first} && (match.peer.confirmation.resend_toggle ^= 1))
-	{
-		const u32 lacking = static_cast<u32>(needed);
-		return {lacking, std::min(last, lacking + reach)};
-	}
-	return {first, last};
+		last = std::min(std::max(boundary, match.peer.live.assigned_through.value_or(0)), newest);
+	auto& confirmation = match.peer.confirmation;
+	return confirmation.windows.choose(boundary, last, confirmation.remote_confirmed, confirmation.remote_confirmed_us, session_us(), confirmation.segment_first);
 }
 
-std::optional<u16> pbd::session_runtime::peer_session::outgoing_input(u32 t, u32 boundary, bool fixed_ahead)
+std::optional<u16> pbd::session_runtime::peer_session::outgoing_input(u32 t, u32 boundary)
 {
 	auto& rows = engine.rows;
 	// An earlier tick that never ran was passed over when both PCs moved to a common tick. It resends the value published
@@ -244,34 +240,26 @@ std::optional<u16> pbd::session_runtime::peer_session::outgoing_input(u32 t, u32
 	if (t <= boundary)
 		return static_cast<u16>(rows.sample_at(t).raw[match.peer.role]);
 	if (!rows.live_fixed[t])
-	{
-		if (fixed_ahead)
-			return {}; // only the phase delay fixes ticks
-		// Freeze the published value; the first dispatch of tick t reuses it (live_fixed), so a re-executed earlier tick's
-		// fresh device read can never change what the other peer already received.
-		rows.live_inputs.claim(t) = entry_value(t, match.peer.delay.input_delay);
-		rows.live_fixed.claim(t) = 1;
-	}
+		return {}; // Only the phase delay fixes future ticks.
 	return rows.live_inputs[t];
 }
 
 void pbd::session_runtime::peer_session::append_outgoing_inputs(pbd::peer_message::input_message& m, u32 boundary)
 {
 	auto& live = match.peer.live;
-	const bool fight_tape = pbd::fight_tape_enabled();
-	const bool phase_delay = live.enabled && (match.peer.phase.delay_on || fight_tape);
-	const bool fixed_ahead = phase_delay && live.assigned_any;
-	const auto [first, last] = outgoing_ticks(boundary, fixed_ahead);
+	const bool phase_delay = live.enabled;
+	const bool fixed_ahead = phase_delay && live.assigned_through;
 	// The messages of the session's start go out before boundary 0 has read the controller. They hold no inputs, which the
 	// format permits.
-	if (phase_delay && !live.assigned_any && (live.bootstrap_sample || fight_tape))
+	if (phase_delay && !live.assigned_through)
 	{
 		live.bootstrap_withheld++;
 		return;
 	}
+	const auto [first, last] = outgoing_ticks(boundary, fixed_ahead);
 	for (u32 t = first; t <= last && t < engine.rows.extent() && m.count < pbd::peer_message::max_inputs; t++)
 	{
-		const auto value = outgoing_input(t, boundary, fixed_ahead);
+		const auto value = outgoing_input(t, boundary);
 		if (!value)
 			break;
 		m.inputs[m.count++] = {t, *value};

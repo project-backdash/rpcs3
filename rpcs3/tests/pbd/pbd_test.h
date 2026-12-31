@@ -75,6 +75,10 @@ namespace pbd::test
 		{
 			ADD_FAILURE() << "unexpected exception: " << error.what();
 		}
+		catch (...)
+		{
+			ADD_FAILURE() << "unexpected non-standard exception";
+		}
 	}
 } // namespace pbd::test
 

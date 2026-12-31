@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_session_hooks.h"
 #include "vm_locking.h"
@@ -1355,29 +1356,21 @@ namespace vm
 		, flags(process_block_flags(flags))
 	{
 		if (this->flags & preallocated)
+			map_common();
+	}
+
+	void block_t::map_common()
+	{
+		m_common = std::make_shared<utils::shm>(size, fmt::format("_block_x%08x", addr));
+		const auto prot = flags & block_size_4k && utils::get_page_size() > 4096 ? utils::protection::rw : utils::protection::no;
+		auto* base = vm::_ptr<u8>(addr);
+		auto* super = vm::get_super_ptr(addr);
+		if (auto [res, error] = m_common->map_critical(base, prot); res != base)
+			fmt::throw_exception("Memory mapping failed (addr=0x%x, size=0x%x, flags=0x%x): %s", addr, size, flags, error);
+		if (auto [res, error] = m_common->map_critical(super, utils::protection::rw); res != super)
 		{
-			std::string map_error;
-
-			auto map_critical = [&](u8* ptr, utils::protection prot)
-			{
-				auto [res, error] = m_common->map_critical(ptr, prot);
-
-				if (res != ptr)
-				{
-					map_error = std::move(error);
-					return false;
-				}
-
-				return true;
-			};
-
-			// Special path for whole-allocated areas allowing 4k granularity
-			m_common = std::make_shared<utils::shm>(size, fmt::format("_block_x%08x", addr));
-
-			if (!map_critical(vm::_ptr<u8>(addr), this->flags & block_size_4k && utils::get_page_size() > 4096 ? utils::protection::rw : utils::protection::no) || !map_critical(vm::get_super_ptr(addr), utils::protection::rw))
-			{
-				fmt::throw_exception("Memory mapping failed (addr=0x%x, size=0x%x, flags=0x%x): %s", addr, size, flags, map_error);
-			}
+			m_common->unmap_critical(base);
+			fmt::throw_exception("Memory mapping failed (addr=0x%x, size=0x%x, flags=0x%x): %s", addr, size, flags, error);
 		}
 	}
 
@@ -1887,11 +1880,7 @@ namespace vm
 		, flags(process_block_flags(ar.pop<u64>(), true, addr))
 	{
 		if (flags & preallocated)
-		{
-			m_common = std::make_shared<utils::shm>(size, fmt::format("_block_x%08x", addr));
-			m_common->map_critical(vm::base(addr), this->flags & block_size_4k && utils::get_page_size() > 4096 ? utils::protection::rw : utils::protection::no);
-			m_common->map_critical(vm::get_super_ptr(addr));
-		}
+			map_common();
 
 		std::shared_ptr<utils::shm> null_shm;
 
@@ -2205,7 +2194,7 @@ namespace vm
 		return _map(addr, area_size, flags);
 	}
 
-	static bool try_access_internal(u32 addr, void* ptr, u32 size, bool is_write, bool stream = false)
+	static bool try_access_internal(u32 addr, void* ptr, u32 size, bool is_write, [[maybe_unused]] bool stream)
 	{
 		if (vm::check_addr(addr, is_write ? page_writable : page_readable, size))
 		{
@@ -2232,6 +2221,7 @@ namespace vm
 				}
 			}
 
+#ifdef ARCH_X64
 			if (stream && !is_write && !(size & 63) && !(reinterpret_cast<uptr>(dst) & 15))
 			{
 				// PBD: non-temporal destination (see vm::try_read_stream).
@@ -2248,6 +2238,7 @@ namespace vm
 				_mm_sfence();
 				return true;
 			}
+#endif
 
 			std::memcpy(dst, src, size);
 			return true;
@@ -2496,7 +2487,10 @@ namespace vm
 
 			// Load binary image
 			// elad335: I'm not proud about it as well.. (ideal situation is to not call map_self())
-			serialize_memory_bytes(ar, shm->map_self(), shm->size());
+			auto* view = shm->map_self();
+			if (!view)
+				fmt::throw_exception("Shared memory mapping failed (size=0x%x)", shm->size());
+			serialize_memory_bytes(ar, view, shm->size());
 		}
 
 		for (auto& block : g_locations)

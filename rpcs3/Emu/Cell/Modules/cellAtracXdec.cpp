@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "Emu/perf_meter.hpp"
 #include "Emu/Cell/PPUModule.h"
@@ -11,10 +12,12 @@
 #include "cellAtracXdec.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/session/pbd_atrac_failure.h"
+#include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/System.h"
 #include <chrono>
+#include <thread>
 
 vm::gvar<CellAdecCoreOps> g_cell_adec_core_ops_atracx2ch;
 vm::gvar<CellAdecCoreOps> g_cell_adec_core_ops_atracx6ch;
@@ -26,7 +29,6 @@ LOG_CHANNEL(cellAtracXdec);
 namespace
 {
 	pbd::atrac_failure::recorder atrac_failures;
-	pbd::atrac_failure::file_writer atrac_failure_file;
 
 	u64 atrac_wall_us()
 	{
@@ -34,7 +36,7 @@ namespace
 			std::chrono::steady_clock::now().time_since_epoch()).count());
 	}
 
-	// PBD: a session keeps the packets of the game's sound that FFmpeg rejects (pbd_atrac_failure.h).
+	// PBD: record decoder errors and their context (pbd_atrac_failure.h).
 	void record_atrac_failure(const AtracXdecContext& context, int err) noexcept
 	{
 		if (!pbd::supported_title::running())
@@ -61,17 +63,23 @@ namespace
 				if (vm::try_access(pbd::supported_game::scene_address, &scene, sizeof(scene), false))
 					sample.scene = scene;
 				// From the decoder's own buffer: the game may already have overwritten its copy.
-				if (decoder.packet->size > 0 && sample.packet_length <= pbd::atrac_failure::max_packet_bytes)
+				if (pbd::configuration::current().dump_match() && decoder.packet->size > 0 && sample.packet_length <= pbd::atrac_failure::max_packet_bytes)
 					sample.packet_hex = pbd::atrac_failure::hex({decoder.packet->data, sample.packet_length});
 				return sample;
 			},
-			[generation](const std::string& line)
+			[generation, err, size = decoder.packet->size](std::string line)
 			{
-				cellAtracXdec.error("PBD ATRAC failure: %s", line);
+				cellAtracXdec.error("PBD ATRAC decoder error %d, packet length %d", err, size);
 				// Looked up here, so that a packet that decodes never costs a look at the environment or the disk.
-				const auto folder = pbd::atrac_failure::run_folder();
-				if (atrac_failure_file.append(generation, folder, line) == pbd::atrac_failure::write_result::failed)
-					cellAtracXdec.error("Could not append atrac-failure.jsonl in the run folder; file recording is disabled for this generation.");
+				auto folder = pbd::atrac_failure::run_folder();
+				if (!folder.empty())
+				{
+					static pbd::atrac_failure::queued_writer files;
+					files.offer(generation, std::move(folder), std::move(line), [](auto work)
+					{
+						std::thread(std::move(work)).detach();
+					});
+				}
 			});
 	}
 }
@@ -235,6 +243,7 @@ void AtracXdecDecoder::init_avcodec()
 		fmt::throw_exception("avcodec_open2() failed (err=0x%x='%s')", err, utils::av_error_to_string(err));
 	}
 
+	av_packet_unref(packet);
 	packet->data = work_mem.get_ptr();
 	packet->size = nbytes;
 	packet->buf = av_buffer_create(work_mem.get_ptr(), nbytes, [](void*, uint8_t*){}, nullptr, 0);

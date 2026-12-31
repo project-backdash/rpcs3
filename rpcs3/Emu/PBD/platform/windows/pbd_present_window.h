@@ -35,7 +35,8 @@ namespace pbd::present_window
 	inline std::string describe(HWND window)
 	{
 		RECT rect{};
-		GetClientRect(window, &rect);
+		if (!GetClientRect(window, &rect))
+			return "client rect unavailable";
 		return fmt::format("visible %s, rect %dx%d, dpi %u, window awareness %s, making thread awareness %s", IsWindowVisible(window) ? "yes" : "no",
 			rect.right - rect.left, rect.bottom - rect.top, GetDpiForWindow(window), dpi_awareness(GetWindowDpiAwarenessContext(window)),
 			dpi_awareness(GetThreadDpiAwarenessContext()));

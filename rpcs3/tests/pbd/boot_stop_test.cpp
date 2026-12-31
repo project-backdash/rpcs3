@@ -8,6 +8,16 @@
 #include <fstream>
 #include <string>
 
+PBD_TEST(PbdBootStop, ADirectoryIsNotAStopFile)
+{
+	const pbd::test::temporary_directory directory;
+	const pbd::test::test_switches switches{{"PBD_STOP_FILE", pbd::env::to_utf8(directory.path)}};
+	pbd::stop_request::session_file reader;
+	reader.name(directory.path);
+	reader.look();
+	pbd::test::check(!reader.written() && !pbd::stop_request::requested());
+}
+
 #ifdef _WIN32
 namespace
 {
@@ -41,10 +51,8 @@ namespace
 	};
 } // namespace
 
-// Emulator::Load's own cancel checks: BootGame's first look is behind this load, so the STOP that arrives while the savestate
-// is being opened is Load's to answer. A load cancelled before ready ends as any failed load at that stage does: nothing was
-// initialized, so it releases its reader and leaves the emulator stopped, with no teardown to wait for.
-PBD_TEST(PbdBootStop, StopDuringSavestateLoadEndsTheLoadCleanly)
+// Load sees an existing stop request with no selected savestate.
+PBD_TEST(PbdBootStop, LoadWithStopAlreadyRequestedLeavesNoReader)
 {
 	Emulator emulator;
 	const launcher_stop stop;
@@ -67,10 +75,10 @@ PBD_TEST(PbdBootStop, StopBeforeBootDoesNotReadTarget)
 	{
 		// A pending owner operation may restrict boot. An already cancelled request must touch neither it nor the target.
 		const auto guard = emulator.MakeEmulationStateGuard();
-		const auto result = emulator.BootGame((stop.directory.path / "never-read.SAVESTAT.zst").string(), "", true);
+		const auto result = emulator.BootGame(pbd::env::to_utf8(stop.directory.path / u8"未读.SAVESTAT.zst"), "", true);
 		pbd::test::check(result == game_boot_result::no_errors, "STOP before boot is a clean cancellation, not a boot error");
 	}
-	pbd::test::check(emulator.BootGame((stop.directory.path / "never-read.SAVESTAT.zst").string(), "", true) == game_boot_result::no_errors);
+	pbd::test::check(emulator.BootGame(pbd::env::to_utf8(stop.directory.path / u8"未读.SAVESTAT.zst"), "", true) == game_boot_result::no_errors);
 	pbd::test::check(emulator.IsStopped(true));
 }
 

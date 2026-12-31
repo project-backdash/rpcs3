@@ -25,20 +25,23 @@ void pbd::session_runtime::correction_steps::close_window()
 	// The match summary and the journal share this clock read.
 	const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(session_clock::now() - correction.begin);
 	engine.match_summary.correction_end(elapsed.count());
-	write_completed_window(static_cast<u64>(elapsed.count()));
+	if (match.peer.enabled && match.peer.live.enabled && engine.session.in_match && elapsed.count() >= 0)
+		match.peer.delay.samples.replays.completed(correction.window.depth(), correction.restore_ns, static_cast<u64>(elapsed.count()));
+	if (!correction.file)
+		return;
+	correction.file.write(completed_window(correction, engine.pacing, counters(), replay_vblank, static_cast<u64>(elapsed.count())));
 }
 
-void pbd::session_runtime::correction_steps::write_completed_window(u64 wall_ns)
+pbd::correction_journal::window_record pbd::session_runtime::completed_window(const correction_state& correction,
+	const pbd::replay_pacing::channel& pacing, correction_counters counts, bool replay_vblank, u64 wall_ns)
 {
-	auto& correction = engine.correction;
 	const auto& marker = correction.marker;
-	const auto& pacing = engine.pacing;
 	const auto slot = marker.slot % pacing.marker_hit_slot.size();
 	// The renderer publishes the slot after it fills in the lag, progress and timestamp.
 	const bool hit = marker.published && pacing.marker_hit_slot[slot].load(std::memory_order_acquire) == marker.slot + 1;
 	const auto relaxed = std::memory_order_relaxed;
 	correction_journal::window_record record{};
-	record.boundary = index;
+	record.boundary = counts.boundary;
 	record.wall_ns = wall_ns;
 	record.replay_vblank = replay_vblank;
 	record.granted = pacing.granted.load();
@@ -61,7 +64,7 @@ void pbd::session_runtime::correction_steps::write_completed_window(u64 wall_ns)
 	record.advances = g_pbd_audio_time_advances.load(relaxed);
 	record.silence_begin = correction.audio_begin[2];
 	record.silence = g_pbd_audio_silence_blocks.load(relaxed);
-	record.cid = match.peer.prediction.corrections;
+	record.cid = counts.corrections;
 	record.marker = marker.published ? static_cast<s32>(marker.slot) : -1;
 	record.marker_hit = hit;
 	record.hit_after_us = -1;
@@ -79,9 +82,9 @@ void pbd::session_runtime::correction_steps::write_completed_window(u64 wall_ns)
 	record.passed = pacing.handshake_passed.load(relaxed);
 	record.at_risk = pacing.frames_withheld_at_risk.load(relaxed);
 	record.expired = pacing.markers_expired_withheld.load(relaxed);
-	record.foreign = match.peer.link.dropped_foreign;
-	record.endpoint_changes = match.peer.link.endpoint_changes;
-	correction.file.write(record);
+	record.foreign = counts.foreign;
+	record.endpoint_changes = counts.endpoint_changes;
+	return record;
 }
 
 bool pbd::session_runtime::tick_dispatch::peer_boundary(bool& roll_trigger)
@@ -117,7 +120,7 @@ bool pbd::session_runtime::correction_steps::restore_window(bool roll_trigger)
 	if (!due)
 		return false;
 
-	// The inputs of the window are now known: the checkpoint of its first tick goes back in place, and its ticks run again.
+	// The first wrong prediction sets the restore point. Later ticks can still need predictions on this pass.
 	const auto restore_begin = session_clock::now();
 	start_record(restore_begin);
 	restore_report report;
@@ -142,6 +145,7 @@ bool pbd::session_runtime::correction_steps::restore_window(bool roll_trigger)
 	if (!resume_clock(entry))
 		return true;
 	report.restore_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(session_clock::now() - restore_begin).count();
+	engine.correction.restore_ns = report.restore_ns;
 	if (engine.live_stats)
 		engine.live_pub.restore(window.depth());
 	write_summary(report, nullptr);

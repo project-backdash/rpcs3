@@ -1,25 +1,21 @@
 #pragma once
 
+#include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/input/pbd_input_taps.h"
-#include "Emu/PBD/core/input/pbd_pad_bits.h"
-#include "Emu/PBD/emulator/session/pbd_session_samples.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 
 #include <array>
 #include <optional>
 
 namespace pbd::session_runtime
 {
-	using pad_bits::mapped_mask;
-
-	// One port's word from the game's input ring, with taps written since the previous read held for this one; nothing
-	// when unreadable.
+	// Each port has 16 big-endian words. The producer advances one count after writing both ports.
+	// Read the count first so a sample still being written cannot look like a completed tap.
 	inline std::optional<u16> read_input_ring(pbd::input_taps::ring_reader& ring, u32 port, std::optional<u16> newest = {}, u32* written = nullptr) noexcept
 	{
-		be_t<u32> count{};
+		u32 count = 0;
 		std::array<be_t<u16>, 16> stored{};
-		if (!vm::try_access(input_ring_written_address, &count, sizeof(count), false) ||
-			!vm::try_access(input_ring_address + 0x20 * port, stored.data(), sizeof(stored), false))
+		if (!guest_memory::read(game_address::input_ring_written, count) || !guest_memory::read_array(game_address::input_ring + 0x20 * port, stored))
 			return std::nullopt;
 		std::array<u16, 16> slots{};
 		for (usz i = 0; i < slots.size(); i++)
@@ -32,7 +28,7 @@ namespace pbd::session_runtime
 	inline bool mapping_matches(u32 port) noexcept
 	{
 		std::array<be_t<u16>, 16> words{};
-		if (!vm::try_access(mapping_base + port * 32, words.data(), sizeof(words), false))
+		if (!guest_memory::read_array(game_address::controller_mappings + port * 32, words))
 			return false;
 		for (u32 bit = 0; bit < 16; bit++)
 		{

@@ -5,7 +5,7 @@
 namespace pbd::test
 {
 	// The key both ends of a test's authenticated link hold.
-	inline peer_auth::key public_key()
+	inline peer_auth::key shared_test_key()
 	{
 		peer_auth::key result;
 		result.fill(0x0b);

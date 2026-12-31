@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-27.
 #pragma once
 
 #include "util/types.hpp"
@@ -43,7 +44,8 @@ public:
 	// (Input/pbd_controller_ports.h).
 	bool match_side_available() const noexcept;
 	bool bind_match_side(u32 role) noexcept;
-	u16 read_taps(pbd::input_taps::reader reader, const Pad& pad);
+	bool controller_asleep() const noexcept;
+	std::optional<u16> read_taps(pbd::input_taps::reader reader, const Pad& pad);
 	void note_game_read(const Pad& pad);
 
 	s32 AddLddPad();

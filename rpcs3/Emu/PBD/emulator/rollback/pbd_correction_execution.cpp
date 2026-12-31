@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_match_observer.h"
 #include "Emu/PBD/emulator/rollback/pbd_correction_steps.h"
 #include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/display/pbd_frame_presentation.h"
@@ -39,16 +40,19 @@ void pbd::session_runtime::correction_steps::start_execution(const ring_entry& e
 	tick.rollback_depth = std::max(tick.rollback_depth, engine.correction.window.depth());
 	row = {};
 	engine.update_active = false;
-	// The provisional (predicted) row of the window start is replaced by its corrected execution.
+	// Replace the provisional row. Stage 1 resumes after the entry's phase read, so the corrected
+	// Start press uses the same verified (or unreadable) phase as the original tick.
 	auto& first = engine.rows.claim_sample(entry.index);
-	first = {};
-	first.entry_seen = true;
-	first.entry_r1 = ppu.gpr[1];
-	first.before_read = true;
-	first.before_counter = entry.counter;
+	first = {.entry_seen = true,
+		.before_read = !entry.carried.consumer_unread,
+		.counter_gap = entry.carried.consumer_unread,
+		.before_counter = entry.counter,
+		.entry_r1 = ppu.gpr[1],
+		.start_phase = first.start_phase};
 	mark_replayed_frames(engine.correction, engine.pacing, engine.correction.window.depth());
 	engine.reexecution.begin(entry.index);
 	// The window start runs again from its restored state before any session callback names its tick.
+	pbd::match_observer::restored(entry.index);
 	if (pbd::move_observer::armed())
 		pbd::move_observer::restored(entry.index);
 	prepare_replayed_frames(engine.correction.frames, engine.pacing, match.peer.enabled);

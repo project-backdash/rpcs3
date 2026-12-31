@@ -4,7 +4,10 @@
 #include "Emu/PBD/core/peer/pbd_peer_auth_state.h"
 #include "Emu/PBD/core/peer/pbd_peer_message.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
+#include <span>
 #include <vector>
 
 using pbd::fuzz::require;
@@ -15,6 +18,17 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 	pbd::peer_auth::state link;
 	link.install(pbd::peer_auth::key{}, 0);
 	(void)link.receive({data, size});
+	// The opponent signs whatever it likes. Signed once, the bytes come out unchanged, and a repeat is refused.
+	pbd::peer_auth::state opponent;
+	opponent.install(pbd::peer_auth::key{}, 1);
+	std::array<std::uint8_t, pbd::peer_auth::maximum_bytes> packet;
+	if (const auto length = opponent.send({data, size}, packet))
+	{
+		const auto signed_bytes = std::span<const std::uint8_t>(packet).first(length);
+		const auto opened = link.receive(signed_bytes);
+		require(opened && std::equal(opened->payload.begin(), opened->payload.end(), data, data + size));
+		require(!link.receive(signed_bytes));
+	}
 
 	std::uint32_t boundary = 0, segment = 0;
 	if (size < sizeof(boundary) + sizeof(segment))

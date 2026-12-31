@@ -38,10 +38,14 @@ namespace pbd::game_host
 		};
 	} // namespace
 
-	bool control_pipe::open(const wake_events& wait_for, std::function<void()> monitor_changed)
+	bool control_pipe::open(const wake_events& wait_for, std::function<void()> monitor_changed,
+		decltype(&CreateEventW) create_event)
 	{
 		m_events = wait_for;
 		m_monitor_changed = std::move(monitor_changed);
+		m_done.value = create_event(nullptr, TRUE, FALSE, nullptr);
+		if (!m_done.value)
+			return false;
 		only_this_user access;
 		auto* const security = access.attributes();
 		if (!security)
@@ -144,16 +148,10 @@ namespace pbd::game_host
 
 	void control_pipe::serve(const std::function<std::string_view(std::string_view)>& answer)
 	{
-		const os_handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-		if (!done.value)
-		{
-			game_host_log.error("The launcher's commands do not reach the game (error %u).", GetLastError());
-			return;
-		}
 		while (WaitForSingleObject(m_events.stop, 0) == WAIT_TIMEOUT)
 		{
 			OVERLAPPED operation{};
-			operation.hEvent = done.value;
+			operation.hEvent = m_done.value;
 			std::string message;
 			// The client confirms receipt before disconnect; unread pipe output is otherwise discarded by Windows.
 			if (connect(operation) && read_message(operation, message) && write_message(operation, answer(message)))

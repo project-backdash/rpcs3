@@ -52,7 +52,8 @@ namespace pbd::controllers
 			std::array<std::optional<binding>, 4> stick_bindings;
 			practice::controls::touchpad_click click;
 			clips::gesture clip;
-			bool home_down = false;
+			// A button held as the pad connects, like the one that switches it on, is no press.
+			bool home_down = true;
 			bool hud_released = false;
 			// SDL maps no d-pad for this pad, so its lever or d-pad arrives as the left stick (many arcade sticks and retro pads).
 			bool left_stick_is_dpad = false;
@@ -78,7 +79,7 @@ namespace pbd::controllers
 		static state read_buttons(const device& d);
 		static void apply_taught_layout(const device& d, state& value);
 		static void apply_movement(device& d, movement_mode movement, state& value, readings& out);
-		static void open_menu(device& d, bool versus, const state& value);
+		static void open_menu(device& d, bool versus, const state& value, bool available);
 		static void save_clip(device& d, bool versus, const state& value);
 		static void click_touchpad(device& d, state& value);
 

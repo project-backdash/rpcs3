@@ -38,16 +38,17 @@ namespace pbd::clips
 		bool header = false, video = false;
 
 		mp4(const std::filesystem::path& file, const display_shape::clip_size& size, const std::vector<std::uint8_t>& h264,
-			const audio_track& track, std::int64_t from);
+			const audio_track& track, std::int64_t from, bool recording);
 		~mp4();
 		mp4(const mp4&) = delete;
 		mp4& operator=(const mp4&) = delete;
 		void append(const packet_ptr& value);
 		// Completes the file and gives it its name. A file with pictures in it is never removed: when it cannot be
 		// completed or named, what was written stays in the folder.
-		written_file finish();
+		written_file finish(bool all_packets = true);
 
 	private:
+		bool claimed = false;
 		// Writes the index and closes the file; false when a part of it did not reach the disk.
 		bool close();
 		void discard();

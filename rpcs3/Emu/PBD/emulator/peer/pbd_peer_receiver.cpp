@@ -8,6 +8,7 @@
 #include "Emu/PBD/core/session/pbd_session_wait.h"
 #include "Emu/PBD/platform/pbd_peer_endpoint.h"
 #include "Emu/PBD/platform/pbd_socket.h"
+#include "Emu/PBD/emulator/session/pbd_launcher_files.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
 
 #include <chrono>
@@ -20,40 +21,89 @@
 void pbd::session_runtime::peer_receiver::run()
 {
 	while (!rx.stop.load(std::memory_order_acquire))
-	{
-		const u64 now_us = session_us();
-		const auto active_epoch = link.auth.epoch();
-		// A completed authenticated set is quiescent until its fresh next key arrives.
-		if (active_epoch != key_epoch || link.auth.retired() || link.terminal_idle.load(std::memory_order_acquire))
-		{
-			link.watch_no_key();
-			target_heard_us = 0;
-		}
-		key_epoch = active_epoch;
-		link.recovery.poll(now_us, link.auth.retired() || link.terminal_idle.load(std::memory_order_acquire));
-		const auto recovery = link.recovery.traffic();
-		const bool protected_match = recovery.enabled && link.auth.current(recovery.epoch);
-		pbd::session_wait::recovering().store(protected_match && recovery.recovering, std::memory_order_release);
-		if (protected_match && link.recovery.expired(now_us))
-			peer_notice("peer_recovery_timeout", ~0u, ~0u);
-		if (const u64 last_valid_us = watched();
-			watch_peer && !protected_match && last_valid_us && now_us - last_valid_us >= pbd::session_health::peer_silence_us)
-			peer_notice("peer_silence_timeout", ~0u, ~0u);
-
-		const auto ready = pbd::socket::readable(sock, link.relay_socket.handle());
-		// Nothing arrives while the wait fails, so the watches above end the match as they do for a silent opponent.
-		if (ready.error && !std::exchange(wait_failure_logged, true))
-			pbd_session_log.error("Netplay: the wait for datagrams failed (error %d)", ready.error);
-		if (ready.direct)
-			receive_available(sock);
-		if (ready.local)
-			receive_available(link.relay_socket.handle());
-	}
+		poll_once(session_us());
 	pbd::session_wait::recovering().store(false, std::memory_order_release);
 }
 
-void pbd::session_runtime::peer_receiver::receive_available(pbd::socket::handle receiving)
+void pbd::session_runtime::peer_receiver::reset_watch(u64 epoch) noexcept
 {
+	link.watch_no_key();
+	target_heard_us = 0;
+	key_epoch = epoch;
+}
+
+void pbd::session_runtime::peer_receiver::poll_once(u64 now_us)
+{
+	const auto active_epoch = link.auth.epoch();
+	if (active_epoch != key_epoch || link.auth.retired() || link.terminal_idle(active_epoch))
+		reset_watch(active_epoch);
+
+	answer_for_a_still_game(now_us);
+
+	// Service each path once before deciding expiry. Only an accepted packet can refresh the watch.
+	const auto ready = pbd::socket::readable(sock, link.relay_socket.handle());
+	// Nothing arrives while the wait fails, so the watches below end the match as they do for a silent opponent.
+	if (ready.error && !std::exchange(wait_failure_logged, true))
+		pbd_session_log.error("Netplay: the wait for datagrams failed (error %d)", ready.error);
+	const bool direct_pending = ready.direct && receive_available(sock);
+	if (!ready.direct && !ready.error)
+		direct_clock.empty_us = now_us;
+	const bool relay_pending = ready.local && receive_available(link.relay_socket.handle());
+	if (!ready.local && !ready.error)
+		relay_clock.empty_us = now_us;
+
+	const char* timeout = timeout_at(now_us);
+	if (timeout && (direct_pending || relay_pending))
+	{
+		// A batch boundary is not an empty socket. Give each unfinished path one final bounded drain
+		// at the same deadline, so a flood cannot keep pushing the decision out.
+		if (direct_pending)
+			receive_available(sock);
+		if (relay_pending)
+			receive_available(link.relay_socket.handle());
+		timeout = timeout_at(now_us);
+	}
+	if (pending_end || timeout)
+		peer_notice(now_us, nullptr, timeout);
+}
+
+void pbd::session_runtime::peer_receiver::answer_for_a_still_game(u64 now_us)
+{
+	if (!watch_peer || pending_end || link.stop_noticed.load(std::memory_order_acquire) || link.auth.retired() || link.terminal_idle(key_epoch))
+		return;
+	std::array<u8, pbd::peer_auth::maximum_bytes> authenticated;
+	usz size = 0;
+	{
+		auto& last = link.last_input;
+		std::lock_guard lock(last.mutex);
+		if (!last.size || last.epoch != key_epoch || now_us < last.sent_us + still_after_us || now_us < last.answered_us + answer_every_us)
+			return;
+		last.answered_us = now_us;
+		const auto message = std::span(last.bytes).first(last.size);
+		pbd::peer_message::renew_input(message, now_us);
+		size = link.auth.send(message, authenticated);
+	}
+	if (size)
+		link.send(std::span(authenticated).first(size), link.target.load());
+}
+
+const char* pbd::session_runtime::peer_receiver::timeout_at(u64 now_us)
+{
+	const bool idle = link.auth.retired() || link.terminal_idle(key_epoch);
+	link.recovery.poll(now_us, idle);
+	const auto recovery = link.recovery.traffic();
+	const bool protected_match = recovery.enabled && link.auth.current(recovery.epoch);
+	pbd::session_wait::recovering().store(protected_match && recovery.recovering, std::memory_order_release);
+	if (idle || pending_end || rx.stop.load(std::memory_order_acquire) || !link.auth.current(key_epoch))
+		return nullptr;
+	if (protected_match)
+		return link.recovery.expired(now_us) ? "peer_recovery_timeout" : nullptr;
+	return watch_peer && pbd::session_health::receiver_silent(watched(), now_us) ? "peer_silence_timeout" : nullptr;
+}
+
+bool pbd::session_runtime::peer_receiver::receive_available(pbd::socket::handle receiving)
+{
+	auto& clock = receiving == sock ? direct_clock : relay_clock;
 	for (u32 count = 0; count < datagrams_per_pass && !rx.stop.load(std::memory_order_acquire); ++count)
 	{
 		rx_packet packet;
@@ -62,7 +112,12 @@ void pbd::session_runtime::peer_receiver::receive_available(pbd::socket::handle 
 		const auto source = received.source;
 		const auto arrival_us = received.arrival_us;
 		if (received.status != pbd::socket::receive_status::bytes && received.status != pbd::socket::receive_status::too_large)
-			break;
+		{
+			if (received.status == pbd::socket::receive_status::nothing)
+				clock.empty_us = arrival_us;
+			return received.status == pbd::socket::receive_status::peer_unavailable;
+		}
+		packet.backlog = clock.backlog(arrival_us, pbd::socket::wait_ms);
 		link.recovery.datagram(source == link.target.load(), arrival_us);
 		if (n <= 0)
 		{
@@ -81,25 +136,33 @@ void pbd::session_runtime::peer_receiver::receive_available(pbd::socket::handle 
 		packet.arrival_us = arrival_us;
 		packet.source = source;
 		packet.size = static_cast<u16>(authenticated->payload.size());
-		std::lock_guard lock(rx.mutex);
+		std::unique_lock lock(rx.mutex);
 		if (!link.auth.current(packet.auth_epoch))
 		{
 			link.recovery.rejected(pbd::peer_diagnostics::rejection::epoch);
 			continue;
 		}
+		const auto target = link.target.load();
+		const bool by_path = packet.source != target && packet.by_path(link.recovery);
 		if (watch_peer)
 		{
+			// A set can install its key during the socket wait. Switch before judging its source
+			// so the next pass cannot erase the first valid arrival under the new key.
+			if (key_epoch != packet.auth_epoch)
+				reset_watch(packet.auth_epoch);
 			const std::span bytes(reinterpret_cast<const u8*>(packet.bytes.data()), packet.size);
-			const auto target = link.target.load();
-			const bool source_ok = link.accepts(packet.source, target, packet.auth_epoch, target_heard_us, packet.arrival_us);
+			const bool source_ok = packet.source == target || by_path || link.may_learn(packet.source, target, target_heard_us, packet.arrival_us);
 			if (pbd::peer_message::is_end_message(bytes))
 			{
 				link.recovery.rejected(pbd::peer_message::check_message_form(bytes, role, session));
 				if (!source_ok)
 					link.recovery.rejected(pbd::peer_diagnostics::rejection::source);
 				if (const auto end = pbd::peer_message::read_end(bytes, role, session);
-					source_ok && end && !link.terminal_idle.load(std::memory_order_acquire))
-					peer_notice("peer_session_ended", end->reason, end->tick);
+					source_ok && end && !link.terminal_idle(packet.auth_epoch))
+				{
+					lock.unlock(); // Publishing a file must not block the owner's queue poll.
+					peer_notice(arrival_us, &*end);
+				}
 				continue; // An end message is never interpreted as inputs.
 			}
 			const auto form = pbd::peer_message::check_message_form(bytes, role, session);
@@ -116,37 +179,50 @@ void pbd::session_runtime::peer_receiver::receive_available(pbd::socket::handle 
 			}
 		}
 
-		if (rx.queue.size() >= queued_datagrams)
-		{
-			rx.overflow.fetch_add(1, std::memory_order_relaxed);
-			continue;
-		}
-		rx.queue.push_back(packet);
+		enqueue(rx, [&]
+			{
+				rx.queue.push_back(packet);
+			});
 	}
+	return true;
 }
 
-void pbd::session_runtime::peer_receiver::peer_notice(const char* reason, u32 remote_reason, u32 remote_tick)
+void pbd::session_runtime::peer_receiver::peer_notice(u64 now_us, const pbd::peer_message::end_message* end, const char* timeout)
 {
-	// Set even if the record below cannot be written: a quit after this is never a lobby forfeit (finish).
-	link.stop_noticed.store(true, std::memory_order_release);
-	if (peer_notice_written)
+	if (end && !pending_end)
+	{
+		// An accepted end stands even if its file needs another attempt. Silence and recovery expiry can clear.
+		link.stop_noticed.store(true, std::memory_order_release);
+		pending_end = *end;
+		end_heard_us = watched();
+	}
+	if (!pending_end && !timeout)
 		return;
-	if (write_peer_stop(link, role, session, directory, reason, remote_reason, remote_tick, watched()))
-		pbd_session_log.warning("peer stop %s: peer role %u; host fail-stop requested", reason, 1 - role);
+	if (!link.stop_recorded.load(std::memory_order_acquire) && now_us >= retry_us)
+	{
+		const char* reason = pending_end ? "peer_session_ended" : timeout;
+		if (write_peer_stop(link, role, session, directory, reason, pending_end ? pending_end->reason : ~0u,
+				pending_end ? pending_end->tick : ~0u, pending_end ? end_heard_us : watched(), [&]
+				{
+					// The owner can retire the key or close the set while the file is being prepared.
+					return pending_end || timeout_at(now_us);
+				}))
+			pbd_session_log.warning("peer stop %s: peer role %u; host fail-stop requested", reason, 1 - role);
+		retry_us = now_us + 100'000;
+	}
 	// A stall record written first already ends the session; this notice adds none.
-	peer_notice_written = link.stop_recorded.load(std::memory_order_acquire);
+	if (link.stop_recorded.load(std::memory_order_acquire))
+		pending_end.reset();
 }
 
 void pbd::session_runtime::start_peer_receiver(const checkpoint_state& checkpoint, const session_state& session, peer_state& peer)
 {
 	if (peer.enabled)
 	{
-		peer.rx.thread = std::thread(
-			[&checkpoint, &session, &peer]
+		peer.rx.thread = pbd::launcher_files::start_workers([&]
 			{
-				peer_receiver{peer.link, peer.rx, peer.role, peer.session, checkpoint.capture_directory,
-					static_cast<pbd::socket::handle>(peer.link.socket_handle), session.enabled && session.failstop}
-					.run();
+				return std::thread(&peer_receiver::run, peer_receiver{peer.link, peer.rx, peer.role, peer.session, checkpoint.capture_directory,
+															static_cast<pbd::socket::handle>(peer.link.socket_handle), session.enabled && session.failstop});
 			});
 	}
 }

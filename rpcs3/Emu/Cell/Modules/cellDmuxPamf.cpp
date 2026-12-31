@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/lv2/sys_cond.h"
@@ -308,9 +309,10 @@ u32 dmux_pamf_base::video_stream<avc>::parse_stream(std::span<const u8> stream)
 	std::ranges::copy(cache, buf.begin());
 	std::copy_n(stream.begin(), std::min(sizeof(u32) - 1, stream.size()), buf.begin() + cache.size()); // Not entirely accurate: LLE always reads three bytes from the stream, even if it is smaller than that
 
-	auto au_chunk_begin = stream.begin();
+	usz au_chunk_begin = 0;
+	auto window = stream;
 	s32 cache_idx = 0;
-	auto stream_it = stream.begin();
+	usz offset = 0;
 	[&]
 	{
 		// Search for delimiter in cache
@@ -328,8 +330,9 @@ u32 dmux_pamf_base::video_stream<avc>::parse_stream(std::span<const u8> stream)
 						cellDmuxPamf.warning("M2V sequence end code in cache");
 						// LLE always goes on by four bytes, even past the end of the stream. PBD: so does the supported title, within
 						// the pack; any other title stops at the end of the stream, as in upstream.
-						const auto window = pbd::supported_title::running() ? pack_window(stream) : stream;
-						stream_it = window.first(std::min(sizeof(u32), window.size())).end();
+						if (pbd::supported_title::running())
+							window = pack_window(stream);
+						offset = std::min(sizeof(u32), window.size());
 					}
 
 					current_au.state = access_unit::state::complete;
@@ -343,19 +346,19 @@ u32 dmux_pamf_base::video_stream<avc>::parse_stream(std::span<const u8> stream)
 		}
 
 		// Search for delimiter in stream
-		for (; stream_it <= stream.end() - sizeof(u32); stream_it++)
+		for (; offset + sizeof(u32) <= stream.size(); offset++)
 		{
-			if (const be_t<u32> code = read_from_ptr_unsafe<be_t<u32>>(stream_it);
+			if (const be_t<u32> code = read_from_ptr<be_t<u32>>(stream, offset);
 				(avc && code == AVC_AU_DELIMITER) || (!avc && (code == M2V_PIC_START || code == M2V_SEQUENCE_HEADER || code == M2V_SEQUENCE_END)))
 			{
 				if (current_au.state != access_unit::state::none && (avc || current_au.state != access_unit::state::m2v_sequence))
 				{
-					stream_it += !avc && code == M2V_SEQUENCE_END ? sizeof(u32) : 0; // The sequence end code is included in the access unit
+					offset += !avc && code == M2V_SEQUENCE_END ? sizeof(u32) : 0; // The sequence end code is included in the access unit
 					current_au.state = access_unit::state::complete;
 					return;
 				}
 
-				au_chunk_begin = avc || current_au.state == access_unit::state::none ? stream_it : au_chunk_begin;
+				au_chunk_begin = avc || current_au.state == access_unit::state::none ? offset : au_chunk_begin;
 				current_au.state = avc || code == M2V_PIC_START ? access_unit::state::commenced : access_unit::state::m2v_sequence;
 			}
 		}
@@ -363,7 +366,7 @@ u32 dmux_pamf_base::video_stream<avc>::parse_stream(std::span<const u8> stream)
 
 	if (current_au.state != access_unit::state::none)
 	{
-		au_chunk.data = { au_chunk_begin, stream_it };
+		au_chunk.data = window.subspan(au_chunk_begin, offset - au_chunk_begin);
 		std::copy_n(cache.begin(), cache_idx, std::back_inserter(au_chunk.cached_data));
 	}
 
@@ -372,10 +375,11 @@ u32 dmux_pamf_base::video_stream<avc>::parse_stream(std::span<const u8> stream)
 	// Cache the end of the stream if an access unit wasn't completed. There could be the beginning of a delimiter in the last three bytes
 	if (current_au.state != access_unit::state::complete)
 	{
-		std::copy(stream_it, stream.end(), std::back_inserter(cache));
+		std::ranges::copy(stream.subspan(offset), std::back_inserter(cache));
+		offset = stream.size();
 	}
 
-	return static_cast<u32>((current_au.state != access_unit::state::complete || stream_it > stream.end() ? stream.end() : stream_it) - stream.begin());
+	return static_cast<u32>(std::min(offset, stream.size()));
 }
 
 u32 dmux_pamf_base::lpcm_stream::parse_stream_header(std::span<const u8> pes_packet_data, [[maybe_unused]] s8 pts_dts_flag)

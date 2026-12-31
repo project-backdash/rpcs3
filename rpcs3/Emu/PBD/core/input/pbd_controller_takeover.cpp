@@ -100,18 +100,18 @@ namespace pbd::controller_takeover
 		return m_active;
 	}
 
-	void announce_text(std::string text)
+	void announce_text(std::string text, std::uint64_t now_ms)
 	{
 		auto& shared = state();
 		std::lock_guard lock(shared.mutex);
 		shared.current.text = std::move(text);
-		shared.current.until_ms = steady_ms() + notice_ms;
+		shared.current.until_ms = now_ms + notice_ms;
 		++shared.current.serial;
 	}
 
-	void announce(const std::string& device)
+	void announce(const std::string& device, std::uint64_t now_ms)
 	{
-		announce_text(notice_text(device));
+		announce_text(notice_text(device), now_ms);
 	}
 
 	notice current()
@@ -121,13 +121,15 @@ namespace pbd::controller_takeover
 		return shared.current;
 	}
 
-	std::optional<std::string> take_new(std::uint64_t& seen)
+	std::optional<std::string> take_new(std::uint64_t& seen, std::uint64_t now_ms)
 	{
-		const auto value = current();
+		auto& shared = state();
+		std::lock_guard lock(shared.mutex);
+		const auto& value = shared.current;
 		if (value.serial == seen)
 			return std::nullopt;
 		seen = value.serial;
-		if (value.text.empty() || steady_ms() >= value.until_ms)
+		if (value.text.empty() || now_ms >= value.until_ms)
 			return std::nullopt;
 		return value.text;
 	}

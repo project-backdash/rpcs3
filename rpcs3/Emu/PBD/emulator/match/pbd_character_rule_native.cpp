@@ -141,8 +141,8 @@ namespace pbd::character_rule
 				const u32 record = game_address::select_record(side);
 				std::array<be_t<u32>, 5> selected{};
 				be_t<u64> private_mask{};
-				if (!vm::try_access(record, selected.data(), sizeof(selected), false) ||
-					!vm::try_access(record + 0x28, &private_mask, sizeof(private_mask), false))
+				if (!pbd::guest_memory::access(record, selected.data(), sizeof(selected), false) ||
+					!pbd::guest_memory::access(record + 0x28, &private_mask, sizeof(private_mask), false))
 					return false;
 				const auto plan = initial_selection(*tables, u32{selected[0]}, u32{selected[1]},
 					u32{selected[2]}, u32{selected[4]}, u64{private_mask});

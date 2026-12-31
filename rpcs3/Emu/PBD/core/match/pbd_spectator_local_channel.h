@@ -21,11 +21,13 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace pbd::spectator
 {
@@ -42,6 +44,7 @@ namespace pbd::spectator
 		std::chrono::steady_clock::time_point now);
 	const char* wait_reason(wait_outcome outcome);
 
+	using read_options = std::function<bool(pbd::rematch::options&)>;
 	class local_channel
 	{
 		// Where the watch stands with the players' games. A set goes round from opening to ended or drawn once for each game.
@@ -91,7 +94,7 @@ namespace pbd::spectator
 		{
 			// The first game of the watch, and one that the start capsule opens in the middle of its set.
 			bool first = false, capsule = false;
-			u32 number = 0, origin = 0;
+			u32 number = 0, origin = 0, segment_base = 0;
 			u64 capsule_epoch = 0; // counts on from one set to the next
 			// The picks the players have agreed on. A fixed set's game repeats the set's picks. An in-game set's game may name none
 			// yet, as they are chosen in its select; those it names must be the ones its first intro shows.
@@ -104,18 +107,22 @@ namespace pbd::spectator
 		manifest m_identity;
 		report_writer m_reports;
 		numbered_files::incoming_series m_controls, m_packets;
+		std::optional<value> m_pending_start;
 		game_phase m_phase = game_phase::before_first;
 		ending m_ending = ending::none;
+		bool m_end_report_failed = false;
 		std::deque<frame> m_frames;
 		std::optional<posted_pad> m_posted_pad;
 		presentation m_presentation;
 		u64 m_native_generation = 0;
-		u32 m_game = 0, m_origin = 0, m_receipt = 0, m_consumed = 0, m_checked = 0;
+		u32 m_segment_base = 0;
+		u32 m_game = 0, m_origin = 0, m_receipt = 0, m_consumed = 0, m_checked = 0, m_matched = 0;
 		// Oldest first: a packet's consumed report goes out when the last of its frames is executed. More than one is held only
 		// while the watched games read ahead (lookahead_frames).
 		std::deque<receipt> m_receipts;
 		std::optional<u32> m_native_anchor;
 		std::optional<u32> m_end;
+		bool m_next_game_packet = false;
 		std::optional<native_round> m_expected_round;
 		// This game's picks: what the lobby reported for it (begin_game or a game_picks marker, whichever came), and what the game
 		// applied at its first intro. Whichever arrives second is checked against the first; the intro never waits for a report.
@@ -126,17 +133,13 @@ namespace pbd::spectator
 		std::optional<pbd::rematch::load> m_load;
 		// The values the players' games wrote for the stock Ranked screens (begin_game's rankScreens), written the same here.
 		std::optional<pbd::rank_stakes::game_values> m_rank_screens;
-		std::array<pbd::set_channel::fighter, 2> m_rank_profiles;
-		bool m_has_rank_profiles = false;
+		std::optional<std::array<pbd::set_channel::fighter, 2>> m_rank_profiles; // begin_game's rankProfiles, if it has them
 		// The throw break rule this game runs with, as the players' game_started names it: from its
 		// begin_game, or from its game_witness where a selection stream began the game before the agreed delay was applied.
 		pbd::throw_break::lookahead_setting m_throw_break;
 		round_check m_round_check = round_check::none;
-		// This game loads straight into its VS screen, so there is no select to show.
-		bool m_direct_load = false;
-		// The region of the first difference this watch played on through, until the session takes it for its log.
-		std::optional<u32> m_hash_difference;
-		bool m_hash_difference_told = false;
+		// The first difference this watch played on through: engaged from then on, holding its region until the session takes it.
+		std::optional<std::optional<u32>> m_hash_difference;
 		// The session took the first held frame and has not committed it yet.
 		bool m_reserved = false;
 		u32 m_games_begun = 0;
@@ -145,17 +148,23 @@ namespace pbd::spectator
 		// display and the watcher's own pad events.
 		std::optional<spectator_ui::state> m_ui;
 		spectator_ui::pad_reader m_pad;
+		std::vector<spectator_ui::press> m_retry;
+		bool m_retry_shown = false;
 		fights m_fights = fights::none_yet;
 		// The in-game menu holds the watcher's controller (read_pad): the screen does not show meanwhile.
 		bool m_menu = false;
 		// Clicks on the watcher's screen still to press, one per read with a release read between, so two
 		// clicks on one control are two presses.
-		std::deque<std::uint16_t> m_clicks;
+		struct pressed_control
+		{
+			std::uint16_t word = 0;
+			bool chat = false; // the chat was open when it was clicked
+		};
+		std::deque<pressed_control> m_clicks;
 		bool m_click_held = false;
 		u64 m_preview_since = 0, m_notice_since = 0;
-		// What this watch first left out because it cannot be shown (leave_out), until the session takes it for its log.
-		const char* m_left_out = nullptr;
-		bool m_left_out_told = false;
+		// What this watch first left out as unshowable (leave_out): engaged from then on, null once the session has taken it.
+		std::optional<const char*> m_left_out;
 		// The arrival of the last waiting control that named the game this watch waits for (input_wait_outcome).
 		std::optional<std::chrono::steady_clock::time_point> m_alive_at;
 
@@ -163,6 +172,11 @@ namespace pbd::spectator
 		bool capsule_play() const
 		{
 			return m_games_begun == 1 && !m_identity.start_capsule.empty();
+		}
+		// This game loads straight into its VS screen, with no select to show. A repick plays its select from the recorded input.
+		bool direct_load() const
+		{
+			return capsule_play() || (m_load && !m_load->repick) || (m_games_begun == 1 && m_identity.direct_start);
 		}
 		// The game's frame counter where a set starts from the clean character select: the start sync makes it from the seed.
 		u32 clean_start_counter() const
@@ -175,13 +189,14 @@ namespace pbd::spectator
 		}
 
 		bool publish(std::string_view type, value details);
+		bool end_watch(ending how, std::string_view reason);
 
 		// The watch's picture and the watcher's own screen over it.
 		// Selection can show only after exact native consumption. The first intro still requires its actual round-start confirmation.
 		bool can_show() const
 		{
 			return m_phase == game_phase::playing ||
-			       (m_phase == game_phase::opening && m_round_check == round_check::from_later && !m_direct_load && m_consumed);
+			       (m_phase == game_phase::opening && m_round_check == round_check::from_later && !direct_load() && m_consumed);
 		}
 		// The cover as draw() publishes it, without the watch's health (the strip asks for it on its own).
 		bool covered() const
@@ -190,14 +205,16 @@ namespace pbd::spectator
 		}
 		bool ui_shown() const
 		{
-			return m_ui && m_fights == fights::on_screen && !m_menu && m_phase == game_phase::playing && !m_presentation.hidden && !m_presentation.broadcast &&
-			       healthy();
+			return m_ui && m_fights == fights::on_screen && !m_menu && m_phase == game_phase::playing && !m_presentation.hidden &&
+			       m_presentation.mode != view_mode::broadcast && healthy();
 		}
 		// The watcher's own turn in the lobby is on screen.
 		bool turn_drawn() const
 		{
 			return spectator_ui::turn_shown(m_ui ? &*m_ui : nullptr, healthy());
 		}
+		// A chat preview that is on screen now and whose time has not started.
+		bool preview_waits() const;
 		void draw_ui();
 		void draw();
 		// The watch is over: the cover takes the screen back.
@@ -206,17 +223,17 @@ namespace pbd::spectator
 		// Chat, names and scores are only drawn, so one that cannot be shown is left out and the watch goes on.
 		void leave_out(const char* what)
 		{
-			if (!std::exchange(m_left_out_told, true))
+			if (!m_left_out)
 				m_left_out = what;
 		}
 
 		// The launcher's controls (pbd_spectator_channel_controls.cpp). Each returns false once the watch has ended.
-		bool apply_control(const value& root, const pbd::rematch::options* actual_options, std::chrono::steady_clock::time_point now);
-		bool begin_game(const value& root, const pbd::rematch::options* actual_options);
+		bool apply_control(const value& root, const read_options& actual_options, std::chrono::steady_clock::time_point now);
+		bool begin_game(const value& root, const read_options& actual_options);
 		// Why this begin_game does not open the game that comes next, or null.
 		const char* read_game_start(const value& root, game_start& out) const;
 		// A Rematch game loads straight into VS; both watch contracts follow it as long as the round call is checked.
-		bool accept_rematch(const value& root, u32 game, bool round_required, const pbd::rematch::options* actual);
+		bool accept_rematch(const value& root, u32 game, bool round_required, const read_options& actual);
 		void read_ranks(const value& root);
 		void clear_game_presentation(u32 game);
 		bool name_round(const value& root);
@@ -227,16 +244,21 @@ namespace pbd::spectator
 		bool keep_waiting(const value& root, std::chrono::steady_clock::time_point now);
 		bool change_ui(const value& root);
 
+		// The last frames can run without lookahead. The next packet must wait for its own game.
+		bool all_frames_received() const
+		{
+			return m_end && m_receipt == *m_end;
+		}
 		// Whether a packet is this set's next one and stays within the game.
-		bool next_packet(const packet_header& header) const;
+		bool bound_packet(const packet_header& header) const;
 		// Why the first frame after the start capsule is not the one that follows it, or null.
 		const char* capsule_entry_fault(const frame& first, std::span<const std::uint8_t, pbd::lobby_set::sync_record_bytes> facts) const;
 		// Whether the game was given `expected` through this pad and read it back.
 		template <typename Port>
 		static bool read_back(const Port& port, std::uint16_t expected)
 		{
-			return port.injected && port.posted && port.stored_held_read && port.stored_rising_read && port.injected_r3 == expected &&
-			       port.raw == expected && port.effective == expected && port.held == port.stored_held && port.rising == port.stored_rising;
+			return port.posted && port.injected_r3 == expected && port.latched && port.latched->raw == expected &&
+			       port.latched->effective == expected && port.latched->held == port.stored_held && port.latched->rising == port.stored_rising;
 		}
 		// `whole` when the update ran to its end, `pads_read` for each pad that read_back.
 		bool finish_frame(u32 owner, u32 pc, u32 boundary, bool whole, const std::array<bool, 2>& pads_read, const std::array<std::uint16_t, 2>& expected);
@@ -270,7 +292,7 @@ namespace pbd::spectator
 		// Waits until every report is on disk.
 		bool flush() const noexcept
 		{
-			return m_reports.flush();
+			return m_reports.flush() && !m_end_report_failed;
 		}
 		// All arguments are verified native facts from this owner callback, not manifest assertions.
 		bool prepare(u64 native_generation, u32 owner, u32 boundary, u32 counter, std::string_view checkpoint, std::string_view emulator);
@@ -287,6 +309,10 @@ namespace pbd::spectator
 		bool game_active() const
 		{
 			return m_phase == game_phase::opening || m_phase == game_phase::playing;
+		}
+		bool awaiting_intro() const
+		{
+			return m_phase == game_phase::opening;
 		}
 		bool drawn() const
 		{
@@ -322,11 +348,13 @@ namespace pbd::spectator
 		}
 		bool has_rank_profiles() const
 		{
-			return m_has_rank_profiles;
+			return m_rank_profiles.has_value();
 		}
 		std::array<u32, 2> player_ranks(const std::array<u32, 2>& rows) const
 		{
-			return {pbd::set_channel::shown_rank(m_rank_profiles[0], rows[0]), pbd::set_channel::shown_rank(m_rank_profiles[1], rows[1])};
+			if (!m_rank_profiles)
+				return {};
+			return {pbd::set_channel::shown_rank((*m_rank_profiles)[0], rows[0]), pbd::set_channel::shown_rank((*m_rank_profiles)[1], rows[1])};
 		}
 		// The throw break rule of the game being watched.
 		const pbd::throw_break::lookahead_setting& throw_break_setting() const
@@ -349,9 +377,26 @@ namespace pbd::spectator
 		u32 watch_native_boundary(u32 source) const;
 
 		// The launcher's controls and the players' input, one file for each call. False once the watch has ended.
-		bool poll_control(const pbd::rematch::options* actual_options = nullptr,
+		bool poll_control(const read_options& actual_options = nullptr,
 			std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
-		bool poll_input(packet_hash hash, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+		// The reservation holds the intro while earlier controls and its witness catch up. Only sleep
+		// when the next serial is unavailable. A begin_game for the successor cannot supply this witness.
+		template <typename Service, typename Now>
+		bool await_round(Service service, Now now)
+		{
+			while (needs_round_state() && !m_expected_round)
+			{
+				const auto taken = m_controls.taken();
+				if (!poll_control(nullptr, now()) || !healthy())
+					return false;
+				if (m_pending_start)
+					return refuse("native_round_start_missing");
+				if (!m_expected_round && !service(m_controls.taken() == taken))
+					return false;
+			}
+			return true;
+		}
+		bool poll_input(packet_hash hash);
 		// When the last waiting control for the game this watch waits for arrived; none since that game's begin_game or before one.
 		std::optional<std::chrono::steady_clock::time_point> alive_at() const
 		{
@@ -378,13 +423,13 @@ namespace pbd::spectator
 		// The battle reads throw breaks after the two-port post released its reservation. Keep that tick's raw pad and
 		// the held successors available until the next post; no input is available before the first reservation.
 		std::optional<std::uint16_t> queued_pad(u32 boundary, u32 port) const;
-		// The executed frame's hashes against the source's. A watch from a later game's start plays on through a
-		// background-only difference unless its manifest asks for exact hashes.
+		// The executed frame's hashes against the source's. With matching coordinates a watch plays on through
+		// hash differences unless its manifest asks for exact hashes.
 		bool verify_state(u32 boundary, u32 segment, u32 scene, u32 counter, u32 mask, const std::array<u64, 3>& combat);
 		// The region of the first difference the watch played on through, once for the whole watch.
 		std::optional<u32> take_hash_difference()
 		{
-			return std::exchange(m_hash_difference, std::nullopt);
+			return m_hash_difference ? std::exchange(*m_hash_difference, std::nullopt) : std::nullopt;
 		}
 		// The game's applied picks at its first intro. A fixed set must show its own picks; an in-game set shows whatever this game
 		// chose (within the native bounds), checked against the lobby's report when one came first. They are this game's binding.
@@ -393,7 +438,8 @@ namespace pbd::spectator
 		template <typename Row>
 		bool commit(u32 owner, u32 pc, u32 boundary, const Row& row, const std::array<std::uint16_t, 2>& expected)
 		{
-			const bool whole = row.entry_seen && row.completed && row.before_read && row.after_read && !row.failure &&
+			// The guest's counter is only a witness. Both applied words and both native readbacks are still required.
+			const bool whole = row.entry_seen && row.completed && !row.failure &&
 			                   (!row.soft || std::string_view(row.soft) == "session_neutral_input");
 			return finish_frame(owner, pc, boundary, whole, {read_back(row.ports[0], expected[0]), read_back(row.ports[1], expected[1])}, expected);
 		}
@@ -401,16 +447,22 @@ namespace pbd::spectator
 		{
 			return healthy() && game_active() && m_end && m_consumed == *m_end && !m_reserved;
 		}
-		// A drawn game ends with "outcome":"draw"; the next game this watch follows is the lobby's replay of it.
-		bool end(u32 boundary, bool native_end, bool drawn = false, bool scored = true);
 		// What the two player records and the winner bytes say after a game.
 		struct final_score
 		{
 			std::array<std::int32_t, 2> won{};
 			std::optional<std::uint32_t> side; // the winner the bytes name, none for neither
 		};
-		// Ends the game once all its input is played, from whether the game left its fight and the score if it could be read.
-		bool finish_game(u32 boundary, bool left_fight, const std::optional<final_score>& score);
+		// An unread scene leaves the local exit unknown. A scene still in battle contradicts the end of the feed.
+		// Only a known exit and a complete score can establish a draw.
+		// A drawn game ends with "outcome":"draw"; the next game this watch follows is the lobby's replay of it.
+		enum class exit_state
+		{
+			in_battle,
+			left_battle,
+			unread
+		};
+		bool finish_game(u32 boundary, exit_state exit, const std::optional<final_score>& score);
 
 		// The watcher's screen and controller.
 		const presentation& display() const
@@ -433,7 +485,7 @@ namespace pbd::spectator
 		// What the watch left out, once for the whole watch; null when there is nothing to tell.
 		const char* take_left_out()
 		{
-			return std::exchange(m_left_out, nullptr);
+			return m_left_out ? std::exchange(*m_left_out, nullptr) : nullptr;
 		}
 		// Keep the watcher's screen up through a K.O., round results and reload once this game's first fight has begun.
 		void observe_phase(u32 scene, std::optional<u32> pending);

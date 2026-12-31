@@ -1,4 +1,5 @@
 #include "Emu/PBD/core/rollback/pbd_frame_tags.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 namespace pbd::frame_presentation
 {
@@ -55,10 +56,39 @@ namespace pbd::frame_presentation
 			faults++;
 	}
 
+	// A missing registration makes a later reuse of the same command address ambiguous until reset.
+	void frame_tag_queue::disable() noexcept
+	{
+		++faults;
+		disabled = true;
+		aligned = false;
+		pending.clear();
+	}
+
+	bool frame_tag_queue::bind_generation(const record& tag, std::uint32_t address, bool jumped) noexcept
+	{
+		if (try_optional([&]
+			{
+				executed[address] = tag.fifo_generation;
+				if (jumped)
+				{
+					// A segment switch moves the write to the command's actual address.
+					if (auto found = written.find(tag.entry_current); found != written.end() && !--found->second)
+						written.erase(found);
+					written[address]++;
+				}
+			}))
+			return true;
+		disable();
+		return false;
+	}
+
 	frame_tag_queue::record frame_tag_queue::push_record(std::uint32_t buffer, std::uint64_t context, std::uint32_t boundary, bool live,
-		const record* identity)
+		const record* identity) noexcept
 	{
 		std::lock_guard lock(mutex);
+		if (disabled)
+			return {buffer};
 		record result{buffer, boundary, context, ++produced, live, false};
 		if (identity)
 		{
@@ -86,7 +116,6 @@ namespace pbd::frame_presentation
 					faults++;
 					break;
 				}
-			written[result.entry_current]++;
 		}
 		else if (!armed)
 		{
@@ -95,9 +124,18 @@ namespace pbd::frame_presentation
 			result.context = invalid;
 			result.live = false;
 		}
-		armed = true;
 		result.accepted = true;
-		pending.push_back(result);
+		if (!try_optional([&]
+			{
+				if (result.entry_current != no_address)
+					written[result.entry_current]++;
+				pending.push_back(result);
+			}))
+		{
+			disable();
+			return {buffer};
+		}
+		armed = true;
 		return result;
 	}
 
@@ -143,7 +181,7 @@ namespace pbd::frame_presentation
 		pending.clear();
 		written.clear();
 		executed.clear();
-		armed = aligned = false;
+		armed = aligned = disabled = false;
 		produced = consumed = faults = unaligned = overwrites = 0;
 	}
 } // namespace pbd::frame_presentation

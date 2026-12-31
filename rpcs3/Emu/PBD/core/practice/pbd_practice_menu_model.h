@@ -109,12 +109,16 @@ namespace pbd::practice
 	{
 		std::uint32_t first = 0, count = 0, selected = 0;
 	};
-	inline constexpr page_window visible_menu_rows(std::uint32_t rows, std::uint32_t selected, std::uint32_t capacity) noexcept
+	// `first` is the row the page starts on now. It moves only as far as the selected row needs, so choosing a visible row
+	// with the pointer never moves the rows under it.
+	inline constexpr page_window visible_menu_rows(std::uint32_t rows, std::uint32_t selected, std::uint32_t capacity, std::uint32_t first = 0) noexcept
 	{
 		if (!rows || !capacity)
 			return {};
 		selected = std::min(selected, rows - 1);
-		const auto first = selected >= capacity ? selected - capacity + 1 : 0;
+		first = std::min({first, selected, rows > capacity ? rows - capacity : 0});
+		if (selected - first >= capacity)
+			first = selected - capacity + 1;
 		return {first, std::min(rows - first, capacity), selected - first};
 	}
 
@@ -265,6 +269,15 @@ namespace pbd::practice
 	// Restore Defaults writes the game's five options in one native commit, packed into one word.
 	inline constexpr std::size_t game_option_count = 5;
 	inline constexpr std::array<std::uint32_t, game_option_count> game_option_maximum{dummy_action::highest, 1, 1, 2, 1};
+	template <std::size_t N>
+	inline void prepare_game_options(std::array<std::uint32_t, N>& options) noexcept
+	{
+		static_assert(N >= game_option_count);
+		// Zero is an uninitialized Attack Data value. Committing it hides the game's HUD.
+		if (options[3] == 0)
+			options[3] = 1;
+	}
+
 	std::uint32_t pack_game_options(const std::array<std::uint32_t, game_option_count>& values) noexcept;
 	std::array<std::uint32_t, game_option_count> unpack_game_options(std::uint32_t packed) noexcept;
 

@@ -2,11 +2,8 @@
 
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/session/pbd_fight_timing.h"
-#include "Emu/PBD/core/util/pbd_json.h"
-#include "Emu/PBD/core/util/pbd_steady_clock.h"
+#include "Emu/PBD/emulator/session/pbd_session_log.h"
 #include "Emu/System.h"
-#include "Utilities/File.h"
-#include "Utilities/StrFmt.h"
 
 #include <filesystem>
 
@@ -20,12 +17,7 @@ namespace pbd::frame_presentation
 	bool queue_tags_enabled() noexcept
 	{
 #if defined(_WIN32) || defined(__linux__)
-		static pbd::configuration::decoded_switch<bool> enabled;
-		return enabled.get([](const auto& switches)
-			{
-				const auto value = switches.find_native("PBD_PRESENT_IDENTITY_QUEUE_TAG");
-				return (value && pbd::env::is(value, "1")) || pbd::fight_timing::requested();
-			});
+		return pbd::configuration::current().launch().queue_tags;
 #else
 		return false;
 #endif
@@ -89,8 +81,13 @@ namespace pbd::frame_presentation
 		if (buffer < buffer_generations.size())
 			identity.buffer_generation = ++buffer_generations[buffer];
 		const auto recorded = frame_tags.push_record(buffer, identity.context, identity.boundary, identity.live, &identity);
-		if (recorded.live && recorded.accepted && pbd::fight_timing::requested())
-			pbd::fight_timing::samples.produced(recorded.session_epoch, recorded.boundary);
+		if (identity.live && pbd::fight_timing::requested())
+		{
+			if (recorded.accepted)
+				pbd::fight_timing::samples.produced(identity.session_epoch, identity.boundary);
+			else
+				pbd::fight_timing::samples.unlabelled(identity.session_epoch, identity.boundary);
+		}
 		return recorded;
 	}
 
@@ -103,34 +100,27 @@ namespace pbd::frame_presentation
 
 	tag_trace::tag_trace() noexcept
 	{
+#if defined(PBD_DIAGNOSTIC_BUILD) && (defined(_WIN32) || defined(__linux__))
+		const auto incomplete = []() noexcept
+		{
+			pbd_session_log.warning("Presentation tag trace incomplete.");
+		};
 		try
 		{
-#if defined(PBD_DIAGNOSTIC_BUILD) && (defined(_WIN32) || defined(__linux__))
 			const auto requested = pbd::configuration::current().find_native("PBD_PRESENT_TAG_TRACE");
 			if (!requested || !*requested)
 				return;
 			const std::filesystem::path path(requested);
 			if (!path.is_absolute())
 				return;
-			if (!output.open(pbd::env::to_utf8(path), fs::write_new + fs::isfile))
-				return;
-			const std::string header = "{\"type\":\"header\",\"schema\":3,\"source\":\"fifo_command_render_token\"}\n";
-			enabled = output.write(header.data(), header.size()) == header.size();
-#endif
+			if (!output.emplace().start(pbd::env::to_utf8(path), incomplete, pbd::diagnostics::cancel_write))
+				incomplete();
 		}
 		catch (...)
 		{
-			enabled = false;
+			incomplete();
 		}
-	}
-
-	void tag_trace::write_locked(std::string text) noexcept
-	{
-		if (!enabled)
-			return;
-		text.insert(1, fmt::format("\"ordinal\":%u,", ++ordinal));
-		if (output.write(text.data(), text.size()) != text.size())
-			enabled = false;
+#endif
 	}
 
 	tag_trace& tag_trace::get() noexcept
@@ -142,7 +132,7 @@ namespace pbd::frame_presentation
 	bool tag_trace::active() const noexcept
 	{
 #ifdef PBD_DIAGNOSTIC_BUILD
-		return enabled.load(std::memory_order_relaxed);
+		return output && *output;
 #else
 		return false;
 #endif
@@ -153,39 +143,37 @@ namespace pbd::frame_presentation
 	{
 		if (!active())
 			return;
-		std::lock_guard lock(mutex);
-		const bool nested = active_sequences.contains(caller_thread);
-		active_sequences[caller_thread] = tag.sequence;
-		// Every row reads the clock before its JSON is built: steady_ns is the time of the event, not of the write.
-		const u64 steady_ns = pbd::steady_ns();
-		write_locked(pbd::json::object_writer{}
-				.string("type", "produce")
-				.integer("sequence", tag.sequence)
-				.boolean("association_fault", nested)
-				.boolean("accepted", tag.accepted)
-				.integer("buffer", tag.buffer)
-				.integer("boundary", tag.boundary)
-				.boolean("live", tag.live)
-				.boolean("context_valid", tag.context != frame_tag_queue::invalid)
-				.integer("segment", tag.token_segment)
-				.integer("counter", tag.token_counter)
-				.integer("session_epoch", tag.session_epoch)
-				.integer("represented_tick", tag.represented_tick)
-				.integer("replay_generation", tag.replay_generation)
-				.integer("render_serial", tag.render_serial)
-				.integer("fifo_address", tag.fifo_address)
-				.integer("buffer_generation", tag.buffer_generation)
-				.integer("request_serial", tag.request_serial)
-				.integer("caller_thread", caller_thread)
-				.integer("owner_thread", owner_thread)
-				.boolean("caller_is_owner", caller_thread == owner_thread)
-				.integer("gcm_begin", gcm_begin)
-				.integer("gcm_end", gcm_end)
-				.integer("gcm_current", gcm_current)
-				.integer("rsx_get", rsx_get)
-				.integer("rsx_put", rsx_put)
-				.integer("steady_ns", steady_ns)
-				.line());
+		output->submit([&](pbd::json::object_writer& row)
+			{
+				const bool nested = active_sequences.contains(caller_thread);
+				active_sequences[caller_thread] = tag.sequence;
+				row
+					.string("type", "produce")
+					.integer("sequence", tag.sequence)
+					.boolean("association_fault", nested)
+					.boolean("accepted", tag.accepted)
+					.integer("buffer", tag.buffer)
+					.integer("boundary", tag.boundary)
+					.boolean("live", tag.live)
+					.boolean("context_valid", tag.context != frame_tag_queue::invalid)
+					.integer("segment", tag.token_segment)
+					.integer("counter", tag.token_counter)
+					.integer("session_epoch", tag.session_epoch)
+					.integer("represented_tick", tag.represented_tick)
+					.integer("replay_generation", tag.replay_generation)
+					.integer("render_serial", tag.render_serial)
+					.integer("fifo_address", tag.fifo_address)
+					.integer("buffer_generation", tag.buffer_generation)
+					.integer("request_serial", tag.request_serial)
+					.integer("caller_thread", caller_thread)
+					.integer("owner_thread", owner_thread)
+					.boolean("caller_is_owner", caller_thread == owner_thread)
+					.integer("gcm_begin", gcm_begin)
+					.integer("gcm_end", gcm_end)
+					.integer("gcm_current", gcm_current)
+					.integer("rsx_get", rsx_get)
+					.integer("rsx_put", rsx_put);
+			});
 	}
 
 	void tag_trace::token_state(const char* state, const frame_tag_queue::record& tag, u64 guest_flip,
@@ -194,44 +182,43 @@ namespace pbd::frame_presentation
 	{
 		if (!active())
 			return;
-		std::lock_guard lock(mutex);
-		const u64 steady_ns = pbd::steady_ns();
-		write_locked(pbd::json::object_writer{}
-				.string("type", "token_state")
-				.string("state", state)
-				.string("disposition", disposition)
-				.integer("sequence", tag.sequence)
-				.boolean("accepted", tag.accepted)
-				.integer("buffer", tag.buffer)
-				.integer("session_epoch", tag.session_epoch)
-				.integer("segment", tag.token_segment)
-				.integer("counter", tag.token_counter)
-				.boolean("live", tag.live)
-				.integer("represented_tick", tag.represented_tick)
-				.integer("replay_generation", tag.replay_generation)
-				.integer("render_serial", tag.render_serial)
-				.integer("tick_flip_index", tag.tick_flip_index)
-				.integer("fifo_address", tag.fifo_address)
-				.integer("entry_current", tag.entry_current)
-				.integer("gcm_context", tag.gcm_context)
-				.integer("chain_words", tag.chain_words)
-				.integer("fifo_generation", tag.fifo_generation)
-				.string("command", command_state_name(tag.command))
-				.integer("flip_head_address", tag.flip_head_address)
-				.boolean("flip_head_verified", tag.flip_head_verified)
-				.boolean("verified", tag.verified())
-				.integer("buffer_generation", tag.buffer_generation)
-				.integer("request_serial", tag.request_serial)
-				.integer("caller_thread", tag.caller_thread)
-				.integer("guest_flip_index", guest_flip)
-				.integer("width", width)
-				.integer("height", height)
-				.integer("guest_pitch", guest_pitch)
-				.integer("capture_pitch", capture_pitch)
-				.integer("format", format)
-				.string("readback_fence", fence)
-				.integer("steady_ns", steady_ns)
-				.line());
+		output->submit([&](pbd::json::object_writer& row)
+			{
+				row
+					.string("type", "token_state")
+					.string("state", state)
+					.string("disposition", disposition)
+					.integer("sequence", tag.sequence)
+					.boolean("accepted", tag.accepted)
+					.integer("buffer", tag.buffer)
+					.integer("session_epoch", tag.session_epoch)
+					.integer("segment", tag.token_segment)
+					.integer("counter", tag.token_counter)
+					.boolean("live", tag.live)
+					.integer("represented_tick", tag.represented_tick)
+					.integer("replay_generation", tag.replay_generation)
+					.integer("render_serial", tag.render_serial)
+					.integer("tick_flip_index", tag.tick_flip_index)
+					.integer("fifo_address", tag.fifo_address)
+					.integer("entry_current", tag.entry_current)
+					.integer("gcm_context", tag.gcm_context)
+					.integer("chain_words", tag.chain_words)
+					.integer("fifo_generation", tag.fifo_generation)
+					.string("command", command_state_name(tag.command))
+					.integer("flip_head_address", tag.flip_head_address)
+					.boolean("flip_head_verified", tag.flip_head_verified)
+					.boolean("verified", tag.verified())
+					.integer("buffer_generation", tag.buffer_generation)
+					.integer("request_serial", tag.request_serial)
+					.integer("caller_thread", tag.caller_thread)
+					.integer("guest_flip_index", guest_flip)
+					.integer("width", width)
+					.integer("height", height)
+					.integer("guest_pitch", guest_pitch)
+					.integer("capture_pitch", capture_pitch)
+					.integer("format", format)
+					.string("readback_fence", fence);
+			});
 	}
 
 	void tag_trace::phase(const char* type, u32 caller_thread, u32 owner_thread, u32 boundary, u64 context,
@@ -239,31 +226,30 @@ namespace pbd::frame_presentation
 	{
 		if (!active())
 			return;
-		std::lock_guard lock(mutex);
-		const auto found = active_sequences.find(caller_thread);
-		const bool associated = found != active_sequences.end();
-		const u64 sequence = associated ? found->second : 0;
-		const u64 steady_ns = pbd::steady_ns();
-		write_locked(pbd::json::object_writer{}
-				.string("type", type)
-				.integer("sequence", sequence)
-				.boolean("association_fault", !associated)
-				.integer("boundary", boundary)
-				.boolean("context_valid", context != frame_tag_queue::invalid)
-				.integer("segment", u32(context >> 32))
-				.integer("counter", u32(context))
-				.integer("caller_thread", caller_thread)
-				.integer("owner_thread", owner_thread)
-				.boolean("caller_is_owner", caller_thread == owner_thread)
-				.integer("gcm_begin", gcm_begin)
-				.integer("gcm_end", gcm_end)
-				.integer("gcm_current", gcm_current)
-				.integer("rsx_get", rsx_get)
-				.integer("rsx_put", rsx_put)
-				.integer("steady_ns", steady_ns)
-				.line());
-		if (std::string_view(type) == "present_end" && associated)
-			active_sequences.erase(found);
+		output->submit([&](pbd::json::object_writer& row)
+			{
+				const auto found = active_sequences.find(caller_thread);
+				const bool associated = found != active_sequences.end();
+				const u64 sequence = associated ? found->second : 0;
+				row
+					.string("type", type)
+					.integer("sequence", sequence)
+					.boolean("association_fault", !associated)
+					.integer("boundary", boundary)
+					.boolean("context_valid", context != frame_tag_queue::invalid)
+					.integer("segment", u32(context >> 32))
+					.integer("counter", u32(context))
+					.integer("caller_thread", caller_thread)
+					.integer("owner_thread", owner_thread)
+					.boolean("caller_is_owner", caller_thread == owner_thread)
+					.integer("gcm_begin", gcm_begin)
+					.integer("gcm_end", gcm_end)
+					.integer("gcm_current", gcm_current)
+					.integer("rsx_get", rsx_get)
+					.integer("rsx_put", rsx_put);
+				if (std::string_view(type) == "present_end" && associated)
+					active_sequences.erase(found);
+			});
 	}
 
 	void tag_trace::consume(const frame_tag_queue::record& tag, u64 guest_flip, bool skipped, bool replay_withhold, u32 withhold_left,
@@ -271,45 +257,43 @@ namespace pbd::frame_presentation
 	{
 		if (!active())
 			return;
-		std::lock_guard lock(mutex);
-		const u64 steady_ns = pbd::steady_ns();
-		write_locked(pbd::json::object_writer{}
-				.string("type", "consume")
-				.integer("sequence", tag.sequence)
-				.boolean("accepted", tag.accepted)
-				.integer("buffer", tag.buffer)
-				.integer("boundary", tag.boundary)
-				.boolean("live", tag.live)
-				.boolean("context_valid", tag.context != frame_tag_queue::invalid)
-				.integer("segment", u32(tag.context >> 32))
-				.integer("counter", u32(tag.context))
-				.integer("guest_flip_index", guest_flip)
-				.boolean("skipped", skipped)
-				.boolean("replay_withhold", replay_withhold)
-				.integer("withhold_left", withhold_left)
-				.integer("rsx_get", rsx_get)
-				.integer("rsx_put", rsx_put)
-				.integer("steady_ns", steady_ns)
-				.line());
+		output->submit([&](pbd::json::object_writer& row)
+			{
+				row
+					.string("type", "consume")
+					.integer("sequence", tag.sequence)
+					.boolean("accepted", tag.accepted)
+					.integer("buffer", tag.buffer)
+					.integer("boundary", tag.boundary)
+					.boolean("live", tag.live)
+					.boolean("context_valid", tag.context != frame_tag_queue::invalid)
+					.integer("segment", u32(tag.context >> 32))
+					.integer("counter", u32(tag.context))
+					.integer("guest_flip_index", guest_flip)
+					.boolean("skipped", skipped)
+					.boolean("replay_withhold", replay_withhold)
+					.integer("withhold_left", withhold_left)
+					.integer("rsx_get", rsx_get)
+					.integer("rsx_put", rsx_put);
+			});
 	}
 
 	void tag_trace::present(u64 context, u64 guest_flip, u32 buffer, u64 sequence, u32 boundary, bool live) noexcept
 	{
 		if (!active())
 			return;
-		std::lock_guard lock(mutex);
-		const u64 steady_ns = pbd::steady_ns();
-		write_locked(pbd::json::object_writer{}
-				.string("type", "present")
-				.integer("sequence", sequence)
-				.integer("buffer", buffer)
-				.integer("boundary", boundary)
-				.boolean("live", live)
-				.boolean("context_valid", context != frame_tag_queue::invalid)
-				.integer("segment", u32(context >> 32))
-				.integer("counter", u32(context))
-				.integer("guest_flip_index", guest_flip)
-				.integer("steady_ns", steady_ns)
-				.line());
+		output->submit([&](pbd::json::object_writer& row)
+			{
+				row
+					.string("type", "present")
+					.integer("sequence", sequence)
+					.integer("buffer", buffer)
+					.integer("boundary", boundary)
+					.boolean("live", live)
+					.boolean("context_valid", context != frame_tag_queue::invalid)
+					.integer("segment", u32(context >> 32))
+					.integer("counter", u32(context))
+					.integer("guest_flip_index", guest_flip);
+			});
 	}
 } // namespace pbd::frame_presentation

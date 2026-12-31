@@ -4,6 +4,7 @@
 #include "pbd_practice_costume.h"
 #include "pbd_worn_picture.h"
 #include "Emu/PBD/core/customs/pbd_custom_files.h"
+#include "Emu/PBD/core/display/pbd_settings_signals.h"
 #include "Emu/PBD/core/util/pbd_small_file.h"
 #include "Emu/PBD/core/customs/pbd_custom_wire.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
@@ -29,7 +30,7 @@ namespace pbd::custom_editor
 {
 	bool blocks_saves(std::uint64_t generation) noexcept
 	{
-		return save_blocked.load(std::memory_order_acquire) && save_generation.load(std::memory_order_acquire) == generation;
+		return pbd::custom_editor::detail::save_blocked.load(std::memory_order_acquire) && pbd::custom_editor::detail::save_generation.load(std::memory_order_acquire) == generation;
 	}
 
 	namespace shop_state
@@ -53,9 +54,10 @@ namespace pbd::custom_editor
 	// a screen that never comes.
 	constexpr u32 opening_frames = 3600;
 
-	action flow::step(const observation& value, std::uint16_t pad) noexcept
+	action flow::step(const observation& value, std::uint16_t pad, bool settings_owns) noexcept
 	{
-		const auto pressed = static_cast<std::uint16_t>(pad & ~m_held);
+		// Start can open Settings here: that press does not finish the costume too.
+		const auto pressed = static_cast<std::uint16_t>(settings_owns ? 0 : pad & ~m_held);
 		m_held = pad;
 		if (m_finished)
 			return action::wait;
@@ -106,16 +108,16 @@ namespace pbd::custom_editor
 			std::vector<u8> bytes;
 			bool read()
 			{
-				return vm::try_access(address, bytes.data(), bytes.size(), false);
+				return pbd::guest_memory::access(address, bytes.data(), bytes.size(), false);
 			}
 			bool matches() const
 			{
 				std::vector<u8> current(bytes.size());
-				return vm::try_access(address, current.data(), current.size(), false) && current == bytes;
+				return pbd::guest_memory::access(address, current.data(), current.size(), false) && current == bytes;
 			}
 			bool restore()
 			{
-				return vm::try_access(address, bytes.data(), bytes.size(), true) && matches();
+				return pbd::guest_memory::access(address, bytes.data(), bytes.size(), true) && matches();
 			}
 		};
 		struct edit_session
@@ -133,11 +135,11 @@ namespace pbd::custom_editor
 		bool put_word(u32 address, u32 value)
 		{
 			be_t<u32> bytes{value};
-			return vm::try_access(address, &bytes, sizeof(bytes), true) && guest_memory::word(address) == value;
+			return pbd::guest_memory::access(address, &bytes, sizeof(bytes), true) && guest_memory::word(address) == value;
 		}
 		bool put_byte(u32 address, u8 value)
 		{
-			return vm::try_access(address, &value, sizeof(value), true) && guest_memory::byte(address) == value;
+			return pbd::guest_memory::access(address, &value, sizeof(value), true) && guest_memory::byte(address) == value;
 		}
 		bool remember(edit_session& state)
 		{
@@ -168,8 +170,8 @@ namespace pbd::custom_editor
 		{
 			state.request = std::move(request);
 			state.editing = true;
-			save_generation.store(state.generation, std::memory_order_release);
-			save_blocked.store(true, std::memory_order_release);
+			pbd::custom_editor::detail::save_generation.store(state.generation, std::memory_order_release);
+			pbd::custom_editor::detail::save_blocked.store(true, std::memory_order_release);
 		}
 
 		// The result the launcher waits for: saved only when the look was read and the game is as it was before the visit.
@@ -251,7 +253,7 @@ namespace pbd::custom_editor
 			constexpr u32 record = game_address::select_record(0);
 			const u32 row = state.request.start.row;
 			auto blocks = *custom_look::shop_blocks(state.request.start);
-			const bool applied = vm::try_access(custom_look::record_address(0), blocks.data(), blocks.size(), true) &&
+			const bool applied = pbd::guest_memory::access(custom_look::record_address(0), blocks.data(), blocks.size(), true) &&
 			                     put_word(record + game_address::select_row, row) && put_word(game_address::selected_rows[0], row) &&
 			                     put_byte(record + game_address::select_state, selector_state::set_up_again) &&
 			                     put_byte(record + game_address::select_state + 1, selector_state::set_up_again);
@@ -262,11 +264,10 @@ namespace pbd::custom_editor
 		std::optional<custom_look::look> read_look(const edit_session& state)
 		{
 			std::array<u8, custom_look::blocks_size> blocks{};
-			if (!vm::try_access(custom_look::record_address(0), blocks.data(), blocks.size(), false))
+			if (!pbd::guest_memory::access(custom_look::record_address(0), blocks.data(), blocks.size(), false))
 				return {};
 			const u32 row = guest_memory::word(game_address::selected_rows[0]);
-			const auto *worn = custom_look::catalogue_row(row), *asked = custom_look::catalogue_row(state.request.start.row);
-			if (!worn || !asked || worn->fighter != asked->fighter)
+			if (!state.request.owns(row))
 				return {};
 			return custom_look::read_record(blocks, row);
 		}
@@ -274,12 +275,8 @@ namespace pbd::custom_editor
 		void edit(ppu_thread& ppu, edit_session& state)
 		{
 			const auto value = observe(ppu);
-			// Keep the stock select timer from closing a look while its player is editing: every frame sets it back to a value
-			// that one frame cannot use up.
-			constexpr u32 renewed_select_timer = 3600;
-			if (!put_word(game_address::select_timer, renewed_select_timer))
-				return finish(ppu, state, "customize_timer_unavailable");
-			const auto next = state.steps.step(value, pbd_local_pad_word());
+			const auto [pad, settings] = settings_menu::sample_pad(pbd_local_pad_word);
+			const auto next = state.steps.step(value, pad, settings);
 			switch (next)
 			{
 			case action::wait: break;
@@ -299,6 +296,11 @@ namespace pbd::custom_editor
 				return finish(ppu, state, look ? "customize_saved" : "customize_look_unavailable", look);
 			}
 			}
+			// Keep the stock select timer from closing a look while its player is editing: every frame sets it back to a value
+			// that one frame cannot use up.
+			constexpr u32 renewed_select_timer = 3600;
+			if (state.steps.renew_timer() && !put_word(game_address::select_timer, renewed_select_timer))
+				return finish(ppu, state, "customize_timer_unavailable");
 			if (value.shop != state.logged_shop)
 			{
 				state.logged_shop = value.shop;
@@ -359,7 +361,7 @@ namespace pbd::custom_editor
 			{
 				state = {};
 				state.generation = generation;
-				save_blocked.store(false, std::memory_order_release);
+				pbd::custom_editor::detail::save_blocked.store(false, std::memory_order_release);
 				start(ppu, state);
 			}
 			if (state.editing)

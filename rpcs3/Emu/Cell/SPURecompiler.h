@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "Utilities/File.h"
@@ -5,6 +6,7 @@
 #include "Utilities/address_range.h"
 #include "util/bit_set.hpp"
 #include "SPUThread.h"
+#include "SPUBlock.h"
 #include "SPUAnalyser.h"
 #include <vector>
 #include <memory>
@@ -71,6 +73,7 @@ struct spu_llvm_compile_context
 {
 	bool use_tbl2 = true;
 	std::string llvm_error;
+	spu_block::translation::failure failure;
 };
 
 void spu_llvm_set_compile_context(spu_llvm_compile_context* context) noexcept;
@@ -84,6 +87,9 @@ public:
 
 	// Compiled function pointer
 	atomic_t<spu_function_t> compiled = nullptr;
+#ifdef ARCH_ARM64
+	spu_block::translation translation;
+#endif
 
 	// Ubertrampoline generated for this item when it was latest
 	atomic_t<spu_function_t> trampoline = nullptr;

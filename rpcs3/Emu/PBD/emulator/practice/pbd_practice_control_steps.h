@@ -21,10 +21,8 @@ namespace pbd::session_runtime
 
 		void input_history();
 		void movement_streak();
-		void input_precision();
 		void discard_unplayed(const practice_pause_observation& pause, bool advancing);
 		void damage(const practice_pause_observation& pause, bool advancing, bool counter_jump);
-		void log_events();
 		void frame_data(const practice_pause_observation& pause);
 		void log_frame_data(u32 side, u32 counter);
 		void punishment(const practice_pause_observation& pause);
@@ -35,7 +33,6 @@ namespace pbd::session_runtime
 	{
 		bool start = false;           // START opens the menu, or ends a take.
 		bool settings_opened = false; // Esc opened Settings over the fight, which pauses it as START does.
-		bool settings_left = false;   // Return to Game was chosen there.
 		bool game_paused = false;     // The game paused by itself: Practice's menu takes the pause over.
 	};
 
@@ -107,10 +104,7 @@ namespace pbd::session_runtime
 		}
 		dummy_settings settings()
 		{
-			return {.offense = practice.offense, .defense = practice.defense, .interval = practice.interval, .offense_off = practice.offense_off,
-				.input_delay_frames = practice.input_delay_frames, .reactions = practice.reactions, .contact = practice.contact,
-				.move_bank = practice.move_bank, .dummy = practice.dummy, .chosen = practice.chosen,
-				.slot_moves_epoch = practice.menu.slot_moves_epoch, .view = practice.view, .options = options(), .index = index};
+			return {.offense = practice.offense, .defense = practice.defense, .interval = practice.interval, .offense_off = practice.offense_off, .input_delay_frames = practice.input_delay_frames, .reactions = practice.reactions, .contact = practice.contact, .move_bank = practice.move_bank, .dummy = practice.dummy, .chosen = practice.chosen, .slot_moves_epoch = practice.menu.slot_moves_epoch, .view = practice.view, .options = options(), .index = index};
 		}
 
 		move_list_menu move_list()
@@ -148,15 +142,11 @@ namespace pbd::session_runtime
 		void observe_frame();
 		std::optional<replay_control_result> observe_stage_load();
 		void update_dummy_moves();
-		void follow_chosen_moves(bool moves_set);
 		std::optional<replay_control_result> apply_reset();
 		void complete_reset(const pbd::game_lifecycle::practice_reset& command, const pbd::game_lifecycle::receipt& receipt);
 		void report_walls();
-		void trace_pad(u16 host, u16 pad, u16 pressed);
-		void log_health();
+		void report_fault(const char* reason);
 		void leave();
-		void lesson_boundary();
-		pbd::practice::lesson_game read_lesson_game();
 		void remember_position();
 		bool refresh_remembered_moment();
 		void return_to_moment();
@@ -179,11 +169,11 @@ namespace pbd::session_runtime
 		bool wait_practice_reset(u16 pad, bool select, u16 chord_pressed);
 		void open_requested_panel(u16 pad, const menu_requests& asked);
 		bool release_practice_input(u16 pad, bool select, u16 chord_pressed);
-		bool read_without_pause(u16 pressed);
+		bool read_without_pause(u16& pressed);
 		void navigate_without_pause(u16 pressed);
 		void select_circle_chord(session_clock::time_point now);
 		void read_pointer(u16& pressed);
-		bool menu_navigation(u16 pressed, bool select, bool settings_left);
+		bool menu_navigation(u16 pressed, bool select);
 		void navigate_question(u16 pressed);
 		void navigate_dropdown(u16 pressed);
 		void choose_dropdown_option(u32 option);

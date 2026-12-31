@@ -3,12 +3,14 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
+#include "Emu/PBD/core/display/pbd_watch_view.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/match/pbd_match_bind.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/session/pbd_match_return.h"
 #include "Emu/PBD/core/session/pbd_stop_request.h"
 #include "Emu/PBD/core/util/pbd_exception_text.h"
+#include "Emu/PBD/emulator/display/pbd_present_identity.h"
 #include "Emu/PBD/emulator/match/pbd_spectator_session.h"
 #include "Emu/PBD/emulator/match/pbd_spectator_standby.h"
 #include "Emu/Memory/vm_locking.h"
@@ -24,6 +26,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 using namespace pbd::session_runtime;
@@ -36,6 +39,25 @@ using namespace pbd::session_runtime;
 
 namespace
 {
+	void wait_for_status()
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(25));
+	}
+
+	bool held_stop(ppu_thread& ppu, const std::filesystem::path& stop, std::error_code& error)
+	{
+		return pbd_emulation_stopping(ppu) || (!stop.empty() && std::filesystem::exists(stop, error));
+	}
+
+	bool held_cancelled(ppu_thread& ppu, const std::filesystem::path& stop)
+	{
+		return pbd::launcher_files::known_status([&](std::error_code& error)
+			{
+				return held_stop(ppu, stop, error);
+			},
+			wait_for_status);
+	}
+
 	// Runs once the old guest is fully torn down, before any setting changes. The executable and its private profile stay
 	// owned. False when the next game could not be started.
 	bool boot_next_game(const std::filesystem::path& root, const std::string& generation, const pbd::match_return::request& request)
@@ -46,7 +68,10 @@ namespace
 		pbd_flip_forget_owed();
 		if (!pbd::env::set_utf8(request.environment))
 			return false;
+		// The renderer that read the old labels has ended. A label lost there must not keep the next game hidden.
+		pbd::frame_presentation::frame_tags.reset();
 		pbd::held_presentation::output().rearm();
+		pbd::watch_view::next_game();
 		if (!pbd::launcher_files::publish(root / "match-released.json",
 				pbd::json::object_writer{}
 					.string("schema", "pbd-match-released-1")
@@ -153,8 +178,7 @@ namespace pbd::session_runtime
 		{
 			try
 			{
-				const auto stop_path = pbd::stop_request::session_path();
-				const pbd::env::native_char* const stop = stop_path.empty() ? nullptr : stop_path.c_str();
+				const auto stop = pbd::stop_request::session_path();
 				if (!watcher().start_clean() || engine.session.start_synced || match.peer.enabled || match.lobby.channel || executable_sha256().empty())
 					return end("clean_start_unverified", guard_failed);
 				const auto checkpoint = Emu.PBDGetCheckpointBootIdentity();
@@ -175,22 +199,40 @@ namespace pbd::session_runtime
 				if (!pbd::launcher_files::publish(root / pbd::spectator_standby::ready_file, pbd::spectator_standby::ready_text(watch_ready)))
 					return end("watch_standby_report_failed", guard_failed);
 				pbd_session_log.notice("Warm game: parked at boundary 0 (generation %u).", engine.generation);
-				pbd::launcher_files::file_wait waiting;
+				bool watching = false;
+				const auto cancelled = [&](std::error_code& error)
+				{
+					return held_stop(ppu, stop, error);
+				};
+				const auto exists = [&](const char* name, std::error_code& error)
+				{
+					return std::filesystem::exists(root / name, error);
+				};
 				for (;;)
 				{
-					if (pbd_emulation_stopping(ppu) || (stop && *stop && std::filesystem::exists(std::filesystem::path(stop))))
+					using pbd::launcher_files::held_choice;
+					const auto next = pbd::launcher_files::choose_bind(watching, cancelled, exists, wait_for_status);
+					if (next == held_choice::cancelled)
 					{
 						// A parked match belongs to the watch once its manifest has been published.
+						std::error_code ignored;
 						const bool watch_closed = pbd::session_mode::window_closed_by_player() &&
-						                          std::filesystem::exists(root / "spectator-session.json");
+						                          (watching || exists("spectator-session.json", ignored));
 						return end(pbd::launcher_files::end_reason("match_standby_cancelled", watch_closed), user_stopped);
 					}
-					if (std::filesystem::exists(root / "spectator-session.json"))
-						return activate_spectator(*checkpoint);
+					if (next == held_choice::conflict)
+						return end("watch_bind_conflict", guard_failed);
+					if (next == held_choice::watch)
+					{
+						if (const auto result = activate_spectator(*checkpoint))
+							return *result;
+						std::this_thread::sleep_for(std::chrono::milliseconds(50));
+						continue;
+					}
 					auto text = pbd::json::read_text(root / "match-bind.json");
 					if (text.value)
 						return activate_match(*text.value, expected, *checkpoint, assign_side, stop);
-					if (!waiting.again(text.error, session_clock::now()))
+					if (!pbd::launcher_files::look_again(text.error))
 						return end("match_bind_read_failed", guard_failed);
 					std::this_thread::sleep_for(std::chrono::milliseconds(50));
 				}
@@ -206,15 +248,14 @@ namespace pbd::session_runtime
 			}
 		}
 
-		bool wait_activation(const pbd::match_bind::configuration& bound, const pbd::match_bind::identity& expected, const pbd::env::native_char* stop)
+		bool wait_activation(const pbd::match_bind::configuration& bound, const pbd::match_bind::identity& expected, const std::filesystem::path& stop)
 		{
 			if (bound.activate)
 			{
 				const auto deadline = session_clock::now() + std::chrono::seconds(10);
-				pbd::launcher_files::file_wait activation;
 				for (;;)
 				{
-					if (pbd_emulation_stopping(ppu) || (stop && *stop && std::filesystem::exists(std::filesystem::path(stop))))
+					if (held_cancelled(ppu, stop))
 						return end("match_activation_cancelled", user_stopped);
 					auto request = pbd::json::read_text(root / "match-activate.json");
 					if (request.value)
@@ -223,21 +264,24 @@ namespace pbd::session_runtime
 							return end("match_activation_mismatch", guard_failed);
 						break;
 					}
-					if (!activation.again(request.error, session_clock::now()) || session_clock::now() >= deadline)
+					if (!pbd::launcher_files::look_again(request.error) || session_clock::now() >= deadline)
 						return end("match_activation_timeout", guard_failed);
-					std::this_thread::sleep_for(std::chrono::milliseconds(25));
+					wait_for_status();
 				}
 			}
 			return false;
 		}
 
-		bool activate_spectator(const pbd_checkpoint_boot_identity& checkpoint)
+		std::optional<bool> activate_spectator(const pbd_checkpoint_boot_identity& checkpoint)
 		{
-			if (std::filesystem::exists(root / "match-bind.json") || !watcher().start_clean())
+			if (!watcher().start_clean())
 				return end("watch_bind_conflict", guard_failed);
 			auto manifest = pbd::spectator::read_manifest(root);
 			if (!manifest.value)
 			{
+				// The file is there. Another program can still hold it, but once seen it may not disappear.
+				if (std::string_view(manifest.error) == "read_failed")
+					return std::nullopt;
 				pbd_session_log.error("Warm game: the spectator session file was refused (%s).", manifest.error);
 				return end("watch_bind_invalid", guard_failed);
 			}
@@ -257,15 +301,22 @@ namespace pbd::session_runtime
 			engine.session.failstop = true;
 			if (const char* refusal = accept_spectator(engine, match.peer.enabled, playback.replay, practice, spectator, root, std::move(*manifest.value)))
 				return end(refusal, guard_failed);
-			if (!pbd::held_presentation::output().bound(pbd::held_presentation::purpose::match, false))
+			pbd::watch_view::bind_view(root);
+			if (!pbd::held_presentation::output().bound_watch())
 				return end("watch_presentation_bind_failed", guard_failed);
-			go_on(ppu);
-			match.lobby.return_watch = std::jthread(watch_match_return, root, checkpoint);
+			resume_bound(checkpoint);
 			return false;
 		}
 
+		void resume_bound(const pbd_checkpoint_boot_identity& checkpoint)
+		{
+			go_on(ppu);
+			if (!match.lobby.start_return_watch(watch_match_return, root, checkpoint))
+				pbd_session_log.warning("Warm game: the return watcher could not start.");
+		}
+
 		bool activate_match(const std::string& text, const pbd::match_bind::identity& expected, const pbd_checkpoint_boot_identity& checkpoint,
-			bool assign_side, const pbd::env::native_char* stop)
+			bool assign_side, const std::filesystem::path& stop)
 		{
 			auto bound = pbd::match_bind::parse(text, expected);
 			if (!bound.value || !watcher().start_clean())
@@ -288,8 +339,7 @@ namespace pbd::session_runtime
 			// The live port check is delayed along with its assigned side; an absent real device never starts a match.
 			if (match.peer.live.enabled)
 			{
-				bool notice = false;
-				const auto result = pbd::match_pad::await_connection([&]
+				const auto result = pbd::match_pad::await_player([&]
 					{
 						std::lock_guard lock(pad::g_pad_mutex);
 						if (const auto handler = pad::get_pad_thread(true))
@@ -302,21 +352,22 @@ namespace pbd::session_runtime
 						}
 						return false;
 					},
-					[&]
+					[]
 					{
-						return pbd_emulation_stopping(ppu) || (stop && *stop && std::filesystem::exists(std::filesystem::path(stop)));
+						std::lock_guard lock(pad::g_pad_mutex);
+						const auto handler = pad::get_pad_thread(true);
+						return handler && handler->controller_asleep();
 					},
 					[&]
 					{
-						if (!notice)
-						{
-							notice = true;
+						return held_cancelled(ppu, stop);
+					},
+					wait_for_status, [&](bool wanted)
+					{
+						if (wanted)
 							pbd_session_log.notice("Warm game: waiting for the assigned controller to reconnect.");
-							pbd::session_wait::controller_wanted().store(true, std::memory_order_release);
-						}
-						std::this_thread::sleep_for(std::chrono::milliseconds(25));
+						pbd::launcher_files::controller_wait(engine.status_directory, engine.generation, match.peer.session, match.peer.role, wanted);
 					});
-				pbd::session_wait::controller_wanted().store(false, std::memory_order_release);
 				if (result != pbd::match_pad::connection_result::ready)
 					return end(result == pbd::match_pad::connection_result::cancelled ? "match_controller_wait_cancelled" : "match_controller_wait_timeout",
 						result == pbd::match_pad::connection_result::cancelled ? user_stopped : setup_failed);
@@ -333,22 +384,27 @@ namespace pbd::session_runtime
 				return end("match_bind_report_failed", guard_failed);
 			if (wait_activation(*bound.value, expected, stop))
 				return true;
-			go_on(ppu);
-			match.lobby.return_watch = std::jthread(watch_match_return, root, checkpoint);
-			pbd_session_log.notice("Warm game: activated set %s at boundary 0; %s.", bound.value->set_id,
-				pbd::shader_build::prebuild_text(pbd::shader_build::renderer().read()));
+			resume_bound(checkpoint);
+			pbd::try_optional([&]
+				{
+					pbd_session_log.notice("Warm game: activated set %s at boundary 0; %s.", bound.value->set_id,
+						pbd::shader_build::prebuild_text(pbd::shader_build::renderer().read()));
+				});
 			return false;
 		}
 
 		bool end(const char* reason, u32 how)
 		{
-			if (how == guard_failed)
-				engine.guard_failure.store(reason);
+			if (how == setup_failed)
+				engine.setup_failure = reason;
 			const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(session_clock::now() - started).count();
 			pbd::launcher_files::publish(root / "match-standby-end.json",
 				pbd::launcher_files::ended_text(pbd::match_bind::standby_schema, reason, static_cast<u64>(waited)));
 			pbd_session_log.warning("Warm game: ended before its match after %d ms: %s", waited, reason);
-			finish(how);
+			if (how == guard_failed)
+				end_at_guard(reason);
+			else
+				finish(how);
 			return true;
 		}
 	};
@@ -379,9 +435,8 @@ bool pbd::session_runtime::boundary::local_standby()
 	match.lobby.local_standby_done = true;
 	const auto end = [&](const char* reason)
 	{
-		engine.guard_failure.store(reason);
 		pbd_session_log.warning("Local game: ended before it was activated: %s", reason);
-		finish(guard_failed);
+		end_at_guard(reason);
 		return true;
 	};
 	try
@@ -413,10 +468,9 @@ bool pbd::session_runtime::boundary::local_standby()
 					.line()))
 			return end("local_standby_report_failed");
 		pbd_session_log.notice("Local game: parked at character select (generation %u).", engine.generation);
-		pbd::launcher_files::file_wait waiting;
 		for (;;)
 		{
-			if (pbd_emulation_stopping(ppu) || (!stop.empty() && std::filesystem::exists(stop)))
+			if (held_cancelled(ppu, stop))
 			{
 				finish(user_stopped);
 				return true;
@@ -440,7 +494,7 @@ bool pbd::session_runtime::boundary::local_standby()
 				pbd_session_log.notice("Local game: activated at character select.");
 				return false;
 			}
-			if (!waiting.again(request.error, session_clock::now()))
+			if (!pbd::launcher_files::look_again(request.error))
 				return end("local_activation_read_failed");
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 		}

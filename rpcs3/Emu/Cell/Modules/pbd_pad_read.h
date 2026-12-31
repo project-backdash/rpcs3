@@ -7,6 +7,7 @@
 #include <array>
 
 struct CellPadData;
+struct Pad;
 struct pad_info;
 class pad_thread;
 
@@ -27,9 +28,18 @@ namespace pbd::pad_read
 		pbd::input_observation* observation;
 	};
 
+	// Direction bits supplied by mapped left-stick axes on a canonical read.
+	u16 stick_directions(const Pad& pad);
+
 	// The record a pad with this setting reports for these buttons; the sticks are RX, RY, LX, LY.
 	void fill_canonical(CellPadData& out, u32 setting, u16 digital1, u16 digital2,
 		const std::array<u8, 4>& sticks = {128, 128, 128, 128});
+
+	// Remove only the indicated buttons from a live controller report, including their pressure and stick values.
+	void mask_buttons(CellPadData& out, u16 mask);
+
+	// Replace even an unchanged offline pad report, and request the device's state on the next read.
+	void hold_offline_pad(CellPadData& out, u32 setting, bool& resend);
 
 	// When the game last read this port, for the input-age measurement.
 	void note_read(u32 port);

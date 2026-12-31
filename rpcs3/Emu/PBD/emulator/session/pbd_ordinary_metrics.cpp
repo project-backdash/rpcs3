@@ -53,7 +53,7 @@ namespace pbd::ordinary_metrics
 		struct measurement
 		{
 			bool enabled = false, scopes = false, cpu_scopes = false;
-			std::atomic<bool> cycles_valid{true};
+			std::atomic<bool> cycles_valid{true}, abandoned{false};
 			std::atomic<bool> main_done{false}, rsx_done{false};
 			std::atomic<u32> counter{0};
 			std::atomic<u32> main_tid{0};
@@ -66,7 +66,7 @@ namespace pbd::ordinary_metrics
 			{
 				// Continuous sessions use the background trace; startup-buffer export must not block a fighting PPU. A player's
 				// game (PBD_MEASUREMENT=0) has neither.
-				if (pbd::stall_metrics::requested() || !pbd::session_mode::measured())
+				if (pbd::session_mode::session_requested() || !pbd::session_mode::measured())
 					return;
 				const auto path = pbd::configuration::current().find_wide("PBD_ORDINARY_OUTPUT");
 				if (!path || !*path)
@@ -169,17 +169,11 @@ namespace pbd::ordinary_metrics
 				m.cycles_valid.store(false);
 			return value;
 		}
-		struct pending
-		{
-			u64 begin;
-			const char* name;
-			u64 cycles;
-		};
-		thread_local std::vector<pending> hle_stack;
+		thread_local u32 hle_depth = 0;
 		void append(u64 begin, u32 kind, const char* name, u64 cycles) noexcept
 		{
 			auto& m = get();
-			if (!begin)
+			if (!begin || m.abandoned.load(std::memory_order_acquire))
 				return;
 			const auto end_cycles = kind == 4 ? 0 : cycle_sample();
 			const auto end = now();
@@ -225,12 +219,12 @@ namespace pbd::ordinary_metrics
 		auto& m = get();
 		return !m.enabled || (m.main_done.load() && m.rsx_done.load());
 	}
-	void hle_begin(cpu_thread& cpu, const char* name) noexcept
+	hle_scope::hle_scope(cpu_thread& cpu, const char* process_lifetime_function) noexcept
 	{
 		if (cpu.id != pbd::supported_game::main_ppu_id)
 			return;
 		auto& m = get();
-		if (!m.enabled || m.main_done.load(std::memory_order_relaxed))
+		if (!m.enabled || m.main_done.load(std::memory_order_relaxed) || m.abandoned.load(std::memory_order_relaxed))
 			return;
 		const u64 entered = now();
 		if (!pbd::supported_title::running() || !vm::check_addr(game_address::input_counter, vm::page_readable, 4))
@@ -245,8 +239,14 @@ namespace pbd::ordinary_metrics
 									vm::read32(pbd::supported_game::subscene_address) != pbd::supported_game::scene::nothing_pending))
 			return;
 		m.main_tid.store(pbd::host::metrics::current_thread_id(), std::memory_order_relaxed);
-		if (counter != m.last_counter && hle_stack.empty())
+		if (counter != m.last_counter && !hle_depth)
 		{
+			// A misaligned loaded generation cannot publish a capture.
+			if (m.frames.empty() && m.first_counter && counter != m.first_counter)
+			{
+				m.abandoned.store(true, std::memory_order_release);
+				return;
+			}
 			const u64 began = now();
 			const auto usage = pbd::host::metrics::thread_times();
 			if (!usage.valid)
@@ -256,33 +256,34 @@ namespace pbd::ordinary_metrics
 			m.counter.store(counter, std::memory_order_release);
 			pbd::frame_presentation::mark_input(counter);
 			m.frame_measurement_ticks += now() - began;
-			// A misaligned loaded generation never closes, so no image is published.
-			if (m.first_counter && m.frames.size() == 1 && counter != m.first_counter)
-				m.target = umax;
 			if (m.frames.size() >= m.target)
 			{
 				m.finish_main();
 				return;
 			}
 		}
-		if (m.scopes)
-			hle_stack.push_back({now(), name, cycle_sample()});
+		if (m.scopes && process_lifetime_function)
+		{
+			begin = now();
+			name = process_lifetime_function;
+			cycles = cycle_sample();
+			++hle_depth;
+		}
 		m.hle_measurement_ticks += now() - entered;
 	}
-	void hle_end(cpu_thread& cpu) noexcept
+	hle_scope::~hle_scope()
 	{
-		if (cpu.id != pbd::supported_game::main_ppu_id || hle_stack.empty())
+		if (!name)
 			return;
-		const auto value = hle_stack.back();
-		hle_stack.pop_back();
-		append(value.begin, 1, value.name, value.cycles);
+		--hle_depth;
+		append(begin, 1, name, cycles);
 	}
 	scope::scope(u32 value, const char* label, bool enabled) noexcept
 		: continuous(label, 0, value, enabled), name(label), kind(value)
 	{
 		// The first flip after the measured fight exports the presentations.
 		auto& m = get();
-		if (enabled && m.enabled && !m.rsx_done.load())
+		if (enabled && m.enabled && !m.rsx_done.load() && !m.abandoned.load())
 			started = now();
 	}
 	scope::~scope()

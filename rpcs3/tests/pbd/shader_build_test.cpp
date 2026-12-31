@@ -1,6 +1,6 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
-#include "Emu/PBD/core/session/pbd_session_health.h"
 #include "Emu/PBD/core/display/pbd_shader_build.h"
 
 #include <array>
@@ -12,20 +12,7 @@ using pbd::test::check;
 
 namespace
 {
-	constexpr std::uint64_t second = 1'000'000'000, second_us = 1'000'000;
-
-	// A battle whose last boundary call ended at 100 s while the other PC's input keeps arriving.
-	pbd::session_health::stall_facts battle_at(std::uint64_t now_ns)
-	{
-		return {.idle = true,
-			.battle = true,
-			.held = false,
-			.boundary_seen = true,
-			.quiet_from_ns = 100 * second,
-			.now_ns = now_ns,
-			.peer_heard_us = now_ns / 1000 - 16'000,
-			.now_us = now_ns / 1000};
-	}
+	constexpr std::uint64_t second = 1'000'000'000;
 
 	struct record
 	{
@@ -59,78 +46,6 @@ namespace
 			name, value.header, file_bytes, 0x1002, 0x747e, value.state.data(), static_cast<std::uint32_t>(value.state.size()));
 	}
 } // namespace
-
-PBD_TEST(PbdShaderBuild, AShaderBuildStretchesTheStallBoundToSixtySeconds)
-{
-	using namespace pbd::session_health;
-	auto facts = battle_at(110 * second);
-	check(stalled(facts), "a 10 s stall with no shader build was not ended");
-	facts.renderer_building = true;
-	check(!stalled(facts), "a game waiting on a renderer shader build was ended at 10 s");
-	facts = battle_at(160 * second - 1);
-	facts.renderer_building = true;
-	check(!stalled(facts), "a shader build was ended before 60 s");
-	facts = battle_at(160 * second);
-	facts.renderer_building = true;
-	check(stalled(facts), "a shader build that held the game for 60 s was never ended");
-}
-
-PBD_TEST(PbdShaderBuild, TheQuietTimeRestartsWhenAShaderBuildEnds)
-{
-	using namespace pbd::session_health;
-	// The build held the game from 101 s to 130 s.
-	auto facts = battle_at(139 * second);
-	facts.renderer_built_ns = 130 * second;
-	check(!stalled(facts), "the quiet time did not restart at the build's end");
-	facts = battle_at(140 * second);
-	facts.renderer_built_ns = 130 * second;
-	check(stalled(facts), "10 s of quiet after a build ended was not a stall");
-	// A build that ended before the last boundary changes nothing.
-	facts = battle_at(110 * second);
-	facts.renderer_built_ns = 50 * second;
-	check(stalled(facts), "an old build delayed the stall watch");
-	// A build stamped after the watch read its clock is not in the future.
-	facts = battle_at(112 * second);
-	facts.renderer_built_ns = 113 * second;
-	check(!stalled(facts), "a build ending just after the clock read was a stall");
-}
-
-PBD_TEST(PbdShaderBuild, AStreamOfBuildsCannotStretchTheQuietPastSixtySeconds)
-{
-	using namespace pbd::session_health;
-	// Builds back to back from 100 s: the last ended at 155 s and another is in progress.
-	auto facts = battle_at(160 * second - 1);
-	facts.renderer_built_ns = 155 * second;
-	facts.renderer_building = true;
-	check(!stalled(facts), "a stretch of builds was ended before 60 s");
-	facts = battle_at(160 * second);
-	facts.renderer_built_ns = 155 * second;
-	facts.renderer_building = true;
-	check(stalled(facts), "a stretch of builds held the game past 60 s");
-	facts.renderer_building = false;
-	check(stalled(facts), "60 s of quiet after a build was not a stall");
-}
-
-PBD_TEST(PbdShaderBuild, OtherStallRulesStayAsTheyWere)
-{
-	using namespace pbd::session_health;
-	auto facts = battle_at(170 * second);
-	facts.renderer_building = true;
-	facts.idle = false;
-	check(!stalled(facts), "a wait inside the boundary call was ended by the stall watch");
-	facts = battle_at(170 * second);
-	facts.renderer_building = true;
-	facts.battle = false;
-	check(!stalled(facts), "a load outside battle was ended as a stall");
-	facts = battle_at(170 * second);
-	facts.renderer_building = true;
-	facts.held = true;
-	check(!stalled(facts), "a held game was ended as a stall");
-	facts = battle_at(170 * second);
-	facts.renderer_building = true;
-	facts.peer_heard_us = facts.now_us - peer_silence_us;
-	check(!stalled(facts), "a silent peer was blamed on this game");
-}
 
 PBD_TEST(PbdShaderBuild, LiveStateTracksTheBuildInProgressAndTheLongest)
 {
@@ -193,7 +108,12 @@ PBD_TEST(PbdShaderBuild, ARecordIsAcceptedOnlyFromThisGpuIntactAndUnderItsOwnNam
 	const auto good = make_record(0x0045);
 	const auto name = name_of(good);
 	check(name.size() == 25 && name.ends_with(".bin") && name.starts_with("0045-"), "the record name format changed");
-	check(valid(name, good), "an intact record was rejected");
+	pbd::test::counted_allocations = 0;
+	pbd::test::counting_allocations = true;
+	const bool accepted = valid(name, good);
+	pbd::test::counting_allocations = false;
+	check(accepted, "an intact record was rejected");
+	check(!pbd::test::counted_allocations, "validating an existing record must not allocate");
 	check(!valid(name, good, sizeof(pbd::shader_build::record_header) + 39), "a short file was accepted");
 	auto changed = good;
 	changed.header.magic ^= 1;
@@ -252,4 +172,13 @@ PBD_TEST(PbdShaderBuild, TheNewestValidRecordsAreTakenUpToTheLimit)
 			  }) == 3,
 		"fewer records than the limit were not all taken");
 	check(offered == std::vector<std::string>{name(1), name(2), name(3)}, "records with the same time were not ordered by name");
+}
+
+PBD_TEST(PbdShaderBuild, TheLastInterpreterBuildCanStillBeSkipped)
+{
+	using pbd::shader_build::can_skip;
+	check(!can_skip(0, 0) && !can_skip(0, 1));
+	check(!can_skip(5, 8) && can_skip(6, 8) && can_skip(7, 8));
+	check(can_skip(1, 2) && !can_skip(8, 8));
+	check(can_skip(0xbfffffffu, UINT32_MAX) && !can_skip(0xbffffffeu, UINT32_MAX));
 }

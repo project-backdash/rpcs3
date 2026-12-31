@@ -1,4 +1,6 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_match_observer.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/replay/pbd_takeover_restore_steps.h"
 
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
@@ -19,30 +21,40 @@ namespace pbd::session_runtime
 	bool takeover_restore_steps::run()
 	{
 		requested_ns = pbd::steady_ns();
+		struct resume_writer
+		{
+			pbd::undo_restore::writer_pause& pause;
+			~resume_writer()
+			{
+				pause.release();
+			}
+		} resume{playback.takeover.rewind_pause};
 
 		if (!pbd::undo_restore::restore_anchor(*this))
 			return false;
 		// Read before the row is built, so the time marks the end of the restore.
 		const u64 completed_ns = pbd::steady_ns();
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "takeover_restore")
-		                      .integer("pass", playback.takeover.restore_pass)
-		                      .integer("to", playback.takeover.rewind_to)
-		                      .integer("from", from)
-		                      .string("action", name(action))
-		                      .integer("restore_ns", playback.takeover.rewind_ns)
-		                      .integer("pages", playback.takeover.rewind_pages)
-		                      .integer("static_bytes", entry.pages.size())
-		                      .integer("journal_bytes", journal_bytes)
-		                      .string("bridge", "session_rollback")
-		                      .integer("bridge_frames", 1)
-		                      .integer("readback_ns", restored.readback_ns)
-		                      .integer("suspend_ns", restored.suspend_ns)
-		                      .integer("undo_excluded_bytes", excluded)
-		                      .integer("requested_steady_ns", requested_ns)
-		                      .integer("completed_steady_ns", completed_ns)
-		                      .line();
-		playback.replay.control_file.write(text.data(), text.size());
+		playback.replay.control_file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "takeover_restore")
+			        .integer("pass", playback.takeover.restore_pass)
+			        .integer("to", playback.takeover.rewind_to)
+			        .integer("from", from)
+			        .string("action", name(action))
+			        .integer("restore_ns", playback.takeover.rewind_ns)
+			        .integer("pages", playback.takeover.rewind_pages)
+			        .integer("static_bytes", entry.pages.size())
+			        .integer("journal_bytes", journal_bytes)
+			        .string("bridge", "session_rollback")
+			        .integer("bridge_frames", 1)
+			        .integer("readback_ns", restored.readback_ns)
+			        .integer("suspend_ns", restored.suspend_ns)
+			        .integer("undo_excluded_bytes", excluded)
+			        .integer("requested_steady_ns", requested_ns)
+			        .integer("completed_steady_ns", completed_ns)
+			        .line();
+			});
 		playback.takeover.redispatch = true;
 		return true;
 	}
@@ -52,19 +64,21 @@ namespace pbd::session_runtime
 		playback.takeover.refusal = reason;
 		const u64 lifecycle_now = g_pbd_takeover_lifecycle_syscalls.load(std::memory_order_relaxed);
 		const u64 lifecycle_code = g_pbd_takeover_last_lifecycle_syscall.load(std::memory_order_relaxed);
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "takeover_refused")
-		                      .string("action", name(action))
-		                      .string("reason", name(reason))
-		                      .integer("match", a.match)
-		                      .integer("frame", a.frame)
-		                      .integer("side", static_cast<u32>(next))
-		                      .integer("boundary", from)
-		                      .integer("lifecycle_anchor", a.lifecycle_syscalls)
-		                      .integer("lifecycle_now", lifecycle_now)
-		                      .integer("lifecycle_code", lifecycle_code)
-		                      .line();
-		playback.replay.control_file.write(text.data(), text.size());
+		playback.replay.control_file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "takeover_refused")
+			        .string("action", name(action))
+			        .string("reason", name(reason))
+			        .integer("match", a.match)
+			        .integer("frame", a.frame)
+			        .integer("side", static_cast<u32>(next))
+			        .integer("boundary", from)
+			        .integer("lifecycle_anchor", a.lifecycle_syscalls)
+			        .integer("lifecycle_now", lifecycle_now)
+			        .integer("lifecycle_code", lifecycle_code)
+			        .line();
+			});
 		return false;
 	}
 
@@ -93,12 +107,12 @@ namespace pbd::session_runtime
 	{
 		if (engine.rows.practice_continuous && (!engine.rows.practice_anchor.valid || !engine.rows.practice_window.can_branch()))
 			return refuse(refusal::rolling_anchor_metadata_unavailable);
-		if (!playback.replay.takeover_fast || !a.valid || !entry.valid || entry.index != a.index)
+		if (!playback.replay.takeover_fast || !entry.valid || entry.index != a.index)
 			return refuse(refusal::anchor_missing);
 		if (engine.direct_match.enabled() && !engine.direct_match.can_restore_cursor(a.host.cursor))
 			return refuse(refusal::direct_replay_cursor_unavailable);
 		std::array<be_t<u32>, 2> scene{};
-		if (!vm::try_access(pbd::supported_game::scene_address, scene.data(), sizeof(scene), false))
+		if (!pbd::guest_memory::read_array(pbd::supported_game::scene_address, scene))
 			return refuse(refusal::scene_unreadable);
 		if (engine.session.matches != a.match || engine.session.segments.number != a.segment || u32{scene[0]} != a.scene[0] || u32{scene[1]} != a.scene[1])
 			return refuse(refusal::session_changed);
@@ -146,9 +160,10 @@ namespace pbd::session_runtime
 
 	bool takeover_restore_steps::wait_restore_ready()
 	{
+		playback.takeover.rewind_pause.request(engine.rows.published.load(std::memory_order_acquire));
 		if (!wait_until([&]
 				{
-					return engine.written_through.load(std::memory_order_acquire) == engine.rows.published.load(std::memory_order_acquire);
+					return playback.takeover.rewind_pause.ready();
 				}))
 			return refuse(refusal::writer_busy);
 		// Parked in the frame handshake is the renderer's only idle signal: GET moves on when a command block is fetched,
@@ -168,10 +183,14 @@ namespace pbd::session_runtime
 		return true;
 	}
 
+	// Voice checks can refuse a rewind before it touches memory. The shared restore marks
+	// started before attempting the journal, then writes static pages, reads them back and
+	// restores the PPU context. Even a strict readback failure can leave registers changed,
+	// so restore_anchor stops playback on any failure once started is set.
 	bool takeover_restore_steps::restore_memory()
 	{
 		restore_begin = session_clock::now();
-		if (!restore_checkpoint_memory(engine, ppu, entry, from, [&]()
+		if (!restore_checkpoint_memory(engine.restore_target(), ppu, entry, from, [&]()
 				{
 					return apply_journal();
 				},
@@ -192,8 +211,7 @@ namespace pbd::session_runtime
 
 	void takeover_restore_steps::stop_failed_restore()
 	{
-		engine.session.pending_end = guard_failed;
-		engine.guard_failure.store(name(playback.takeover.refusal));
+		defer_guard_end(engine, name(playback.takeover.refusal));
 		// The observer's end scope parks the gameplay owner after this callback's temporary restore leases unwind.
 		engine.session.failstop = true;
 		playback.replay.paused = false;
@@ -236,8 +254,10 @@ namespace pbd::session_runtime
 		std::string_view(name(action)).copy(recorded.data(), recorded.size() - 1);
 		if (engine.rows.practice_continuous)
 			engine.rows.practice_rewind_prefix = engine.rows.practice_anchor.prefix;
-		engine.rows.published.store(a.index, std::memory_order_release);
+		engine.rows.publish(a.index);
+		pbd::match_observer::rewind();
 		playback.takeover.rewind_request.store(request, std::memory_order_release);
+		playback.takeover.rewind_pause.release();
 		if (!wait_until([&]
 				{
 					return playback.takeover.rewind_ack.load(std::memory_order_acquire) == request;
@@ -259,7 +279,7 @@ namespace pbd::session_runtime
 			engine.rows.claim_match(a.index) = engine.rows.practice_anchor.match;
 			engine.rows.claim_neutral(a.index) = engine.rows.practice_anchor.neutral;
 			engine.rows.claim_start_executed(a.index) = engine.rows.practice_anchor.start;
-			engine.rows.practice_produced = engine.rows.practice_anchor.prefix;
+			engine.rows.owner_totals = engine.rows.practice_anchor.prefix;
 		}
 		for (u32 t = a.index + 1; !engine.rows.practice_continuous && t < from && t < engine.rows.extent(); t++)
 		{

@@ -6,31 +6,37 @@
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/display/pbd_settings_signals.h"
 #include "Emu/PBD/core/replay/pbd_replay_difference.h"
+#include "Emu/PBD/core/util/pbd_json.h"
 #include "Emu/PBD/emulator/game/pbd_anchor_dump.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/PBD/emulator/input/pbd_pad_words.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_carry.h"
 #include "Emu/Cell/PPUThread.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/System.h"
 
 using namespace pbd::direct_match_detail;
 
 namespace
 {
-	using event_fields = std::vector<std::pair<std::string, json_value>>;
+	// These observations are for the log only. The native entry checks read their own required fields.
+	json_value logged_word(u32 address)
+	{
+		const auto word = pbd::guest_memory::read<u32>(address);
+		return word ? json_value::number(*word) : json_value{};
+	}
 
 	event_fields match_initializer_fields(const ppu_thread& owner, bool context_captured, u32 recorded_counter)
 	{
 		return {{"pc", json_value::number(owner.cia)},
 			{"lr", json_value::number(owner.lr)},
-			{"scene", json_value::number(required_word(pbd::supported_game::scene_address))},
-			{"pendingScene", json_value::number(required_word(pbd::supported_game::subscene_address))},
-			{"actorModelLeft", json_value::number(required_word(pbd::game_address::actor(0) + pbd::actor_field::model))},
-			{"actorModelRight", json_value::number(required_word(pbd::game_address::actor(1) + pbd::actor_field::model))},
+			{"scene", logged_word(pbd::supported_game::scene_address)},
+			{"pendingScene", logged_word(pbd::supported_game::subscene_address)},
+			{"actorModelLeft", logged_word(pbd::game_address::actor(0) + pbd::actor_field::model)},
+			{"actorModelRight", logged_word(pbd::game_address::actor(1) + pbd::actor_field::model)},
 			{"nativeInputContextCaptured", json_value::boolean(context_captured)},
 			{"recordedInputCounter", json_value::number(recorded_counter)},
-			{"nativeInputCounter", json_value::number(required_word(pbd::game_address::input_counter))}};
+			{"nativeInputCounter", logged_word(pbd::game_address::input_counter)}};
 	}
 
 	event_fields scheduler_fields(u32 flags_before, u32 flags_after, bool preemption, bool entered)
@@ -52,14 +58,14 @@ namespace
 	{
 		return {{"pc", json_value::number(owner.cia)},
 			{"lr", json_value::number(owner.lr)},
-			{"mode", json_value::number(required_word(pbd::supported_game::game_mode_address))},
-			{"scene", json_value::number(required_word(pbd::supported_game::scene_address))},
-			{"pendingScene", json_value::number(required_word(pbd::supported_game::subscene_address))},
-			{"leftRow", json_value::number(required_word(pbd::game_address::selected_rows[0]))},
-			{"rightRow", json_value::number(required_word(pbd::game_address::selected_rows[1]))},
-			{"stage", json_value::number(required_word(pbd::supported_game::stage_address))},
-			{"actorModelLeft", json_value::number(required_word(pbd::game_address::actor(0) + pbd::actor_field::model))},
-			{"actorModelRight", json_value::number(required_word(pbd::game_address::actor(1) + pbd::actor_field::model))}};
+			{"mode", logged_word(pbd::supported_game::game_mode_address)},
+			{"scene", logged_word(pbd::supported_game::scene_address)},
+			{"pendingScene", logged_word(pbd::supported_game::subscene_address)},
+			{"leftRow", logged_word(pbd::game_address::selected_rows[0])},
+			{"rightRow", logged_word(pbd::game_address::selected_rows[1])},
+			{"stage", logged_word(pbd::supported_game::stage_address)},
+			{"actorModelLeft", logged_word(pbd::game_address::actor(0) + pbd::actor_field::model)},
+			{"actorModelRight", logged_word(pbd::game_address::actor(1) + pbd::actor_field::model)}};
 	}
 
 	event_fields scene_alignment_fields(usz offset, u32 scene, u32 counter, u32 expected_counter)
@@ -74,7 +80,7 @@ bool pbd::direct_match::state::enter_match(ppu_thread& owner)
 	// The stock resource jobs ran every setup frame; the recording starts at the player's pacing.
 	finish_loading();
 	// The input counter is only compared: recorded counters stay as they are and the game's is never written.
-	event("stock_match_initializer_observed", "", match_initializer_fields(owner, recorded_input_context, recorded_input_counter));
+	event("stock_match_initializer_observed", "", match_initializer_fields, owner, recorded_input_context, recorded_input_counter);
 	if (!handoff_seen || redirected || ++initializer_calls != 1 || !before_match->style_readback())
 		return refuse("unexpected_native_match_initializer");
 	// The replay ran this game's stage load again; any other mob batch count would have reseeded its mobs differently.
@@ -87,7 +93,7 @@ bool pbd::direct_match::state::enter_match(ppu_thread& owner)
 		&scheduler_flags, &scheduler_preemption);
 	if (scheduler_flags)
 		event("native_match_scheduler_observed", "",
-			scheduler_fields(scheduler_flags, static_cast<u32>(owner.state.load()), scheduler_preemption, entered));
+			scheduler_fields, scheduler_flags, static_cast<u32>(owner.state.load()), scheduler_preemption, entered);
 	if (!entered)
 		return refuse(refusal);
 	// Restore the context the game had before match_kind::versus_game, after asset loading's own draws; resource pointers come only through
@@ -101,7 +107,10 @@ bool pbd::direct_match::state::enter_match(ppu_thread& owner)
 		if (!pbd::replay_carry::apply_stage_camera(owner, generation, *carry_values.camera))
 			return refuse("native_match_stage_camera");
 		event("native_stage_camera_applied", "",
-			{{"koCameraVariant", json_value::number(carry_values.camera->ko_variant)}, {"fadeWord", json_value::number(carry_values.camera->fade_word)}});
+			[&]
+			{
+				return event_fields{{"koCameraVariant", json_value::number(carry_values.camera->ko_variant)}, {"fadeWord", json_value::number(carry_values.camera->fade_word)}};
+			});
 	}
 	if (!pbd::replay_carry::apply_match_start_projection(owner, generation, carry_values))
 		return refuse("native_match_stage_projection");
@@ -119,10 +128,13 @@ bool pbd::direct_match::state::enter_match(ppu_thread& owner)
 	if (!pbd::anchor_dump::replay_anchor(game))
 		return refuse("test_anchor_paste");
 	event("native_handicap_options_applied", "",
-		{{"leftPercent", json_value::number(handicaps[0])}, {"rightPercent", json_value::number(handicaps[1])},
-			{"vitalityWritten", json_value::boolean(false)}});
+		[&]
+		{
+			return event_fields{{"leftPercent", json_value::number(handicaps[0])}, {"rightPercent", json_value::number(handicaps[1])},
+				{"vitalityWritten", json_value::boolean(false)}};
+		});
 	if (carry_values.history)
-		event("native_vs_match_history_applied", "", match_history_fields(*carry_values.history));
+		event("native_vs_match_history_applied", "", match_history_fields, *carry_values.history);
 	anchor = pbd::fn_hook::current_tick.load() + 1;
 	redirected = true;
 	event("direct_match_requested");
@@ -145,7 +157,7 @@ bool pbd::direct_match::state::hand_over_resources(ppu_thread& owner)
 		!pbd::replay_native::can_continue_resource_handoff(owner, generation, choices))
 		return refuse("stock_battle_resource_handoff");
 	handoff_seen = true;
-	event("stock_battle_resource_handoff", "", resource_handoff_fields(owner));
+	event("stock_battle_resource_handoff", "", resource_handoff_fields, owner);
 	return true;
 }
 
@@ -170,6 +182,16 @@ bool pbd::direct_match::function_event(ppu_thread& owner, u32 address) noexcept
 			return false;
 		if (s.generation != static_cast<u64>(Emu.GetEmulationIdentifier()))
 			return s.refuse("native_runtime_generation_changed");
+		// These calls no longer drive loading. A round marker is optional and reads only the original dispatch.
+		if (round_entry)
+		{
+			if (s.redirected && !pbd::fn_hook::current_pass.load() && get_current_cpu_thread() == &owner &&
+				owner.gpr[2] == pbd::supported_game::toc)
+				s.capture_round_start(static_cast<u32>(owner.gpr[3]));
+			return true;
+		}
+		if (s.redirected && !match_entry)
+			return true;
 		if (pbd::fn_hook::current_pass.load())
 			return s.refuse("native_correction_pass");
 		if (get_current_cpu_thread() != &owner)
@@ -180,16 +202,8 @@ bool pbd::direct_match::function_event(ppu_thread& owner, u32 address) noexcept
 		if (!pbd::replay_native::service_owner(owner, s.generation, &refusal))
 			return s.refuse(refusal);
 		const state::owner_run run(s, owner);
-		if (round_entry)
-		{
-			if (s.redirected)
-				s.capture_round_start(static_cast<u32>(owner.gpr[3]));
-			return true;
-		}
 		if (match_entry)
 			return s.enter_match(owner);
-		if (s.redirected)
-			return true;
 		return address == mem::style_producer ? s.start_styles(owner) : s.hand_over_resources(owner);
 	}
 	catch (...)
@@ -202,24 +216,29 @@ bool pbd::direct_match::function_event(ppu_thread& owner, u32 address) noexcept
 void pbd::direct_match::state::log_difference(const char* name, const char* refusal, const pbd::replay_difference::difference& found, usz offset,
 	u32 scene, u32 counter, const std::array<u64, 3>& combat)
 {
-	const auto& expected = sync[offset];
-	const auto where = round_at(offset);
-	std::vector<std::pair<std::string, json_value>> details{{"inputOffset", json_value::number(offset)}, {"round", json_value::number(where.round)},
-		{"roundInputOffset", json_value::number(offset - where.start)}};
-	if (found.what == pbd::replay_difference::kind::coordinate)
-	{
-		details.emplace_back("scene", json_value::number(scene));
-		details.emplace_back("expectedScene", json_value::number(expected.scene));
-		details.emplace_back("frameCounter", json_value::number(counter));
-		details.emplace_back("expectedFrameCounter", json_value::number(expected.counter));
-	}
-	else
-	{
-		details.emplace_back("region", json_value::number(found.region));
-		details.emplace_back("expected", json_value::string(fmt::format("%016x", expected.combat[found.region])));
-		details.emplace_back("actual", json_value::string(fmt::format("%016x", combat[found.region])));
-	}
-	event(name, refusal, std::move(details));
+	event(name, refusal, [&]
+		{
+			const auto& expected = sync[offset];
+			const auto where = round_at(offset);
+			event_fields details{{"inputOffset", json_value::number(offset)}, {"round", json_value::number(where.round)},
+				{"roundInputOffset", json_value::number(offset - where.start)}};
+			if (found.what == pbd::replay_difference::kind::coordinate)
+			{
+				details.emplace_back("scene", json_value::number(scene));
+				details.emplace_back("expectedScene", json_value::number(expected.scene));
+				details.emplace_back("frameCounter", json_value::number(counter));
+				details.emplace_back("expectedFrameCounter", json_value::number(expected.counter));
+			}
+			else
+			{
+				details.emplace_back("region", json_value::number(found.region));
+				const auto recorded = json::fixed_hex(expected.combat[found.region]);
+				const auto actual = json::fixed_hex(combat[found.region]);
+				details.emplace_back("expected", json_value::string({recorded.data(), recorded.size()}));
+				details.emplace_back("actual", json_value::string({actual.data(), actual.size()}));
+			}
+			return details;
+		});
 }
 
 bool pbd::direct_match::verify_sync(u32 boundary, u32 segment, u32 scene, u32 counter, u32 mask,
@@ -253,7 +272,14 @@ bool pbd::direct_match::verify_sync(u32 boundary, u32 segment, u32 scene, u32 co
 		if (offset >= s.inputs.size())
 			return true;
 		if (!verified)
-			return refuse("native_replay_sync_unavailable");
+		{
+			if (s.exact_hashes)
+				return refuse("native_replay_sync_unavailable");
+			// Only this observation is missing. The next check still uses its own absolute input offset.
+			if (!std::exchange(s.missing_sync_noted, true))
+				pbd_replay_log.warning("Replay sync observation unavailable at boundary %u", boundary);
+			return true;
+		}
 		const auto& expected = s.sync[offset];
 		if (const auto found = pbd::replay_difference::find(expected, segment, scene, counter, mask, combat, s.exact_hashes))
 		{
@@ -279,17 +305,20 @@ bool pbd::direct_match::verify_sync(u32 boundary, u32 segment, u32 scene, u32 co
 bool pbd::direct_match::state::check_final_score()
 {
 	std::array<be_t<u32>, 2> score_words{};
-	const bool readable = vm::try_access(pbd::game_address::actor(0) + pbd::actor_field::result, &score_words[0], sizeof(score_words[0]), false) &&
-	                      vm::try_access(pbd::game_address::actor(1) + pbd::actor_field::result, &score_words[1], sizeof(score_words[1]), false);
+	const bool readable = pbd::guest_memory::access(pbd::game_address::actor(0) + pbd::actor_field::result, &score_words[0], sizeof(score_words[0]), false) &&
+	                      pbd::guest_memory::access(pbd::game_address::actor(1) + pbd::actor_field::result, &score_words[1], sizeof(score_words[1]), false);
 	const std::array<u32, 2> score{static_cast<u32>(score_words[0]) >> 16, static_cast<u32>(score_words[1]) >> 16};
 	const auto result = pbd::replay_difference::final_score_outcome(final_score, score, readable, exact_hashes);
 	const auto log_scores = [&](const char* name, const char* refusal)
 	{
 		event(name, refusal,
-			{{"expectedLeft", json_value::number(final_score[0])},
-				{"expectedRight", json_value::number(final_score[1])},
-				{"scoreLeft", json_value::number(score[0])},
-				{"scoreRight", json_value::number(score[1])}});
+			[&]
+			{
+				return event_fields{{"expectedLeft", json_value::number(final_score[0])},
+					{"expectedRight", json_value::number(final_score[1])},
+					{"scoreLeft", json_value::number(score[0])},
+					{"scoreRight", json_value::number(score[1])}};
+			});
 	};
 	if (result.refusal)
 	{
@@ -299,25 +328,31 @@ bool pbd::direct_match::state::check_final_score()
 	if (result.unread)
 	{
 		event("native_game_ended", "",
-			{{"inputClockDifferences", json_value::number(input_clock_differences)}});
+			[&]
+			{
+				return event_fields{{"inputClockDifferences", json_value::number(input_clock_differences)}};
+			});
 		return true;
 	}
 	if (result.differs)
 		log_scores("final_score_differs", "");
 	event("native_game_ended", "",
-		{{"inputClockDifferences", json_value::number(input_clock_differences)}, {"scoreLeft", json_value::number(score[0])},
-			{"scoreRight", json_value::number(score[1])}});
+		[&]
+		{
+			return event_fields{{"inputClockDifferences", json_value::number(input_clock_differences)}, {"scoreLeft", json_value::number(score[0])},
+				{"scoreRight", json_value::number(score[1])}};
+		});
 	return true;
 }
 
 pbd::direct_match::sample_result pbd::direct_match::sample(u32 boundary, u32 scene, u32 counter,
-	std::array<u16, 2>& input, u32& segment, bool recorded_only) noexcept
+	std::array<u16, 2>& input, u32& segment, const session_runtime::match_pass& view, bool recorded_only, std::optional<u16> viewer) noexcept
 {
 	if (!data)
 		return sample_result::waiting;
 	auto& s = *data;
-	// The in-game Settings menu holds this PC's controller while it is open and until its buttons are released: a taken
-	// fighter stands still meanwhile. Read once per frame, so a tap shorter than a frame still reaches the fighter.
+	// The taken fighter stands still while Settings is open. After it closes the pad filters the closing buttons.
+	// Read once per frame, so a tap shorter than a frame still reaches the fighter.
 	const auto local_pad = []() -> u16
 	{
 		const u16 pad = pbd_local_pad_word(pbd::input_taps::reader::continuation);
@@ -331,9 +366,12 @@ pbd::direct_match::sample_result pbd::direct_match::sample(u32 boundary, u32 sce
 		if (s.anchor == ~0u || boundary < s.anchor)
 			return sample_result::waiting;
 		const usz offset = boundary - s.anchor;
-		s.publish_notices(scene, offset);
+		s.publish_notices(scene, offset, view);
 		const auto continuation = s.continuation.load(std::memory_order_acquire);
 		const bool taken = !recorded_only && continuation != pbd::replay_continuation::recorded;
+		// A round's result screen stays held where the players' games held it. A taken game has nothing to agree.
+		const bool recorded_hold = !taken && pbd::supported_game::battle_scene(scene) && offset < s.sync.size() && s.sync[offset].gate_hold;
+		pbd::fn_hook::gate_hold.store(recorded_hold ? 1u : 0u, std::memory_order_release);
 		if (taken && s.battle_seen && !pbd::supported_game::battle_scene(scene))
 		{
 			s.event("takeover_game_ended");
@@ -345,7 +383,7 @@ pbd::direct_match::sample_result pbd::direct_match::sample(u32 boundary, u32 sce
 			{
 				// The recorded opponent becomes neutral after its file ends; the changed fight ends natively.
 				segment = s.inputs.back().segment;
-				input[continuation == pbd::replay_continuation::take_left ? 0 : 1] = local_pad();
+				input[continuation == pbd::replay_continuation::take_left ? 0 : 1] = continuation_word(viewer, local_pad);
 				s.logical_position.store(static_cast<u32>(offset), std::memory_order_release);
 				return sample_result::input;
 			}
@@ -359,7 +397,7 @@ pbd::direct_match::sample_result pbd::direct_match::sample(u32 boundary, u32 sce
 		if (scene != pbd::supported_game::scene::pre_vs_load && !pbd::supported_game::battle_scene(scene))
 		{
 			s.event("input_alignment_observed", "match_input_scene_alignment",
-				scene_alignment_fields(offset, scene, counter, s.inputs[offset].counter));
+				scene_alignment_fields, offset, scene, counter, s.inputs[offset].counter);
 			s.refuse("match_input_scene_alignment");
 			return sample_result::refused;
 		}
@@ -369,12 +407,15 @@ pbd::direct_match::sample_result pbd::direct_match::sample(u32 boundary, u32 sce
 			s.battle_seen = true;
 		if (!offset)
 			s.event("first_match_input", "",
-				{{"nativeCounter", json_value::number(counter)}, {"recordedCounter", json_value::number(s.inputs[offset].counter)},
-					{"clockWritten", json_value::boolean(false)}});
+				[&]
+				{
+					return event_fields{{"nativeCounter", json_value::number(counter)}, {"recordedCounter", json_value::number(s.inputs[offset].counter)},
+						{"clockWritten", json_value::boolean(false)}};
+				});
 		input = s.inputs[offset].words;
 		segment = s.inputs[offset].segment;
 		if (taken)
-			input[continuation == pbd::replay_continuation::take_left ? 0 : 1] = local_pad();
+			input[continuation == pbd::replay_continuation::take_left ? 0 : 1] = continuation_word(viewer, local_pad);
 		s.logical_position.store(static_cast<u32>(offset), std::memory_order_release);
 		return sample_result::input;
 	}

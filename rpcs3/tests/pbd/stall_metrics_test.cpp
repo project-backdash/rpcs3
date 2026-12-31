@@ -18,11 +18,11 @@ PBD_TEST(PbdStallMetrics, BoundedConcurrentPublication)
 {
 	pbd::stall_metrics::queue<32> queue;
 	std::atomic<unsigned> done{0}, accepted{0};
-	std::array<std::thread, 4> writers;
+	std::array<std::jthread, 4> writers;
 	for (unsigned writer = 0; writer < writers.size(); ++writer)
-		writers[writer] = std::thread([&, writer]
+		writers[writer] = std::jthread([&, writer](std::stop_token stop)
 			{
-				for (unsigned n = 0; n < 1000; ++n)
+				for (unsigned n = 0; n < 1000 && !stop.stop_requested(); ++n)
 				{
 					pbd::stall_metrics::record row;
 					row.detail = writer * 1000 + n;
@@ -39,11 +39,17 @@ PBD_TEST(PbdStallMetrics, BoundedConcurrentPublication)
 		intact &= row.bytes == row.detail + 17;
 		intact &= seen.insert(row.detail).second;
 	};
-	while (done.load() != writers.size())
+	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (done.load() != writers.size() && std::chrono::steady_clock::now() < until)
 		if (const auto row = queue.pop())
 			consume(*row);
+	const bool finished = done.load() == writers.size();
+	if (!finished)
+		for (auto& writer : writers)
+			writer.request_stop();
 	for (auto& writer : writers)
 		writer.join();
+	check(finished, "metric producers stopped making progress");
 	while (const auto row = queue.pop())
 		consume(*row);
 	check(intact, "concurrent metric rows were torn or repeated");
@@ -150,7 +156,9 @@ PBD_TEST(PbdStallMetrics, TerminalDrainFinishesEveryReservedRowBeforeTheFooter)
 	check(!queue->push({}), "closed output admitted an observation after its footer");
 	check(queue->consume(write) == 9488 && next == 10000 && !queue->pop() && queue->dropped() == 0,
 		"footer hid a backlog larger than the ordinary 8192-row batch");
+	queue->boundary(9876);
 	queue->restart();
+	check(queue->boundary() == 0 && !queue->pop(), "a boot scope inherited a boundary or row from the last game");
 	check(queue->push({}) && queue->pop() && queue->dropped() == 0, "resident restart inherited the preceding trace closure");
 }
 

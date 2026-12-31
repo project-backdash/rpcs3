@@ -6,6 +6,13 @@ import pbd_check_format as checker
 
 
 class FormatterFailure(unittest.TestCase):
+    def test_a_longer_version_is_not_the_pinned_release(self):
+        for version in ("120.1.8", "20.1.80", "20.1.8.1"):
+            result = subprocess.CompletedProcess([], 0, f"clang-format version {version}\n", "")
+            with self.subTest(version=version), patch.object(checker, "git", return_value="."), \
+                    patch.object(checker, "run", return_value=result), patch.object(checker, "findings", return_value=[]):
+                self.assertEqual(checker.main([]), 2)
+
     def inspect(self, code, stderr):
         with patch.object(checker, "run", return_value=subprocess.CompletedProcess([], code, "", stderr)):
             return checker.findings("clang-format", ".", ["test.cpp"])

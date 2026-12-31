@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10.
 #ifdef HAVE_SDL3
 
 #include "stdafx.h"

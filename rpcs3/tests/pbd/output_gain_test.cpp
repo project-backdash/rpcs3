@@ -1,4 +1,6 @@
 #include "pbd_test.h"
+#include "release_on_exit.h"
+#include "failing_allocations.h"
 #include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/session/pbd_output_gain.h"
@@ -8,6 +10,7 @@
 #include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
 #include "Emu/IdManager.h"
 #include "Emu/Audio/audio_utils.h"
+#include "Emu/Cell/Modules/cellAudio.h"
 #include "Emu/system_config.h"
 
 #include <cmath>
@@ -102,7 +105,7 @@ PBD_TEST(PbdOutputGain, OnlyTheSupportedTitlePlaysOnTheVolumeCurve)
 	const restore_volume saved;
 	struct running_game
 	{
-		const bool supported = pbd::supported_title::running();
+		const pbd::executables::profile* previous = pbd::supported_title::loaded();
 		running_game()
 		{
 			g_fxo->reset();
@@ -111,14 +114,14 @@ PBD_TEST(PbdOutputGain, OnlyTheSupportedTitlePlaysOnTheVolumeCurve)
 		~running_game()
 		{
 			g_fxo->clear();
-			pbd::supported_title::note_boot(supported ? pbd::supported_game::title_id : std::string_view{});
+			pbd::supported_title::note_boot(previous);
 		}
 	} const game;
 	pbd::player_volume::set(50, false, 1);
 	pbd::player_volume::restore();
-	pbd::supported_title::note_boot("BLES00000");
+	pbd::supported_title::note_boot(nullptr);
 	check(audio::get_volume() == 0.5f, "another game keeps the level its volume names");
-	pbd::supported_title::note_boot(pbd::supported_game::title_id);
+	pbd::supported_title::note_boot(&pbd::executables::retail);
 	check(audio::get_volume() == 0.25f);
 	g_fxo->get<audio::audio_fxo>().audio_muted = true;
 	check(audio::get_volume() == 0.0f);
@@ -465,6 +468,27 @@ PBD_TEST(PbdOutputGain, HeldMatchRejectsCachedSelectAndUnprovedOrOldVsImages)
 	check(presentation.play_image(token, 42, true));
 }
 
+PBD_TEST(PbdOutputGain, AVerifiedVsOrBattleImageRecoversAfterBothLoadsWereLost)
+{
+	namespace held = pbd::held_presentation;
+	for (const auto scene : {10u, 11u, 16u, 17u})
+	{
+		held::lifecycle presentation(held::purpose::match);
+		check(presentation.bound_match(true));
+		pbd::frame_presentation::frame_tag_queue::record token;
+		token.session_epoch = 9;
+		token.boundary = 700;
+		token.live = token.accepted = token.flip_head_verified = true;
+		token.command = pbd::frame_presentation::command_state::exact;
+		token.scene = scene;
+		check(!presentation.play_image(token, 9, false) && !presentation.play_image(token, 8, true));
+		check(presentation.play_image(token, 9, true) && presentation.can_show());
+		check(presentation.hold_audio());
+		presentation.picture(true);
+		check(!presentation.hold_audio());
+	}
+}
+
 PBD_TEST(PbdOutputGain, HeldLobbySelectShowsAfterAdmissionButFixedPicksWaitForVs)
 {
 	namespace held = pbd::held_presentation;
@@ -489,10 +513,11 @@ PBD_TEST(PbdOutputGain, AStandbyAdmittedAsASpectatorCanJoinDuringAFight)
 {
 	namespace held = pbd::held_presentation;
 	held::lifecycle presentation(held::purpose::match);
-	check(presentation.bound(held::purpose::match, false));
+	check(!presentation.watching() && presentation.bound_watch() && presentation.watching());
 	presentation.play(782);
 	check(presentation.can_show() && presentation.boundary() == 782);
 	presentation.rearm();
+	check(!presentation.watching());
 	check(presentation.bound(held::purpose::match));
 	presentation.play(0);
 	check(!presentation.can_show());
@@ -577,10 +602,80 @@ PBD_TEST(PbdOutputGain, StandbyPresentationAcknowledgesOnlyTheAdmittedReplay)
 	check(standby::picture_text(binding, presentation).empty(), "ended standby publishes picture");
 }
 
+PBD_TEST(PbdOutputGain, AFailedPictureReportCannotEndPlaybackOrPublishReadinessFirst)
+{
+	namespace standby = pbd::replay_standby;
+	pbd::test::release_on_exit clear_report([]
+		{
+			standby::current_report() = {};
+		});
+	const pbd::test::temporary_directory scratch;
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
+	check(standby::bind_presentation(scratch.path, {123, 456, {}, std::string(64, 'a')}, presentation));
+	presentation.play(1234);
+	check(standby::playback_publish_presentation(presentation));
+	presentation.picture(true);
+	presentation.audio(0.36f);
+	presentation.submitted(true);
+	bool first, second;
+	{
+		pbd::test::failing_allocations fail;
+		first = standby::playback_publish_presentation(presentation);
+		second = standby::playback_publish_presentation(presentation);
+	}
+	auto& report = standby::current_report();
+	check(!first && second && !report.picture_published && !report.published && presentation.ready());
+	check(standby::playback_publish_presentation(presentation) && report.picture_published && report.published);
+}
+
+PBD_TEST(PbdOutputGain, AFailedReportLaunchLeavesTheReplayBound)
+{
+	namespace standby = pbd::replay_standby;
+	pbd::test::release_on_exit clear_report([]
+		{
+			standby::current_report() = {};
+		});
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
+	check(standby::bind_presentation({}, {123, 456}, presentation, []() -> std::shared_ptr<standby::report_writer>
+		{
+			throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+		}));
+	presentation.play(1234);
+	presentation.picture(true);
+	check(presentation.can_show() && !standby::current_report().delivery);
+	check(!standby::playback_publish_presentation(presentation), "the owner logs the unavailable reporter");
+	check(standby::playback_publish_presentation(presentation), "only once");
+	check(!standby::bind_presentation({}, {123, 456}, presentation));
+}
+
+PBD_TEST(PbdOutputGain, ABindingWithoutMemoryIsToldOnceAndPlays)
+{
+	namespace standby = pbd::replay_standby;
+	pbd::test::release_on_exit clear_report([]
+		{
+			standby::current_report() = {};
+		});
+	pbd::held_presentation::lifecycle presentation(pbd::held_presentation::purpose::replay);
+	const standby::bind_record binding{123, 456, {}, std::string(64, 'a')};
+	const std::filesystem::path root(std::string(64, 'r'));
+	bool bound;
+	{
+		pbd::test::failing_allocations fail;
+		bound = standby::bind_presentation(root, binding, presentation);
+	}
+	presentation.play(1234);
+	check(bound && presentation.can_show() && !standby::current_report().binding);
+	check(!standby::playback_publish_presentation(presentation) && standby::playback_publish_presentation(presentation));
+}
+
 // The launcher's folder refusing a report is no playback failure: the report waits for the folder.
 PBD_TEST(PbdOutputGain, APresentationReportThatCannotBeWrittenYetKeepsTheReplayPlayingAndArrivesLater)
 {
 	namespace standby = pbd::replay_standby;
+	pbd::test::release_on_exit clear_report([]
+		{
+			standby::current_report() = {};
+		});
 	const pbd::test::temporary_directory scratch;
 	const auto root = scratch.path / "session";
 	const standby::bind_record binding{123, 456, {}, std::string(64, 'a'), std::string(64, 'b'),
@@ -599,5 +694,19 @@ PBD_TEST(PbdOutputGain, APresentationReportThatCannotBeWrittenYetKeepsTheReplayP
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	check(std::filesystem::exists(shown) && std::filesystem::exists(root / "replay-standby-picture.json"));
 	check(standby::playback_publish_presentation(presentation));
-	standby::current_report() = {};
+}
+
+PBD_TEST(PbdOutputGain, RestoringTheAppliedDeviceReplacesAPendingChange)
+{
+	using enum audio_backend_update;
+	cell_audio_config::raw_config applied, pending;
+	applied.audio_device = "A";
+	auto other = applied;
+	other.audio_device = "B";
+	check(cell_audio_config::queue_update(applied, pending, applied, NONE, false) == NONE);
+	auto queued = cell_audio_config::queue_update(applied, pending, other, NONE, true);
+	check(queued == PARAM && pending.audio_device == "B");
+	queued = cell_audio_config::queue_update(applied, pending, applied, queued, false);
+	check(queued == PARAM && pending.audio_device == "A");
+	check(cell_audio_config::queue_update(applied, pending, applied, NONE, true) == PARAM);
 }

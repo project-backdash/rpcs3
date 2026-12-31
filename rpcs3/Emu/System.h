@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
 #include "util/types.hpp"
@@ -21,6 +22,7 @@ namespace pbd::setup_capture
 namespace pbd::test
 {
 	struct held_match_fixture;
+	struct stopped_emulator;
 }
 
 void init_fxo_for_exec(utils::serial*, bool);
@@ -101,6 +103,7 @@ struct emu_precompilation_option_t
 class Emulator final
 {
 	friend struct pbd::test::held_match_fixture;
+	friend struct pbd::test::stopped_emulator;
 
 	atomic_t<system_state> m_state{system_state::stopped};
 
@@ -431,6 +434,7 @@ public:
 	void GracefulShutdown(bool allow_autoexit = true, bool async_op = false, bool savestate = false, bool continuous_mode = false);
 	// PBD: told once whether the savestate a Kill() asks for will be taken, and if not, why; the text names the calls in its way.
 	using savestate_answer_callback = std::function<void(pbd::setup_capture::save_answer, std::string)>;
+	void SaveCurrentGame();
 	void Kill(bool allow_autoexit = true, bool savestate = false, savestate_stage* stage = nullptr, savestate_answer_callback on_answer = {});
 	game_boot_result Restart(bool graceful = true, bool reset_path = true);
 	// PBD: takes a savestate to look at (PBD_NATIVE_PROBE_OUTPUT) and stops. Only the diagnostic build does so.

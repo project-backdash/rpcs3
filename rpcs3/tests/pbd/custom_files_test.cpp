@@ -1,5 +1,7 @@
 #include "custom_catalogue_fixture.h"
+#include "failing_allocations.h"
 #include "pbd_test_directory.h"
+#include "release_on_exit.h"
 
 #include "Emu/PBD/core/customs/pbd_custom_files.h"
 #include "Emu/PBD/core/customs/pbd_picture_facing.h"
@@ -13,6 +15,8 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <latch>
+#include <memory>
 #include <utility>
 
 namespace
@@ -60,7 +64,7 @@ PBD_TEST(PbdCustomFiles, CustomizeReopensAndSavesARolledAura)
 	const auto& picture_path = work.path;
 	const auto picture_dir = pbd::json::quoted(pbd::env::to_utf8(picture_path));
 	const auto aura = static_cast<u16>(0x0d00 | pbd::test::fixture_aura);
-	const auto encoded = hex(pack(look{77, {no_item, no_item, no_item, aura}}));
+	const std::string encoded = "4dffffffffffff0d61ffffff";
 	const std::string request =
 		R"({"schema":"pbd-customize-request-1","id":"01234567-89ab-cdef-0123-456789abcdef","characterId":"armor_king","slot":2,"filled":[2],"bytes":")" +
 		encoded + R"(","pictureDir":)" + picture_dir + "}";
@@ -105,7 +109,7 @@ PBD_TEST(PbdCustomFiles, PracticeLabelsStayLocalAndCannotCreateATableLook)
 		  R"(","labels":[{"row":77,"slot":3,"name":"Rose"},{"row":77,"slot":4,"name":"Missing"}]})");
 	const auto read = pbd::custom_files::read_practice(path);
 	check(read.table == custom_table() && read.labels.size() == 1);
-	check(read.labels[0].name == "Rose" && read.labels[0].picture.empty());
+	check(read.labels[0].name == "Rose" && !read.labels[0].picture_path);
 	write(R"({"schema":"pbd-practice-looks-1","table":"malformed","labels":[{"row":77,"slot":3,"name":"Rose"}]})");
 	const auto invalid = pbd::custom_files::read_practice(path);
 	check(invalid.table.empty() && invalid.labels.empty());
@@ -171,6 +175,11 @@ PBD_TEST(PbdCustomFiles, CompactPicturesLoadForCustomAndDefaultCards)
 	const auto jpeg = encode_jpeg(source, 1);
 	check(jpeg.size() >= 4 && jpeg.size() <= 30 * 1024 && jpeg[0] == 0xff && jpeg[1] == 0xd8);
 	check(pbd::picture_facing::taken_on(jpeg) == 1);
+	auto retagged = jpeg;
+	pbd::picture_facing::record(retagged, 0);
+	check(retagged.size() == jpeg.size() && !pbd::picture_facing::taken_on(retagged));
+	pbd::picture_facing::record(retagged, 1);
+	check(retagged == jpeg);
 	check(pbd::picture_facing::mirrored(jpeg, 0) && !pbd::picture_facing::mirrored(jpeg, 1));
 	const pbd::test::temporary_directory work;
 	const auto& root = work.path;
@@ -191,7 +200,17 @@ PBD_TEST(PbdCustomFiles, CompactPicturesLoadForCustomAndDefaultCards)
 			 << R"(}],"costumePictures":)" << pbd::json::quoted(pbd::env::to_utf8(root)) << "}";
 	}
 	const auto read = pbd::custom_files::read_practice(path);
-	check(read.labels.size() == 85 && read.labels[0].picture == jpeg && read.labels[78].picture == jpeg);
+	check(read.labels.size() == 85 && read.labels[0].picture_path && read.labels[78].picture_path);
+	pbd::costume_panel::snapshot view{100, true, true};
+	view.cards = {{look{77}, 0, 2}, {look{77}, 0, {}}};
+	pbd::costume_panel::add_labels(view, read.labels);
+	check(!view.cards[0].picture && !view.cards[1].picture);
+	pbd::costume_panel::detail::picture_cache cache;
+	cache.publish(view, {});
+	cache.wait();
+	const auto shown = cache.load();
+	for (const auto& card : shown.cards)
+		check(card.picture && *card.picture == jpeg);
 }
 
 PBD_TEST(PbdCustomFiles, PictureFacingKeepsOneImageAndMirrorsOnlyAcrossSides)
@@ -221,7 +240,7 @@ PBD_TEST(PbdCustomFiles, OnlinePicturesFollowLocalIdentityOnEitherSideAndRefresh
 	const look saved{77, {101, 102, 103, 104}, {static_cast<std::int8_t>(255), 3, 8}};
 	{
 		std::ofstream file(index);
-		file << "{\"schema\":\"pbd-custom-pictures-1\",\"looks\":[{\"slot\":3,\"bytes\":\"" << hex(pack(saved)) << "\"}]}";
+		file << R"({"schema":"pbd-custom-pictures-1","looks":[{"slot":3,"bytes":"4d0065006600670068ff0308"}]})";
 	}
 	const std::vector<u8> jpeg{0xff, 0xd8, 0xff, 0xd9};
 	{
@@ -233,19 +252,152 @@ PBD_TEST(PbdCustomFiles, OnlinePicturesFollowLocalIdentityOnEitherSideAndRefresh
 	{
 		pbd::costume_panel::snapshot view{100 + side, true, true, side};
 		view.cards = {{look{77}, 0, {}}, {saved, 0, 2}, {look{77}, 0, 2}};
-		cache.decorate(view, index);
-		check(view.cards[0].picture == jpeg);
-		check(view.cards[1].picture.empty() && view.cards[2].picture.empty());
+		cache.publish(view, index);
+		cache.wait();
+		const auto before = cache.load();
+		check(before.cards[0].picture && *before.cards[0].picture == jpeg);
+		check(!before.cards[1].picture && !before.cards[2].picture);
 		{
 			std::ofstream file(root / "photos" / "armor_king-03.jpg", std::ios::binary);
 			file.write(reinterpret_cast<const char*>(jpeg.data()), jpeg.size());
 		}
 		pbd::custom_photo::published_pictures.fetch_add(1, std::memory_order_release);
-		cache.decorate(view, index);
-		check(view.open && view.side == side && view.cards[1].picture == jpeg);
-		check(view.cards[2].picture.empty(), "A mismatching online look never borrows the local slot's photo");
+		cache.publish(view, index);
+		cache.wait();
+		const auto after = cache.load();
+		check(after.open && after.side == side && after.cards[1].picture && *after.cards[1].picture == jpeg);
+		check(!after.cards[2].picture, "A mismatching online look never borrows the local slot's photo");
 		std::filesystem::remove(root / "photos" / "armor_king-03.jpg");
 	}
+}
+
+PBD_TEST(PbdCustomFiles, AShortPortraitRowCannotReplaceTheRequestedCards)
+{
+	using namespace pbd::costume_panel;
+	pbd::costume_panel::detail::picture_cache cache([](const auto&, auto& row)
+		{
+			row[0].picture = std::make_shared<const std::vector<u8>>(4, 42);
+			row.pop_back();
+		});
+	snapshot input{42, true, true};
+	input.cards = {{look{77}, 0, {}}, {look{78}, 0, {}}};
+	cache.publish(input, "picture-looks.json");
+	cache.wait();
+	const auto view = cache.load();
+	check(view.cards.size() == 2 && !view.cards[0].picture);
+}
+
+PBD_TEST(PbdCustomFiles, ABlockedPictureReadCannotHoldThePanelOrReplaceANewerLook)
+{
+	using namespace pbd::costume_panel;
+	std::latch release{1};
+	int reads = 0;
+	pbd::costume_panel::detail::picture_cache cache([&](const auto&, auto& cards)
+		{
+			if (++reads == 1)
+				release.wait();
+			cards[0].picture = std::make_shared<const std::vector<u8>>(1024 * 1024, static_cast<u8>(cards[0].look.row));
+		});
+	snapshot input{42, true, true};
+	input.cards = {{look{77}, 0, {}}};
+	pbd::test::release_on_exit unblock([&]
+		{
+			release.count_down();
+			cache.wait();
+		});
+	cache.publish(input, {});
+	check(!cache.wait_for_read(), "a request without a picture path needs no reader");
+	cache.publish(input, "picture-looks.json");
+	check(cache.wait_for_read(), "portrait reader did not start");
+	input.cards[0].look.row = 78;
+	for (int i = 0; i < 100; ++i)
+		cache.publish(input, "picture-looks.json");
+	const auto pending = cache.load();
+	unblock.finish();
+	check(pending.cards[0].look.row == 78 && !pending.cards[0].picture);
+	const auto image = cache.load().cards[0].picture;
+	check(image && image->front() == 78 && reads == 2);
+	const auto serial = cache.revision();
+	const std::filesystem::path index = "picture-looks.json";
+	{
+		pbd::test::failing_allocations fail;
+		for (int i = 0; i < 100; ++i)
+			cache.publish({42, true, true}, index, &input.cards);
+	}
+	cache.wait();
+	check(cache.revision() == serial && reads == 2 && cache.load().cards[0].picture == image);
+	input.open = false;
+	cache.publish(input, "picture-looks.json");
+	check(cache.load().cards[0].picture == image);
+	input.open = true;
+	cache.publish(input, "picture-looks.json");
+	cache.wait();
+	check(reads == 3, "opening refreshes unchanged cards");
+}
+
+PBD_TEST(PbdCustomFiles, ClosingThePanelReleasesTheOwnerDuringAPortraitRead)
+{
+	using namespace pbd::costume_panel;
+	struct read_state
+	{
+		std::latch release{1}, completed{1};
+		bool kept = false;
+	};
+	const auto state = std::make_shared<read_state>();
+	pbd::test::release_on_exit unblock([&]
+		{
+			state->release.count_down();
+		});
+	{
+		pbd::costume_panel::detail::picture_cache cache([state](const auto& path, auto& row)
+			{
+				state->release.wait();
+				pbd::test::release_on_exit done([&]
+					{
+						state->completed.count_down();
+					});
+				state->kept = path == "picture-looks.json" && !row.empty() && row.front().look.row == 77;
+			});
+		snapshot input{42, true, true};
+		input.cards = {{look{77}, 0, {}}};
+		cache.publish(input, "picture-looks.json");
+		check(cache.wait_for_read(), "portrait reader did not start");
+		cache.publish({}, {});
+	}
+	unblock.finish();
+	state->completed.wait();
+	check(state->kept);
+}
+
+PBD_TEST(PbdCustomFiles, AStalledPracticePhotoSaveDoesNotHoldShutdown)
+{
+	namespace photo = pbd::custom_photo::detail;
+	struct save_state
+	{
+		std::latch writing{1}, release{1}, completed{1};
+		unsigned calls = 0;
+	};
+	const auto state = std::make_shared<save_state>();
+	pbd::test::release_on_exit unblock([&]
+		{
+			state->release.count_down();
+		});
+	{
+		photo::writer writer([state](const photo::job&)
+			{
+				++state->calls;
+				state->writing.count_down();
+				state->release.wait();
+				state->completed.count_down();
+			},
+			std::chrono::milliseconds::zero());
+		check(writer.add({}));
+		state->writing.wait();
+		check(writer.add({}) && writer.add({}) && !writer.add({}));
+	}
+	unblock.finish();
+	state->completed.wait();
+	check(state->calls == 1);
 }
 
 PBD_TEST(PbdCustomFiles, FirstUsePicturesKeepTheExactSlotAndCostumeIdentity)

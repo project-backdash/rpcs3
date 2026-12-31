@@ -34,7 +34,7 @@ namespace pbd::replay_carry
 				return !saved.index && !saved.bank_style;
 			if (saved.kind == result_kind::bank_offset)
 			{
-				const auto address = replay_result::resolve_bank_offset(saved, read_bank_bases(side));
+				const auto address = replay_result::resolve_bank_offset(saved, read_bank_bases(side, actor_field::reaction_result));
 				u32 mapped = 0;
 				if (!address || !guest_memory::read_word(*address, mapped))
 					return false;
@@ -63,7 +63,7 @@ namespace pbd::replay_carry
 		// A word left from the previous game's image at this slot names no member of the image loaded now.
 		bool identify_bank_offset(u32 side, u32 value, reaction_result_ref& out)
 		{
-			const auto bases = read_bank_bases(side);
+			const auto bases = read_bank_bases(side, actor_field::reaction_result);
 			if (const auto offset = replay_bank_offset::identify(value, bases, replay_bank_offset::result_alignment))
 			{
 				const reaction_result_ref ref{result_kind::bank_offset, offset->byte_offset, offset->bank_style, offset->base};
@@ -181,7 +181,7 @@ namespace pbd::replay_carry
 					const u32 address = mem::actors + side * mem::actor_stride + actor_field::reaction_result;
 					be_t<u32> word = values[side];
 					u32 observed = 0;
-					if (!vm::try_access(address, &word, sizeof(word), true) || !guest_memory::read_word(address, observed) ||
+					if (!pbd::guest_memory::access(address, &word, sizeof(word), true) || !guest_memory::read_word(address, observed) ||
 						observed != values[side])
 					{
 						pbd_result_log.error("Reaction result 0x%x did not hold (side %u, read 0x%x)", values[side], side, observed);

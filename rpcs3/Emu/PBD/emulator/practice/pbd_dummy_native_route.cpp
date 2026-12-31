@@ -1,7 +1,7 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_steps.h"
-#include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
 #include "pbd_dummy_move_runtime.h"
 #include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
@@ -16,15 +16,17 @@ namespace
 	bool on_own_port(u32 fighter)
 	{
 		be_t<u16> port{};
-		return vm::try_access(pbd::game_address::actor(fighter) + pbd::actor_field::port, &port, sizeof(port), false) && port == fighter;
+		return pbd::guest_memory::access(pbd::game_address::actor(fighter) + pbd::actor_field::port, &port, sizeof(port), false) && port == fighter;
 	}
 
 	// Writes the Dummy Action and its saved Freestyle value, and reads them back.
-	bool write_dummy_actions(u32 singleton, const std::array<be_t<u32>, 2>& actions)
+	bool write_dummy_actions(u32 singleton, const std::array<be_t<u32>, 2>& actions, auto on_write)
 	{
 		std::array<be_t<u32>, 2> written = actions, observed{};
-		return vm::try_access(singleton + dummy_action_words, written.data(), sizeof(written), true) &&
-		       vm::try_access(singleton + dummy_action_words, observed.data(), sizeof(observed), false) && observed == actions;
+		if (!pbd::guest_memory::access(singleton + dummy_action_words, written.data(), sizeof(written), true))
+			return false;
+		on_write();
+		return pbd::guest_memory::access(singleton + dummy_action_words, observed.data(), sizeof(observed), false) && observed == actions;
 	}
 } // namespace
 
@@ -41,7 +43,7 @@ namespace pbd::session_runtime
 				!read_word(singleton + counter_hit_option, current) || current > 1 || (current == 1) == on)
 				return;
 			be_t<u32> value = on ? 1u : 0u;
-			vm::try_access(singleton + counter_hit_option, &value, sizeof(value), true);
+			pbd::guest_memory::access(singleton + counter_hit_option, &value, sizeof(value), true);
 		}
 	} // namespace
 } // namespace pbd::session_runtime
@@ -64,9 +66,11 @@ void pbd::session_runtime::contact_watch::guard_frame(const std::array<u32, 2>& 
 	if (frame_advanced &&
 		(escapes.reactions.guard.option != pbd::practice::guard_option::game || escapes.reactions.counter_hit.random))
 	{
-		const auto floor = pbd::practice::native::read_wakeup();
-		const pbd::practice::guard_frame now{contacts[0] != 0 || hit, contacts[1] != 0,
-			floor ? std::optional<bool>(floor->standing) : std::nullopt};
+		pbd::practice::guard_frame now{contacts[0] != 0 || hit, contacts[1] != 0, std::nullopt};
+		const auto& guard = escapes.reactions.guard;
+		if (guard.needs_neutral(now))
+			if (const auto floor = pbd::practice::native::read_wakeup())
+				now.neutral = floor->standing;
 		const auto draw = [&]
 		{
 			return pbd::practice::dummy_move::random(escapes.reactions.guard_rng);
@@ -86,12 +90,12 @@ void pbd::session_runtime::dummy_native_route::getup_guard()
 		singleton != pbd::replay_memory::left_wins || !read_word(singleton + dummy_action_words, action))
 		action = umax;
 	else
-		action = pbd::practice::guard_action(game.route.controlled ? game.route.action[0] : action,
+		action = pbd::practice::guard_action(game.route.controlled() ? game.route.action[0] : action,
 			reactions.guard);
 	// Movement takes the dummy's input from its port (Controller), where neutral stand-guards; the Movement dummy never
 	// guards. Recorded playback also runs as Controller and keeps the guard its recording holds.
 	const bool movement = action == dummy_action::controller && dummy.state != dummy_state::playing;
-	const bool recording = dummy.state == dummy_state::recording && game.route.controlled &&
+	const bool recording = dummy.state == dummy_state::recording && game.route.controlled() &&
 	                       game.pause_valid;
 	pbd::practice::native::getup_guard(game.guards, action, movement, recording);
 }
@@ -102,7 +106,7 @@ auto pbd::session_runtime::practice_state::dummy_route() const -> route_request
 		return {};
 	const bool driven = native.pause_valid &&
 	                    ((reactions.wakeup_control.armed && reactions.wakeup_control.engaged) || reactions.throw_escape_control.owns() ||
-							pbd::practice::dummy_move::controls_dummy(move_bank.get()) || lessons.controls_dummy() ||
+							pbd::practice::dummy_move::controls_dummy(move_bank.get()) ||
 							dummy.state == dummy_state::recording || dummy.state == dummy_state::playing || dummy.state == dummy_state::ready);
 	return {driven, dummy.state == dummy_state::playing && movement.pause.active};
 }
@@ -116,21 +120,23 @@ u32 pbd::session_runtime::dummy_native_route::route_dummy(u32 index)
 	const auto [driven, getup] = state.dummy_route();
 	u32 singleton = 0, mode = 0, page = 0;
 	std::array<be_t<u32>, 2> actions{};
-	const bool native = read_word(game_address::mode_object_pointer, singleton) && singleton == pbd::replay_memory::left_wins &&
-	                    read_word(pbd::supported_game::game_mode_address, mode) && mode == pbd::supported_game::practice_mode &&
+	const bool identified = read_word(game_address::mode_object_pointer, singleton) && read_word(pbd::supported_game::game_mode_address, mode);
+	const bool same = identified && singleton == pbd::replay_memory::left_wins && mode == pbd::supported_game::practice_mode;
+	const bool native = same &&
 	                    read_word(singleton, page) && fighters_linked() && on_own_port(0) && on_own_port(1) &&
-	                    vm::try_access(singleton + dummy_action_words, actions.data(), sizeof(actions), false);
+	                    pbd::guest_memory::access(singleton + dummy_action_words, actions.data(), sizeof(actions), false);
 	const bool usable = native && page == 0 && actions[0] <= dummy_action::highest && actions[1] <= dummy_action::highest;
 	// Stands in for Guard All while Guard After First Hit or Random Guard lifts it, only in the fight and while nothing
 	// else drives the dummy.
-	const u32 chosen = game.route.controlled && actions[0] == game.route.written[0] ? game.route.action[0] : u32{actions[0]};
+	const u32 chosen = game.route.controlled() && actions[0] == game.route.written[0] ? game.route.action[0] : u32{actions[0]};
 	const bool fight_runs = game.pause_valid && !game.paused && !menu.open && view.fight_live;
 	const bool lifted = !driven && usable && fight_runs && pbd::practice::guard_action(chosen, reactions.guard) != chosen;
 	const bool controlled = driven || lifted;
 	if (!native)
 	{
-		game.route.controlled = false;
-		game.route.getup = false;
+		// An unread actor or port does not prove the temporary action has gone away.
+		if (identified && !same)
+			game.route.driving = practice_route_snapshot::drive::none;
 		if (!controlled)
 			return umax;
 	}
@@ -145,8 +151,6 @@ u32 pbd::session_runtime::dummy_native_route::route_dummy(u32 index)
 			return *result;
 	}
 	dummy.end_playback(dummy_state::idle);
-	if (lessons.controls_dummy())
-		lessons.finish("not_ready");
 	// Offense would start its movement again at the next boundary: it stays off until SELECT+Circle or the menu
 	// turns it back on.
 	if (training_mode == pbd::practice::training_mode::offense)
@@ -163,7 +167,7 @@ std::optional<u32> pbd::session_runtime::dummy_native_route::release_dummy_route
 	u32 index, u32 singleton, u32 page, std::array<be_t<u32>, 2>& actions, bool controlled)
 {
 	bool known = true;
-	if (game.route.controlled)
+	if (game.route.controlled())
 	{
 		// Restore only fields still holding what the route wrote. A choice made in the game's menu wins.
 		const auto written = game.route.written;
@@ -174,9 +178,9 @@ std::optional<u32> pbd::session_runtime::dummy_native_route::release_dummy_route
 				actions[field] = game.route.action[field];
 				changed = true;
 			}
-		const bool restored_action = !changed || write_dummy_actions(singleton, actions);
-		game.route.controlled = false;
-		game.route.getup = false;
+		const bool restored_action = !changed || write_dummy_actions(singleton, actions, [] {});
+		if (restored_action)
+			game.route.driving = practice_route_snapshot::drive::none;
 		dummy.log(practice_row("dummy_native_route", index)
 				.boolean("controlled", false)
 				.integer("action", u32{actions[0]})
@@ -225,7 +229,7 @@ std::array<u32, 2> pbd::session_runtime::dummy_native_route::dummy_route_actions
 std::optional<u32> pbd::session_runtime::dummy_native_route::apply_dummy_route(
 	u32 index, u32 singleton, std::array<be_t<u32>, 2>& actions, bool driven, bool getup, bool lifted)
 {
-	if (!game.route.controlled)
+	if (!game.route.controlled())
 		game.route.action = {u32{actions[0]}, u32{actions[1]}};
 	else
 	{
@@ -234,25 +238,27 @@ std::optional<u32> pbd::session_runtime::dummy_native_route::apply_dummy_route(
 			if (actions[field] != written[field])
 				game.route.action[field] = actions[field];
 	}
-	const bool was_controlled = game.route.controlled, was_getup = game.route.getup;
-	game.route.getup = getup;
+	const auto driving = getup ? practice_route_snapshot::drive::getup : practice_route_snapshot::drive::controlled;
 	// The saved Freestyle value agrees, or the game's pause and resume would silently stop a recording.
 	const auto target = dummy_route_actions(getup, lifted);
 	actions = {target[0], target[1]};
-	if (write_dummy_actions(singleton, actions))
+	const bool changed = game.route.driving != driving || game.route.written != target;
+	if (write_dummy_actions(singleton, actions, [&]
+			{
+				// A readback failure can still leave both temporary words in the game.
+				game.route.driving = driving;
+				game.route.written = target;
+			}))
 	{
-		if (!was_controlled || was_getup != getup || game.route.written != target)
+		if (changed)
 			dummy.log(practice_row("dummy_native_route", index)
 					.boolean("controlled", true)
 					.boolean("getup", getup)
 					.integer("action", target[0])
 					.integer("freestyle", target[1])
 					.line());
-		game.route.controlled = true;
-		game.route.written = target;
 		return target[0];
 	}
-	game.route.getup = was_getup;
 	// A lifted guard is never worth stopping anything of the player's for: the next boundary tries it again.
 	if (!driven)
 		return umax;

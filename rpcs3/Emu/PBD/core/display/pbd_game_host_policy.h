@@ -96,6 +96,7 @@ namespace pbd::game_host
 		std::uint32_t revision = 0;
 	};
 
+	// A returned strip choice borrows request. Consume it before reusing the command buffer.
 	// One command of the launcher: "PBD1 <token> <command>", at most 127 bytes and ended by a newline. The token is the one
 	// this game was started with, and no command ends a process.
 	control parse_control(std::string_view request, std::uint32_t token, audio_control* audio = nullptr, strip_control* strip = nullptr);

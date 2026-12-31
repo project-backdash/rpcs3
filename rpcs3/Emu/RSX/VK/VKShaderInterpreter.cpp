@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-29.
 #include "stdafx.h"
 
 #include "VKShaderInterpreter.h"
@@ -9,6 +10,7 @@
 #include "Emu/RSX/Overlays/Shaders/shader_loading_dialog.h"
 #include "Emu/RSX/Program/GLSLCommon.h"
 #include "Emu/RSX/Program/ShaderInterpreter.h"
+#include "Emu/RSX/rsx_cache_file.h"
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/localized_string.h"
 #include "Emu/PBD/core/display/pbd_shader_build.h"
@@ -819,8 +821,8 @@ namespace vk
 		constexpr u32 state_bytes = sizeof(vk::pipeline_props);
 		std::array<u8, sizeof(pbd::shader_build::record_header) + state_bytes> bytes{};
 
-		fs::file file(m_record_dir + name);
-		if (!file || file.size() != bytes.size() || file.read(bytes.data(), bytes.size()) != bytes.size())
+		// The listing gave the size. Asking the open file for it ends the game when that fails, and a record is optional.
+		if (!rsx::cache_file::read(fs::file(m_record_dir + name), bytes.data(), bytes.size()))
 		{
 			return false;
 		}
@@ -1129,8 +1131,7 @@ namespace vk
 		base_props.state.set_depth_mask(true);
 		pipe_properties.push_back(base_props);
 
-		// How many variants to generate before we allow the user to skip
-		u32 min_variants_to_build = ::size32(pipe_properties);
+		bool skip_enabled = false;
 
 		const auto variants = program_common::interpreter::get_interpreter_variants();
 		const u32 limit1 = ::size32(variants.base_pipelines) * ::size32(pipe_properties);
@@ -1194,10 +1195,6 @@ namespace vk
 			}
 		}
 
-		// It doesn't need to be exact but at least generate enough to cover most of the base pipelines.
-		// Even if we miss the pipelines, the driver already saw them, so processing will be fast.
-		min_variants_to_build *= ::size32(variants.base_pipelines);
-
 		// Drain the queue.
 		do
 		{
@@ -1207,10 +1204,9 @@ namespace vk
 			dlg->update_msg(0, get_localized_string(localized_string_id::RSX_OVERLAYS_COMPILING_SHADERS_VULKAN, "%u %s %u", completed, get_localized_string(localized_string_id::PROGRESS_DIALOG_OF), limit1));
 			dlg->set_value(0, completed);
 
-			if (min_variants_to_build &&
-				completed >= min_variants_to_build)
+			if (!skip_enabled && pbd::shader_build::can_skip(completed, limit1))
 			{
-				min_variants_to_build = 0u;
+				skip_enabled = true;
 				dlg->enable_hold_to_skip();
 			}
 		}

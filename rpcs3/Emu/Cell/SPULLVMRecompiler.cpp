@@ -1,5 +1,7 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "SPURecompiler.h"
+#include "SPUBlock.h"
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -1719,10 +1721,15 @@ public:
 		if (func.entry_point != start0)
 		{
 			// Wait for the duplicate
+#ifdef ARCH_ARM64
+			if (!add_loc->compiled)
+				add_loc->translation.finished.wait(false);
+#else
 			while (!add_loc->compiled)
 			{
 				add_loc->compiled.wait(nullptr);
 			}
+#endif
 
 			return add_loc->compiled;
 		}
@@ -2784,43 +2791,6 @@ public:
 				auto& bb = ::at32(m_bbs, baddr);
 				bool need_check = false;
 				m_block->bb = &bb;
-
-				// [1gJ45f2-0x00a40]: 16.4982% (113258)
-				// [ZsQTud1-0x0924c]: 6.1202% (42014)
-				// [ZsQTud1-0x08e54]: 5.6610% (38862)
-				// [0000000-0x3fffc]: 4.3764% (30043)
-				// [Zh4tpJM-0x00bcc]: 3.7908% (26023)
-				// [CFt8hXu-0x063b8]: 3.6177% (24835)
-				// [8YJCUjv-0x0ad18]: 3.2417% (22254)
-				// [Try3XHn-0x0f018]: 2.3721% (16284)
-				// [s6ti9iu-0x07678]: 1.8464% (12675)
-				// [oyxkAPv-0x0c22c]: 1.7776% (12203)
-				// [Q0jLqH4-0x00324]: 1.6015% (10994)
-				static const std::array<std::pair<std::string, u32>, 4> to_nop
-				{
-					{ }
-				};
-
-				bool found_block = false;
-
-				for (auto& [hash, pos] : to_nop)
-				{
-					if (m_hash.find(hash) <= 2 && baddr == pos)
-					{
-						found_block = true;
-						break;
-					}
-				}
-
-				if (found_block)
-				{
-					for (u32 i = 0; i < 100; i++)
-					{
-						auto value = m_ir->CreateLoad(get_type<f32>(), spu_ptr(&spu_thread::last_getllar_lsa));
-						auto mod_val = m_ir->CreateFDiv(value, llvm::ConstantFP::get(value->getType(), 1.1 + i));
-						m_ir->CreateStore(mod_val, spu_ptr(&spu_thread::last_getllar_lsa));
-					}
-				}
 
 				if (!bb.preds.empty())
 				{
@@ -4267,6 +4237,7 @@ public:
 
 				if (!added || !m_jit.try_fin(llvm_error))
 				{
+					g_spu_llvm_compile_context->failure.pending = &add_loc->translation;
 					if (add_to_file)
 					{
 						add_loc->cached = 0;
@@ -4308,10 +4279,13 @@ public:
 		const spu_function_t fn = reinterpret_cast<spu_function_t>(m_jit.get_engine().getPointerToFunction(main_func));
 
 		// Install unconditionally, possibly replacing existing one from spu_fast
-		add_loc->compiled = fn;
-
-		// Rebuild trampoline if necessary
-		if (!m_spurt->rebuild_ubertrampoline(func.data[0]))
+		if (!spu_block::install(*add_loc, fn, [&]
+		{
+#ifdef ARCH_ARM64
+			add_loc->translation.finish();
+#endif
+			return m_spurt->rebuild_ubertrampoline(func.data[0]);
+		}))
 		{
 			if (auto& cache = g_fxo->get<spu_cache>())
 			{
@@ -4324,7 +4298,6 @@ public:
 			return nullptr;
 		}
 
-		add_loc->compiled.notify_all();
 
 		if (g_cfg.core.spu_debug)
 		{
@@ -4785,19 +4758,9 @@ public:
 		return _spu->check_state();
 	}
 
-	// The state check of a compiled block. `registers_stored`: the block marked the thread unsavable for the check, but had
-	// stored every register before it.
 	static bool exec_block_check_state(spu_thread* _spu, bool registers_stored)
 	{
-		const bool escape = _spu->check_state();
-
-		if (escape && registers_stored)
-		{
-			// The thread leaves the block here and skips the block's own clear of the mark.
-			_spu->unsavable = false;
-		}
-
-		return escape;
+		return spu_block::check_state(*_spu, registers_stored);
 	}
 
 	template <spu_intrp_func_t F>

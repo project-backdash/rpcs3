@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-23.
 #include "stdafx.h"
 #include "audio_utils.h"
 #include "Emu/system_config.h"

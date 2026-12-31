@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/match/pbd_set_notices_layout.h"
 #include "Emu/PBD/core/match/pbd_vs_cards.h"
@@ -151,4 +152,22 @@ PBD_TEST(PbdVsCards, StakeWordsFollowTheScore)
 	fight.game_number = 2;
 	fight.games = pbd::rank_stakes::score{1, 0};
 	check(!compose(fight, 16).visible && compose(fight, 16).cards[0].stake == stake_word::none);
+}
+
+PBD_TEST(PbdVsCards, LosingANameCopyDoesNotPreventHidingOrPublishingAgain)
+{
+	using namespace pbd::vs_cards;
+	auto set = second_game();
+	const std::string name(64, 'K');
+	set.names[1] = name;
+	bool copied;
+	{
+		pbd::test::failing_allocations fail;
+		copied = publish_view(18, set, pbd::supported_game::scene::vs_screen);
+		hide(18);
+	}
+	check(!copied && !load().visible);
+	check(publish_view(18, set, pbd::supported_game::scene::vs_screen));
+	check(load().cards[1].name == name);
+	hide(18);
 }

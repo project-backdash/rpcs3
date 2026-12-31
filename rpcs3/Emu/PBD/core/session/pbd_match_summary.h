@@ -10,6 +10,34 @@
 
 namespace pbd::match_summary
 {
+	enum class append_result
+	{
+		unwritten,
+		partial,
+		complete
+	};
+
+	// On the writer thread. Only a known zero-byte failure permits another append. Once the row is
+	// complete, retry just the flush. A partial or uncertain write must never replay the row.
+	template <typename Append, typename Sync>
+	bool store_row(Append append, Sync sync)
+	{
+		constexpr unsigned attempts = 3;
+		for (unsigned i = 0; i < attempts; ++i)
+		{
+			const auto result = append();
+			if (result == append_result::unwritten)
+				continue;
+			if (result != append_result::complete)
+				return false;
+			for (unsigned flush = 0; flush < attempts; ++flush)
+				if (sync())
+					return true;
+			return false;
+		}
+		return false;
+	}
+
 	// Owner-thread counters only. Re-entering a boundary after a correction never counts a second frame.
 	struct counter
 	{

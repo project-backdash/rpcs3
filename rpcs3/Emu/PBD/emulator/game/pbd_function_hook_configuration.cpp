@@ -2,7 +2,7 @@
 #include "Emu/PBD/emulator/game/pbd_move_observer.h"
 #include "Emu/PBD/emulator/session/pbd_loader_observation.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
-#include "pbd_function_hook_experiments.h"
+#include "Emu/PBD/emulator/diagnostics/pbd_function_hook_experiments.h"
 #include "Emu/PBD/core/session/pbd_session_policy.h"
 #include "Emu/PBD/core/util/pbd_env_parse.h"
 #include "Emu/PBD/core/practice/pbd_throw_break.h"
@@ -26,6 +26,7 @@
 #include "Emu/PBD/emulator/replay/pbd_live_replay.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace pbd::fn_hook::detail
 {
@@ -118,11 +119,11 @@ namespace pbd::fn_hook::detail
 			observed_sites.insert(observed_sites.end(), {pbd::loader_observation::reader_result, pbd::loader_observation::decoder_result});
 		if (launch.direct())
 		{
-			observed_sites.push_back(pbd::session_policy::reseed_hook);
+			observed_sites.push_back(session_sites.reseed);
 			if (launch.stage_sync)
-				observed_sites.insert(observed_sites.end(), pbd::session_policy::stage_hooks.begin(), pbd::session_policy::stage_hooks.end());
+				std::ranges::copy(session_sites.stage_checks(), std::back_inserter(observed_sites));
 			if (launch.exit_gate)
-				observed_sites.insert(observed_sites.end(), pbd::session_policy::gate_hooks.begin(), pbd::session_policy::gate_hooks.end());
+				std::ranges::copy(session_sites.slot_steps(), std::back_inserter(observed_sites));
 		}
 		namespace mem = pbd::replay_memory;
 		if (pbd::live_replay::requested())
@@ -141,6 +142,7 @@ namespace pbd::fn_hook::detail
 			observed_sites.push_back(pbd::hidden_selection::select_input);
 		test.voice_delay_us = std::min<u64>(parse_number("PBD_TEST_VOICE_CLAIM_DELAY_US", 0), 1000000);
 #endif
+		configure_voice_trace();
 		voice_runtime().lock = parse_number("PBD_VOICE_CLAIM_LOCK", 0) == 1;
 		// The voice-allocation probes, in every run, keep allocation health observable when the optional claim lock is off.
 		// Like every list here, they reach the translator and the loader only for the supported title.
@@ -171,7 +173,7 @@ namespace pbd::fn_hook::detail
 			observed_sites.push_back(pbd::custom_editor::select_rank_update);
 			sort_unique(observed_sites);
 		}
-		const auto replay = pbd::session_policy::replay_presentation_of(launch);
+		const auto replay = pbd::session_policy::replay_presentation_of(launch, session_sites);
 		skippable.insert(skippable.end(), replay.skips.begin(), replay.skips.end());
 		skippable.insert(skippable.end(), replay.fight_skips.begin(), replay.fight_skips.end());
 		sort_unique(skippable);
@@ -188,6 +190,12 @@ namespace pbd::fn_hook::detail
 		if (lobby_code || watch_code)
 		{
 			skippable.insert(skippable.end(), {pbd::character_rule::availability_check, pbd::character_rule::saved_fighter_reader});
+			sort_unique(skippable);
+		}
+		// The result screen's style test, in every session: the gate, a watched game and a replay each decide at run time.
+		if (pbd::session_mode::active())
+		{
+			skippable.push_back(pbd::game_address::style_ready_test);
 			sort_unique(skippable);
 		}
 		// The throw break rule's probes, in every session. Its switch and L decide at run time, so a hidden preparation and
@@ -234,7 +242,7 @@ namespace pbd::fn_hook::detail
 									 return configured().sites().has_skip_path(a);
 								 }),
 			observed_sites.end());
-		const auto replay = pbd::session_policy::replay_presentation_of(launch);
+		const auto replay = pbd::session_policy::replay_presentation_of(launch, session_sites);
 		skip.assign(replay.skips.begin(), replay.skips.end());
 		skip.insert(skip.end(), replay.fight_skips.begin(), replay.fight_skips.end());
 		fight_skips.assign(replay.fight_skips.begin(), replay.fight_skips.end());
@@ -291,6 +299,21 @@ namespace pbd::fn_hook::detail
 		configure_observed_sites();
 		configure_skippable();
 		hook_experiments::add_probes(*this);
+		// Preserve every existing probe, including diagnostics and replay analysis. Only the two new
+		// observations bypass the general dispatcher. Compile the same sites for all local choices.
+		namespace mode = pbd::session_mode;
+		if (mode::active() || mode::rollback_input() || mode::offline_versus() || mode::match_standby())
+		{
+			namespace site = pbd::practice::native::frame_site;
+			const auto sites = configured().sites();
+			hud_commit_only = !sites.has_probe_at(site::commit);
+			hud_contact_only = !sites.has_probe_at(site::contact);
+			if (hud_commit_only)
+				observed_sites.push_back(site::commit);
+			if (hud_contact_only)
+				observed_sites.push_back(site::contact);
+			sort_unique(observed_sites);
+		}
 		configure_runtime_skips();
 		hook_experiments::configure();
 		configure_random_state();
@@ -300,8 +323,22 @@ namespace pbd::fn_hook::detail
 
 	config& cfg() noexcept
 	{
-		static config instance;
-		return instance;
+		// Publish only the process settings, once their lists and the recorder are ready. A report must
+		// never be the first caller here: constructing the lists can allocate even with no switches set.
+		struct process_config
+		{
+			config value;
+			process_config()
+			{
+				recorded.settings.store(&value, std::memory_order_release);
+			}
+			~process_config()
+			{
+				recorded.settings.store(nullptr, std::memory_order_release);
+			}
+		};
+		static process_config instance;
+		return instance.value;
 	}
 	void check_code_addresses(const configured_hooks& c, const std::vector<std::pair<u32, u32>>& code_ranges, std::vector<std::string>& errors)
 	{

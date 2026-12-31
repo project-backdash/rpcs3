@@ -1,9 +1,13 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "Emu/Memory/vm_ptr.h"
 #include "Emu/Cell/ErrorCodes.h"
 
 class cpu_thread;
+
+void pbd_reset_flip(atomic_be_t<u32>& flags, u64 head, u32 keep, u32 set);
+void pbd_complete_flip(atomic_be_t<u32>& flags);
 
 struct RsxDriverInfo
 {

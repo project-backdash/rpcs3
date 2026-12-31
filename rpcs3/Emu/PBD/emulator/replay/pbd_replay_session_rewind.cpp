@@ -11,13 +11,20 @@
 
 namespace
 {
+	// The compression worker still holds what this checkpoint is made of.
+	bool being_packed(const pbd::session_runtime::rewind_point& point)
+	{
+		return point.sealed && !point.sealed->ready.load(std::memory_order_acquire);
+	}
+
 	std::vector<pbd::replay_rewind::point> rewind_points_of(const pbd::session_runtime::replay_playback& playback)
 	{
-		std::vector<pbd::replay_rewind::point> out;
-		out.reserve(playback.rewind.points.size());
-		for (const auto& p : playback.rewind.points)
-			out.push_back({p->anchor.index, p->anchor.match, p->anchor.frame, p->round, p->pinned, p->bytes});
-		return out;
+		return pbd::replay_rewind::plan_list<pbd::replay_rewind::point>([&](auto& out)
+			{
+				out.reserve(playback.rewind.points.size());
+				for (const auto& p : playback.rewind.points)
+					out.push_back({p->anchor.index, p->anchor.match, p->anchor.frame, p->round, p->pinned, p->bytes, being_packed(*p)});
+			});
 	}
 
 	// What one checkpoint holds in memory: its static pages, its journal and the journal's index.
@@ -33,12 +40,6 @@ namespace
 		for (const auto& p : playback.rewind.points)
 			total += p->bytes;
 		return total;
-	}
-
-	// The compression worker still holds what this checkpoint is made of.
-	bool being_packed(const pbd::session_runtime::rewind_point& point)
-	{
-		return point.sealed && !point.sealed->ready.load(std::memory_order_acquire);
 	}
 
 	template <typename Point>
@@ -86,42 +87,48 @@ namespace
 
 	void write_capture_refused(auto& file, u32 index, const char* reason)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "rewind_capture_refused")
-		                      .integer("boundary", index)
-		                      .string("reason", reason)
-		                      .line();
-		file.write(text.data(), text.size());
+		file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "rewind_capture_refused")
+			        .integer("boundary", index)
+			        .string("reason", reason)
+			        .line();
+			});
 	}
 
 	void write_rewind_point(auto& file, u32 index, const pbd::session_runtime::rewind_point& newest, usz points, u64 total, u32 evictions)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "rewind_point")
-		                      .integer("boundary", index)
-		                      .integer("frame", newest.anchor.frame)
-		                      .integer("round", newest.round)
-		                      .boolean("pinned", newest.pinned)
-		                      .integer("points", points)
-		                      .integer("mib", total >> 20)
-		                      .integer("evictions", evictions)
-		                      .line();
-		file.write(text.data(), text.size());
+		file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "rewind_point")
+			        .integer("boundary", index)
+			        .integer("frame", newest.anchor.frame)
+			        .integer("round", newest.round)
+			        .boolean("pinned", newest.pinned)
+			        .integer("points", points)
+			        .integer("mib", total >> 20)
+			        .integer("evictions", evictions)
+			        .line();
+			});
 	}
 
 	void write_rewind_restore(auto& file, u32 to, u32 frame, u32 from, u32 asked_frame, u32 asked_round, usz points, usz tries)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "rewind_restore")
-		                      .integer("to", to)
-		                      .integer("frame", frame)
-		                      .integer("from", from)
-		                      .integer("asked_frame", asked_frame)
-		                      .integer("asked_round", asked_round)
-		                      .integer("points", points)
-		                      .integer("tries", tries)
-		                      .line();
-		file.write(text.data(), text.size());
+		file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "rewind_restore")
+			        .integer("to", to)
+			        .integer("frame", frame)
+			        .integer("from", from)
+			        .integer("asked_frame", asked_frame)
+			        .integer("asked_round", asked_round)
+			        .integer("points", points)
+			        .integer("tries", tries)
+			        .line();
+			});
 	}
 } // namespace
 
@@ -229,34 +236,42 @@ bool pbd::session_runtime::replay_session::rewind_restore(u32 match_number, u32 
 	if (!playback.rewind.enabled || playback.rewind.points.empty())
 		return false;
 	const auto points = rewind_points_of(playback);
-	auto choice = round ? pbd::replay_rewind::round_choice(points, match_number, round) : std::nullopt;
-	if (!choice)
-		choice = pbd::replay_rewind::restore_choice(points, match_number, frame, exact);
+	const auto choice = pbd::replay_rewind::restore_choice(points, match_number, frame, exact, round);
 	if (!choice)
 		return false;
 	for (usz k = *choice, tries = 0; k < playback.rewind.points.size() && tries < 8; k++, tries++)
 	{
 		auto& target = playback.rewind.points[k]->anchor;
-		if (target.index >= from || (exact && target.frame > frame))
+		if (target.index >= from || (exact && target.frame > pbd::replay_rewind::last_checkpoint_frame(frame)))
 			break;
-		std::vector<takeover_anchor*> journals;
-		pbd::replay_rewind::journal_coverage coverage;
-		for (usz j = k; j < playback.rewind.points.size(); j++)
-		{
-			auto& point = *playback.rewind.points[j];
-			const bool needed = coverage.include(point.anchor.journal.pages);
-			if (j != k && !needed && !point.anchor.journal.overflow)
-				continue;
-			if (!materialize(point, j == k))
+		// A later round is no answer to a round the viewer chose.
+		if (round && playback.rewind.points[k]->round > round)
+			break;
+		bool decoded = true;
+		const auto journals = pbd::replay_rewind::plan_list<takeover_anchor*>([&](auto& list)
 			{
-				playback.takeover.refusal = pbd::replay_takeover::refusal::checkpoint_decode_failed;
-				return false;
-			}
-			journals.push_back(&playback.rewind.points[j]->anchor);
-		}
-		if (!resume_journal(*playback.rewind.points[k]))
+				pbd::replay_rewind::journal_coverage coverage;
+				for (usz j = k; j < playback.rewind.points.size(); j++)
+				{
+					auto& point = *playback.rewind.points[j];
+					const bool needed = coverage.include(point.anchor.journal.pages);
+					if (j != k && !needed && !point.anchor.journal.overflow)
+						continue;
+					if (!materialize(point, j == k))
+					{
+						decoded = false;
+						return;
+					}
+					list.push_back(&point.anchor);
+				}
+			});
+		if (!decoded || journals.empty() || !resume_journal(*playback.rewind.points[k]))
 		{
-			playback.takeover.refusal = pbd::replay_takeover::refusal::anchor_allocation_failed;
+			// Preparation touched no guest memory. A damaged earlier image need not cost the round's own pin.
+			if (round && target.frame < frame && pbd::replay_rewind::round_choice(points, match_number, round))
+				continue;
+			playback.takeover.refusal = decoded ? pbd::replay_takeover::refusal::anchor_allocation_failed :
+			                                      pbd::replay_takeover::refusal::checkpoint_decode_failed;
 			return false;
 		}
 		if (!restore_anchor(target, journals, pbd::replay_takeover::action::rewind, pbd::replay_takeover::owner::recording, from))
@@ -272,7 +287,7 @@ bool pbd::session_runtime::replay_session::rewind_restore(u32 match_number, u32 
 		playback.rewind.bytes = kept_bytes(playback);
 		// Take Control's anchor described a moment after this one, and its journal the pages written since.
 		playback.takeover.keyframe.journal = {};
-		playback.takeover.keyframe.valid = false;
+		playback.takeover.keyframe.checkpoint.valid = false;
 		write_rewind_restore(playback.replay.control_file, target.index, target.frame, from, frame, round,
 			playback.rewind.points.size(), tries + 1);
 		return true;
@@ -280,14 +295,26 @@ bool pbd::session_runtime::replay_session::rewind_restore(u32 match_number, u32 
 	return false;
 }
 
-// The fast forward to `frame` of `match`: the recorded inputs run at the fast vblank rate with the sound off.
-void pbd::session_runtime::replay_steps::begin_fast_to(u32 match_number, u32 frame)
+// Run the recorded inputs at the fast vblank rate with the sound off until the requested frame or round.
+void pbd::session_runtime::replay_steps::begin_fast_to(u32 match_number, u32 frame, u32 round)
 {
 	set_pause(false);
 	set_speed(0);
-	playback.replay.fast.to_match = match_number;
-	playback.replay.fast.to_frame = frame;
+	// Replace the entire target, even when switching from a round jump to a frame seek.
+	auto& fast = playback.replay.fast;
+	fast = {.rate = fast.rate, .to_match = match_number, .to_frame = frame, .to_round = round};
 	start_replay_fast(engine.pacing, playback);
+}
+
+// A round's pinned checkpoint may have been evicted. Run the missing inputs from the earlier one that was kept.
+void pbd::session_runtime::replay_steps::seek_after_restore(u32 frame, bool paused_after)
+{
+	const auto& landed = playback.rewind.points.back()->anchor;
+	if (frame > landed.frame)
+		begin_fast_to(landed.match, frame);
+	else
+		drop_replay_fast(playback);
+	playback.rewind.seek(landed.match, std::max(frame, landed.frame), paused_after);
 }
 
 // Show `frame` of the current match: forward by running fast to it, backward by restoring the checkpoint at or before it and
@@ -314,9 +341,7 @@ void pbd::session_runtime::replay_steps::seek_to(u32 frame, bool exact)
 		// The restore resets the controller to wait for a release; a held Left must keep repeating instead.
 		const u16 held = playback.replay.pad_prev;
 		const auto repeat = playback.replay.viewer.seek_repeat;
-		// The restore bridge executes its checkpoint's input once before returning to controls. Start strictly before an
-		// exact target, so a back step onto a checkpoint cannot overshoot it by one frame.
-		if (!rewind_restore(match_number, exact && frame ? frame - 1 : frame, 0, index, exact))
+		if (!rewind_restore(match_number, frame, 0, index, exact))
 		{
 			if (engine.session.pending_end == guard_failed)
 				return;
@@ -324,22 +349,18 @@ void pbd::session_runtime::replay_steps::seek_to(u32 frame, bool exact)
 			rsx::overlays::queue_message(std::string("That moment cannot be restored. Try a later point or reopen the replay."), 3'000'000);
 			return;
 		}
-		drop_replay_fast(playback);
 		playback.replay.pad_prev = held;
 		playback.replay.viewer.previous = held;
 		playback.replay.viewer.release_required = false;
 		playback.replay.viewer.seek_repeat = repeat;
 		playback.takeover.ignore_pad_until_release = false;
-		const u32 landed = playback.rewind.points.back()->anchor.frame;
-		if (frame > landed)
-			begin_fast_to(match_number, frame);
+		seek_after_restore(frame, paused_after);
 	}
 	else
+	{
 		begin_fast_to(match_number, frame);
-	playback.rewind.seeking = true;
-	playback.rewind.seek_match = match_number;
-	playback.rewind.seek_frame = frame;
-	playback.rewind.pause_after = paused_after;
+		playback.rewind.seek(match_number, frame, paused_after);
+	}
 	log_event("seek", static_cast<s32>(frame));
 }
 
@@ -366,39 +387,34 @@ void pbd::session_runtime::replay_steps::seek_by(s32 delta)
 	seek_to(pbd::replay_rewind::step_target(base, delta, std::max(last, base)), delta == -1);
 }
 
-// The start of `round` of the current match: rebuild from the recorded inputs, using a watched round's pinned checkpoint
-// when going back. A recording without a complete round initializer must replay the preceding inputs.
+// Rebuild the round from recorded inputs. Going back must leave its first fight input for the viewer
+// where possible, including when the recording has no complete round initializer.
 void pbd::session_runtime::replay_steps::go_to_round(u32 round)
 {
 	if (!engine.session.in_match || !round || playback.takeover.phase != pbd::replay_takeover::phase::watching || playback.replay.control_port)
 		return;
-	if (engine.direct_match.enabled())
-	{
-		if (!engine.direct_match.round_frame(round))
-		{
-			log_event("round_refused", static_cast<s32>(round));
-			rsx::overlays::queue_message(std::string("This replay has no recorded start for that round."), 3'000'000);
-			return;
-		}
-	}
 	const u32 match_number = engine.session.matches;
+	const auto* row = pbd::replay_viewer::find_round(playback.replay.viewer_rounds, match_number, round);
+	// A previously watched fight can have an observed start even when its native initializer was missed.
+	// A scripted jump can also run before the viewer has listed the recording's round starts.
+	const auto fight = row ? std::optional{row->fight} : engine.direct_match.round_frame(round);
+	if (!fight && engine.direct_match.enabled())
+	{
+		log_event("round_refused", static_cast<s32>(round));
+		rsx::overlays::queue_message(std::string("This replay has no recorded start for that round."), 3'000'000);
+		return;
+	}
 	const bool paused_after = playback.rewind.seeking ? playback.rewind.pause_after : playback.replay.paused;
 	if (round > playback.replay.round)
 	{
 		if (playback.replay.fast.active)
 			return;
-		begin_fast_to(0, 0);
-		playback.takeover.next_round = round;
-		playback.takeover.next_match = match_number;
-		playback.rewind.seeking = true;
-		playback.rewind.seek_match = match_number;
-		playback.rewind.seek_frame = pbd::session_runtime::match_frame(engine, index);
-		playback.rewind.pause_after = paused_after;
+		begin_fast_to(match_number, 0, round);
+		playback.rewind.seek(match_number, pbd::session_runtime::match_frame(engine, index), paused_after);
 		log_event("round", static_cast<s32>(round));
 		return;
 	}
-	const auto* row = pbd::replay_viewer::find_round(playback.replay.viewer_rounds, match_number, round);
-	const u32 frame = row ? row->fight : 0;
+	const u32 frame = fight.value_or(0);
 	const u16 held = playback.replay.pad_prev;
 	if (!rewind_restore(match_number, frame, round, index))
 	{
@@ -408,13 +424,9 @@ void pbd::session_runtime::replay_steps::go_to_round(u32 round)
 		rsx::overlays::queue_message(std::string("That round cannot be restored here. Keep watching or reopen the replay."), 3'000'000);
 		return;
 	}
-	drop_replay_fast(playback);
 	playback.replay.pad_prev = held;
 	playback.replay.viewer.barrier(held);
-	playback.rewind.seeking = true;
-	playback.rewind.seek_match = match_number;
-	playback.rewind.seek_frame = playback.rewind.points.back()->anchor.frame;
-	playback.rewind.pause_after = paused_after;
+	seek_after_restore(frame, paused_after);
 	log_event("round", static_cast<s32>(round));
 }
 
@@ -444,18 +456,38 @@ void pbd::session_runtime::replay_steps::take_over(u32 side)
 	}
 }
 
-// While a seek runs fast: Left / Right still move its target (newest wins), so holding either keeps going. Returns true
-// when a restore made at this boundary must leave the dispatch.
-bool pbd::session_runtime::replay_steps::seek_poll()
+// Exit works throughout fast forward, including a launch straight to a saved moment. Only a running seek also
+// reads Left / Right to move its target. Return true when a restore must leave this dispatch.
+bool pbd::session_runtime::replay_steps::fast_controls()
 {
+	using namespace pbd::replay_viewer;
+	const auto pointer = pointer_ui.take(page::none, pbd::replay_takeover::phase::watching, engine.session.matches);
+	if (engine.session.pending_end != collecting)
+		return false;
+	if (pointer == pointer_exit)
+	{
+		engine.session.pending_end = user_stopped;
+		log_event("exit_menu", 0);
+		return false;
+	}
+	if (pointer == pointer_picture)
+		pbd::watch_view::show_all();
 	const auto input = read_controls();
 	const u16 pad = input.word;
-	const u16 pressed = static_cast<u16>(pad & ~playback.replay.viewer.previous);
+	// The release barrier on arrival uses this same sample of both pads and the keyboard,
+	// including when the fast forward began at launch.
 	playback.replay.pad_prev = pad;
+	playback.replay.viewer.hud_previous = input.hud;
+	// Select alone brings up no leave prompt while the picture runs fast. Settings owns both pads while open.
+	constexpr u16 chord = pad_bits::select | pad_bits::start;
+	std::array devices{input.pads[0], input.pads[1], input.keys};
+	for (auto& device : devices)
+		device = (device & chord) == chord ? device : u16{0};
+	if (leave_held(devices) || !playback.rewind.seeking)
+		return false;
+	const u16 pressed = static_cast<u16>(pad & ~playback.replay.viewer.previous);
 	playback.replay.pad = 0;
 	playback.replay.viewer.previous = pad;
-	// Up held through the seek is no fresh HUD press once it ends.
-	playback.replay.viewer.hud_previous = input.hud;
 	constexpr u16 left = pbd::replay_viewer::left, right = pbd::replay_viewer::right;
 	const u16 step = playback.replay.viewer.seek_repeat.poll(pad, pressed, left | right, pbd::steady_ms());
 	if (step == left)
@@ -528,10 +560,8 @@ u64 pbd::session_runtime::replay_session::trim_rewind_points(u64 total)
 			break;
 		auto& kept = *playback.rewind.points[*gone - 1];
 		auto& dropped = *playback.rewind.points[*gone];
-		// Give an unfinished image a chance to shrink at the next capture; playback never waits for compression.
-		if (being_packed(kept) || being_packed(dropped))
-			break;
-		if (!materialize(kept) || !materialize(dropped))
+		const bool unpacked = kept.sealed != nullptr;
+		if (!materialize(kept) || !materialize(dropped, false))
 			break;
 		auto& before = kept.anchor;
 		try
@@ -548,6 +578,9 @@ u64 pbd::session_runtime::replay_session::trim_rewind_points(u64 total)
 		playback.rewind.points.erase(playback.rewind.points.begin() + static_cast<std::ptrdiff_t>(*gone));
 		playback.rewind.evictions++;
 		total = kept_bytes(playback);
+		// The expanded survivor can be larger than the pair. Let the next capture repack it before thinning again.
+		if (unpacked)
+			break;
 	}
 
 	return total;

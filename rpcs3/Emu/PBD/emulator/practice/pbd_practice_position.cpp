@@ -36,12 +36,20 @@ namespace pbd::practice
 	}
 
 	std::optional<placement_token> random_destination(const pbd::practice::walls::boundary& arena,
-		const practice_reset& command, std::array<u32, 2> actor_addresses)
+		const practice_reset& command, std::array<u32, 2> actor_addresses, receipt* result)
 	{
 		const auto pair = pbd::practice::random_position(arena, command.random_seed,
 			{750.f, 2000.f});
 		if (!pair)
+		{
+			// The same seed and geometry will give the same refusal at every boundary.
+			if (result)
+			{
+				result->reason = "random_position_unavailable";
+				result->may_clear = false;
+			}
 			return {};
+		}
 		placement_token out;
 		out.lifetime = command.lifetime;
 		out.actors = actor_addresses;

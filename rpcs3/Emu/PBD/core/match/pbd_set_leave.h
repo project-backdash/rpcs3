@@ -5,6 +5,27 @@
 // Whether the end of a session is this player giving up the seat.
 namespace pbd::lobby_set
 {
+	// Keep the original leave decision. Preparation may throw before the channel takes the row. Once it has a
+	// serial, only the writer can finish it. Never offer a second leave, even if reporting the first threw.
+	template <typename Channel, typename Publish>
+	bool publish_leave(const Channel& channel, Publish publish) noexcept
+	{
+		const auto before = channel.last_event();
+		for (unsigned attempt = 0; attempt < 2; ++attempt)
+		{
+			try
+			{
+				return publish();
+			}
+			catch (...)
+			{
+				if (channel.last_event() != before)
+					return true;
+			}
+		}
+		return false;
+	}
+
 	// A deliberate quit gives up the seat only if no earlier end or lost peer forced it.
 	// Use the clock and peer status at that first request; publish after the channel's owner has drained.
 	inline constexpr std::uint64_t leave_peer_silence_us = 1000000;

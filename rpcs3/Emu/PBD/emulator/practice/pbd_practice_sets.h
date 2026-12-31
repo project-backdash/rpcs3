@@ -53,6 +53,13 @@ namespace pbd::practice_store
 			bool saved;
 		};
 		std::vector<completion> poll();
+		bool take_failure(u32 character) noexcept
+		{
+			if (character >= m_failed.size() || !m_failed[character])
+				return false;
+			m_failed[character] = false;
+			return true;
+		}
 
 	private:
 		struct checkpoint
@@ -69,5 +76,6 @@ namespace pbd::practice_store
 		std::map<std::pair<u32, u32>, recording_set> m_saved;
 		std::map<u32, checkpoint> m_kept;
 		std::vector<save> m_pending;
+		std::array<bool, character_count> m_failed{};
 	};
 } // namespace pbd::practice_store

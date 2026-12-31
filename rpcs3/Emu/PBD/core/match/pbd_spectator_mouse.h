@@ -33,6 +33,7 @@ namespace pbd::spectator::mouse
 		std::array<target, 24> targets{};
 		// The view hides the controls: a click on no control is a click on the picture.
 		bool picture = false;
+		bool chat = false; // drawn with the chat open
 		void add(const target& next) noexcept;
 	};
 
@@ -40,13 +41,14 @@ namespace pbd::spectator::mouse
 	{
 		kind what = kind::button;
 		std::uint32_t value = 0;
+		bool chat = false; // the chat was open on the screen it pressed
 	};
 
 	// A screen without controls drops clicks not yet read, so none acts on whatever shows next.
 	void publish(const layout& next);
 	bool active();
 
-	// The pointer at (x, y) in the game viewport (left, top, width, height), all in window pixels. True while it is over a
+	// The pointer at (x, y) over the picture (left, top, width, height), all in window pixels. True while it is over a
 	// control; `press` then queues that control's click. Elsewhere on a picture without controls a press brings them back.
 	// The press that brought the game window forward (`focusing`, pbd::watch_view::focus_clicks) never changes the view: it
 	// still works the other controls, but not the bar's HUD or the picture.

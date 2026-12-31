@@ -119,9 +119,10 @@ std::array<std::optional<pbd::game_profile::record>, 2> pbd::session_runtime::pr
 
 // Write agreed player records only at a shared boundary with no pending re-execution.
 // See docs/design/lobby-presentation.md.
-void pbd::session_runtime::profile_steps::write_game_profiles(u32 boundary, u32 scene, std::optional<u32> segment)
+bool pbd::session_runtime::profile_steps::write_game_profiles(u32 boundary, u32 scene, std::optional<u32> segment)
 {
-	write_custom_looks(boundary, scene);
+	if (!write_custom_looks(boundary, scene))
+		return false;
 	if (!lobby.channel)
 	{
 		if (lobby.friend_plates)
@@ -141,7 +142,7 @@ void pbd::session_runtime::profile_steps::write_game_profiles(u32 boundary, u32 
 					shown.names[0], u32{pbd::game_profile::rank_byte(shown.ranks[0])},
 					shown.names[1], u32{pbd::game_profile::rank_byte(shown.ranks[1])}, boundary);
 		}
-		return;
+		return true;
 	}
 	if (pbd::game_profile::records_may_change(scene))
 	{
@@ -150,6 +151,8 @@ void pbd::session_runtime::profile_steps::write_game_profiles(u32 boundary, u32 
 		for (u32 side = 0; side < 2; ++side)
 			if (lobby.ranks_shown[side])
 				lobby.channel->hold_rank(side == 0 ? pbd::set_channel::side::left : pbd::set_channel::side::right, *lobby.ranks_shown[side]);
+		const auto& now = lobby.channel->identity();
+		pbd::rank_screens::hold({now.left.rank, now.right.rank});
 	}
 	keep_promoted_ranks(boundary);
 	const auto& set = lobby.channel->identity();
@@ -164,12 +167,12 @@ void pbd::session_runtime::profile_steps::write_game_profiles(u32 boundary, u32 
 	if (!named)
 	{
 		host.log.error("Lobby set: the players' names could not be written into the game's records at boundary %u.", boundary);
-		return;
+		return true;
 	}
 	if (!counted)
 		host.log.warning("Lobby set: the PLAYER DATA numbers could not be written into the game's records at boundary %u.", boundary);
 	if (!pbd::supported_game::battle_scene(scene))
-		return;
+		return true;
 	const auto& shown = lobby.records_shown;
 	u32 mode = 0, players = 0, humans = 0;
 	const bool words_read = host.read_word(pbd::supported_game::game_mode_address, mode) && host.read_word(game_address::player_count, players) &&
@@ -185,82 +188,82 @@ void pbd::session_runtime::profile_steps::write_game_profiles(u32 boundary, u32 
 	host.log.notice("Lobby set: game %u shows %s (rank %u, %s, plate %s) and %s (rank %u, %s, plate %s) under the life bars from boundary %u.",
 		set.game_number, set.left.name, u32{pbd::game_profile::rank_byte(set.left.rank)}, numbers(0), plate(0),
 		set.right.name, u32{pbd::game_profile::rank_byte(set.right.rank)}, numbers(1), plate(1), boundary);
+	return true;
 }
 
 // Fixed looks follow the shared profile barriers. Table picks wait for the resource load, after the selector refills both
 // cards and before model loading. Rebuilding defaults too prevents the previous game's costume leaking into a repick.
-void pbd::session_runtime::profile_steps::write_custom_looks(u32 boundary, u32 scene)
+bool pbd::session_runtime::profile_steps::write_custom_looks(u32 boundary, u32 scene)
 {
-	bool active = false, selected_in_game = false;
+	using pbd::custom_look::record_result;
+	bool active = false;
 	pbd::custom_wire::pair picks;
+	std::array<const std::vector<u8>*, 2> tables{};
 	if (lobby.channel)
 	{
 		const auto& set = lobby.channel->identity();
 		active = set.left.custom_fields || set.right.custom_fields;
-		selected_in_game = pbd::set_channel::in_game(set);
-		picks = {set.left.look, set.right.look};
-		if (selected_in_game)
-		{
-			const std::array<const pbd::set_channel::fighter*, 2> players{&set.left, &set.right};
-			for (u32 side = 0; side < 2; ++side)
-			{
-				u32 row = 0;
-				if (host.read_word(game_address::selected_rows[0] + side * 4, row))
-					picks[side] = pbd::custom_wire::resolve({lobby.look_slots[side], players[side]->look_table}, row);
-			}
-		}
+		if (pbd::set_channel::in_game(set))
+			tables = {&set.left.look_table, &set.right.look_table};
+		else
+			picks = {set.left.look, set.right.look};
 	}
 	else if (replay.owns_game())
 	{
 		picks = replay.player_looks();
 		active = picks[0] || picks[1];
 	}
-	else if (watched.get())
+	else if (watched)
 	{
-		const auto& binding = watched.get()->identity();
+		const auto& binding = watched->identity();
 		active = binding.custom_fields;
-		selected_in_game = binding.in_game;
-		picks = binding.looks;
-		if (selected_in_game)
-			for (u32 side = 0; side < 2; ++side)
-			{
-				u32 row = 0;
-				if (host.read_word(game_address::selected_rows[0] + side * 4, row))
-					picks[side] = pbd::custom_wire::resolve({lobby.look_slots[side], binding.look_tables[side]}, row);
-			}
+		if (binding.in_game)
+			tables = {&binding.look_tables[0], &binding.look_tables[1]};
+		else
+			picks = binding.looks;
 	}
 	if (!active)
 	{
 		lobby.looks_shown = {};
-		return;
+		return true;
 	}
-	if (!pbd::custom_catalogue::current())
-		pbd::custom_catalogue::reject_missing();
-	if (selected_in_game && scene != pbd::supported_game::scene::resource_load)
-		return;
-	lobby.looks_shown = {};
+	if (tables[0] && scene != pbd::supported_game::scene::resource_load)
+		return true;
+	// Each resource load starts a new pair of records. Later profile barriers may repeat the same fixed pick.
+	if (scene == pbd::supported_game::scene::resource_load)
+		lobby.looks_shown = {};
 	for (u32 side = 0; side < 2; ++side)
 	{
+		auto& shown = lobby.looks_shown[side];
+		auto& pick = picks[side];
+		if (shown != pick)
+			shown.reset();
 		u32 selected = 0;
-		if (!host.read_word(game_address::selected_rows[0] + side * 4, selected) || selected >= pbd::custom_look::selectable_rows)
+		if (!host.read_word(game_address::selected_rows[side], selected) ||
+			selected >= pbd::custom_look::selectable_rows)
 			continue;
-		if (!selected_in_game && picks[side])
-			selected = picks[side]->value[0];
-		pbd::custom_look::look wanted{selected};
-		if (picks[side] && picks[side]->value[0] == selected)
-			if (const auto decoded = pbd::custom_wire::unpack(picks[side]->value))
-			{
-				wanted = *decoded;
-				lobby.looks_shown[side] = picks[side];
-			}
-		const auto worn = pbd::custom_look::shown(wanted);
-		if (!pbd::custom_look::catalogue_row(selected))
-			continue;
-		const bool written = pbd::custom_look::write_record(host.access, side, worn);
+		if (tables[side])
+			pick = pbd::custom_wire::resolve(lobby.look_slots[side], *tables[side], selected);
+		else if (pick)
+			selected = pick->value[0];
+		const auto decoded = pick ? pbd::custom_wire::unpack(pick->value) : std::nullopt;
+		// A saved slot can be the row's default costume. Compare before normalisation could drop unverified equipment.
+		if (pick && decoded != pbd::custom_look::look{selected} && !pbd::custom_catalogue::current())
+			return false;
+		const auto worn = pbd::custom_look::shown(decoded.value_or(pbd::custom_look::look{selected}));
+		const auto result = pbd::custom_look::apply_record(host.access, side, worn);
+		// A skipped rewrite leaves the earlier result intact. Only a successful read of different
+		// equipment contradicts a completed write.
+		if (result == record_result::different || !decoded)
+			shown.reset();
+		else if (result != record_result::skipped)
+			shown = pick;
+		const char* status = result == record_result::verified ? "written" : result == record_result::skipped ? "not written" :
+		                                                                                                        "unverified";
 		host.log.notice("Custom look at resource boundary %u: side %u row %u slot %u; record %s; items %04x %04x %04x %04x.",
-			boundary, side, selected, lobby.looks_shown[side] ? lobby.looks_shown[side]->slot : 0,
-			written ? "written" : "not written", worn.items[0], worn.items[1], worn.items[2], worn.items[3]);
+			boundary, side, selected, pick ? pick->slot : 0, status, worn.items[0], worn.items[1], worn.items[2], worn.items[3]);
 	}
+	return true;
 }
 
 // Plan from stakes agreed at the preceding barrier (local launcher stakes without a peer), before game_preparing records
@@ -317,6 +320,8 @@ std::array<u32, 2> pbd::session_runtime::profile_steps::with_kept_promotions(std
 	const auto values = pbd::rank_screens::armed();
 	for (u32 side = 0; side < 2; ++side)
 	{
+		if (values.promote[side] < 0)
+			continue;
 		u32 change = 0;
 		u8 rank = 0;
 		if (host.read_word(pbd::game_profile::change_address(side), change) && host.access(pbd::game_profile::rank_address(side), &rank, 1, false))

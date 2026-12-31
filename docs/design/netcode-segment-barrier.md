@@ -4,8 +4,8 @@ Code: `rpcs3/Emu/PBD/emulator/session/pbd_segment_barrier.cpp`.
 
 ## Menus and fights
 
-A session runs its menus and its matches in one row of numbered boundaries. Each peer starts from a character-select state of
-its own. The game's scene word decides what a boundary is:
+This example starts each peer from its own character-select state. Menus and matches share one sequence of
+[numbered boundaries](netcode-phase-delay.md#lockstep-and-prediction). The scene word determines how each runs.
 
 - Scenes 16 and 17 are the battle. Its fights run with rollback; the parts between them run in lockstep.
 - Every other scene is a menu boundary. It runs in lockstep: no input is predicted and nothing is corrected.
@@ -17,14 +17,14 @@ A loading screen takes a different number of frames on each PC: 16 frames on one
 scene change except the one between the two battle scenes starts a new segment, and both peers begin it at the same boundary number:
 
 1. The peer that arrives first waits before it runs the segment's first boundary.
-2. Both announce the segment's number, first boundary and scene in every datagram.
+2. Both announce the segment's number, first boundary and scene in every input datagram.
 3. Both run that first boundary at the larger of the two numbers. The peer with the smaller number skips the numbers between. They
    never run there, and no correction can reach them.
 
 While one peer is still in the previous segment, the other's inputs past its announced exit count as neutral.
 
 The peer that arrives last goes on at once, and a loading scene can last one tick. The waiting peer may then first hear of the segment
-after this one. Every datagram therefore also carries the first boundary of the segment before, and the waiting peer aligns with that.
+after this one. Every input datagram therefore also carries the first boundary of the segment before, and the waiting peer aligns with that.
 
 A loading scene runs neutral inputs and does not wait for the other peer's words, so a drop in the connection can leave a gap in
 them that is longer than the 16 ticks of a datagram. The segment starts only once the gap is closed. The other peer resends the
@@ -42,7 +42,10 @@ The session ends when the two announcements cannot belong together:
 | A predicted input before the change turned out wrong | `session_barrier_after_misprediction` |
 | The other peer does not arrive within 120 seconds | `session_barrier_timeout` |
 
-The player can leave during the wait.
+Each PC counts the 120 seconds from its own arrival. The other game may still be sending inputs while it loads. Hearing
+it for the first time, hearing the same boundary again or recovering a lost path never restarts that clock. A
+[lost path](native-network-recovery.md#recovery-start-and-end) can still end the set earlier if recovery lasts
+90 seconds. The player can leave during the wait.
 
 ## Menu synchronization
 
@@ -54,15 +57,13 @@ At every barrier both games get the same values:
   (`menu_seed()` in `rpcs3/Emu/PBD/core/session/pbd_stage_sync.h`). Random select and the stage roulette then draw the same on both.
 - Names, ranks and the agreed records are written ([lobby presentation](lobby-presentation.md)).
 
-The session start sets the frame counter and the generator from the session seed in the same way. The seed of a match itself is
-set by the function probes (`PBD_MATCH_SEED`).
+At session start the counter is `0x80000000 | (seed & 0x00ffffff)` and the generator takes the session seed directly.
+The function probes set the match seed (`PBD_MATCH_SEED`).
 
 ## Random character panels
 
-When character select starts, the game draws the character of each side's random panel. A checkpoint is saved after that draw,
-so each peer's checkpoint holds its own value, and a confirm on the random panel would start a different fight on each peer.
-At the session start and at every barrier into character select both peers therefore set the two words from the session seed.
-The roulette then steps them alike. Each value is a character number that the game itself could have drawn.
+Checkpoints can hold different random-panel values. At session start and at barriers into character select,
+the peers set both panels from the shared seed.
 
 ## Buttons and a shorter delay
 

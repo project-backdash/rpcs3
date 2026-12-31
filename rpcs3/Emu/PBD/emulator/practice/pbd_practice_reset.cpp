@@ -15,6 +15,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <string_view>
 
 LOG_CHANNEL(pbd_reset_log, "PBD restart");
 
@@ -24,6 +25,20 @@ namespace pbd::game_lifecycle
 	namespace detail
 	{
 		thread_local reset_progress current_reset;
+
+		struct reset_scope
+		{
+			explicit reset_scope(const practice_reset& command, const collision_view* collision = nullptr)
+			{
+				current_reset = {.command = &command, .collision = collision};
+			}
+			~reset_scope()
+			{
+				current_reset.command = nullptr;
+				current_reset.collision = nullptr;
+			}
+		};
+
 		// The words at and before each guarded reset phase, by digest (pbd::code_digest), read from the phase down.
 		constexpr code_digest::digest reset_phase_words = code_digest::parse("f1ee7eb9bb6f10f3442c65d48523522bfb178844dee815c245256a6e880478e8");
 		constexpr code_digest::digest wall_phase_words = code_digest::parse("9d95fc899a48f080f16064fd7c58e34771d4c3f6008155dc5badd07414779362");
@@ -47,7 +62,7 @@ namespace pbd::game_lifecycle
 			const u32 x = word(actor + actor_field::world_x), y = word(actor + actor_field::base_y), z = word(actor + actor_field::world_z),
 					  yaw = word(actor + actor_field::yaw);
 			be_t<s16> facing{};
-			if (!vm::try_access(actor + actor_field::facing, &facing, sizeof(facing), false) ||
+			if (!pbd::guest_memory::access(actor + actor_field::facing, &facing, sizeof(facing), false) ||
 				!std::isfinite(std::bit_cast<float>(yaw)))
 				return false;
 			// The recovery radius bounds corrupt values; it does not describe a stage's wall geometry.
@@ -137,15 +152,29 @@ namespace pbd::game_lifecycle
 			       pbd::guest_code::body_matches(own_table_entry, 0x20, "f6341edf08d10f03aeb59e5ecf87279c57c74de12bbc13c570429332b3bd2fe0") &&
 			       pbd::guest_code::body_matches(own_table_banks, 0xf8, "667a21a289ba8a43fcf863852830a9e49f370519cfafaf4b732805ff87e05c65");
 		}
-		bool bind_own_tables(ppu_thread& ppu)
+		// Restoring the saved stack slice is insufficient if the guest exceeded it or changed the caller's control state.
+		static bool caller_intact(const pbd::guest_call::result& call) noexcept
+		{
+			const std::string_view reason = call.refusal ? call.refusal : "";
+			return call.thread_restored && reason != "guest_call_stack_exceeded" && reason != "guest_call_control_state_changed";
+		}
+
+		bool bind_own_tables(ppu_thread& ppu, receipt& out)
 		{
 			for (const u32 actor : {game_address::actor(0), game_address::actor(1)})
 			{
 				const auto loaded = pbd::guest_call::call(ppu, own_table_entry, {actor});
+				if (!caller_intact(loaded))
+					out.attempted = true;
 				const u32 table = loaded.r3;
 				std::array<u8, 0x270> header{};
-				if (!loaded.done() || !table || (table & 3) || !vm::try_access(table, header.data(), header.size(), false) ||
-					!pbd::guest_call::call(ppu, own_table_bind, {actor, table}).done() ||
+				if (!loaded.done() || !table || (table & 3) || !pbd::guest_memory::access(table, header.data(), header.size(), false) ||
+					!pbd::guest_call::call(ppu, own_table_bind, {actor, table}, [&]
+						{
+							// The stack and history have been saved. From here even the first bind can be partial.
+							out.attempted = true;
+							return true;
+						}).done() ||
 					pbd::guest_memory::word(actor + actor_field::moveset) != table ||
 					pbd::guest_memory::word(actor + actor_field::moveset_slots[0]) != table ||
 					pbd::guest_memory::word(actor + actor_field::move_moveset) != table)
@@ -234,9 +263,9 @@ namespace pbd::game_lifecycle
 				{
 					if (!centre_basis_matches())
 						return refuse_for_now(out, "centre_basis_unavailable");
-					resolved.remembered = pbd::practice::random_destination(collision->geometry, command, actors());
+					resolved.remembered = pbd::practice::random_destination(collision->geometry, command, actors(), &out);
 					if (!resolved.remembered)
-						return refuse_for_now(out, "random_position_unavailable");
+						return false;
 				}
 				else if (!pbd::practice::walls::place(collision->geometry, wall_position(command.target),
 							 wall_menu_clearance, wall_pair_separation))
@@ -287,17 +316,17 @@ namespace pbd::game_lifecycle
 			// restores the thread's state either way, so a failed clear leaves the fight as it was: the reset is skipped and
 			// the caller may let the player try again.
 			out.statistics_attempted = true;
-			out.preserved = pbd::guest_call::call(ppu, statistics_clear, {}).done();
+			const auto cleared = pbd::guest_call::call(ppu, statistics_clear, {});
+			out.attempted = !caller_intact(cleared);
+			out.preserved = cleared.done();
 			if (!out.preserved)
 			{
 				refuse_for_now(out, "native_statistics_reset_failed");
 				return;
 			}
-			// From here a failure can leave the full reset part-way through, so it is reported as attempted.
-			out.attempted = true;
-			if (!bind_own_tables(ppu))
+			out.preserved = false;
+			if (!bind_own_tables(ppu, out))
 			{
-				out.preserved = false;
 				out.reason = "native_own_tables_failed";
 				return;
 			}

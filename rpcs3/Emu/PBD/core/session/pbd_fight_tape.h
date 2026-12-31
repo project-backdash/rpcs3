@@ -4,6 +4,7 @@
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include <atomic>
 #include <limits>
+#include <optional>
 
 namespace pbd
 {
@@ -20,12 +21,12 @@ namespace pbd
 		std::atomic<std::uint64_t> m_anchor{unset}, m_target{unset};
 
 	public:
-		void observe(std::uint32_t boundary, std::uint32_t scene, std::uint32_t pending, std::uint32_t ordinal,
+		void observe(std::uint32_t boundary, std::optional<std::uint32_t> scene, std::optional<std::uint32_t> pending, std::optional<std::uint32_t> ordinal,
 			std::uint32_t delay) noexcept
 		{
 			// The recorder omits the match initializer's input: inputOffset N names input boundary match_start + N + 1.
 			// Its round snapshot is taken after this update's input, so frame zero is the next applied input boundary.
-			if (pbd::supported_game::battle_scene(scene) && pending == pbd::supported_game::battle_phase::round_call && ordinal == 0)
+			if (scene && pbd::supported_game::battle_scene(*scene) && pending == pbd::supported_game::battle_phase::round_call && ordinal == 0u)
 			{
 				auto expected = unset;
 				m_anchor.compare_exchange_strong(expected, static_cast<std::uint64_t>(boundary) + 1, std::memory_order_acq_rel);
@@ -47,7 +48,7 @@ namespace pbd
 	};
 
 	bool fight_tape_enabled();
-	void observe_fight_tape(std::uint32_t boundary, std::uint32_t scene, std::uint32_t pending, std::uint32_t ordinal,
+	void observe_fight_tape(std::uint32_t boundary, std::optional<std::uint32_t> scene, std::optional<std::uint32_t> pending, std::optional<std::uint32_t> ordinal,
 		std::uint32_t delay);
 	std::optional<input_script_output> fight_tape_at(std::uint32_t port, std::uint64_t applied_boundary);
 } // namespace pbd

@@ -1,0 +1,175 @@
+{
+  "scope": "Fork media, fonts and notices, generated glyphs and their generator, controller and compatibility tables, separate test fixtures and tool data. Runtime means source for the emulator. Fixture and tool entries identify development inputs. Unchanged upstream files, submodules, ordinary source code and locally supplied data are outside the file list.",
+  "sha256": "Digests cover whole repository files. Binary files use exact bytes. Text uses LF in place of CRLF as in the source blobs. Matching digests identify the recorded bytes. They cannot establish authorship or permission.",
+  "external": [
+    "pbd_notice_art.cpp loads placement-stone, placement-match, new-challenger, select-flames, match-font3-v1 and the 4- and 5-lamp variants from PBD_NOTICE_ART. The match font masks are local (pbd_match_indicator_layout.h).",
+    "pbd_game_overlay.cpp reads rank_NN.png from the local rank badge folder. pbd_custom_files.cpp refers to local costume pictures. The checkout contains the readers. It does not establish the authors of those external pictures."
+  ],
+  "groups": [
+    {
+      "kind": "runtime",
+      "asset": "Application icon",
+      "origin": "Project Backdash replaced upstream's rpcs3/rpcs3.ico in 638c2f9907 (2026-12-10). The project records an original coordinate drawing of three block arrows, two back and one down-back, in d2beff318f.",
+      "owner": "DeeSam (2026), credited by the project in d2beff318f. Git attributes the file change to Project Backdash.",
+      "licence": "GPL-2.0-only, like the project's other changes (SOURCE.md).",
+      "made": "rpcs3/rpcs3.rc describes pixel-drawn 16/24/32/48 px frames and 64/128/256 px frames resized from a 512 px master. The master, drawing coordinates and exact resizing recipe are absent.",
+      "files": {
+        "rpcs3/rpcs3.ico": "d03ef4d25dc46a6be35e845e6226176ac489a20150912202e79b5cba111745c4"
+      }
+    },
+    {
+      "kind": "runtime",
+      "asset": "PBD Display + notice",
+      "origin": "Project Backdash added PBD Display Regular 1.000 in 638c2f9907. The OTF name table identifies Project Backdash as designer and manufacturer; commit 1f36bdee30 updates its credit.",
+      "owner": "DeeSam (2026), as credited in the font and OFL-PBD.txt.",
+      "licence": "SIL Open Font License 1.1; see OFL-PBD.txt in the same directory.",
+      "made": "The project describes original outlines built from rectangles, parallelograms and a 2:1 corner cut in d2beff318f. The build copies the OpenType file. Editable sources and the font build recipe are absent.",
+      "files": {
+        "rpcs3/Emu/RSX/Overlays/PbdFonts/PBDDisplay.otf": "43eb14b629cd9263fb2de62655fa97aeb8eaf9f9479bc205e64d994add4c8eb9",
+        "rpcs3/Emu/RSX/Overlays/PbdFonts/OFL-PBD.txt": "9837c0c80b5814e33f8933151665427fe7a2d062a39b6fafce7e91c046a78f4c"
+      }
+    },
+    {
+      "kind": "runtime",
+      "asset": "Barlow + notice",
+      "origin": "Project Backdash added the fonts and notice in 638c2f9907. The font name tables identify Barlow 1.408, Regular (400), SemiBold (600) and Bold (700). OFL-Barlow.txt names https://github.com/jpt/barlow.",
+      "owner": "The Barlow Project Authors (2017), as credited in each font and its notice.",
+      "licence": "SIL Open Font License 1.1; see OFL-Barlow.txt in the same directory.",
+      "made": "The overlay uses 400 for body text, 600 for labels and 700 for bold (pbd_overlay_canvas.h). The glyph generator uses 600. The exact upstream revision and font build procedure are unknown.",
+      "files": {
+        "rpcs3/Emu/RSX/Overlays/PbdFonts/Barlow-400.ttf": "e8a2d5764a4891daf3c5683b52add39fd644bc89870a9fda6e183a8c5c07a190",
+        "rpcs3/Emu/RSX/Overlays/PbdFonts/Barlow-600.ttf": "30546ca3b1e8e2b43b649850f52f166714c54c2c5fe3703f155bd2fc9e40e548",
+        "rpcs3/Emu/RSX/Overlays/PbdFonts/Barlow-700.ttf": "729e645559e846d6330b4add09ebc4c856660843c54cb9dc85e5b05dc203dee2",
+        "rpcs3/Emu/RSX/Overlays/PbdFonts/OFL-Barlow.txt": "186d750eb496a4c17a76385f82be6aea2ac1cf2de074a811d63786cf374ea73f"
+      }
+    },
+    {
+      "kind": "runtime",
+      "asset": "Windows controller mappings + notice",
+      "origin": "The embedded DB identifies https://github.com/mdqinc/SDL_GameControllerDB. The header and SOURCE.md name revision c1d5289a1f713b30a2c121e9fe6529d39360be0f.",
+      "owner": "Sam Lantinga (1997-2025), per pbd_gamecontrollerdb.LICENSE, and the database's contributors.",
+      "licence": "zlib; see rpcs3/Input/pbd_gamecontrollerdb.LICENSE.",
+      "made": "Windows mappings are embedded in C++ string blocks; pbd_sdl_pads.cpp loads them into SDL.",
+      "files": {
+        "rpcs3/Input/pbd_gamecontrollerdb.h": "a89a9dfe6739d15c271a96a3045dc3fa363a411be99f460c0b80d5e11aa9b222",
+        "rpcs3/Input/pbd_gamecontrollerdb.LICENSE": "97f35b302b361680ec1e891e95d2d52097bb95abff361434916d99dc1305f127"
+      }
+    },
+    {
+      "kind": "runtime",
+      "asset": "Practice glyphs: four PNG/UV headers, interface and scale table",
+      "origin": "tools/pbd_practice_glyphs.py contains the shape definitions and renders labels with Barlow-600.ttf. The project records original drawings in d2beff318f. The script cites Practice UI SVG masters. Those files and the individual artists are not identified here.",
+      "owner": "DeeSam for project changes (SOURCE.md). The Barlow Project Authors for the input font.",
+      "licence": "GPL-2.0-only for the project code (SOURCE.md); OFL-1.1 for the Barlow font input (OFL-Barlow.txt). No separate grant for third-party marks is established.",
+      "made": "Run python tools/pbd_practice_glyphs.py with Pillow 12.2.0 and then clang-format 20.1.8 on the six outputs. The generator supersamples at 8x, packs a PNG at 1x/1.5x/2x/3x and emits its bytes and sprite rectangles.",
+      "inputs": "draw_digit, draw_shoulder, draw_stick, draw_face_ring and the Xbox A/B/X/Y forms of draw_face render Barlow-600.ttf. All other shapes use the generator's geometry. Device symbols identify the respective controller actions.",
+      "glyphs": {
+        "draw_arrow": ["arrow_u", "arrow_d", "arrow_l", "arrow_r", "arrow_ul", "arrow_ur", "arrow_dl", "arrow_dr", "arrow_n"],
+        "draw_cluster": ["cluster_0", "cluster_1", "cluster_2", "cluster_3", "cluster_4", "cluster_5", "cluster_6", "cluster_7", "cluster_8", "cluster_9", "cluster_10", "cluster_11", "cluster_12", "cluster_13", "cluster_14", "cluster_15"],
+        "draw_digit": ["digit_0", "digit_1", "digit_2", "digit_3", "digit_4", "digit_5", "digit_6", "digit_7", "digit_8", "digit_9"],
+        "draw_face": ["cross", "circle", "triangle", "square", "xbox_a", "xbox_b", "xbox_x", "xbox_y", "xbox_view", "xbox_menu"],
+        "draw_shoulder": ["l1", "r1", "l2", "r2", "xbox_lb", "xbox_rb", "xbox_lt", "xbox_rt"],
+        "draw_stick": ["l3", "r3", "xbox_ls", "xbox_rs"],
+        "draw_select": ["select"],
+        "draw_start": ["start"],
+        "draw_dpad": ["dpad_udlr", "dpad_ud", "dpad_udl", "dpad_udr", "dpad_lr", "dpad_u", "dpad_d", "dpad_l", "dpad_r"],
+        "draw_chevron": ["chevron_l", "chevron_r"],
+        "draw_plus": ["plus"],
+        "draw_slash": ["slash"],
+        "draw_dot": ["rec_dot", "rec_ring"],
+        "draw_limb_dot": ["limb_dot"],
+        "draw_face_ring": ["xbox_a_ring", "xbox_b_ring", "xbox_x_ring", "xbox_y_ring"]
+      },
+      "files": {
+        "rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas.h": "5cd9b0e6a683c48467b6a494f0aa035de45f0fe3fc522ba6cbbc8788ee6cf736",
+        "rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas.cpp": "edcab142ad2e81970e3d7e60849de74846fb0fcafa7e47461bb63d961d4f2e91",
+        "rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas_x1.h": "8c315062ea285163a239ccc96c357035587eef8cf4f6e9d1b7b1095405667c6e",
+        "rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas_x1_5.h": "724183a8cfaa2114ffe2681bd5056972000e0cc3c343f48e13b4275dc7fbc290",
+        "rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas_x2.h": "7339be38e9445b746f6ef6bc71465ebc446cb8585c0e1adefb22a289d07e03b7",
+        "rpcs3/Emu/RSX/Overlays/pbd/pbd_glyph_atlas_x3.h": "4b6394d525732d782dedbb0f5b632111e0493acf5c7078eaf73888b9d59d8367"
+      }
+    },
+    {
+      "kind": "runtime",
+      "asset": "Firmware-slot compatibility table (data, not artwork)",
+      "origin": "RPCS3's registration order for its own firmware implementations. See docs/pbd-hle-order.md and SOURCE.md; the table is not a firmware dump.",
+      "owner": "DeeSam for project changes, with RPCS3's own function identifiers; see SOURCE.md.",
+      "licence": "GPL-2.0-only (LICENSE and SOURCE.md).",
+      "made": "One key per slot in the order fixed by the fork.",
+      "files": {
+        "rpcs3/Emu/PBD/core/game/pbd_hle_pinned_order.inc": "4ade6e904bd8cb2b9b84ba1bc7d51aab5eb471ebfd4e7f09cf6e7feb985db09e"
+      }
+    },
+    {
+      "kind": "tool",
+      "asset": "Practice glyph generator",
+      "origin": "Project Backdash added the Python drawing definitions in 638c2f9907. Commits e505ab51bf and b1d6c17a30 changed how the output is compiled and named.",
+      "owner": "Project Backdash in Git. SOURCE.md credits DeeSam for the changes.",
+      "licence": "GPL-2.0-only per SOURCE.md. Font input and symbol limits are recorded with the output.",
+      "made": "sprites() supplies the names and drawing routines for each scale. Pillow is an external build dependency.",
+      "files": {
+        "tools/pbd_practice_glyphs.py": "8155cb2e1602611bb1f5fcad578d93b3396ece6e04675035b931ea8850b3e39b"
+      }
+    },
+    {
+      "kind": "fixture",
+      "asset": "Ranked menu examples",
+      "origin": "Project Backdash added four PBD-MENU-1 panels in 638c2f9907 and updated the challenger example in d73baebba1.",
+      "owner": "Project Backdash in Git. No separate author credit.",
+      "licence": "Project changes use GPL-2.0-only per SOURCE.md.",
+      "made": "Text examples of the launcher's notice format read by game_overlay_test.cpp. Their exact generating run is unknown.",
+      "files": {
+        "rpcs3/tests/pbd/fixtures/notices/between-games-ranked.pbd": "41f145c1b61644ed23dcf297fa4fc2360bf89cfb341916446c6fce20ce3821db",
+        "rpcs3/tests/pbd/fixtures/notices/challenger-ranked-placing.pbd": "7fa3d099fdcab4a22c6b220e54a1a94ac49cad6e4038d9d2f22b1e09a164b88a",
+        "rpcs3/tests/pbd/fixtures/notices/set-complete-placing-flip.pbd": "8058fd4f929c988f55fa710643796b14dd7ea0ab98db36e86fdbbb84b14d4e11",
+        "rpcs3/tests/pbd/fixtures/notices/set-complete-same.pbd": "50a8f07cf1988b29d10b23ae275ae0429233919c4477cfdd8aa3af28e3cd6902"
+      }
+    },
+    {
+      "kind": "fixture",
+      "asset": "Synthetic decoder error record",
+      "origin": "Project Backdash added this text fixture in 638c2f9907.",
+      "owner": "Project Backdash in Git. No separate author credit.",
+      "licence": "Project changes use GPL-2.0-only per SOURCE.md.",
+      "made": "tools/test_atrac_failure.py checks that both byte fields contain the same 688 successive values modulo 256.",
+      "files": {
+        "tools/testdata/atrac_failure_error.txt": "e7297b130d860f5e083566906f1369c6e9bc351f1805dd93cbc961b681e7d7b7"
+      }
+    },
+    {
+      "kind": "fixture",
+      "asset": "Stage name snapshot",
+      "origin": "Project Backdash recorded a snapshot from product/launcher/game-data in 0d6b956eaf.",
+      "owner": "Project Backdash in Git. The originators of the names are not established by this checkout.",
+      "licence": "Project changes use GPL-2.0-only per SOURCE.md. No separate rights in the names are established.",
+      "made": "tools/test_pbd_check_assets.py compares the JSON entries with the emulator's table and pins the LF digest.",
+      "files": {
+        "tools/testdata/stage-names-v1.json": "a08c9ec198e285bd3e12eeedc285b0dfe90ddb134e894c3f220c8d8d3a878710"
+      }
+    },
+    {
+      "kind": "runtime",
+      "asset": "Stage identifiers and labels",
+      "origin": "Project Backdash maintained the stage table in d3f47e7218 and linked its labels to the fixture in 0d6b956eaf.",
+      "owner": "Project Backdash for the table. No separate author credit for the labels.",
+      "licence": "GPL-2.0-only for project code per SOURCE.md.",
+      "made": "Pairs of stage numbers and names in the emulator source.",
+      "files": {
+        "rpcs3/Emu/PBD/core/match/pbd_stage_names.h": "d1dda929add395a53c0b5ee44b32e507ecb28b40e49089fedb7dfa4d9fb41acf"
+      }
+    },
+    {
+      "kind": "tool",
+      "asset": "Build configuration data",
+      "origin": "The dependency lock cites RPCS3 setup-windows.sh at the fork base. Project Backdash recorded dependency definitions in a5c3543053, the storage policy in cf569c0cd6 and the current build family in 56be721219.",
+      "owner": "Project Backdash in Git. The dependencies retain their own upstream credits.",
+      "licence": "GPL-2.0-only for project changes per SOURCE.md. This inventory covers the configuration files only.",
+      "made": "JSON inputs for Windows dependency selection, free space checks and compatibility identifiers.",
+      "files": {
+        "tools/pbd/dependencies.lock.json": "ccc4bcde6f9b06b1f8240b0f2baa1b75133c09e3a85aad77b856db0be9040889",
+        "tools/pbd/storage-policy.json": "ecdc6469462dca71fd9e3e88088d558b67d206bfbbd1889b2b1931eba023d443",
+        "tools/pbd_build_family.json": "38e330eca56899a26ff851b7591d6a4130a0c3c0abd501e41e5d212092e45a62"
+      }
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28 to 2026-12-30.
 #include "stdafx.h"
 #include "barriers.h"
 #include "device.h"
@@ -57,8 +58,10 @@ namespace vk
 		VkImageCreateFlags image_flags,
 		vmm_allocation_pool allocation_pool,
 		rsx::format_class format_class)
-		: m_device(dev)
+		: image()
 	{
+		// Complete construction first so a failed allocation also releases the image.
+		m_device = dev;
 		info.imageType = image_type;
 		info.format = format;
 		info.extent = { width, height, depth };
@@ -125,9 +128,18 @@ namespace vk
 		validate(dev, info);
 
 		const bool nullable = !!(info.flags & VK_IMAGE_CREATE_ALLOW_NULL_RPCS3);
+		const bool no_vmem_recovery = !!(info.flags & VK_IMAGE_CREATE_IGNORE_VMEM_PRESSURE_RPCS3);
 		info.flags &= ~VK_IMAGE_CREATE_SPECIAL_FLAGS_RPCS3;
 
-		CHECK_RESULT(vkCreateImage(m_device, &info, nullptr, &value));
+		VkImage created = VK_NULL_HANDLE;
+		const auto result = vkCreateImage(m_device, &info, nullptr, &created);
+		if (result != VK_SUCCESS)
+		{
+			if (!nullable || !out_of_memory(result))
+				die_with_error(result);
+			return;
+		}
+		value = created;
 
 		VkMemoryRequirements memory_req;
 		vkGetImageMemoryRequirements(m_device, value, &memory_req);
@@ -135,31 +147,40 @@ namespace vk
 		const auto allocation_type_info = memory_type.get(dev, access_flags, memory_req.memoryTypeBits);
 		if (!allocation_type_info)
 		{
+			if (nullable)
+			{
+				vkDestroyImage(m_device, value, nullptr);
+				value = VK_NULL_HANDLE;
+				return;
+			}
 			fmt::throw_exception("No compatible memory type was found!");
 		}
 
-		memory_allocation_request alloc_request
-		{
+		memory_allocation_request alloc_request{
 			.size = memory_req.size,
 			.alignment = memory_req.alignment,
 			.memory_type = &allocation_type_info,
 			.pool = allocation_pool,
-			.throw_on_fail = !nullable
-		};
+			.throw_on_fail = !nullable,
+			.recover_vmem_on_fail = !no_vmem_recovery};
 		memory = std::make_shared<vk::memory_block>(m_device, alloc_request);
 
 		if (auto device_mem = memory->get_vk_device_memory();
 			device_mem != VK_NULL_HANDLE) [[likely]]
 		{
-			CHECK_RESULT(vkBindImageMemory(m_device, value, device_mem, memory->get_vk_device_memory_offset()));
-			current_layout = info.initialLayout;
+			const auto bound = vkBindImageMemory(m_device, value, device_mem, memory->get_vk_device_memory_offset());
+			if (bound == VK_SUCCESS)
+			{
+				current_layout = info.initialLayout;
+				return;
+			}
+			if (!nullable || !out_of_memory(bound))
+				die_with_error(bound);
 		}
 		else
-		{
 			ensure(nullable);
-			vkDestroyImage(m_device, value, nullptr);
-			value = VK_NULL_HANDLE;
-		}
+
+		vkDestroyImage(m_device, std::exchange(value, VK_NULL_HANDLE), nullptr);
 	}
 
 	u32 image::width() const
@@ -344,8 +365,9 @@ namespace vk
 	}
 
 	image_view::image_view(VkDevice dev, vk::image* resource, VkFormat format, VkImageViewType view_type, const VkComponentMapping& mapping, const VkImageSubresourceRange& range)
-		: m_device(dev), m_resource(resource)
+		: image_view(dev)
 	{
+		m_resource = resource;
 		info.format = format == VK_FORMAT_UNDEFINED ? resource->format() : format;
 		info.image = resource->value;
 		info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -443,13 +465,20 @@ namespace vk
 		info.components = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
 #endif
 
-		CHECK_RESULT(vkCreateImageView(m_device, &info, nullptr, &value));
+		VkImageView created = VK_NULL_HANDLE;
+		const auto status = vkCreateImageView(m_device, &info, nullptr, &created);
 
 #if (VK_DISABLE_COMPONENT_SWIZZLE)
 		// Restore requested mapping
 		info.components = mapping;
 #endif
 
+		if (status != VK_SUCCESS)
+		{
+			die_with_error(status);
+			return;
+		}
+		value = created;
 		if (m_resource)
 		{
 			if (const auto name = m_resource->debug_name(); !name.empty())

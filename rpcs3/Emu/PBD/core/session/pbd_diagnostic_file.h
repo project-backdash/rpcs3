@@ -2,6 +2,7 @@
 
 #include "Emu/PBD/core/session/pbd_diagnostic_budget.h"
 #include "Emu/PBD/core/util/pbd_env.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <array>
 #include <cstddef>
@@ -18,6 +19,15 @@ namespace pbd::diagnostics
 	// Teardown may request cancellation of a writer blocked in the host. Only Windows can cancel a write; elsewhere this does
 	// nothing, and a caller must be able to leave the writer behind.
 	void cancel_write(std::thread& writer) noexcept;
+
+	struct launch_worker
+	{
+		template <typename Work>
+		std::thread operator()(Work work) const
+		{
+			return std::thread(std::move(work));
+		}
+	};
 
 	// Raw handles return short counts for ENOSPC and cancelled writes.
 	class os_file
@@ -61,6 +71,10 @@ namespace pbd::diagnostics
 		std::uint64_t cap = 0, position = 0, segment_limit = 0;
 		unsigned tail = 0;
 		std::array<bool, 2> created{};
+		// Only input steps count. Headers, rewind markers and the end record can rotate
+		// a tail too, but never replace a missing step in the count.
+		std::array<std::uint64_t, 2> tail_steps{};
+		std::uint64_t retained = 0;
 		bool good = false, failed = false, fixed = false, binary = false, marker_created = false, replace_existing = false;
 		// A marker is part of the file's allowance, even if all data space is already occupied.
 		static constexpr std::uint64_t marker_bytes = 128;
@@ -93,34 +107,51 @@ namespace pbd::diagnostics
 		}
 		bool piece(const char* bytes, std::size_t size)
 		{
-			if (size > segment_limit || position > segment_limit - size)
+			const bool rotate = size > segment_limit || position > segment_limit - size;
+			if (rotate)
 			{
 				if (fixed || binary)
 					return stop("cap_reached");
 				output.close();
 				const auto selected = tail;
 				active = name + ".tail." + std::to_string(selected);
-				tail ^= 1;
 				segment_limit = (cap - marker_bytes) / 4;
 				if (size > segment_limit)
 					return stop("row_exceeds_cap");
 				if (!output.open(active, created[selected] || replace_existing))
 					return stop("write_failed");
 				// The second tail is new on its first use. Later wraps truncate only tails we created.
-				created[selected] = true;
+				retained -= std::exchange(tail_steps[selected], 0);
 				position = 0;
-				// Tail names alternate; record their chronology even when timestamps tie or copies reset them.
-				mark("start_full");
 			}
 			if (!allowance->grow(active, group, position + size, kind))
 				return stop("cap_reached");
 			if (output.write(bytes, size) != size)
+			{
+				// A short append may already have left a prefix on disk. Restore the previous row boundary
+				// while the handle still works. A failed rollback must still leave the stop marker.
+				if (!fixed && !binary && output.seek(position) == position)
+					output.truncate();
 				return stop("write_failed");
+			}
 			position += size;
+			if (rotate)
+			{
+				// Only a tail that accepted data can supersede the last successful one.
+				created[tail] = true;
+				tail ^= 1;
+				mark("start_full");
+			}
 			return true;
 		}
 
 	public:
+		// A new unreserved binary in the shared category, before other writers claim more bytes.
+		static std::uint64_t binary_room(budget& run) noexcept
+		{
+			const auto cap = configured_limits()[4] / 4;
+			return std::min(cap - marker_bytes, run.remaining(4));
+		}
 		bounded_file() = default;
 		bounded_file(const bounded_file&) = delete;
 		bounded_file& operator=(const bounded_file&) = delete;
@@ -151,6 +182,8 @@ namespace pbd::diagnostics
 			position = 0;
 			tail = 0;
 			created = {};
+			tail_steps = {};
+			retained = 0;
 			failed = marker_created = false;
 			good = output.open(path, replace);
 			if constexpr (requires { Backend::clear_retained(path); })
@@ -175,6 +208,13 @@ namespace pbd::diagnostics
 		{
 			output.close();
 			good = false;
+		}
+		// A fresh health pulse replaces the whole page. No part of a failed write needs to be retained.
+		bool begin_snapshot()
+		{
+			if (!good && fixed && replace_existing && failed)
+				open(name, true, allowance);
+			return fixed && seek(0) == 0;
 		}
 		std::uint64_t seek(std::uint64_t offset) noexcept
 		{
@@ -205,6 +245,31 @@ namespace pbd::diagnostics
 				return false;
 			if (!output.sync())
 				return stop("write_failed");
+			return true;
+		}
+		// Where a row's work starts, building it included: a failure costs that row alone.
+		template <typename Build>
+		bool write_row(Build&& build) noexcept
+		{
+			bool written = false;
+			pbd::try_optional([&]
+				{
+					const auto text = build();
+					written = write(text.data(), text.size()) == text.size();
+				});
+			return written;
+		}
+		std::uint64_t retained_steps() const noexcept
+		{
+			return retained;
+		}
+		bool write_step(std::string_view line) noexcept
+		{
+			if (line.empty() || write(line.data(), line.size()) != line.size())
+				return false;
+			++retained;
+			if (created[0])
+				++tail_steps[tail ^ 1];
 			return true;
 		}
 		std::size_t write(const void* source, std::size_t size) noexcept

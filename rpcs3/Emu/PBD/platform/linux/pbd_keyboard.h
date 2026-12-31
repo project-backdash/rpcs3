@@ -13,7 +13,7 @@
 namespace pbd::linux_keyboard
 {
 	inline std::mutex mutex;
-	inline std::set<int> held;
+	inline std::multiset<int> held;
 	// The key each place on the keyboard gave when it went down. Its release names another one when the modifier that chose
 	// the character is let go first (AltGr+8 is "[" on a German keyboard).
 	inline std::map<int, int> pressed_at;
@@ -37,7 +37,7 @@ namespace pbd::linux_keyboard
 			{"Ins", Qt::Key_Insert}, {"Del", Qt::Key_Delete}, {"Home", Qt::Key_Home}, {"End", Qt::Key_End},
 			{"PgUp", Qt::Key_PageUp}, {"PgDown", Qt::Key_PageDown}, {"Shift Left", side | 42}, {"Shift Right", side | 54},
 			{"Ctrl Left", side | 29}, {"Ctrl Right", side | 97}, {"Alt Left", side | 56}, {"Alt Right", side | 100},
-			{"Num++", keypad | Qt::Key_Plus}, {"Num+-", keypad | Qt::Key_Minus},
+			{"Num+Enter", keypad | Qt::Key_Enter}, {"Num++", keypad | Qt::Key_Plus}, {"Num+-", keypad | Qt::Key_Minus},
 			{"Num+*", keypad | Qt::Key_Asterisk}, {"Num+/", keypad | Qt::Key_Slash}};
 		if (const auto found = names.find(name); found != names.end())
 			return found->second;

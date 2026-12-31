@@ -68,7 +68,7 @@ namespace pbd::game_lifecycle::detail
 		{
 			std::array<be_t<u32>, 24> object{};
 			const u32 address = out.objects + index * 0x60;
-			if (!vm::try_access(address, object.data(), sizeof(object), false))
+			if (!guest_memory::read_array(address, object))
 				return "object_unreadable";
 			const u32 kind = object[16], payload = object[17];
 			out.digest.add_word(address);
@@ -92,7 +92,7 @@ namespace pbd::game_lifecycle::detail
 			for (u32 record = 0; record < count; ++record)
 			{
 				std::array<be_t<u32>, 20> words{};
-				if (!vm::try_access(payload + record_offset + record * 0x50, words.data(), sizeof(words), false))
+				if (!guest_memory::read_array(payload + record_offset + record * 0x50, words))
 					return "polygon_unreadable";
 				polygon polygon;
 				for (u32 at = 0; at < words.size(); ++at)
@@ -184,7 +184,7 @@ namespace pbd::game_lifecycle::detail
 		std::array<be_t<u32>, 2 * count> table{};
 		const u32 radii = word(game_address::collision_radii_toc_slot), bones = word(game_address::collision_bones_toc_slot);
 		if (radii != game_address::collision_radii || bones != radii + count * sizeof(u32) ||
-			!vm::try_access(radii, table.data(), sizeof(table), false))
+			!guest_memory::read_array(radii, table))
 			return {};
 		static constexpr auto expected = code_digest::parse("3143ac70def0609a5d57734ea4bd1f92b8c673c26cb0d92480fbdfed6b3922a0");
 		if (!code_digest::matches({reinterpret_cast<const std::uint8_t*>(table.data()), sizeof(table)}, expected))
@@ -206,7 +206,7 @@ namespace pbd::game_lifecycle::detail
 			if (matrix + 0x90 > 0x100000000ull)
 				return {};
 			std::array<be_t<u32>, 4> position{};
-			if (!vm::try_access(static_cast<u32>(matrix + 0x70), position.data(), sizeof(position), false))
+			if (!guest_memory::read_array(static_cast<u32>(matrix + 0x70), position))
 				return {};
 			for (u32 bits : position)
 				if (!coordinate_valid(bits))
@@ -256,7 +256,7 @@ namespace pbd::game_lifecycle::detail
 	{
 		using namespace pbd::practice::walls;
 		const auto target = wall_position(command.target);
-		// Runs inside the native reset, where a refusal ends Practice. The facings come from the pair the menu offered,
+		// Runs inside the native reset, where a refusal places nobody. The facings come from the pair the menu offered,
 		// because a pair that fits at the menu's clearance may not fit nearer the wall. The variant only trades the two
 		// spots or turns the dummy along the pair's line, so every pair tried below has these facings.
 		const auto offered = menu_pair(arena, command.target);

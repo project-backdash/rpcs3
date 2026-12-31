@@ -12,6 +12,16 @@ using pbd::test::check;
 using pbd::test::local_fight_fixture;
 using pbd::test::test_switches;
 
+PBD_TEST(PbdPracticeMoment, AnExplicitChoiceCanEqualTheTemporaryControllerAction)
+{
+	practice_route_snapshot route{practice_route_snapshot::drive::controlled, {4, 4}};
+	route.action_committed(route.written[0]);
+	check(route.action == route.written);
+	route.driving = practice_route_snapshot::drive::none;
+	route.action_committed(4);
+	check(route.action == route.written);
+}
+
 PBD_TEST_IN(local_fight_fixture, PbdPracticeMoment, TwentyReturnsPreserveMovesAirborneStateAndCamera)
 {
 	local_fight_fixture session;
@@ -30,12 +40,12 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeMoment, TwentyReturnsPreserveMovesAi
 	vm::write32(0x10090b10, 19);         // retained reaction bytes
 	vm::write32(0x10749a00, 0x42700000); // camera context
 	auto& route = practice.native.route;
-	route = {true, true, {4, 5}, {10, 2}};
+	route = {practice_route_snapshot::drive::getup, {4, 5}, {10, 2}};
 	call.replays().request_takeover_capture(30);
 	check(call.replays().capture_takeover(30));
 	auto& saved = playback.takeover.keyframe;
 	route = {};
-	check(saved.practice_route.controlled && saved.practice_route.getup);
+	check(saved.practice_route.driving == practice_route_snapshot::drive::getup);
 	check(saved.practice_route.action[0] == 4 && saved.practice_route.action[1] == 5);
 	check(saved.practice_route.written[0] == 10 && saved.practice_route.written[1] == 2);
 	auto& live = practice;
@@ -66,7 +76,7 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeMoment, TwentyReturnsPreserveMovesAi
 		vm::write32(0x10090b10, pass);
 		vm::write32(0x10749a00, 0);
 		checkpoint_restore_result result;
-		check(restore_checkpoint_memory(call.engine, call.ppu, saved.checkpoint, 60 + pass, []
+		check(restore_checkpoint_memory(call.engine.restore_target(), call.ppu, saved.checkpoint, 60 + pass, []
 			{
 				return true;
 			},
@@ -91,7 +101,7 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeMoment, TwentyReturnsPreserveMovesAi
 	// An unreadable or changed arena/fighter scope cannot install the old checkpoint.
 	practice.restart.request_moment({1, 1, 1, 34, {2, 9}});
 	check(!steps.refresh_remembered_moment());
-	check(!playback.takeover.keyframe.valid);
+	check(!playback.takeover.keyframe.checkpoint.valid);
 	playback.takeover.capture_pending = true;
 	check(!steps.refresh_remembered_moment() && playback.takeover.capture_pending,
 		"An expired scope was retired twice");
@@ -114,15 +124,18 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeMoment, CaptureUsesBothLiveFightersA
 	check(playback.takeover.capture_pending, "A missing Practice scope cancelled a pending capture");
 	practice.found.combos[0] = {true, 2, 13, 1};
 	practice.found.combos[1] = {false, 3, 21, 42};
+	practice.found.combo_impacts = {29, 12};
 	practice.found.health_previous = {88, 34};
 	practice.found.health_valid = true;
 	check(call.replays().capture_takeover(index));
 	practice.found.combos = {};
+	practice.found.combo_impacts = {};
 	practice.found.health_previous = {};
 	practice.found.health_valid = false;
 	practice.restore_moment_display();
 	check(practice.found.combos[0].active && practice.found.combos[0].damage == 13);
 	check(!practice.found.combos[1].active && practice.found.combos[1].since_hit == 42);
+	check(practice.found.combo_impacts[0] == 29 && practice.found.combo_impacts[1] == 12, "a saved split is already counted");
 	check(practice.found.health_valid && practice.found.health_previous[0] == 88 && practice.found.health_previous[1] == 34);
 
 	practice.restart.placement.emplace();
@@ -131,7 +144,7 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeMoment, CaptureUsesBothLiveFightersA
 	engine.rows.practice_anchor.valid = true;
 	engine.session.in_match = false;
 	check(!steps.refresh_remembered_moment());
-	check(!playback.takeover.keyframe.valid && !playback.takeover.capture_pending && !engine.rows.practice_anchor.valid);
+	check(!playback.takeover.keyframe.checkpoint.valid && !playback.takeover.capture_pending && !engine.rows.practice_anchor.valid);
 	check(practice.restart.placement.has_value(),
 		"Expiring the full checkpoint also erased the independent placement");
 	using placement = game_lifecycle::placement;

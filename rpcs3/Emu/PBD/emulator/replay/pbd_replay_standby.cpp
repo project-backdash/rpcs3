@@ -7,6 +7,7 @@
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 #include "Emu/PBD/core/util/pbd_small_file.h"
 #include "Emu/PBD/emulator/session/pbd_launcher_files.h"
+#include "Emu/PBD/emulator/session/pbd_optional_worker.h"
 
 #include <charconv>
 #include <chrono>
@@ -82,17 +83,28 @@ namespace pbd::replay_standby
 		return value;
 	}
 
-	bool bind_presentation(const std::filesystem::path& root, const bind_record& binding,
-		pbd::held_presentation::lifecycle& presentation)
+	std::shared_ptr<report_writer> start_reports()
 	{
-		if (!presentation.bound())
-			return false;
-		current_report() = {root, binding, false};
-		current_report().delivery = std::make_shared<report_writer>([](std::uint64_t, const std::pair<std::filesystem::path, std::string>& report)
+		return std::make_shared<report_writer>([](std::uint64_t, const std::pair<std::filesystem::path, std::string>& report)
 			{
 				return pbd::numbered_files::publication_result{pbd::launcher_files::publish(report.first, report.second)};
 			},
 			report_patience);
+	}
+
+	bool bind_presentation(const std::filesystem::path& root, const bind_record& binding,
+		pbd::held_presentation::lifecycle& presentation, std::shared_ptr<report_writer> (*launch)())
+	{
+		if (!presentation.bound())
+			return false;
+		auto& report = current_report();
+		report = {};
+		report.lost = !pbd::start_optional_worker([&]
+			{
+				report.root = root;
+				report.binding = binding;
+				report.delivery = launch();
+			});
 		pbd::spectator::presentation live;
 		live.active = false;
 		pbd::spectator::publish_presentation(binding.generation, live);
@@ -103,21 +115,28 @@ namespace pbd::replay_standby
 	{
 		auto& report = current_report();
 		if (!report.binding)
-			return true;
-		if (report.delivery->error())
+			return !std::exchange(report.lost, false);
+		if (!report.delivery || report.delivery->error())
 			return std::exchange(report.failure_told, true);
 		if (report.published)
 			return true;
-		// A visible picture is useful even when the output device has not acknowledged audio yet.
-		if (!report.picture_published)
-		{
-			const auto picture = picture_text(*report.binding, presentation);
-			if (!picture.empty())
-				report.picture_published = report.delivery->submit(1, {report.root / picture_file, picture});
-		}
-		const auto text = presentation_text(*report.binding, presentation);
-		if (!text.empty())
-			report.published = report.delivery->submit(2, {report.root / presentation_file, text});
+		if (!pbd::try_optional([&]
+				{
+					// The picture can become ready between the two reads. Queue it before reporting audio.
+					if (!report.picture_published)
+					{
+						auto picture = picture_text(*report.binding, presentation);
+						if (picture.empty())
+							return;
+						report.picture_published = report.delivery->submit(1, {report.root / picture_file, std::move(picture)});
+						if (!report.picture_published)
+							return;
+					}
+					auto text = presentation_text(*report.binding, presentation);
+					if (!text.empty())
+						report.published = report.delivery->submit(2, {report.root / presentation_file, std::move(text)});
+				}))
+			return std::exchange(report.failure_told, true);
 		return true;
 	}
 

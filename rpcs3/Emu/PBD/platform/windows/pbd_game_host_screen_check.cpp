@@ -10,14 +10,6 @@ namespace pbd::game_host
 {
 	namespace
 	{
-		std::string describe_points(const std::array<std::uint32_t, screen_points>& colours)
-		{
-			std::string text;
-			for (const auto colour : colours)
-				text += fmt::format("%s%06x", text.empty() ? "" : ",", colour);
-			return text;
-		}
-
 		// Where the window shows the check's points. A frame that does not fit the window has two readings of each point
 		// (screen_sample::scaled).
 		struct points_on_screen
@@ -154,10 +146,9 @@ namespace pbd::game_host
 
 	void on_screen_check::log(const char* surface, std::string_view outcome, ULONGLONG now) const
 	{
-		game_host_log.notice("Screen check (%s): %s after %d sample(s) in %llu ms; slowest screen read %lld us; usable=0x%04x screen=%s frame=%s%s",
-			surface, outcome, m_taken, m_first_at ? now - m_first_at : 0ull, m_slowest_read_us, m_last.usable,
-			describe_points(m_last.screen), m_last.framed ? describe_points(m_last.frame) : std::string("none"),
-			m_last.scaled ? " stretched=" + describe_points(m_last.stretched) : std::string());
+		game_host_log.notice("Screen check (%s): %s after %d sample(s) in %llu ms; slowest screen read %lld us; %s",
+			surface, outcome, m_taken, m_first_at ? now - m_first_at : 0ull, m_slowest_read_us,
+			describe_sample(m_last, m_launcher_view ? &*m_launcher_view : nullptr));
 	}
 
 	// The waits of step() last as long as their causes; a check still undecided at its bound passes as one whose samples ran

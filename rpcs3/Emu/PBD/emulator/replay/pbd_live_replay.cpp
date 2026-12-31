@@ -18,6 +18,7 @@
 #include "Emu/PBD/core/practice/pbd_throw_break_record.h"
 #include "Emu/PBD/core/match/pbd_lobby_set_driver.h"
 #include "Emu/PBD/core/match/pbd_paired_game_start.h"
+#include "Emu/PBD/core/match/pbd_stage_rule.h"
 #include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/PBD/core/util/pbd_file_host.h"
 #include "Emu/PBD/core/session/pbd_stall_metrics.h"
@@ -46,7 +47,7 @@ namespace
 	json_value guest_hex(u32 address, usz count, bool& read)
 	{
 		std::vector<u8> buffer(count);
-		if (!vm::try_access(address, buffer.data(), count, false))
+		if (!pbd::guest_memory::access(address, buffer.data(), count, false))
 		{
 			read = false;
 			return {};
@@ -82,8 +83,8 @@ namespace
 		std::vector<be_t<u32>> mt(pbd::game_address::mt_words), again(pbd::game_address::mt_words);
 		u32 first = 0, last = 0;
 		const bool stable =
-			index && table && pbd::guest_memory::read(index, first) && vm::try_access(table, mt.data(), pbd::game_address::mt_words * 4, false) &&
-			vm::try_access(table, again.data(), pbd::game_address::mt_words * 4, false) && pbd::guest_memory::read(index, last) && mt == again && first == last;
+			index && table && pbd::guest_memory::read(index, first) && pbd::guest_memory::access(table, mt.data(), pbd::game_address::mt_words * 4, false) &&
+			pbd::guest_memory::access(table, again.data(), pbd::game_address::mt_words * 4, false) && pbd::guest_memory::read(index, last) && mt == again && first == last;
 		if (!stable || first > pbd::game_address::mt_words)
 			read = false;
 		std::vector<json_value> words;
@@ -106,7 +107,6 @@ struct pbd::live_replay::state
 {
 	u64 generation = 0, written = 0;
 	u32 seed = 0, game = 0, anchor = 0, next = 0;
-	u32 failure_logged = 0; // the last game whose failed recording the log names
 	std::filesystem::path directory;
 	std::array<player, 2> players;
 	names_source names;
@@ -139,6 +139,10 @@ struct pbd::live_replay::state
 		written += size;
 		return true;
 	}
+	bool finish_game()
+	{
+		return journal.finish_game(next, end_boundary, [&] { return append(end, true); });
+	}
 	bool open_game_journal()
 	{
 		anchor = pbd::fn_hook::current_tick.load();
@@ -149,34 +153,20 @@ struct pbd::live_replay::state
 		round_cleanup = {};
 		round_written = 0;
 		const auto file = directory / fmt::format("game-%u.partial.jsonl", game);
-		if (!journal.open(file))
+		if (!journal.open(file, game))
 			return false;
 		written = 0;
 
 		return true;
-	}
-	// Once for each game: after a failure every confirmed frame asks for the file to end, until the next game opens its own.
-	void log_failure()
-	{
-		const char* error = game && game != failure_logged ? journal.error() : nullptr;
-		if (!error)
-			return;
-		failure_logged = game;
-		pbd_record_log.warning("Game %u is not fully recorded: %s", game, error);
 	}
 	// Ends the open game's file as incomplete. A fault in one game costs that game's recording only: the next game start
 	// opens a new file.
 	void abandon_game(const char* reason) noexcept
 	{
 		if (!journal)
-		{
-			// The last rows of a finished game are written after its file was closed here.
-			log_failure();
 			return;
-		}
 		try
 		{
-			log_failure();
 			// Past the recording's own size limit too, so a game that reached it still says how it ended.
 			const auto row = json_value::object({{"type", json_value::string("game_incomplete")}, {"game", json_value::number(game)},
 				{"confirmedThrough", json_value::number(next)}, {"reason", json_value::string(reason)}});
@@ -192,7 +182,7 @@ struct pbd::live_replay::state
 	struct game_settings
 	{
 		u32 left = 0, right = 0, stage = 0, time = 0, rounds = 0, counter = 0, input_counter = 0;
-		std::array<be_t<u16>, 2> handicaps{};
+		std::array<u16, 2> handicaps{};
 	};
 	// Nothing when one cannot be read or is not one the game allows.
 	static std::optional<game_settings> read_settings()
@@ -202,16 +192,19 @@ struct pbd::live_replay::state
 		game_settings out;
 		u32 mode = 0;
 		const bool readable = read(at::selected_rows[0], out.left) && read(at::selected_rows[1], out.right) &&
-		                      read(pbd::supported_game::stage_address, out.stage) && read(pbd::supported_game::frame_counter, out.counter) &&
+		                      read(pbd::supported_game::stage_address, out.stage) && pbd::guest_memory::read_word(pbd::supported_game::frame_counter, out.counter) &&
 		                      read(at::round_time_index, out.time) && read(at::rounds_to_win, out.rounds) &&
 		                      read(pbd::supported_game::game_mode_address, mode);
 		const bool rows_fit = out.left <= pbd::supported_game::max_character_row && out.right <= pbd::supported_game::max_character_row;
 		if (!readable || mode != pbd::supported_game::versus_mode || !rows_fit || out.stage >= 40 || out.time > 4 || out.rounds < 1 || out.rounds > 5)
 			return {};
+		// With Jinpachi in the fight the boss stage keeps the number of the stage list, under which no replay or watcher can
+		// load it. The set's own events name it by the number it is loaded under, and so does the record.
+		out.stage = pbd::stage_rule::played(out.stage);
 		// These applied VS percentages survive selection and determine each fighter's maximum vitality.
 		// Capture the live settings, never infer them from observed health or a preceding game.
 		for (u32 side = 0; side < 2; ++side)
-			if (auto& percent = out.handicaps[side]; !vm::try_access(at::handicaps[side], &percent, sizeof(percent), false) || !percent || percent > 200u)
+			if (auto& percent = out.handicaps[side]; !read(at::handicaps[side], percent) || !percent || percent > 200u)
 				return {};
 		// The native key-read clock is distinct from the host reseed counter. The load before the VS screen can consume its
 		// inherited value before the title resets it, so capture it at game start rather than infer it later.
@@ -232,8 +225,8 @@ struct pbd::live_replay::state
 			const u32 row = side ? settings.right : settings.left;
 			std::array<be_t<u16>, 2> definition{};
 			u8 rank = 0;
-			if (!vm::try_access(pbd::game_address::character_row(row), definition.data(), sizeof(definition), false) ||
-				!vm::try_access(pbd::game_profile::rank_address(side), &rank, sizeof(rank), false))
+			if (!pbd::guest_memory::read_array(pbd::game_address::character_row(row), definition) ||
+				!pbd::guest_memory::read(pbd::game_profile::rank_address(side), rank))
 				return {};
 			out.push_back(pbd::replay_start::capsule_player(players[side].id, labels[side], u16{definition[0]}, u16{definition[1]},
 				row, pbd::game_profile::rank_byte(rank), shown[side], worn[side]));
@@ -250,7 +243,7 @@ struct pbd::live_replay::state
 		auto carry = pbd::replay_carry::encode_game_values(*values);
 		const std::vector<std::pair<std::string, json_value>> rules{
 			{"nativeOrdinal", number(pbd::game_address::round_ordinal, read)},
-			{"appliedHandicapPercent", json_value::array({json_value::number(u16{settings.handicaps[0]}), json_value::number(u16{settings.handicaps[1]})})},
+			{"appliedHandicapPercent", json_value::array({json_value::number(settings.handicaps[0]), json_value::number(settings.handicaps[1])})},
 			{"nativeInputContext", json_value::object({{"schema", json_value::string("dr-native-keyread-clock-draft-1")},
 									   {"counter", json_value::number(settings.input_counter)}})},
 			{"nativeReplayFlag", number(pbd::game_address::replay_mode_flag, read)}, {"styleProducer", style_producer},
@@ -314,9 +307,10 @@ struct pbd::live_replay::state
 			{"syncEncoding", json_value::string(pbd::lobby_set::sync_encoding)}, {"syncDefinition", json_value::string(pbd::lobby_set::sync_definition)},
 			{"game", json_value::number(game)}, {"generation", json_value::number(generation)}, {"boundary", json_value::number(anchor)},
 			{"gameExecutableSha256", json_value::string(pbd::supported_game::executable_sha256)}, {"capsule", std::move(capsule)}});
-		if (!append(record, true))
+		auto text = pbd::json::serialize(record);
+		if (!append_line(text + '\n', true))
 			return false;
-		read_start_record = std::make_shared<const std::string>(pbd::json::serialize(record));
+		read_start_record = std::make_shared<const std::string>(std::move(text));
 		return true;
 	}
 	// The round that starts now, unless its start is not to be written: no game is open or this one has ended, one of our own
@@ -339,7 +333,7 @@ struct pbd::live_replay::state
 		for (u32 side = 0; side < 2; ++side)
 		{
 			std::array<be_t<s16>, 2> score{};
-			if (!vm::try_access(pbd::game_address::actor(side) + pbd::actor_field::result, score.data(), sizeof(score), false) ||
+			if (!pbd::guest_memory::read_array(pbd::game_address::actor(side) + pbd::actor_field::result, score) ||
 				score[0] < 0 || score[0] > 5 || score[1] < -1 || score[1] > 2)
 				return {};
 			auto marker = json_value::number(0);
@@ -422,15 +416,29 @@ struct pbd::live_replay::state
 };
 
 pbd::live_replay::live_replay() noexcept = default;
-void pbd::live_replay::drain() const noexcept
+void pbd::live_replay::drain(const char* reason) noexcept
 {
-	if (data)
-		data->journal.drain();
+	if (!data)
+		return;
+	try
+	{
+		data->journal.finish(data->mutex, [&]
+			{
+				data->closed = true;
+				data->abandon_game(reason);
+			});
+	}
+	catch (...)
+	{
+		data->closed = true;
+		pbd_record_log.error("Replay drain failed: %s", pbd::current_exception_text());
+	}
 }
 bool pbd::live_replay::enabled() const noexcept
 {
 	// A failed observer must leave the confirmed-prefix path before it can turn journal refusal into session failure.
-	return data && !data->closed.load(std::memory_order_acquire) && data->journal.healthy();
+	// Between games there is no file, so no row is prepared.
+	return data && !data->closed.load(std::memory_order_acquire) && data->journal.taking();
 }
 std::shared_ptr<const std::string> pbd::live_replay::game_start_record(u64 generation) const noexcept
 {
@@ -514,7 +522,8 @@ void pbd::live_replay::abandon_game(const char* reason) noexcept
 	try
 	{
 		std::lock_guard lock(data->mutex);
-		data->abandon_game(reason);
+		if (!data->closed)
+			data->abandon_game(reason);
 	}
 	catch (...)
 	{
@@ -547,7 +556,10 @@ bool pbd::live_replay::configure(u64 generation, const std::filesystem::path& ru
 		s->players = std::move(players);
 		s->checkpoint_source = checkpoint_source;
 		s->directory = run / "replay-v2-live";
-		s->journal.start();
+		s->journal.start([](u32 game, const char* error)
+			{
+				pbd_record_log.warning("Game %u is not fully recorded: %s", game, error);
+			});
 		if (!std::filesystem::create_directory(s->directory))
 			return false;
 		auto* empty = static_cast<pbd::live_replay*>(nullptr);
@@ -577,11 +589,15 @@ bool pbd::live_replay::function_event(ppu_thread& owner, u32 address) noexcept
 	{
 		if (s.generation != static_cast<u64>(Emu.GetEmulationIdentifier()) || pbd::fn_hook::current_pass.load())
 			return true;
+		if (address != mem::style_producer && address != mem::match_initialize)
+			return true;
 		std::lock_guard lock(s.mutex);
 		if (s.closed)
 			return true;
 		if (address == mem::style_producer)
 		{
+			// The sample of the game before is not this one's, whether or not this one can be built.
+			s.style_producer = {};
 			bool read = true;
 			s.style_producer = json_value::object({{"generatorContext", pbd::paired_start::start_generators(generators(owner, read))},
 				{"nativeOrdinal", number(pbd::game_address::round_ordinal, read)}, {"nativeReplayFlag", number(pbd::game_address::replay_mode_flag, read)},
@@ -627,7 +643,7 @@ void pbd::live_replay::observe_boundary(u32 boundary, u32 scene) noexcept
 	try
 	{
 		std::lock_guard lock(s.mutex);
-		if (!s.journal || boundary <= s.anchor || s.end_boundary != ~0u)
+		if (s.closed || !s.journal || boundary <= s.anchor || s.end_boundary != ~0u)
 			return;
 		if (pbd::supported_game::battle_scene(scene))
 			s.battle_seen = true;
@@ -646,6 +662,8 @@ void pbd::live_replay::observe_boundary(u32 boundary, u32 scene) noexcept
 			s.end = json_value::object({{"type", json_value::string("game_end")}, {"game", json_value::number(s.game)},
 				{"boundary", json_value::number(boundary)}, {"scoreLeftHex", std::move(left)},
 				{"scoreRightHex", std::move(right)}, {"resultQualified", json_value::boolean(false)}});
+			if (!s.finish_game())
+				s.abandon_game("recording_failed");
 		}
 	}
 	catch (...)
@@ -663,23 +681,16 @@ bool pbd::live_replay::confirmed(u32 boundary, u32 segment, u32 counter, std::ar
 	try
 	{
 		std::lock_guard lock(s.mutex);
-		if (!s.journal.healthy())
+		if (s.closed || !s.journal.healthy())
 			return false;
 		if (!s.journal || boundary < s.next)
 			return true;
 		if (boundary > s.next)
 			return false;
 		++s.next;
-		if (boundary == s.end_boundary)
-		{
-			if (!s.append(std::move(s.end), true))
-				return false;
-			s.journal.close();
-			return true;
-		}
 		if (!executed)
 			return s.append(json_value::object({{"type", json_value::string("alignment_gap")},
-				{"boundary", json_value::number(boundary)}, {"sourceSegment", json_value::number(segment)}}));
+				{"boundary", json_value::number(boundary)}, {"sourceSegment", json_value::number(segment)}})) && s.finish_game();
 		if (scene != pbd::supported_game::scene::pre_vs_load && !pbd::supported_game::battle_scene(scene))
 			return false; // No character-select input in a game recording.
 		if (!sync.verified || sync.boundary != boundary || sync.segment != segment || sync.scene != scene ||
@@ -690,7 +701,7 @@ bool pbd::live_replay::confirmed(u32 boundary, u32 segment, u32 counter, std::ar
 		return s.append(json_value::object({{"type", json_value::string("input")}, {"boundary", json_value::number(boundary)},
 			{"sourceSegment", json_value::number(segment)}, {"counter", json_value::number(counter)},
 			{"leftDigital", json_value::number(input[0])}, {"rightDigital", json_value::number(input[1])},
-			{"syncFacts", json_value::string(pbd::base64::encode(encoded, pbd::base64::alphabet::url))}}));
+			{"syncFacts", json_value::string(pbd::base64::encode(encoded, pbd::base64::alphabet::url))}})) && s.finish_game();
 	}
 	catch (...)
 	{

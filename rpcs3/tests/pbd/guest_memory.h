@@ -12,10 +12,16 @@ namespace pbd::test
 	// Guest memory in the emulator's test mode, with the 64 KiB blocks at `blocks` zeroed and writable.
 	struct guest_memory
 	{
-		explicit guest_memory(std::initializer_list<u32> blocks)
+	private:
+		guest_memory()
 		{
 			Emu.SetTestMode();
 			vm::init();
+		}
+
+	public:
+		explicit guest_memory(std::initializer_list<u32> blocks) : guest_memory()
+		{
 			for (const u32 base : blocks)
 				add_block(base);
 		}

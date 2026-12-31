@@ -1,7 +1,7 @@
 # The game window
 
-The launcher owns the window that the player sees. The emulator is another process and draws the game into that window or over it. This page describes
-the contract between the two. None of it changes the game's state or its inputs.
+The launcher controls presentation. The emulator renders in a separate process, in a hosted window on Windows
+or a window of its own. The `escape` command sends a key press and release.
 
 On Windows the code is in `rpcs3/Emu/PBD/platform/windows/`: `pbd_game_host_window.cpp` (the window), `_input.cpp` (mouse and keys), `_pipe.cpp`
 (the launcher's pipe), `_request.cpp` (the contract below), `_visibility.cpp` (where the windows are, and bringing a lost one back) and
@@ -28,18 +28,17 @@ On Windows the code is in `rpcs3/Emu/PBD/platform/windows/`: `pbd_game_host_wind
 
 `platform/pbd_window_contract.cpp` reads it on both systems. A contract that cannot be used stops the start of the game.
 
-## Where the game is drawn
+## Game windows by platform
 
 | Case | Window | Owner |
 |---|---|---|
 | Windows, `child` | A child window inside the launcher's window | Launcher |
 | Windows, `popup` | A window without a frame that covers the launcher's client area and follows it | Launcher |
-| Windows, `externalOverlay` | A top-level window with its own taskbar button. The Steam overlay needs that | None |
+| Windows, `externalOverlay` | A top-level window with its own taskbar button | None |
 | Windows, `standalone` | The emulator's normal window | None |
 | Linux | The emulator's normal window, full screen, borderless or windowed | None |
 
-The launcher never copies frames. On Windows the emulator's Qt window stays hidden while the game is hosted. A small thread owns the render window. Only
-that thread shares the launcher's input queue, so Qt, rendering and disk work cannot hold up the launcher's input.
+On Windows the hosted game's Qt window stays hidden. A separate thread owns the render window and shares the launcher's input queue.
 
 The hidden Qt window and the first two kinds of render window carry `WS_EX_TOOLWINDOW` and not `WS_EX_APPWINDOW`. Otherwise Windows could show one of
 them as the launcher in Alt+Tab.
@@ -56,24 +55,24 @@ them when it changes a style or makes the window anew.
 - If the launcher's window or process is gone, the game ends. No timeout ends a game because the launcher is slow.
 - At shutdown the game returns the front to the launcher before it waits for its own threads. The render window lives until the renderer has let go of
   it.
-- A hosted game keeps no playtime statistics.
 
-## Is the picture seen?
+## Screen checks
 
 On some PCs a child window can be placed under the launcher's own page: the game runs and nobody sees it. So the window thread looks at the screen after
 each show.
 
 1. It asks the renderer for the colours of the next presented image at 16 points, the centres of a 4 by 4 grid.
-2. It copies the same points of the desktop. A point counts only where the window under it is the game's or the launcher's. If the image has another
-   size than the window, the points are read twice: once for an image at its own size and once for a stretched one.
+2. It samples desktop points over the game or launcher window. If either dimension differs by more than two pixels,
+   it tries both the original image size and a stretched image.
 3. It compares the two with each other, with the desktop just before the show and with earlier samples.
 
-The colours stay in memory. The log gets the 16 colours with the result. No picture is stored or sent.
+The colours stay in memory. The log gets the result, the time it took and how many points were usable and showed the game.
+No colour or picture is stored or sent.
 
 | Result | Meaning |
 |---|---|
-| `confirmed` | At least 4 points show the game's colours |
-| `launcher_background` | At least 10 points show the background of the launcher's window |
+| `confirmed` | At least 4 usable points in one mapping match distinctive game colours absent from the launcher sample |
+| `launcher_background` | Both first and latest samples have at least 10 usable background points where the game does not show that colour |
 | `launcher_unchanged` | The screen still shows what it showed before the game |
 | `frozen` | The screen stays the same while the game's image changes |
 | `undecided` | No proof either way |
@@ -97,8 +96,8 @@ sends `ACK`. Each step has one second.
 |---|---|
 | `game` | Show the game |
 | `launcher` | Hide the game |
-| `resize` | Follow the launcher's size and monitor |
-| `visible` | Say whether the player sees the game |
+| `resize` | Hosted Windows follows the launcher's size and monitor. Linux accepts the command without resizing |
+| `visible` | Check window state and readiness |
 | `recover` | Bring a lost or minimised window back. Refused before the first frame |
 | `escape` | Press and release Escape in the game |
 | `audio <0-100> <0 or 1> <revision>` | Volume and mute |
@@ -107,7 +106,7 @@ sends `ACK`. Each step has one second.
 
 | Answer | Meaning |
 |---|---|
-| `OK` | Accepted. For `close` this means queued, not ended. For `visible` it means seen |
+| `OK` | Accepted. `close` is queued. On Windows `visible` can pass with an inconclusive screen check |
 | `NO` | Not seen yet |
 | `NO FRONT` | Not seen yet, and the player is in front of it |
 | `NO PENDING` | Windows: in a window of its own, in front, and the check has not decided |
@@ -131,9 +130,9 @@ Key messages of a child window wait whenever the launcher is busy. So the game r
   also for the keys that play.
 - With `externalOverlay` the game uses window messages, because the overlay must get them first.
 
-## How frames and keys travel
+## Frame and input delivery
 
-`game-presentation.jsonl` in the folder of the run says how frames and keys reached the game. The launcher's summary of a run reads it. The folder is
+`game-presentation.jsonl` in the folder of the run says how frames and keys reached the game. The launcher reads it in `src/session/sessionSummary.ts`. The folder is
 `PBD_TICK_PROBE_OUTPUT`, and only with `PBD_TICK_PROBE_PAGES` set and both absolute. A writer thread appends the rows.
 
 | Row | Fields | Written |

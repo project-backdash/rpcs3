@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "pbd_replay_restore.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/Cell/PPUThread.h"
@@ -30,17 +31,17 @@ namespace pbd::replay_restore
 		const u32 tls = static_cast<u32>(owner.gpr[13]);
 		std::array<be_t<u32>, game_address::mt_words> again{};
 		if (!generators_in_place(owner) ||
-			!vm::try_access(tls - supported_game::random_tls::seed_before_r13, libc.data(), 4, false) ||
-			!vm::try_access(tls + supported_game::random_tls::flag_after_r13, libc.data() + 4, supported_game::random_tls::state_bytes, false))
+			!pbd::guest_memory::access(tls - supported_game::random_tls::seed_before_r13, libc.data(), 4, false) ||
+			!pbd::guest_memory::access(tls + supported_game::random_tls::flag_after_r13, libc.data() + 4, supported_game::random_tls::state_bytes, false))
 			throw std::runtime_error("round_libc_context");
 		flow = {required_word(game_address::flow_random[0]), required_word(game_address::flow_random[1])};
 		mt_index = required_word(game_address::mt_index);
-		if (mt_index > game_address::mt_words || !vm::try_access(game_address::mt_state, mt.data(), sizeof(mt), false) ||
-			!vm::try_access(game_address::mt_state, again.data(), sizeof(again), false) || mt != again ||
+		if (mt_index > game_address::mt_words || !pbd::guest_memory::access(game_address::mt_state, mt.data(), sizeof(mt), false) ||
+			!pbd::guest_memory::access(game_address::mt_state, again.data(), sizeof(again), false) || mt != again ||
 			mt_index != required_word(game_address::mt_index) ||
-			!vm::try_access(game_address::network_seed, network.data(), sizeof(network), false) ||
-			!vm::try_access(game_address::generated_styles, styles.data(), sizeof(styles), false) ||
-			!vm::try_access(game_address::character_unlocks, eligibility.data(), sizeof(eligibility), false))
+			!pbd::guest_memory::access(game_address::network_seed, network.data(), sizeof(network), false) ||
+			!pbd::guest_memory::access(game_address::generated_styles, styles.data(), sizeof(styles), false) ||
+			!pbd::guest_memory::access(game_address::character_unlocks, eligibility.data(), sizeof(eligibility), false))
 			throw std::runtime_error("round_generator_context");
 	}
 
@@ -86,6 +87,6 @@ namespace pbd::replay_restore
 	bool generators::style_readback() const
 	{
 		std::array<u8, 18> observed{};
-		return vm::try_access(game_address::generated_styles, observed.data(), sizeof(observed), false) && observed == styles;
+		return pbd::guest_memory::access(game_address::generated_styles, observed.data(), sizeof(observed), false) && observed == styles;
 	}
 } // namespace pbd::replay_restore

@@ -1,6 +1,9 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "Emu/PBD/core/display/pbd_shader_precompile_close.h"
 #include "RSXThread.h"
+#include "Emu/PBD/emulator/session/pbd_upstream_counters.h"
+#include "FIFOCheckpoint.h"
 #include "Emu/PBD/emulator/session/pbd_freeze_readers.h"
 #include "Emu/PBD/core/session/pbd_requested_snapshot.h"
 
@@ -363,6 +366,9 @@ namespace rsx
 		{
 			// The current context's channel is live
 			save_fifo_channel(m_ctx->fifo);
+			const auto resume = FIFO::resume_at(m_ctx->fifo.get, fifo_ctrl ? fifo_ctrl->get_remaining_args_count() : 0,
+				fifo_ctrl && (state & cpu_flag::again));
+			m_ctx->fifo.get = resume.position;
 
 			reader_lock lock(m_contexts_lock);
 			ar(::size32(m_contexts), m_ctx->id());
@@ -373,16 +379,10 @@ namespace rsx
 				save_context(ar, *ctx);
 			}
 
-			// The method the puller was executing, if it has to run again
-			if (fifo_ctrl && state & cpu_flag::again)
-			{
-				ar(fifo_ctrl->get_remaining_args_count() + 1);
+			// A method retry and a packet waiting for PUT use the same saved command and argument count.
+			ar(resume.count);
+			if (resume.count)
 				ar(fifo_ctrl->last_cmd());
-			}
-			else
-			{
-				ar(u32{0});
-			}
 
 			return;
 		}
@@ -540,6 +540,9 @@ namespace rsx
 		: cpu_thread(0x5555'5555)
 		, m_pbd_freeze_snapshot(std::make_unique<pbd::requested_snapshot<pbd::freeze_probe::outside_graphics>>())
 	{
+		// A fresh renderer cannot owe the previous game's guest a flip.
+		pbd_flip_forget_owed();
+
 		// Context 0 must be the first thing created.
 		m_contexts.emplace(0, std::make_unique<context>(0, this));
 		m_context_count = 1;
@@ -667,6 +670,13 @@ namespace rsx
 	void thread::end()
 	{
 		m_ctx->core.end();
+
+		// The clause is complete but still bound for on_renderer_changed(). Replace the lost
+		// device here, before the next FIFO method can overwrite the clause.
+		if (m_ctx->core.draw_lost()) [[unlikely]]
+		{
+			reset_renderer(true);
+		}
 	}
 
 	void thread::discard_draw()
@@ -2268,12 +2278,7 @@ namespace rsx
 
 			if (g_cfg.video.frame_skip_enabled)
 			{
-				ctx->frame_skip.skip_frame_ctr++;
-
-				if (ctx->frame_skip.skip_frame_ctr >= g_cfg.video.consecutive_frames_to_draw)
-					ctx->frame_skip.skip_frame_ctr = -g_cfg.video.consecutive_frames_to_skip;
-
-				ctx->frame_skip.skip_current_frame = (ctx->frame_skip.skip_frame_ctr < 0);
+				ctx->frame_skip.advance(g_cfg.video.consecutive_frames_to_draw, g_cfg.video.consecutive_frames_to_skip, m_pbd_replay_skip);
 			}
 		}
 		else

@@ -1,4 +1,5 @@
 #include "Emu/PBD/core/session/pbd_diagnostic_file.h"
+#include "Emu/PBD/core/game/pbd_memory_dump.h"
 #include "Emu/PBD/core/session/pbd_mismatch_bundle.h"
 #include "Emu/PBD/core/session/pbd_session_trace.h"
 #if defined(_WINDOWS_) || defined(_WINSOCK2API_)
@@ -17,6 +18,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,11 +32,12 @@ namespace
 		inline static std::map<std::string, std::string> files;
 		inline static int calls = 0, fail_at = -1;
 		inline static bool throws = false;
+		inline static std::string refused;
 		std::string name;
 		std::size_t at = 0;
 		bool open(const std::string& path, bool replace)
 		{
-			if (!replace && files.contains(path))
+			if (path == refused || (!replace && files.contains(path)))
 				return false;
 			name = path;
 			at = 0;
@@ -58,7 +61,8 @@ namespace
 			{
 				if (throws)
 					throw std::runtime_error("disk full");
-				return size ? size - 1 : 0;
+				if (size)
+					--size;
 			}
 			auto& text = files[name];
 			text.resize(std::max(text.size(), at + size));
@@ -73,6 +77,7 @@ namespace
 		disk::calls = 0;
 		disk::fail_at = -1;
 		disk::throws = false;
+		disk::refused.clear();
 	}
 	std::uint64_t total()
 	{
@@ -82,7 +87,7 @@ namespace
 		return n;
 	}
 	template <typename Backend>
-	std::vector<std::uint64_t> confirmed(pbd::diagnostics::bounded_file<Backend>& file)
+	std::vector<std::uint64_t> saved_rows(pbd::diagnostics::bounded_file<Backend>& file)
 	{
 		pbd::session_trace::buffer<std::uint64_t, 8> trace;
 		std::vector<std::uint64_t> hashes;
@@ -90,11 +95,16 @@ namespace
 		for (std::uint64_t tick = 0; tick < 1000; ++tick)
 		{
 			state = state * 6364136223846793005ull + tick;
-			hashes.push_back(state);
-			trace.push(state);
+			trace.push([&]
+				{
+					return state;
+				});
 			trace.consume([&](auto row)
 				{
-					return file.write(&row, sizeof(row)) == sizeof(row);
+					if (file.write(&row, sizeof(row)) != sizeof(row))
+						return false;
+					hashes.push_back(row);
+					return true;
 				});
 		}
 		return hashes;
@@ -133,12 +143,13 @@ namespace
 	}
 } // namespace
 
-PBD_TEST(PbdDiagnosticFile, FailedWriteDoesNotChangeConfirmedHashes)
+PBD_TEST(PbdDiagnosticFile, FailedWriteKeepsTheAcceptedPrefix)
 {
 	reset();
 	pbd::diagnostics::bounded_file<disk> baseline;
 	check(baseline.open("base/update-inputs.jsonl"));
-	const auto expected = confirmed(baseline);
+	const auto expected = saved_rows(baseline);
+	check(expected.size() == 1000);
 	for (bool throws : {false, true})
 	{
 		reset();
@@ -146,8 +157,11 @@ PBD_TEST(PbdDiagnosticFile, FailedWriteDoesNotChangeConfirmedHashes)
 		disk::throws = throws;
 		pbd::diagnostics::bounded_file<disk> output;
 		check(output.open(throws ? "throw/update-inputs.jsonl" : "short/update-inputs.jsonl"));
-		check(confirmed(output) == expected);
+		const auto prefix = saved_rows(output);
+		check(prefix.size() == 3 && std::equal(prefix.begin(), prefix.end(), expected.begin(), expected.begin() + 3));
 		check(output.stopped());
+		const auto& bytes = disk::files.at(std::string(throws ? "throw" : "short") + "/update-inputs.jsonl");
+		check(bytes == std::string_view(reinterpret_cast<const char*>(prefix.data()), prefix.size() * sizeof(prefix.front())));
 		const auto calls = disk::calls;
 		check(output.write("ignored", 7) == 0);
 		check(disk::calls == calls);
@@ -161,7 +175,8 @@ PBD_TEST(PbdDiagnosticFile, CapKeepsStartAndNewestTailWithoutChangingHashes)
 	auto limits = std::make_shared<pbd::diagnostics::budget>(std::array<std::uint64_t, 5>{4096, 4096, 4096, 4096, 4096}, false);
 	pbd::diagnostics::bounded_file<disk> output;
 	check(output.open("cap/update-inputs.jsonl", false, limits, 512));
-	const auto expected = confirmed(output);
+	const auto expected = saved_rows(output);
+	check(expected.size() == 1000);
 	check(!output.stopped());
 	check(total() <= 512);
 	check(disk::files["cap/update-inputs.jsonl"].size() > 0);
@@ -174,20 +189,43 @@ PBD_TEST(PbdDiagnosticFile, CapKeepsStartAndNewestTailWithoutChangingHashes)
 	reset();
 	pbd::diagnostics::bounded_file<disk> baseline;
 	check(baseline.open("uncapped/update-inputs.jsonl"));
-	check(confirmed(baseline) == expected);
+	check(saved_rows(baseline) == expected);
 }
 
-PBD_TEST(PbdDiagnosticFile, SharedCapStopsOnlyOutputAndKeepsConfirmedHashes)
+PBD_TEST(PbdDiagnosticFile, CountsOnlyInputStepsStillPresentAfterTailReplacement)
+{
+	reset();
+	auto limits = std::make_shared<pbd::diagnostics::budget>(std::array<std::uint64_t, 5>{4096, 4096, 4096, 4096, 4096}, false);
+	pbd::diagnostics::bounded_file<disk> output;
+	check(output.open("cap/update-inputs.jsonl", false, limits, 512));
+	check(output.write("header\n", 7) == 7);
+	for (unsigned i = 0; i < 30; ++i)
+	{
+		const auto row = "step " + std::to_string(i) + std::string(30, ' ') + "\n";
+		check(output.write_step(row));
+	}
+	const std::string end(90, '!');
+	check(output.write(end.data(), end.size()) == end.size());
+	unsigned found = 0;
+	for (const auto& [name, bytes] : disk::files)
+		for (auto at = bytes.find("step "); at != std::string::npos; at = bytes.find("step ", at + 5))
+			++found;
+	check(found && found < 30 && output.retained_steps() == found);
+}
+
+PBD_TEST(PbdDiagnosticFile, SharedCapStopsAfterAPrefix)
 {
 	reset();
 	pbd::diagnostics::bounded_file<disk> baseline;
 	check(baseline.open("baseline/update-inputs.jsonl"));
-	const auto expected = confirmed(baseline);
+	const auto expected = saved_rows(baseline);
+	check(expected.size() == 1000);
 	reset();
 	auto limits = std::make_shared<pbd::diagnostics::budget>(std::array<std::uint64_t, 5>{256, 256, 256, 256, 256});
 	pbd::diagnostics::bounded_file<disk> output;
 	check(output.open("full/update-inputs.jsonl", false, limits, 1024));
-	check(confirmed(output) == expected);
+	const auto prefix = saved_rows(output);
+	check(prefix.size() < expected.size() && std::equal(prefix.begin(), prefix.end(), expected.begin()));
 	check(output.stopped());
 	check(total() <= 256);
 	const auto calls = disk::calls;
@@ -200,18 +238,42 @@ PBD_TEST(PbdDiagnosticFile, SharedBudgetCountsOtherFilesReopensAndMarkers)
 	reset();
 	auto limits = std::make_shared<pbd::diagnostics::budget>(std::array<std::uint64_t, 5>{1024, 1024, 1024, 1024, 1024}, false);
 	std::string bytes(300, 'x');
-	for (int i = 0; i < 30; ++i)
+	for (int i = 0; i < 3; ++i)
 	{
 		pbd::diagnostics::bounded_file<disk> file;
 		const auto name = "shared/probe-" + std::to_string(i) + ".bin";
-		if (file.open(name, false, limits, 512))
-			file.write(bytes.data(), bytes.size());
+		check(file.open(name, false, limits, 512));
+		check(file.write(bytes.data(), bytes.size()) == bytes.size());
+		check(disk::files.at(name) == bytes);
 	}
-	check(total() <= 1024);
+	pbd::diagnostics::bounded_file<disk> extra;
+	check(extra.open("shared/extra.bin", false, limits, 512));
+	check(extra.write(bytes.data(), bytes.size()) == 0 && extra.stopped());
+	check(disk::files.at("shared/extra.bin").empty());
+	check(disk::files.at("shared/extra.bin.stopped").find("cap_reached") != std::string::npos);
+	const auto used = total();
+	check(used <= 1024 && limits->remaining(4) == 1024 - used);
+
 	pbd::diagnostics::bounded_file<disk> again;
-	if (again.open("shared/probe-0.bin", true, limits, 512))
-		again.write(bytes.data(), bytes.size());
-	check(total() <= 1024);
+	bytes.front() = 'y';
+	check(again.open("shared/probe-0.bin", true, limits, 512));
+	check(again.write(bytes.data(), bytes.size()) == bytes.size());
+	check(disk::files.at("shared/probe-0.bin") == bytes);
+	check(total() == used && limits->remaining(4) == 1024 - used);
+}
+
+PBD_TEST(PbdDiagnosticFile, TheNextHealthPulseReplacesAShortWrite)
+{
+	reset();
+	pbd::diagnostics::bounded_file<disk> snapshot;
+	const std::string path = "pulse/session-health.snapshot";
+	check(snapshot.open(path, true));
+	disk::fail_at = 1;
+	const std::string page(4096, 'a');
+	check(snapshot.write(page.data(), page.size()) == 0 && !snapshot);
+	const std::string next(4096, 'b');
+	check(snapshot.begin_snapshot() && snapshot.write(next.data(), next.size()) == next.size());
+	check(disk::files[path] == next);
 }
 
 PBD_TEST(PbdDiagnosticFile, DisposableCapCannotStarveTheHealthSnapshot)
@@ -380,42 +442,47 @@ PBD_TEST(PbdDiagnosticFile, ReplacingAFileDoesNotAttachPreviousRetainedTails)
 	check(!std::filesystem::exists(root / "RPCS3.log.stopped"));
 }
 
-PBD_TEST(PbdDiagnosticFile, RealDiagnosticFaultIsExplicitAndLeavesHashesUnchanged)
+PBD_TEST(PbdDiagnosticFile, RealDiagnosticFaultStopsAfterTheSelectedBytes)
 {
 	const pbd::test::temporary_directory folder;
 	const auto& root = folder.path;
 	pbd::test::test_switches switches{{"PBD_DIAGNOSTIC_TEST_FAIL_FILE", "update-inputs.jsonl"},
-		{"PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES", "24"}, {"PBD_DIAGNOSTIC_TEST_MODE", std::nullopt}};
+		{"PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES", "27"}, {"PBD_DIAGNOSTIC_TEST_MODE", std::nullopt}};
 	pbd::diagnostics::file baseline;
 	check(baseline.open(pbd::env::to_utf8(root / "update-inputs.jsonl")));
-	const auto expected = confirmed(baseline);
+	const auto expected = saved_rows(baseline);
+	check(expected.size() == 1000);
 	check(!baseline.stopped());
 	baseline.close();
 	switches.set("PBD_DIAGNOSTIC_TEST_MODE", "1");
 	pbd::diagnostics::file fault;
 	check(fault.open(pbd::env::to_utf8(root / "update-inputs.jsonl"), true));
-	check(confirmed(fault) == expected);
+	const auto prefix = saved_rows(fault);
 #ifdef PBD_DIAGNOSTIC_BUILD
+	check(prefix.size() == 3 && std::equal(prefix.begin(), prefix.end(), expected.begin()));
 	check(fault.stopped());
-	check(std::filesystem::file_size(root / "update-inputs.jsonl") == 24);
+	std::ifstream kept(root / "update-inputs.jsonl", std::ios::binary);
+	const std::string bytes((std::istreambuf_iterator<char>(kept)), {});
+	check(bytes == std::string_view(reinterpret_cast<const char*>(prefix.data()), 24));
+	kept.close();
 	std::ifstream marker(root / "update-inputs.jsonl.stopped");
 	const std::string text((std::istreambuf_iterator<char>(marker)), {});
 	check(text.find("write_failed") != std::string::npos);
 	marker.close();
 #else
 	// Player builds ignore the fault switches. Release the file before it is replaced below.
-	check(!fault.stopped());
+	check(prefix == expected && !fault.stopped());
 	fault.close();
 #endif
 	pbd::diagnostics::file other;
 	check(other.open(pbd::env::to_utf8(root / "peer-transport.jsonl")));
-	check(confirmed(other) == expected);
+	check(saved_rows(other) == expected);
 	check(!other.stopped());
 	other.close();
 	switches.set("PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES", "24bad");
 	pbd::diagnostics::file invalid;
 	check(invalid.open(pbd::env::to_utf8(root / "update-inputs.jsonl"), true));
-	check(confirmed(invalid) == expected);
+	check(saved_rows(invalid) == expected);
 	check(!invalid.stopped());
 	invalid.close();
 }
@@ -499,6 +566,11 @@ PBD_TEST(PbdDiagnosticFile, MismatchBundleChecksEveryWriteAndFlush)
 	{
 		return slots[t];
 	};
+	sink missing;
+	slots[0].tag = 0;
+	const auto gap = pbd::mismatch_bundle::write(missing, 1, region_at);
+	check(gap.state == pbd::mismatch_bundle::status::partial && gap.ticks == 1);
+	slots[0].tag = 1;
 	sink complete;
 	const auto full = pbd::mismatch_bundle::write(complete, 1, region_at);
 	check(full.state == pbd::mismatch_bundle::status::complete && full.ticks == 2 && full.bytes == 26 + 2 * 432);
@@ -526,4 +598,76 @@ PBD_TEST(PbdDiagnosticFile, MismatchBundleChecksEveryWriteAndFlush)
 	sink flush_failed;
 	flush_failed.flushed = false;
 	check(pbd::mismatch_bundle::write(flush_failed, 1, region_at).state == pbd::mismatch_bundle::status::partial);
+}
+
+PBD_TEST(PbdDiagnosticFile, ARowThatCannotBeBuiltCostsOnlyThatRow)
+{
+	const pbd::test::temporary_directory folder;
+	const auto path = folder.path / "replay-control.jsonl";
+	pbd::diagnostics::file log;
+	check(log.open(pbd::env::to_utf8(path)));
+	bool short_of_memory = true;
+	const auto row = [&]
+	{
+		if (short_of_memory)
+			throw std::bad_alloc();
+		return std::string("next\n");
+	};
+	check(!log.write_row(row));
+	short_of_memory = false;
+	check(log && log.write_row(row));
+	log.close();
+	std::ifstream in(path, std::ios::binary);
+	check(std::string(std::istreambuf_iterator<char>(in), {}) == "next\n");
+}
+
+PBD_TEST(PbdDiagnosticFile, RefusingATailKeepsTheLastSuccessfulMarker)
+{
+	for (const unsigned successful : {1u, 3u})
+	{
+		reset();
+		pbd::diagnostics::bounded_file<disk> output;
+		auto limits = std::make_shared<pbd::diagnostics::budget>();
+		check(output.open("rotate.jsonl", false, limits, 512));
+		const std::string row(96, 'x');
+		for (unsigned n = 0; n < 2 + successful; ++n)
+			check(output.write(row.data(), row.size()) == row.size());
+		disk::refused = "rotate.jsonl.tail.1";
+		check(!output.write(row.data(), row.size()));
+		check(disk::files["rotate.jsonl.stopped"].find("newest_tail=0") != std::string::npos);
+	}
+	reset();
+}
+
+PBD_TEST(PbdDiagnosticFile, PresentFramesRespectBothTheFileAndTheRemainingRun)
+{
+	reset();
+	auto limits = std::make_shared<pbd::diagnostics::budget>();
+	using output = pbd::diagnostics::bounded_file<disk>;
+	const std::string pixels(1280 * 720 * 4, 'p');
+	check(output::binary_room(*limits) == 4194176);
+	check(output::binary_room(*limits) < 1920 * 1080 * 4);
+	for (int index = 0; index < 3; ++index)
+	{
+		check(output::binary_room(*limits) >= pixels.size());
+		output image;
+		check(image.open("frames/present-" + std::to_string(index) + ".bin", false, limits));
+		check(image.write(pixels.data(), pixels.size()) == pixels.size());
+	}
+	check(output::binary_room(*limits) < pixels.size());
+}
+
+PBD_TEST(PbdDiagnosticFile, AnchorChecksTheWholeMappedBlockBeforeWriting)
+{
+	reset();
+	namespace dump = pbd::memory_dump;
+	auto limits = std::make_shared<pbd::diagnostics::budget>();
+	using output = pbd::diagnostics::bounded_file<disk>;
+	constexpr std::array<dump::range, 1> block{{{0x10000000, 0x10800000}}};
+	const auto mapped = [](std::uint32_t) { return true; };
+	const auto before = limits->remaining(4);
+	check(!dump::fits(block, output::binary_room(*limits), mapped));
+	check(!dump::fits(block, dump::record_offset(2048) - 1, mapped));
+	check(dump::fits(block, dump::record_offset(2048), mapped));
+	check(limits->remaining(4) == before && disk::files.empty());
 }

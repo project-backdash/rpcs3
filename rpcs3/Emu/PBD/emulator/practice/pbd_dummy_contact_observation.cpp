@@ -1,7 +1,6 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_steps.h"
-#include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
 #include "pbd_dummy_move_runtime.h"
 
 namespace movement = pbd::practice::movement;
@@ -32,6 +31,7 @@ void pbd::session_runtime::dummy_escapes::arm_wakeup()
 
 void pbd::session_runtime::contact_watch::watch_contact(u32 index)
 {
+	pbd::practice::dummy_move::note_crouch_reaction(move_bank.get());
 	const auto contacts = pbd::practice::dummy_move::take_contacts(move_bank.get());
 	const bool hit = std::exchange(dummy.hit, false);
 	guard_frame(contacts, hit);

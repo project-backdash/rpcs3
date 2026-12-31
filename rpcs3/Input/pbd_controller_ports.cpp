@@ -73,7 +73,7 @@ namespace pbd::pads
 	controller_ports::ports controller_ports::choose(const std::function<bool(u32 port)>& is_virtual)
 	{
 		for (auto& port : m_ports)
-			port.pad.reset();
+			port = {};
 		ports chosen;
 		for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; ++i)
 			if (!is_virtual(i) && g_cfg_input.player[i]->handler.get() != pad_handler::null)
@@ -131,15 +131,29 @@ namespace pbd::pads
 		else
 			m_locked_controller.clear();
 		const auto value = m_backend->poll(g_game_window_focused, false, m_locked_controller);
+		m_controller_asleep.store(m_backend->controller_asleep(), std::memory_order_release);
 		const auto second = m_ports[1].pad ? m_backend->poll_second(g_game_window_focused) : pbd::controllers::state{};
-		// The HUD button's word goes out whole, once both controllers are read: a replay reading it between the two would see an
+		// The menu and HUD words each go out whole, once both controllers are read: a replay reading it between the two would see an
 		// Up held on the second as let go, and its next read as a fresh press.
+		m_backend->publish_buttons();
 		const auto dpad = m_backend->dpad();
 		pbd::controllers::settings::dpad_word().store(dpad, std::memory_order_release);
 		// The spectator overlay reads the same physical buttons as the in-game menu.
 		if (watcher)
 			watcher->publish(pbd::controllers::settings::menu_word().load(std::memory_order_acquire), dpad);
 		apply_reports({value, second});
+	}
+
+	void controller_ports::release()
+	{
+		// Unlike a normal button-up, losing input also cancels unread taps for every reader.
+		std::lock_guard lock(pad::g_pad_mutex);
+		for (auto& port : m_ports)
+		{
+			port.taps = {};
+			if (port.pad)
+				feed_pad(port.pad, {}, 0);
+		}
 	}
 
 	void controller_ports::apply_reports(const std::array<pbd::controllers::state, 2>& reports)
@@ -164,11 +178,11 @@ namespace pbd::pads
 		return nullptr;
 	}
 
-	u16 controller_ports::read_taps(input_taps::reader reader, const Pad& pad)
+	std::optional<u16> controller_ports::read_taps(input_taps::reader reader, const Pad& pad)
 	{
 		if (auto* port = find(pad))
 			return port->taps.read(reader, pbd::steady_us());
-		return 0;
+		return std::nullopt;
 	}
 
 	void controller_ports::game_read(const Pad& pad)

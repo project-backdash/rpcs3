@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Emu/PBD/core/rollback/pbd_undo_restore.h"
+
 #include "Emu/PBD/emulator/rollback/pbd_callback_presence.h"
 #include "Emu/PBD/emulator/rollback/pbd_tick_history.h"
 #include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
@@ -13,6 +15,7 @@
 #include "Emu/PBD/core/replay/pbd_replay_pacing.h"
 
 #include <functional>
+#include <thread>
 #include <vector>
 
 namespace pbd::session_runtime
@@ -27,10 +30,10 @@ namespace pbd::session_runtime
 			// Copied when the writer starts; the setup fixed them before that.
 			struct settings_copy
 			{
-				bool session_enabled = false, quiet = false, tick = false;
+				bool session_enabled = false, quiet = false, tick = false, optional_trace = false, trace_missing = false;
 				u32 menu_hash_mask = 0;
 				u32 end_index = 0; // the boundary a replay ends at; 0 = none
-				std::filesystem::path directory;
+				const std::filesystem::path& directory; // Fixed by the engine until this writer has joined.
 				session_clock::time_point origin;
 			} settings;
 			// Shared with running threads, and readable at any time: atomics, and types with a lock or a queue of their own.
@@ -55,6 +58,7 @@ namespace pbd::session_runtime
 			// `request` and waits, so they may be read from a new `request` until `ack` names it.
 			struct rewind_view
 			{
+				pbd::undo_restore::writer_pause& pause;
 				const std::atomic<u32>& request;
 				std::atomic<u32>& ack;
 				const u32& to;
@@ -78,12 +82,10 @@ namespace pbd::session_runtime
 				pbd::diagnostic_output& ticks;
 			} files;
 
-			// The battle flag of the owner's latest published boundary, read from its history rather than from the last row
-			// written, so it stays current after trace output stops.
+			// The owner copies the battle flag at publication. A rolling history can reuse the slot during this read.
 			bool published_battle() const noexcept
 			{
-				const u32 through = rows.published.load(std::memory_order_acquire);
-				return settings.session_enabled && through && rows.contains(through - 1) && rows.match_at(through - 1) != 0;
+				return settings.session_enabled && rows.published_battle.load(std::memory_order_acquire);
 			}
 			u64 now_ns() const noexcept
 			{
@@ -91,11 +93,14 @@ namespace pbd::session_runtime
 			}
 		} data;
 		std::function<void()> fail_output;
+		// Only a final drain may read the owner's unfinished match.
+		std::function<void(bool ending)> drain_summaries;
 		// Tells the other PC. It comes before every record of the end: the host may end the process once it reads one.
 		std::function<void(u32)> announce_end;
 		std::function<void(u32)> publish_end;
 		// Asks the host to end a stalled game (game_stall_timeout); true once a stop record exists, whichever watch wrote it.
-		std::function<bool(u64)> stall_stop;
+		std::function<bool(u64, const std::function<bool()>&)> stall_stop;
+		std::function<std::optional<pbd::peer_recovery::status>(const pbd::peer_recovery::state&)> capture_health = &pbd::peer_recovery::state::try_get;
 		u32 written = 0;
 		u64 completed = 0, injected_total = 0;
 		pbd::diagnostic_output health;
@@ -103,28 +108,40 @@ namespace pbd::session_runtime
 		u64 health_sequence = 0, health_next_ns = 0;
 		u64 health_network_sequence = ~u64{0};
 		pbd::session_health::activity health_activity;
-		pbd::session_health::quiet_clock freeze_quiet;
+		pbd::session_health::quiet_clock freeze_quiet, stall_quiet;
 		pbd::freeze_probe::stall_records freeze_stalls;
 		// freeze-probe.txt: the first stall creates it and each later stall appends its own record.
 		pbd::diagnostics::file freeze_file;
-		bool output_bad = false, stall_stopped = false;
+		bool output_bad = false, tick_failed = false, stall_stopped = false;
 		bool health_network_lock_busy = false;
 		pbd::session_runtime::boundary_diagnostic last_diagnostic{};
 		u64 diagnostic_next_ns = 0, stop_next_ns = 0;
 
 		// The launcher ends the process 2 s after it wrote the file, so the session must learn of it long before that.
 		void look_for_stop() noexcept;
-		void run();
+		// What the stall watch judges, read now; the caller supplies both clocks.
+		pbd::session_health::stall_facts look_at_stall(u64 now_ns, u64 now_us);
+		// Ends a game stalled at this time.
+		void check_stall(u64 now_ns, u64 now_us);
+		using watch_launcher = std::function<std::jthread(std::function<void(std::stop_token)>)>;
+		void run(const std::function<void()>& wait_for_watch = []
+				 {
+					 std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				 },
+			const watch_launcher& launch = {});
 		bool write_row(u32 index, const char* partial_reason, const pbd::session_runtime::trace_snapshot* captured = nullptr);
 
 	private:
 		void refresh_diagnostic();
+		bool observe_quiet(pbd::session_health::quiet_clock& clock, u64 now_ns) const;
+		void watch_step();
 		bool disposable() const noexcept;
+		bool allow_tick_failure();
 		bool write_tick_row(u32 index, const update_sample& row, const char* partial_reason, bool battle, const tick_sample* captured = nullptr);
 		bool rewind_rows(u32 rewind_request);
 		bool write_end(u32 reason);
 		// observe_health() writes the health rows and, after a stall, the freeze record.
-		void observe_health();
+		void observe_health(bool opening = false) noexcept;
 		// A steady clock stamp on the session's axis (data.now_ns); 0 for none or before the session began.
 		u64 session_ns(u64 steady_ns) const;
 		void dump_freeze(u64 now_ns, u64 last);

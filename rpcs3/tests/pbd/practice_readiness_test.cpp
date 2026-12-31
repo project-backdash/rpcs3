@@ -1,33 +1,39 @@
 #include "pbd_test.h"
-#include "test_switches.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/practice/pbd_practice_presentation.h"
 #include "Emu/PBD/core/practice/pbd_move_readiness.h"
 #include "Emu/PBD/core/practice/pbd_practice_frame_calculator.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_frame_observer.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_native.h"
 
 #include <map>
+#include <memory>
 #include <optional>
 
-PBD_TEST(PbdPracticeReadiness, FullDiagnosticBufferPreservesLiveFrameData)
+PBD_TEST(PbdPracticeReadiness, SavedFrameStatePreservesWhiffAndReadiness)
 {
 	using pbd::test::check;
-	const pbd::test::test_switches switches{{"PBD_PRACTICE_REWIND", "1"}, {"PBD_PRACTICE_REWIND_QUIET", "0"}};
-	pbd::practice::native::frame_observer state;
+	namespace native = pbd::practice::native;
+	native::frame_state state;
+	state.generation = 42;
+	state.counter = 100;
 	state.attacks.boundary(100);
 	state.attacks.commit(0, 7, 10, true, 12);
 	pbd::practice::frames::readiness_reading reading;
 	reading.free = 21;
 	state.calculator.commit_reading(0, 7, 100, 1, reading, true, 12, 10);
 	state.windows[0] = {7, 20, 30};
-	state.references[0].startup = 10;
-	for (unsigned i = 0; i < 80; ++i)
-		state.observe(0xf07a4, 0, 0, 20, 30, 0x8001);
-	check(state.observation_count == state.observations.size());
-	check(state.observations[62].pc == 0xf07a4 && state.observations[63].pc == 0);
+	const auto previous = native::frame_save();
+	check(previous);
+	native::frame_restore(std::make_shared<native::frame_state>(state));
+	const auto saved = native::frame_save();
+	native::frame_restore(previous);
+	check(saved && saved->generation == 42 && saved->counter == 100);
+	state = *saved;
 	check(state.attacks.latest[0].move == 7 && state.attacks.latest[0].startup == 10);
 	check(state.calculator.latest[0].move == 7 && state.calculator.latest[0].ready == 120);
-	check(state.windows[0].move == 7 && state.windows[0].start == 20 && state.windows[0].end == 30 && state.references[0].startup == 10);
+	check(state.windows[0].move == 7 && state.windows[0].start == 20 && state.windows[0].end == 30);
 	for (unsigned frame = 101; frame <= 119; ++frame)
 		state.attacks.boundary(frame);
 	state.attacks.actionable(0, 7, 20);
@@ -216,6 +222,25 @@ namespace
 	}
 } // namespace
 
+PBD_TEST(PbdPracticeReadiness, FullCommandListFitsAndOverflowDeclinesTheReading)
+{
+	for (const u32 count : {512u, 513u})
+	{
+		move_bank_model data;
+		data.words[data.bank + pbd::moveset_field::cancels + 4] = 600;
+		const u32 move = data.attack(2, 1200);
+		for (u32 i = 1; i <= count; ++i)
+			data.command(0x2002, 3, i, 600 + i, 0x50);
+		data.end(0x8001, 1199, 1200);
+		pbd::test::counted_allocations = 0;
+		pbd::test::counting_allocations = true;
+		const auto result = free_of(data.read(move));
+		pbd::test::counting_allocations = false;
+		check(!pbd::test::counted_allocations);
+		check(result == (count == 512 ? std::optional<u32>(1199) : std::nullopt));
+	}
+}
+
 PBD_TEST(PbdPracticeReadiness, AMoveIsFreeWhereItsEndCommandOpens)
 {
 	move_bank_model data;
@@ -308,7 +333,7 @@ PBD_TEST(PbdPracticeReadiness, ReaderGuardFlagsAndProperty)
 	check(free_of(data.read(ended)) == 41u, "an end into a guarding part is free on the part's first frame");
 }
 
-PBD_TEST(PbdPracticeReadiness, OnlyA401HandOverKeepsTheCursor)
+PBD_TEST(PbdPracticeReadiness, A401HandOverKeepsTheCursorAndAPlainOneRestarts)
 {
 	move_bank_model data;
 	// 0x401 hands over to a twin of the same animation and keeps the cursor: the twin goes on from cursor 13.
@@ -477,7 +502,7 @@ PBD_TEST(PbdPracticeReadiness, ACrumpleEndsWhereItsFallStarts)
 	// a part that can guard; without it the 0x401 hand-over on cursor 50 goes on in a falling twin of the same animation.
 	move_bank_model data;
 	const u32 crumple = data.move(27, 90, 0x842);
-	data.command(0x00004000, 28, 20, 22, 0x50, move_bank_model::tag, move_bank_model::plain, 22);
+	data.command(0x00400000, 28, 20, 22, 0x50, move_bank_model::tag, move_bank_model::plain, 22);
 	data.automatic(29, 50, move_bank_model::always, move_bank_model::extra_401);
 	data.end(0x8001, 90);
 	const u32 guard = data.move(28, 20, 0x1052);
@@ -491,6 +516,17 @@ PBD_TEST(PbdPracticeReadiness, ACrumpleEndsWhereItsFallStarts)
 	check(reading->path_count == 1 && reading->path[0] == collapse, "the falling twin is the plain path");
 	const auto own = data.read(crumple, 1, contact::hit, false);
 	check(own && own->state == ready_state::down && own->free == 90u, "only a reaction is a stun; otherwise it reads to the floor");
+
+	// A late commit at cursor 3 on tick 102 puts the first guard at 122, even without taking the break.
+	for (u32 now : {121u, 122u})
+	{
+		calculator frames;
+		frames.commit_reading(0, 130, 90, 1, {}, true);
+		frames.applied_contact(0, contact::hit, 100);
+		frames.commit_reading(1, crumple, 102, 3, data.read(crumple, 3, contact::unavailable, frames.reacting(1, 102)), false);
+		frames.applied_contact(0, contact::hit, now);
+		check(frames.latest[0].starts_combo() == (now == 122));
+	}
 }
 
 PBD_TEST(PbdPracticeReadiness, AStunWithoutABreakIsAKnockdown)
@@ -504,7 +540,7 @@ PBD_TEST(PbdPracticeReadiness, AStunWithoutABreakIsAKnockdown)
 	data.end(0x8004, 70);
 	const auto fall = data.read(stagger, 1, contact::hit, true);
 	check(fall && fall->state == ready_state::down && fall->free == 70u && !fall->escape, "no break: the fall is a knockdown");
-	// A reaction whose own property sets the down bits before the hand-over is falling already: a knockdown too.
+	// A break available before the property sets the down bits still gives an escape from stun.
 	const u32 falling = data.move(56, 80, 0x842);
 	data.property(falling, 34, 0x8073, 0x74020000);
 	data.command(0x00004000, 57, 20, 22, 0x50, move_bank_model::tag);
@@ -513,7 +549,46 @@ PBD_TEST(PbdPracticeReadiness, AStunWithoutABreakIsAKnockdown)
 	data.move(57, 20, 0x1052);
 	data.end(0x8001, 20);
 	const auto knocked = data.read(falling, 1, contact::hit, true);
-	check(knocked && knocked->state == ready_state::down && knocked->free == 70u, "down bits a property sets make it a knockdown");
+	check(knocked && knocked->state == ready_state::stun && knocked->free == 70u && knocked->escape == 21u, "the break comes before the down bits a property sets");
+}
+
+// Few of the game's falling reactions have this break. It is found in their data, so there is no list of them to keep.
+PBD_TEST(PbdPracticeReadiness, ABreakOutOfAFallingReactionIsStillAChanceToGuard)
+{
+	// A body crumple can carry a fall's flags from its first frame. Forward on 20 to 22 breaks it all the same.
+	enum class way_out
+	{
+		guard,
+		tech,
+		none
+	};
+	for (auto way : {way_out::guard, way_out::tech, way_out::none})
+	{
+		move_bank_model data;
+		const u32 reaction = data.move(27, 80, 0x7402);
+		if (way != way_out::none)
+			data.command(0x00400000, 28, 20, 22, 0x50, way == way_out::guard ? move_bank_model::tag : move_bank_model::side, move_bank_model::plain, 22);
+		data.end(0x8004, 0, 0);
+		data.move(28, 20, way == way_out::guard ? 0x1052 : 0x40a000);
+		data.end(0x8001, 20);
+		const bool breaks = way == way_out::guard;
+		const auto reading = data.read(reaction, 1, contact::hit, true);
+		check(reading && reading->free == 81u && reading->state == (breaks ? ready_state::stun : ready_state::down));
+		check(reading->escape.has_value() == (way != way_out::none));
+		for (u32 later : {21u, 22u, 48u})
+		{
+			using namespace pbd::practice::frames;
+			calculator frames;
+			frames.commit_reading(0, 130, 90, 1, plain_reading(40), true);
+			frames.applied_contact(0, contact::hit, 100, outcome_label::knockdown);
+			frames.commit_reading(1, reaction, 101, 1, reading, false);
+			const auto& shown = frames.latest[0];
+			const auto text = advantage_text(shown, label_text(shown.label)).text;
+			check((text.find("Crumple (") != text.npos) == breaks && (text.find("KND") != text.npos) == !breaks);
+			frames.applied_contact(0, contact::hit, 100 + later);
+			check(frames.latest[0].starts_combo() == (breaks && later > 22));
+		}
+	}
 }
 
 PBD_TEST(PbdPracticeReadiness, AFallNamesItsFastestTech)
@@ -530,6 +605,22 @@ PBD_TEST(PbdPracticeReadiness, AFallNamesItsFastestTech)
 	check(reading->escape == 68u && reading->escape_target == roll && reading->routes[0].close == 44u,
 		"the buffered tech executes on 43 and adds the roll's own walk");
 	check(reading->path_count == 1 && reading->path[0] == move_bank_model::record(move_bank_model::lying), "the lying pose is the plain path");
+}
+
+PBD_TEST(PbdPracticeReadiness, ASecondRollWindowExtendsTheDeadlineButNotTheEarliestRecovery)
+{
+	for (bool reversed : {false, true})
+	{
+		move_bank_model data;
+		const u32 falling = data.move(30, 60, 0x6000);
+		for (const u32 at : {reversed ? 40u : 30u, reversed ? 30u : 40u})
+			data.command(0x0003, 31, at, at, 0xd0, move_bank_model::side, move_bank_model::plain, at);
+		data.end(0x8004, 52);
+		data.move(31, 30);
+		data.end(0x8001, 25);
+		const auto reading = data.read(falling, 1, contact::hit, true);
+		check(reading && reading->route_count == 1 && reading->escape == 55u && reading->routes[0].close == 41u);
+	}
 }
 
 PBD_TEST(PbdPracticeReadiness, TheFourFastestWaysOutAreKept)
@@ -599,7 +690,7 @@ PBD_TEST(PbdPracticeReadiness, ReaderAttackInputsNotEscapes)
 	data.command(0x00004000, 28, 12, 20, 0x50);
 	data.end(0x8004, 30);
 	const auto escape = data.read(reaction, 1, contact::hit, true);
-	check(escape && escape->state == ready_state::down && escape->free == 30u && escape->escape == 13u, "the same input in a reaction is an escape");
+	check(escape && escape->state == ready_state::stun && escape->free == 30u && escape->escape == 13u, "the same input in a reaction is an escape");
 	const u32 counter = data.move(36, 50);
 	data.command(0x00004000, 2, 12, 20, 0x50);
 	data.end(0x8004, 30);
@@ -653,6 +744,36 @@ PBD_TEST(PbdPracticeReadiness, OnlyAMoveWithAnAttackWindowIsAnAttack)
 	data.command(0x2002, 2, 12, 20, 0x50);
 	data.end(0x8001, 30);
 	check(data.read(hit) && !data.read(hit)->own, "a window makes it an attack");
+}
+
+PBD_TEST(PbdPracticeReadiness, AHoldNeedsItsPartner)
+{
+	namespace field = pbd::actor_field;
+	constexpr u32 actor = 0x1000, opponent = 0x2000, move = 0x3000;
+	u32 level = 0x0a00, queued = 0, running = 0, partner = 0;
+	const auto word = [&](u32 at)
+	{
+		return at == move + pbd::move_field::hit_level ? level : 0u;
+	};
+	const auto half = [&](u32 at)
+	{
+		return at == actor + field::queued_class ? queued : at == actor + field::move_class ? running :
+		                                                at == opponent + field::move_class  ? partner :
+		                                                                                      0u;
+	};
+	const auto holds = [&](u32 next, u32 last, u32 other)
+	{
+		queued = next;
+		running = last;
+		partner = other;
+		return pbd::move_list::holds_opponent(actor, opponent, move, word, half);
+	};
+	check(holds(0x1ad6, 0x80, 0x1f57) && holds(0x1ad6, 0x80, 0x80), "a pair, whichever half is entered first");
+	check(holds(0x80, 0x1ad6, 0x1f57) && holds(0x401, 0x1ad6, 0x1f57), "the next part of the same hold");
+	check(!holds(0x213, 0x80, 0x80) && !holds(0x80, 0x80, 0x80), "a step with the level of a hold");
+	check(!holds(0x80, 0x80, 0x1f57) && !holds(0x80, 0x1ad6, 0x182), "a hold that is over");
+	level = 0x217;
+	check(!holds(0x1ad6, 0x1ad6, 0x1f57), "a strike");
 }
 
 PBD_TEST(PbdPracticeReadiness, AHitLevelReadsAsItsName)
@@ -1043,6 +1164,80 @@ PBD_TEST(PbdPracticeReadiness, AWhiffShowsItsRecoveryThroughBothBranches)
 		"and which one was taken");
 }
 
+PBD_TEST(PbdPracticeReadiness, AReactionTellsWhereItsFighterCanGuard)
+{
+	move_bank_model data;
+	const u32 stagger = data.move(20, 55);
+	data.property(stagger, 38, 0x8066, 0x10000);
+	data.end(0x8001, 43);
+	const auto hit = data.read(stagger, 1, contact::unavailable, true);
+	check(hit && hit->free == 43u && hit->guard == 38u, "a stagger can guard before it is free");
+	check(!data.read(stagger)->guard, "a move the fighter entered itself has no such frame");
+	check(!data.read(stagger, 39, contact::unavailable, true)->guard, "a frame passed before the entry cursor does not count");
+	const u32 late = data.move(21, 55);
+	data.property(late, 43, 0x8066, 0x10000);
+	data.end(0x8001, 43);
+	check(!data.read(late, 1, contact::unavailable, true)->guard, "a guard that comes with the free frame is no second number");
+	const u32 off = data.move(22, 55);
+	data.property(off, 20, 0x8066, 0);
+	data.end(0x8001, 43);
+	check(!data.read(off, 1, contact::unavailable, true)->guard, "a property that switches it off gives no guard");
+	// The first part of a reaction can hand over to the one that opens the guard.
+	const u32 first = data.move(23, 10);
+	data.automatic(20, 10);
+	data.end(0x8001, 10);
+	const auto handed = data.read(first, 1, contact::unavailable, true);
+	check(handed && handed->guard == 48u && handed->free == 53u, "the frames of the parts add up");
+}
+
+namespace
+{
+	// Ganryu's u/f+1 on a crouching fighter: it hits on cursor 18 and is free on 43; the stagger can guard from its cursor
+	// 38 and is free on 43.
+	void stagger_setup(calculator& sample)
+	{
+		sample.commit_reading(1, 900, 1, 1, plain_reading(1), false);
+		sample.commit_reading(0, 140, 100, 1, plain_reading(43), true, 19, 18);
+		sample.applied_contact(0, contact::hit, 117);
+		auto stagger = plain_reading(43);
+		stagger.guard = 38;
+		sample.commit_reading(1, 240, 118, 1, stagger, false);
+	}
+} // namespace
+
+PBD_TEST(PbdPracticeReadiness, AStaggerShowsWhereItCanBlockBesideItsAdvantage)
+{
+	calculator sample;
+	stagger_setup(sample);
+	check(sample.latest[0].advantage == 18 && sample.latest[0].guard_advantage == 12, "+18 to act, +12 to block");
+	check(!sample.latest[0].defender_chooses && !sample.latest[0].alternative, "it is no choice of a branch");
+	check(pbd::practice::frames::advantage_text(sample.latest[0]).text == "+18 (block +12)", "both numbers are shown");
+	// The attacker is free on 142, so its next attack shows cursor 1 on 143. Startup 12 lands on 154, the stagger's cursor
+	// 37; startup 13 lands on 38, where it is blocked.
+	check(sample.latest[0].attacker_ready == 142 && sample.latest[0].defender_guard == 154, "the last frame that cannot be blocked");
+	sample.commit_reading(0, 141, 130, 1, plain_reading(2, ready_state::stance), false);
+	check(sample.latest[0].advantage == 29 && sample.latest[0].guard_advantage == 23, "a cancel moves both numbers");
+	check(pbd::practice::frames::advantage_text(sample.latest[0]).text == "+29 (block +23)", "the word gives way to the numbers");
+	calculator blocked;
+	blocked.commit_reading(1, 900, 1, 1, plain_reading(1), false);
+	blocked.commit_reading(0, 140, 100, 1, plain_reading(43), true, 19, 18);
+	blocked.applied_contact(0, contact::block, 117);
+	auto guard = plain_reading(54);
+	guard.guard = 10;
+	blocked.commit_reading(1, 241, 118, 1, guard, false);
+	check(blocked.latest[0].advantage == 29 && pbd::practice::frames::advantage_text(blocked.latest[0]).text == "+29 (block -16)",
+		"a block can be long and still guard at once");
+	calculator late;
+	stagger_setup(late);
+	late.applied_contact(0, contact::hit, 155, pbd::practice::frames::outcome_label::none, 0x0217, true);
+	check(late.latest[0].blockable, "a hit after that is marked");
+	late.applied_contact(0, contact::hit, 170);
+	check(!late.latest[0].blockable, "the mark belongs to its contact alone");
+	stagger_setup(sample);
+	sample.applied_contact(0, contact::hit, 150);
+	check(!sample.latest[0].guard_advantage && !sample.latest[0].defender_guard, "the next contact starts without them");
+}
+
 PBD_TEST(PbdPracticeReadiness, AnAdvantageReadsAsTheFrameDataShowsIt)
 {
 	using pbd::practice::frames::advantage_text;
@@ -1137,6 +1332,7 @@ PBD_TEST(PbdPracticeReadiness, AMoveEndsWhereItsOwnCommandsFreeTheFighter)
 	check(at(6) == 40u, "an always-true automatic transition hands over to the next move, which starts at cursor 1 on the following frame");
 	check(at(8) == 19u, "a conditional automatic transition is left out");
 	check(at(9) == 26u, "an automatic transition with extra transition data is left out");
+	check(!pbd::move_data::stance_of(0, 0x8011, [](u32) { return ~0u; }));
 	check(at(10) == 30u && !at(11), "an alias counts as neutral only when it names the standing or crouching record");
 	check(at(12) == 40u, "an end window after the animation's last frame ends at the last frame");
 	check(!at(13), "a move that keeps chaining into moves gives no value");

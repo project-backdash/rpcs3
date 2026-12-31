@@ -14,12 +14,13 @@ namespace pbd::session_runtime
 		lobby_session lobby;
 		u16 raw;
 		const u32 source;
-		const u16 physical;
+		u16 physical;
 		bool selector_runs = false, selector_owns = false, selector_hidden = false;
+		pbd::hidden_selection::selection_pass selection{};
 
 		u16 run();
 		bool steer_selection();
-		void filter_leave_chord();
+		void filter_leave_chord(bool settings);
 		std::optional<pbd::costume_select::card> sample_costume(bool expired);
 		bool sample_selection_timer();
 	};

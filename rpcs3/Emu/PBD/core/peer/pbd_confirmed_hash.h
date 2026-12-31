@@ -6,7 +6,6 @@
 #include <optional>
 #include <string>
 #include <cstdint>
-#include <vector>
 
 namespace pbd::confirmed_hash
 {
@@ -83,59 +82,91 @@ namespace pbd::confirmed_hash
 		// Notes the regions of `tick` that both sides read and that agree, also when another region was unread.
 		void agree(std::uint32_t tick, std::uint32_t mask, const std::array<std::uint64_t, 3>& local, const std::array<std::uint64_t, 3>& remote) noexcept
 		{
-			m_newest = std::max(m_newest, tick);
 			for (std::uint32_t k = 0; k < 3; ++k)
 				if ((mask >> k) & 1u && local[k] != unread_region && local[k] == remote[k])
 					m_agreed[k] = std::max<std::int64_t>(m_agreed[k], tick);
 		}
-		void differ(const comparison& compared)
+		// Advance only when the report closes the same late ticks in the receiver.
+		void checked(std::uint32_t tick) noexcept
 		{
-			m_newest = std::max(m_newest, compared.tick);
-			m_open.push_back(compared);
+			m_newest = std::max(m_newest, tick);
+		}
+
+		void differ(const comparison& compared) noexcept
+		{
+			// Each tick is admitted once. When full the oldest tick is beyond late admission, so any
+			// future agreement in a region will supersede its whole older run.
+			if (m_count == m_open.size())
+			{
+				auto& oldest = *std::min_element(m_open.begin(), m_open.end(), [](const auto& a, const auto& b) { return a.tick < b.tick; });
+				for (std::uint32_t k = 0; k < 3; ++k)
+					if ((standing(oldest) >> k) & 1u)
+						m_older[k].add(oldest, m_agreed[k]);
+				oldest = compared;
+			}
+			else
+				m_open[m_count++] = compared;
 		}
 		bool empty() const noexcept
 		{
-			return m_open.empty();
+			return !m_count && std::none_of(m_older.begin(), m_older.end(), [](const auto& region) { return region.reports; });
 		}
-		// Gives `overtaken` the differences whose regions all agreed at a later tick. Returns the oldest difference of a region
-		// that lasted and is still there. Only ticks whose reports have all come, or can come no more, count towards that: an
-		// agreement among them that arrives late is always heard first.
+		// A later agreement cancels all older evidence for that region. Only differences that can
+		// no longer be split by an arriving agreement count towards the decision.
 		template <typename Overtaken>
-		std::optional<comparison> lasting(Overtaken overtaken)
+		std::optional<comparison> lasting(Overtaken overtaken, std::array<std::optional<std::uint32_t>, 3>* candidates = nullptr)
 		{
-			std::erase_if(m_open, [&](const comparison& differing)
-				{
-					if (standing(differing))
-						return false;
-					overtaken(differing);
-					return true;
-				});
-			const comparison* oldest = nullptr;
+			if (empty())
+				return {};
+			std::uint32_t kept = 0;
+			for (std::uint32_t i = 0; i < m_count; ++i)
+			{
+				if (!standing(m_open[i]))
+					overtaken(m_open[i]);
+				else
+					m_open[kept++] = m_open[i];
+			}
+			m_count = kept;
+			std::optional<comparison> oldest;
 			for (std::uint32_t k = 0; k < 3; ++k)
 			{
-				const comparison* first = nullptr;
-				std::uint32_t last = 0, reports = 0;
-				for (const comparison& differing : m_open)
+				auto& prior = m_older[k];
+				if (prior.reports && m_agreed[k] >= prior.last)
 				{
-					if (!((standing(differing) >> k) & 1u) || m_newest - differing.tick < late_ticks)
-						continue;
-					if (!first || differing.tick < first->tick)
-						first = &differing;
-					last = std::max(last, differing.tick);
-					++reports;
+					overtaken(prior.first);
+					prior = {};
 				}
-				if (first && last - first->tick >= lasting_ticks && reports >= lasting_reports && (!oldest || first->tick < oldest->tick))
-					oldest = first;
+				auto region = prior;
+				if (candidates && prior.reports)
+					(*candidates)[k] = prior.first.tick;
+				for (std::uint32_t i = 0; i < m_count; ++i)
+				{
+					const auto& differing = m_open[i];
+					if (!((standing(differing) >> k) & 1u))
+						continue;
+					if (candidates && (!(*candidates)[k] || differing.tick < *(*candidates)[k]))
+						(*candidates)[k] = differing.tick;
+					if (m_newest - differing.tick >= late_ticks)
+						region.add(differing, m_agreed[k]);
+				}
+				if (region.reports >= lasting_reports && region.last - region.first.tick >= lasting_ticks &&
+					(!oldest || region.first.tick < oldest->tick))
+					oldest = region.first;
 			}
-			return oldest ? std::optional<comparison>(*oldest) : std::nullopt;
+			return oldest;
 		}
-		// Gives every difference still open to `passed` and forgets it.
+		// Older runs retain one representative per region for the log.
 		template <typename Passed>
 		void clear(Passed passed)
 		{
-			for (const comparison& differing : m_open)
-				passed(differing);
-			m_open.clear();
+			for (std::uint32_t i = 0; i < m_count; ++i)
+				passed(m_open[i]);
+			for (const auto& prior : m_older)
+				if (prior.reports)
+					passed(prior.first);
+			m_count = m_newest = 0;
+			m_older = {};
+			m_agreed.fill(-1);
 		}
 
 	private:
@@ -151,7 +182,23 @@ namespace pbd::confirmed_hash
 
 		std::array<std::int64_t, 3> m_agreed{-1, -1, -1}; // the newest tick at which each region agreed
 		std::uint32_t m_newest = 0;                       // the newest compared tick
-		std::vector<comparison> m_open;
+		struct run
+		{
+			comparison first{};
+			std::uint32_t last = 0, reports = 0;
+			void add(const comparison& value, std::int64_t agreed) noexcept
+			{
+				if (agreed >= last)
+					reports = 0;
+				if (!reports || value.tick < first.tick)
+					first = value;
+				last = std::max(last, value.tick);
+				++reports;
+			}
+		};
+		std::array<run, 3> m_older{};
+		std::array<comparison, 2 * late_ticks> m_open{};
+		std::uint32_t m_count = 0;
 	};
 
 	std::string mismatch_row(std::uint32_t session, std::uint32_t role, const comparison& compared, std::string_view cpu);

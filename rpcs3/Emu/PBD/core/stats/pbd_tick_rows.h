@@ -5,9 +5,10 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 
-// One row per confirmed tick: both fighters as the tick left them, plus the match facts of that tick. It holds the raw
+// One row per readable confirmed tick: both fighters as the tick left them, plus the match facts of that tick. It holds the raw
 // fields later counting needs (positions, the move and where it is in it, state and guard, life, input as the game
 // applied it, the moveset identity), so a question asked later is answered from the rows instead of playing the game
 // again. Every field is a copy of guest memory; nothing is derived except the move's index in its table.
@@ -44,43 +45,37 @@ namespace pbd::tick_rows
 	// A whole row; `facts` are the frame counter, the phase word and the two words read beside it, and the ground distance.
 	row make(u32 tick, std::span<const u32, fact_words> facts, std::span<const std::array<u32, fighter_words>, 2> fighters);
 
-	struct sampled_row
-	{
-		row values;
-		bool complete = true; // false when a fighter or a match fact could not be read
-	};
 	// The row of `tick`, which has just run: both fighters' actors and movesets and the match facts.
-	// `read(address, out, bytes)` copies guest memory and returns whether it could. What it could not is all ones, except for a
-	// whole fighter, who is all zeros.
+	// `read(address, out, bytes)` copies guest memory and returns whether it could. A null moveset is a value the game
+	// supplied. A nonzero pointer whose header is gone leaves the tick without a row, as does any other failed read.
 	template <typename Read>
-	sampled_row sample(u32 tick, Read read)
+	std::optional<row> sample(u32 tick, Read read)
 	{
-		sampled_row out;
 		std::array<std::array<u32, fighter_words>, 2> fighters{};
 		for (u32 side = 0; side < 2; ++side)
 		{
 			std::array<u8, actor_bytes> actor{};
 			std::array<u8, moveset_header_bytes> own{}, running{};
 			if (!read(pbd::replay_memory::actors + side * actor_bytes, actor.data(), actor_bytes))
-			{
-				out.complete = false;
-				continue;
-			}
+				return std::nullopt;
 			const u32 own_set = be32(actor.data() + pbd::actor_field::moveset), move_set = be32(actor.data() + pbd::actor_field::move_moveset);
-			const bool own_read = own_set && read(own_set, own.data(), moveset_header_bytes);
-			const bool running_read = move_set && read(move_set, running.data(), moveset_header_bytes);
-			fighters[side] = fighter(actor.data(), own_read ? own.data() : nullptr, running_read ? running.data() : nullptr);
+			const u8* const own_header = own_set && read(own_set, own.data(), moveset_header_bytes) ? own.data() : nullptr;
+			// A move from the fighter's own set runs from the header just read.
+			const u8* const running_header = move_set == own_set                                               ? own_header :
+			                                 move_set && read(move_set, running.data(), moveset_header_bytes) ? running.data() :
+			                                                                                                    nullptr;
+			if ((own_set && !own_header) || (move_set && !running_header))
+				return std::nullopt;
+			fighters[side] = fighter(actor.data(), own_header, running_header);
 		}
 		std::array<u8, fact_words * 4> bytes;
-		bytes.fill(0xff);
-		const bool counter_read = read(ground_distance, bytes.data(), 8), phase_read = read(phase, bytes.data() + 8, 12);
-		out.complete = out.complete && counter_read && phase_read;
+		if (!read(ground_distance, bytes.data(), 8) || !read(phase, bytes.data() + 8, 12))
+			return std::nullopt;
 		const auto word = [&bytes](u32 i)
 		{
 			return be32(bytes.data() + 4 * i);
 		};
 		const std::array<u32, fact_words> facts{word(1), word(2), word(3), word(4), word(0)};
-		out.values = make(tick, facts, fighters);
-		return out;
+		return make(tick, facts, fighters);
 	}
 } // namespace pbd::tick_rows

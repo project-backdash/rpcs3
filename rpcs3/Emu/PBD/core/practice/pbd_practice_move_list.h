@@ -35,6 +35,8 @@ namespace pbd::practice::move_list_view
 		std::vector<row> rows;
 		// The ids that are on, ascending.
 		std::vector<u32> chosen;
+		// Whether Cross changed them. A slot or a reaction keeps what it had when the list was only looked at.
+		bool changed = false;
 		// The highlighted row (never a category title while a move exists) and the first row shown.
 		u32 focus = 0, first = 0;
 
@@ -64,6 +66,10 @@ namespace pbd::practice::move_list_view
 		// Keeps the highlighted row in view, with its category title when that fits.
 		void scroll();
 		// The name of the one move on, for a menu value.
+		bool can_apply() const noexcept
+		{
+			return changed && chosen.size() <= max_chosen;
+		}
 		std::string chosen_name() const;
 	};
 } // namespace pbd::practice::move_list_view

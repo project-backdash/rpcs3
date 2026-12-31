@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Emu/PBD/core/replay/pbd_replay_viewer_controller.h"
+#include "Emu/PBD/core/replay/pbd_replay_viewer_model.h"
 #include "Emu/PBD/core/display/pbd_watch_view.h"
 
 namespace pbd::replay_viewer
@@ -47,6 +47,7 @@ namespace pbd::replay_viewer
 
 		void store(const snapshot& s) noexcept;
 		snapshot load() const noexcept;
+		bool blocks_mouse_binding(bool viewer_click) const noexcept;
 	};
 	inline shared_presentation presentation;
 

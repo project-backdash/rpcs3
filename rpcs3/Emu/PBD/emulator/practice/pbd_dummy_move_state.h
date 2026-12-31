@@ -36,7 +36,7 @@ namespace pbd::practice::dummy_move
 			event_kind kind = event_kind::chosen;
 			u32 counter = 0, id = 0, variant = 0, value = 0;
 		};
-		channel link;
+		settings reactions; // the moves chosen for after a block and after a hit
 		scheduler selections;
 		contact_batch contacts;
 		input_player play;
@@ -52,7 +52,7 @@ namespace pbd::practice::dummy_move
 		std::optional<recovery_reading> recovery;
 		settings configured;
 		gate requested_gate, configured_gate;
-		std::chrono::steady_clock::time_point next_poll{}, next_publish{};
+		std::chrono::steady_clock::time_point next_publish{};
 		bool live = false;
 		bool react_allowed = false;
 		bool start_reported = false;

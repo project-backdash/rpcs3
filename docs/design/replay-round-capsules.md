@@ -2,14 +2,12 @@
 
 A replay file can hold the state at the start of every round, taken just before the game's own round initializer runs. The viewer uses two
 values from it: `inputOffset`, where the round starts in the inputs, and `throwBreakLookahead`, the setting of the throw-break rule from there
-on. Choosing a round plays quickly up to its first frame. The rest is what a round could be started from without playing the ones before it; the
-emulator records and checks it, but starts no round from it. The recorder keeps writing it because the reader refuses the whole file when a
-capsule lacks a part that its schema names, and older versions read the same files. The entries are optional: a game without them plays from its
-start, and the viewer learns where a round starts when the game reaches it.
+on. The viewer reaches the round by fast playback from game start. Round entries are optional.
+The reader checks their coordinates and scores but can ignore unusable round carry data.
 
 Source, below `rpcs3/Emu/PBD/`: `emulator/replay/pbd_live_replay.cpp` writes them, `core/replay/pbd_replay_game_file.cpp` reads them.
 
-## When a capsule is taken
+## Capture points
 
 | `initializer` | The game is about to | Used as |
 | --- | --- | --- |
@@ -29,7 +27,7 @@ Entries stand in `roundCapsules` of the [game file](game-start-capsule.md), at m
 
 | Field | Value | Meaning |
 | --- | --- | --- |
-| `schema` | `pbd-round-start-capsule-draft-2` or `-draft-1` | 2: both points have `carryOver`. 1: positions only. |
+| `schema` | `pbd-round-start-capsule-draft-2` or `-draft-1` | Draft 2 requires `carryOver` at each recorded point. Draft 1 allows partial or missing carry. |
 | `anchor` | `before-native-round-initializer` | |
 | `round` | 1 to 32 | Grows from entry to entry |
 | `cleanup` | null or a point | Null for round 1, a point for every other round |
@@ -49,10 +47,10 @@ A point:
 | `spawnSelector` | not checked, may be missing | The game's value for where the fighters stand. It is recorded only; playback does not use it. |
 | `scoreResult` | Two pairs | Rounds won, 0 to `roundsToWin` minus 1, and the last result, -1 to 2 |
 | `generatorContext` | an object | The random numbers, as in the game-start capsule |
-| `carryOver` | draft 2 | What the fighters and the stage keep between rounds, as in the game-start capsule, with every field present |
+| `carryOver` | optional for playback | State captured at this point. Draft 2 records a complete set of fields |
 
 Reading refuses the file with `replay_round_capsule`, `replay_first_round_cleanup`, `replay_round_cleanup_order`, `replay_round_order`,
-`replay_round_position`, `replay_round_score`, `replay_round_carry_over`, `replay_round_throw_break` or `throw_break_rule_retired`. The contents
+`replay_round_position`, `replay_round_score`, `replay_round_throw_break` or `throw_break_rule_retired`. The contents
 of `generatorContext` are not checked. Playback writes neither them nor `carryOver` into the game: it takes only a round's place in the inputs,
 its number and its throw-break rule.
 
@@ -69,15 +67,14 @@ Draft 1 stays readable.
 | `characters[].words` | 8 numbers of 32 bits | State of its controller, by ascending offset |
 | `characters[].quiet` | 32 bits | |
 
-They are needed because what these characters do uses up random numbers. Before anything is written, the count and every kind must match the
+Before a game-start restore the count and every kind must match the
 stage that is loaded: `native_match_background_count`, `native_match_background_kind`. Then the nine numbers of each are written and read back.
 A file without the block leaves the characters as they are.
 
 ## Projection distance
 
 `carryOver.stageProjection` (`pbd-stage-projection-1`) has one number, `distanceF32Bits`: the bits of a positive, finite 32-bit float. It is the
-camera's distance to the projection plane of the frame before. The game still uses it for one frame, to decide which background characters move,
-and these use up random numbers.
+camera's distance to the projection plane in the previous frame.
 
 A file from before this field may have it hidden in `stageCamera`: when its two matrices agree, the distance is computed from them in the same
 order as the game does it. The recorded value goes first. Without either, the game keeps what it has.

@@ -50,7 +50,7 @@ namespace pbd::peer_message
 		inline constexpr std::size_t echo_us = 12;        // 64-bit, the other peer's newest send time, echoed
 		inline constexpr std::size_t echo_held_us = 20;   // how long that echo was held
 		inline constexpr std::size_t boundary = 24;       // the sender's boundary
-		inline constexpr std::size_t delay_announce = 28; // the input delay + 1 role 0 decided; 0 for none
+		inline constexpr std::size_t delay_announce = 28; // opening, live delay, capacity, rollback, Auto offers (pbd_auto_delay.h)
 		inline constexpr std::size_t advantage = 32;      // signed frame advantage, milliticks
 		inline constexpr std::size_t advantage_valid = 36;
 		inline constexpr std::size_t segment = 40; // the session segment, its first index and scene, then the one before
@@ -116,6 +116,41 @@ namespace pbd::peer_message
 		bool operator==(const sync_fields&) const = default;
 	};
 
+	// The receiver stamps the packet before queuing it. The game thread can take it, then spend
+	// several frames on a correction before sending the answer. Include both waits in the echo age.
+	constexpr std::uint32_t echo_age(std::uint64_t sent, std::uint64_t received, std::uint64_t reply, bool backlog = false) noexcept
+	{
+		if (!sent)
+			return 0;
+		if (backlog || reply < received || reply - received > UINT32_MAX)
+			return UINT32_MAX;
+		return static_cast<std::uint32_t>(reply - received);
+	}
+
+	// Use the answer's receive stamp, never the time at which the game drains the queue. Each
+	// difference is on one clock. Check before subtracting, even for an impossible future echo.
+	constexpr std::optional<std::uint32_t> path_rtt(const sync_fields& reply, std::uint64_t arrival, bool backlog = false) noexcept
+	{
+		if (backlog || !reply.echo_us || reply.echo_us > arrival || reply.echo_held_us >= 1'000'000)
+			return {};
+		const auto elapsed = arrival - reply.echo_us;
+		if (elapsed < reply.echo_held_us || elapsed - reply.echo_held_us >= 2'000'000)
+			return {};
+		return static_cast<std::uint32_t>(elapsed - reply.echo_held_us);
+	}
+
+	// recvfrom timestamps cannot distinguish a long path from time spent in a socket while
+	// the receiver itself was paused. Ignore the whole backlog until this socket drains.
+	struct receive_clock
+	{
+		std::uint64_t empty_us = 0;
+
+		bool backlog(std::uint64_t arrival, std::uint32_t wait_ms) const noexcept
+		{
+			return !empty_us || arrival < empty_us || arrival - empty_us > 2'000ull * wait_ms;
+		}
+	};
+
 	// The sender's session segment and the one before it, with the rank stakes and PLAYER DATA word it had at each.
 	struct segment_fields
 	{
@@ -161,8 +196,8 @@ namespace pbd::peer_message
 		bool operator==(const end_message&) const = default;
 	};
 
-	// Writes `m` into the start of `out` and returns its size, input_bytes(m.count); 0 (nothing written) when m.count is
-	// above max_inputs. The two bytes after each button word are zero.
+	// Version 14 writes input_bytes(m.count) bytes. Version 15 appends custom_slot_bytes more.
+	// Returns the total written, or zero without writing when m.count exceeds max_inputs. The two bytes after each button word are zero.
 	std::size_t encode_input(const input_message& m, std::span<std::uint8_t, max_input_bytes> out) noexcept;
 
 	// How a receiver classifies a datagram as an input message, in the order it checks.
@@ -188,6 +223,10 @@ namespace pbd::peer_message
 	// The sender's echo of the newest send time it has received from this receiver, read from a message
 	// check_input accepted without decoding the rest: the receive thread reads it for every input.
 	std::uint64_t input_echo_us(std::span<const std::uint8_t> in) noexcept;
+
+	// Makes an encoded input message ready to be sent once more at `send_us`. It echoes nothing: its old echo would measure
+	// the wait as a round trip.
+	void renew_input(std::span<std::uint8_t> message, std::uint64_t send_us) noexcept;
 
 	// check_input, and for a valid message its fields into `out` (left as it was otherwise).
 	input_check read_input(std::span<const std::uint8_t> in, std::uint32_t receiver_role, std::uint32_t session,

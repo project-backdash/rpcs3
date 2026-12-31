@@ -1,5 +1,7 @@
+// Modified by Project Backdash, 2026-12-28 to 2026-12-30.
 #include "device.h"
 #include "memory.h"
+#include <memory>
 
 #include "Emu/RSX/Utils/algorithm.hpp"
 #include "Emu/system_config.h"
@@ -217,6 +219,21 @@ namespace vk
 		vmaDestroyAllocator(m_allocator);
 	}
 
+	// An allocation belongs to the driver until we can hand it to the memory block. Even
+	// entering it in the usage tables can run out of host memory.
+	static void* track_allocation(mem_allocator_base& owner, void* handle, u32 type, const memory_allocation_request& request, bool recovered = false)
+	{
+		const auto release = [&owner](void* value)
+		{
+			owner.free(value);
+		};
+		std::unique_ptr<void, decltype(release)> pending(handle, release);
+		vmm_notify_memory_allocated(handle, type, request.size, request.pool);
+		if (recovered)
+			rsx_log.warning("Renderer ran out of video memory but successfully recovered.");
+		return pending.release();
+	}
+
 	mem_allocator_vk::mem_handle_t mem_allocator_vma::alloc(const memory_allocation_request& request)
 	{
 		VmaAllocation vma_alloc;
@@ -235,6 +252,8 @@ namespace vk
 				create_info.flags = m_allocation_flags;
 
 				error_code = vmaAllocateMemory(m_allocator, &mem_req, &create_info, &vma_alloc, nullptr);
+				if (error_code == VK_ERROR_DEVICE_LOST)
+					break;
 				if (error_code == VK_SUCCESS)
 				{
 					return { VK_SUCCESS, memory_type_index };
@@ -249,8 +268,7 @@ namespace vk
 			const auto [status, type] = do_vma_alloc();
 			if (status == VK_SUCCESS)
 			{
-				vmm_notify_memory_allocated(vma_alloc, type, request.size, request.pool);
-				return vma_alloc;
+				return track_allocation(*this, vma_alloc, type, request);
 			}
 		}
 
@@ -264,15 +282,15 @@ namespace vk
 				const auto [status, type] = do_vma_alloc();
 				if (status == VK_SUCCESS)
 				{
-					rsx_log.warning("Renderer ran out of video memory but successfully recovered.");
-					vmm_notify_memory_allocated(vma_alloc, type, request.size, request.pool);
-					return vma_alloc;
+					return track_allocation(*this, vma_alloc, type, request, true);
 				}
 			}
 		}
 
 		if (!request.throw_on_fail)
 		{
+			if (error_code == VK_ERROR_DEVICE_LOST)
+				die_with_error(error_code);
 			return VK_NULL_HANDLE;
 		}
 
@@ -286,11 +304,19 @@ namespace vk
 		vmaFreeMemory(m_allocator, static_cast<VmaAllocation>(mem_handle));
 	}
 
-	void* mem_allocator_vma::map(mem_handle_t mem_handle, u64 offset, u64 /*size*/)
+	void* mem_allocator_vma::map(mem_handle_t mem_handle, u64 offset, u64 /*size*/, bool optional)
 	{
 		void* data = nullptr;
 
-		CHECK_RESULT(vmaMapMemory(m_allocator, static_cast<VmaAllocation>(mem_handle), &data));
+		const auto result = vmaMapMemory(m_allocator, static_cast<VmaAllocation>(mem_handle), &data);
+		if (result != VK_SUCCESS)
+		{
+			if (!optional || result == VK_ERROR_DEVICE_LOST)
+				die_with_error(result);
+			return nullptr;
+		}
+		if (!data)
+			return nullptr;
 
 		// Add offset
 		data = static_cast<u8*>(data) + offset;
@@ -372,6 +398,8 @@ namespace vk
 			{
 				info.memoryTypeIndex = memory_type_index;
 				error_code = vkAllocateMemory(m_device, &info, nullptr, &memory);
+				if (error_code == VK_ERROR_DEVICE_LOST)
+					break;
 				if (error_code == VK_SUCCESS)
 				{
 					return { error_code, memory_type_index };
@@ -385,8 +413,7 @@ namespace vk
 			const auto [status, type] = do_vk_alloc();
 			if (status == VK_SUCCESS)
 			{
-				vmm_notify_memory_allocated(memory, type, request.size, request.pool);
-				return memory;
+				return track_allocation(*this, memory, type, request);
 			}
 		}
 
@@ -400,15 +427,15 @@ namespace vk
 				const auto [status, type] = do_vk_alloc();
 				if (status == VK_SUCCESS)
 				{
-					rsx_log.warning("Renderer ran out of video memory but successfully recovered.");
-					vmm_notify_memory_allocated(memory, type, request.size, request.pool);
-					return memory;
+					return track_allocation(*this, memory, type, request, true);
 				}
 			}
 		}
 
 		if (!request.throw_on_fail)
 		{
+			if (error_code == VK_ERROR_DEVICE_LOST)
+				die_with_error(error_code);
 			return VK_NULL_HANDLE;
 		}
 
@@ -422,10 +449,16 @@ namespace vk
 		vkFreeMemory(m_device, static_cast<VkDeviceMemory>(mem_handle), nullptr);
 	}
 
-	void* mem_allocator_vk::map(mem_handle_t mem_handle, u64 offset, u64 size)
+	void* mem_allocator_vk::map(mem_handle_t mem_handle, u64 offset, u64 size, bool optional)
 	{
 		void* data = nullptr;
-		CHECK_RESULT(vkMapMemory(m_device, static_cast<VkDeviceMemory>(mem_handle), offset, std::max<u64>(size, 1u), 0, &data));
+		const auto result = vkMapMemory(m_device, static_cast<VkDeviceMemory>(mem_handle), offset, std::max<u64>(size, 1u), 0, &data);
+		if (result != VK_SUCCESS)
+		{
+			if (!optional || result == VK_ERROR_DEVICE_LOST)
+				die_with_error(result);
+			return nullptr;
+		}
 		return data;
 	}
 
@@ -502,7 +535,7 @@ namespace vk
 		return 0ull;
 	}
 
-	void* memory_block_host::map(u64 offset, u64 /*size*/)
+	void* memory_block_host::map(u64 offset, u64 /*size*/, bool /*optional*/)
 	{
 		return reinterpret_cast<char*>(m_host_pointer) + offset;
 	}
@@ -527,9 +560,9 @@ namespace vk
 		return m_size;
 	}
 
-	void* memory_block::map(u64 offset, u64 size)
+	void* memory_block::map(u64 offset, u64 size, bool optional)
 	{
-		return m_mem_allocator->map(m_mem_handle, offset, size);
+		return m_mem_allocator->map(m_mem_handle, offset, size, optional);
 	}
 
 	void memory_block::unmap()

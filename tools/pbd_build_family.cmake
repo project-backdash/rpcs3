@@ -12,7 +12,7 @@ string(LENGTH "${source_tree}" tree_length)
 if(NOT tree_result EQUAL 0 OR NOT tree_length EQUAL 40 OR NOT source_tree MATCHES "^[0-9a-f]+$")
     message(FATAL_ERROR "Native source tree could not be recorded")
 endif()
-# .gitmodules hides edits inside submodules, but the build compiles them. Untracked files there are build output.
+# Include tracked submodule edits despite .gitmodules. Ignore untracked files in submodules.
 set(diff diff --no-ext-diff --no-textconv --ignore-submodules=untracked)
 execute_process(COMMAND ${git} ${diff} --name-only HEAD --
     OUTPUT_VARIABLE edited RESULT_VARIABLE edited_result ENCODING UTF8)
@@ -34,6 +34,11 @@ if(NOT "${edited}${untracked}" STREQUAL "")
         message(FATAL_ERROR "Local changes to the native source could not be recorded")
     endif()
     set(local_source "pbd-local-source-v1\n${source_tree}\n${edits}")
+    # Git quotes paths containing control characters. Neither a quoted path nor a list separator can be
+    # used verbatim for a content lookup. Refuse them before deriving a misleading local identity.
+    if(untracked MATCHES [=[[";]]=])
+        message(FATAL_ERROR "Ambiguous untracked native path. Stage or rename the file before building.")
+    endif()
     string(REPLACE "\n" ";" paths "${untracked}")
     foreach(path IN LISTS paths)
         # Another repository or a broken link in the tree counts by its name.

@@ -47,6 +47,7 @@ namespace pbd::clips::hud
 	// keyboard keys.
 	const keys& stop_keys(const legend& shown);
 
+	// Each part borrows text. Keep the original shortcut alive until the last part has been drawn.
 	// The keycaps of a keyboard shortcut: "Ctrl+Shift+F11" is Ctrl, Shift and F11.
 	std::vector<std::string_view> key_parts(std::string_view text);
 
@@ -95,7 +96,7 @@ namespace pbd::clips::hud
 	struct events
 	{
 		bool recording = false;
-		std::string saved;
+		std::string recorded, saved;
 		std::uint64_t started_ms = 0;
 
 		struct result
@@ -103,11 +104,13 @@ namespace pbd::clips::hud
 			toast_kind kind = toast_kind::none;
 			std::uint64_t length_ms = 0;
 		};
-		result update(bool recording_now, std::string_view saved_now, std::uint64_t now_ms);
+		// The last recording's file and the last file of either kind.
+		result update(bool recording_now, std::string_view recorded_now, std::string_view saved_now, std::uint64_t now_ms);
 	};
 
 	void publish(const settings& value);
 	settings load();
+	bool available() noexcept;
 
 	// A new toast replaces the one showing. Only while clips can record here: nothing else reaches the recorder.
 	void show(toast_kind kind, std::uint64_t now_ms, std::uint64_t length_ms = 0);

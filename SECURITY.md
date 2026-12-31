@@ -50,7 +50,7 @@ The opponent has the key too, so a signature shows who sent a packet and not tha
 - **Limited or ignored.** The lead that the opponent reports counts for at most 32 steps. A step past the inputs that have arrived, an echo that
   was held for a second and a round trip of two seconds are not used as measurements. Of several announcements of one scene, digest or
   finished load the first counts. The reported delay is shown, and counted when it is not the agreed one. The report that the opponent has
-  finished loading is believed. A false one can hold the loading screen for three minutes at most, or open it early.
+  finished loading is believed. A false one can hold the loading screen for two minutes at most, or open it early.
 - **Measured with the opponent's help.** The round trip counts from this PC's own time in the opponent's echo, less the time that the opponent
   says it held it. A false time can show any round trip up to two seconds. It changes the shown ping, an automatic input delay from 0 to 3, how
   far ahead inputs are sent outside a fight, and by how much this PC shifts its frames to stay level. It does not change what an input does.
@@ -73,4 +73,4 @@ The opponent has the key too, so a signature shows who sent a packet and not tha
 [KNOWN-DEBT.md](KNOWN-DEBT.md#safety-and-correctness) lists the open ones. One of them concerns untrusted input: some values
 of a replay are copied into the emulated game's memory without a limit. None of them is known to serve as an address or as a
 place in a table before the game sets or checks it again.
-[game-start-capsule.md](docs/design/game-start-capsule.md#values-that-are-not-checked) says for each what the game does with it.
+[game-start-capsule.md](docs/design/game-start-capsule.md#limits-of-validation) lists them and the checks there are.

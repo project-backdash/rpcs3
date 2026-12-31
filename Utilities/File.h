@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #pragma once // No BOM and only basic ASCII in this header, or a neko will die
 
 #include "util/serialization.hpp"
@@ -5,6 +6,7 @@
 #include "util/shared_ptr.hpp"
 #include "bit_set.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -109,8 +111,16 @@ namespace fs
 		virtual u64 read(void* buffer, u64 size) = 0;
 		virtual u64 read_at(u64 offset, void* buffer, u64 size) = 0;
 		virtual u64 write(const void* buffer, u64 size) = 0;
-		// PBD: write() and sync() end the process on an error. These two return it, for files a game can go on without. A
-		// kind of file that has no such version writes nothing.
+		// Optional files can report an I/O error instead of ending the process.
+		// A hard read or size error returns umax, distinct from a short read or EOF.
+		virtual u64 size_checked()
+		{
+			return umax;
+		}
+		virtual u64 read_checked(void*, u64)
+		{
+			return umax;
+		}
 		virtual u64 write_checked(const void*, u64)
 		{
 			return 0;
@@ -149,6 +159,8 @@ namespace fs
 	{
 		virtual ~dir_base();
 
+		// A directory walk may return entries before a host error.
+		bool incomplete = false;
 		virtual bool read(dir_entry&) = 0;
 		virtual void rewind() = 0;
 	};
@@ -315,6 +327,9 @@ namespace fs
 			m_file.reset();
 		}
 
+		// Close a native file and report delayed write errors before publishing its contents.
+		bool close_checked();
+
 		void reset(std::unique_ptr<file_base>&& ptr)
 		{
 			m_file = std::move(ptr);
@@ -362,6 +377,15 @@ namespace fs
 		{
 			if (!m_file) xnull(src_loc);
 			return m_file->read(buffer, count);
+		}
+
+		u64 read_checked(void* buffer, u64 count) const
+		{
+			return m_file ? m_file->read_checked(buffer, count) : umax;
+		}
+		u64 size_checked() const
+		{
+			return m_file ? m_file->size_checked() : umax;
 		}
 
 		// Read the data from the file at specified offset in thread-safe manner
@@ -571,6 +595,11 @@ namespace fs
 			return std::move(m_dir);
 		}
 
+		bool incomplete() const
+		{
+			return !m_dir || m_dir->incomplete;
+		}
+
 		// Get next directory entry
 		bool read(dir_entry& out, std::source_location src_loc = std::source_location::current()) const
 		{
@@ -696,12 +725,13 @@ namespace fs
 
 		// This is meant to modify files atomically, overwriting is likely
 		// PBD: with `checked` an error is returned that would otherwise end the process
-		bool commit(bool overwrite = true, bool checked = false);
+		// A conditional publication can be withdrawn after preparation, just before rename.
+		bool commit(bool overwrite = true, bool checked = false, const std::function<bool()>& publish = {});
 		bool open(std::string_view path);
 
 		pending_file() noexcept = default;
 
-		pending_file(std::string_view path) noexcept
+		pending_file(std::string_view path)
 		{
 			open(path);
 		}

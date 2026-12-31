@@ -2,10 +2,11 @@
 
 #include "util/types.hpp"
 
+#include <filesystem>
 #include <string>
 #include <string_view>
 
-// A read-only recorder of one row per confirmed tick in online games: both fighters and the match facts.
+// A read-only recorder of one row per readable confirmed tick in online games: both fighters and the match facts.
 //
 // It is off unless the launcher names a folder in PBD_MOVE_TRACE when the game starts. Off, each session callback pays
 // one test of a flag set at start. It adds no probe site, so on or off the game runs the same compiled code. On, each
@@ -20,7 +21,7 @@ namespace pbd::move_observer
 	struct trace_result
 	{
 		u64 records = 0;
-		u32 confirmed = 0; // Every tick below it is in the file.
+		u32 confirmed = 0; // Every complete row below this tick is in the file unless it failed.
 		bool failed = false, closed = false;
 	};
 	// Puts the result into place whole, so a reader of the file before it never sees half of this one.
@@ -35,8 +36,12 @@ namespace pbd::move_observer
 
 	// Reads PBD_MOVE_TRACE once per process; returns whether it names an absolute folder, which arms the recorder.
 	bool configure();
-	// A lobby session starts (its set channel is bound), or the reader's session: the previous session's file is finished
-	// and this one's opened.
+	// Arms the recorder to write into `folder`; an empty path disarms it.
+	bool arm(const std::filesystem::path::value_type* folder) noexcept;
+	// Whether a session's rows are being taken.
+	bool recording() noexcept;
+	// A lobby session starts (its set channel is bound), or the reader's session: each session's writer opens and closes
+	// its own file off the game thread.
 	void begin_session(std::string_view session_id) noexcept;
 	// A session callback of `tick`.
 	void begin_tick(u32 tick) noexcept;
@@ -44,6 +49,6 @@ namespace pbd::move_observer
 	void restored(u32 tick) noexcept;
 	// Every tick below `through` is confirmed.
 	void confirm(u32 through) noexcept;
-	// Writes the remaining confirmed rows of the session being recorded and its final result.
+	// Signals the writer to finish its confirmed rows and final result without waiting for the disk.
 	void finish() noexcept;
 } // namespace pbd::move_observer

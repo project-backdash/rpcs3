@@ -51,6 +51,7 @@ namespace pbd::game_host
 	{
 		RECT bounds{};
 		bool taskbar_over = false;
+		bool taskbar_known = false;
 
 		std::string describe() const;
 	};

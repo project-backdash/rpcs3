@@ -11,9 +11,10 @@
 #include "Emu/PBD/core/match/pbd_rank_stakes.h"
 #include "Emu/PBD/core/match/pbd_set_commands.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,7 +27,7 @@ namespace pbd::session_runtime
 		struct services
 		{
 			bool (*read_word)(u32 address, u32& value);
-			bool (*access)(u32 address, void* bytes, u32 size, bool write);
+			bool (*access)(u32 address, void* bytes, std::size_t size, bool write);
 			decltype(pbd_session_log)& log;
 		};
 		const session_state& session;
@@ -34,12 +35,7 @@ namespace pbd::session_runtime
 		lobby_state& lobby;
 		const bool& peer_enabled;
 		const std::unique_ptr<pbd::spectator::local_channel>& watched;
-		services host{pbd::session_runtime::read_word,
-			[](u32 address, void* bytes, u32 size, bool write)
-			{
-				return vm::try_access(address, bytes, size, write);
-			},
-			pbd_session_log};
+		services host{pbd::session_runtime::read_word, pbd::guest_memory::access, pbd_session_log};
 
 		bool store_game_profiles(const std::array<std::string_view, 2>& names, const std::array<u32, 2>& ranks);
 		bool store_game_records(const std::array<pbd::game_profile::record, 2>& records);
@@ -47,8 +43,9 @@ namespace pbd::session_runtime
 		std::array<std::optional<u32>, 2> shown_game_ranks();
 		pbd::player_plates::plan shown_friend_plates();
 		std::array<std::optional<pbd::game_profile::record>, 2> agreed_game_records(std::optional<u32> segment);
-		void write_game_profiles(u32 boundary, u32 scene, std::optional<u32> segment = std::nullopt);
-		void write_custom_looks(u32 boundary, u32 scene);
+		// False refuses this session when an agreed look cannot be verified.
+		bool write_game_profiles(u32 boundary, u32 scene, std::optional<u32> segment = std::nullopt);
+		bool write_custom_looks(u32 boundary, u32 scene);
 		pbd::rank_stakes::game_values plan_rank_screens(const pbd::set_channel::command& command, bool next_set);
 		void arm_rank_screens(const pbd::rank_stakes::game_values& values);
 		void settle_rank_stakes(u32 segment);

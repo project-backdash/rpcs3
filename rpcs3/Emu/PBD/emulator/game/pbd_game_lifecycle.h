@@ -79,8 +79,8 @@ namespace pbd::game_lifecycle
 	{
 		u64 request_id = 0, stage_generation = 0, pair_generation = 0;
 		u32 counter_before = 0, counter_after = 0;
-		// statistics_attempted: the statistics clear that precedes the reset was entered. attempted: the kind-20 reset itself
-		// was entered, so a failure after it may have left the fight part-way through a reset.
+		// The statistics clear alone is harmless. attempted means a table bind began or the caller's state was damaged.
+		// A failure after that point may leave the fight part-way through a reset.
 		bool statistics_attempted = false, attempted = false, completed = false, preserved = false, readback = false;
 		bool placement_phase = false, neutral_verified = false;
 		// Why the restart did not run, and whether that can clear while the request waits.

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "Emu/PBD/emulator/session/pbd_upstream_counters.h"
 #include "Emu/PBD/core/session/pbd_supported_title.h"
@@ -54,7 +55,7 @@ static std::mutex s_pbd_flip_mtx;
 static u32 s_pbd_flip_owed = 0; // guarded by the mutex
 std::atomic<u32> g_pbd_flip_double_done{0}, g_pbd_flip_redelivered{0}, g_pbd_flip_dropped{0}, g_pbd_flip_resets{0};
 
-static void pbd_reset_flip(atomic_be_t<u32>& flags, u64 head, u32 keep, u32 set)
+void pbd_reset_flip(atomic_be_t<u32>& flags, u64 head, u32 keep, u32 set)
 {
 	std::lock_guard lock(s_pbd_flip_mtx);
 	u32 redeliver = 0;
@@ -75,7 +76,7 @@ static void pbd_reset_flip(atomic_be_t<u32>& flags, u64 head, u32 keep, u32 set)
 	});
 }
 
-static void pbd_complete_flip(atomic_be_t<u32>& flags)
+void pbd_complete_flip(atomic_be_t<u32>& flags)
 {
 	std::lock_guard lock(s_pbd_flip_mtx);
 	const bool was_done = flags.atomic_op([](be_t<u32>& status)

@@ -13,6 +13,12 @@
 // program and interpreter variant stalls ticks although nothing is stuck.
 namespace pbd::shader_build
 {
+	// Once most base pipelines are available, remaining queued builds can finish during play.
+	constexpr bool can_skip(std::uint32_t completed, std::uint32_t total)
+	{
+		return completed && completed < total && completed >= total - total / 4 - (total % 4 != 0);
+	}
+
 	enum class kind : std::uint32_t
 	{
 		none = 0,

@@ -45,8 +45,10 @@ std::span<const u16> pbd::session_runtime::practice_dummy::pending_body() const
 // Measures the neutral ends of the take in progress, inside the stop chord's tail.
 void pbd::session_runtime::practice_dummy::measure_pending()
 {
-	pending.leading = static_cast<u32>(pbd::practice::controls::leading_neutral_frames(pending_body()));
-	pending.trailing = static_cast<u32>(pbd::practice::controls::trailing_neutral_frames(pending_body()));
+	// A take that is neutral throughout has only a leading run. The two counts must fit beside the chord in a saved set.
+	const auto body = pending_body();
+	pending.leading = static_cast<u32>(pbd::practice::controls::leading_neutral_frames(body));
+	pending.trailing = static_cast<u32>(pbd::practice::controls::trailing_neutral_frames(body.subspan(pending.leading)));
 }
 
 void pbd::session_runtime::practice_dummy::clear_pending()
@@ -82,7 +84,10 @@ std::span<const u16> pbd::session_runtime::practice_dummy_slot::play_words() con
 
 bool pbd::session_runtime::practice_dummy_slot::playable() const
 {
-	return pbd::practice::controls::has_input(play_words());
+	const auto words = play_words();
+	// A freshly recorded take knows where the first press is. Older profiles may have incomplete trim counts.
+	const auto first = moves.empty() && !trim_neutral ? leading_neutral_frames : 0u;
+	return (first < words.size() && words[first]) || pbd::practice::controls::has_input(words);
 }
 
 pbd::json::object_writer pbd::session_runtime::practice_row(const char* type, u32 boundary)
@@ -196,7 +201,7 @@ const char* pbd::session_runtime::dummy_options::movement_label() const
 // and playback drive the dummy, and the recorded and movement reactions stand aside.
 bool pbd::session_runtime::dummy_options::move_reactions_on() const
 {
-	return training_mode == pbd::practice::training_mode::offense && move_bank.get().link.reactions.enabled();
+	return training_mode == pbd::practice::training_mode::offense && move_bank.get().reactions.enabled();
 }
 
 // Whether the movement plays with no action: a continuous one, or any one played once after a contact.
@@ -204,4 +209,3 @@ bool pbd::session_runtime::dummy_options::movement_alone() const
 {
 	return !movement.input_sequence.empty() && (dummy.once || pbd::practice::movement::plays_alone(movement.input_sequence));
 }
-

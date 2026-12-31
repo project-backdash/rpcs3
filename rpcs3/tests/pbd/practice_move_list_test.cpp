@@ -94,12 +94,16 @@ PBD_TEST(PbdPracticeMoveList, OnlyAWholeAndUnchangedBankGivesTheMoveList)
 		"the reader preserves stock command flags for the executor");
 	check(!pbd::move_list::read_command(bank, 3, word, half) && !pbd::move_list::read_catalog(bank, 64, word, half),
 		"out-of-range command and character ids are refused");
+	words[bank + 0x204] = 2;
+	check(pbd::move_list::read_catalog(bank, 9, word, half), "a move may use the bank's last command");
+	words[bank + 0x204] = 3;
 	words[records + 16] = samples + 2;
 	check(!pbd::move_list::read_command(bank, 1, word, half) && !pbd::move_list::read_catalog(bank, 9, word, half),
 		"a command outside an aligned sample-table entry cannot become a picker choice");
 	words[records + 16] = samples;
 	words[records + 12] = 4097;
 	check(!pbd::move_list::read_command(bank, 1, word, half), "an oversized command cannot allocate an unbounded tape");
+	words[records + 12] = 1;
 	words[bank + 0x21c] = 4097;
 	check(!pbd::move_list::read_catalog(bank, 9, word, half), "an oversized descriptor list cannot allocate unbounded rows");
 	words[bank + 0x21c] = 2;
@@ -109,12 +113,13 @@ PBD_TEST(PbdPracticeMoveList, OnlyAWholeAndUnchangedBankGivesTheMoveList)
 	words[name] = 0xd8000000;
 	check(!pbd::move_list::read_catalog(bank, 9, word, half), "a broken surrogate is not a display label");
 	words[name] = (u32{'J'} << 16) | 'a';
+	unsigned reads = 0;
 	const auto changed = [&](u32 at)
 	{
-		static unsigned reads = 0;
 		return at == bank + 0x218 && ++reads > 1 ? rows + 60 : word(at);
 	};
 	check(!pbd::move_list::read_catalog(bank, 9, changed, half), "a replaced bank table cannot publish stale descriptor ids");
+	check(reads >= 2, "the table changed between the first and last reads");
 }
 
 PBD_TEST(PbdPracticeMoveList, ATitledRowIsTheCategoryOfTheMovesAfterIt)
@@ -284,4 +289,22 @@ PBD_TEST(PbdPracticeMoveList, ARecordingSlotHoldsOneMove)
 		list.focus = 2;
 		check(list.toggle() && list.chosen.empty(), "The recording slot's selected move can still be turned off");
 	}
+}
+
+PBD_TEST(PbdPracticeMoveList, ACombinedReactionMustFitBeforeReplacingEitherList)
+{
+	namespace view = pbd::practice::move_list_view;
+	std::vector<view::row> rows;
+	std::vector<std::uint32_t> both;
+	for (std::uint32_t i = 1; i <= view::max_chosen + 2; ++i)
+	{
+		both.push_back(i);
+		rows.push_back({i, "Move", "1", false, true});
+	}
+	view::state list;
+	list.open_on(view::offense_target, std::move(rows), std::move(both));
+	list.focus = 0;
+	check(list.toggle() && list.changed && !list.can_apply());
+	list.focus = 1;
+	check(list.toggle() && list.can_apply());
 }

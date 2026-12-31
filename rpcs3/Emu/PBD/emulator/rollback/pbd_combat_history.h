@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <new>
 #include <span>
 #include <utility>
 #include <vector>
@@ -37,10 +38,19 @@ namespace pbd::session_runtime
 			}
 		};
 
-		// Takes about a megabyte, so an online session does it before its first tick. Without it nothing is kept.
-		void prepare()
+		// Takes about a megabyte, so an online session does it before its first tick. False without the memory: nothing is
+		// kept, and the state hashes are compared as ever.
+		bool prepare() noexcept
 		{
-			m_slots.resize(kept_ticks);
+			try
+			{
+				m_slots.resize(kept_ticks + 3 * context);
+				return true;
+			}
+			catch (const std::bad_alloc&)
+			{
+				return false;
+			}
 		}
 		// The slot this tick writes, in place of an older one.
 		slot* claim(u32 tick) noexcept
@@ -58,6 +68,20 @@ namespace pbd::session_runtime
 				return nullptr;
 			return &m_slots[tick % kept_ticks];
 		}
+		// Keep the earliest unresolved tick in each region beyond the ordinary ring's lifetime.
+		void preserve(u32 region, u32 tick) noexcept
+		{
+			if (m_slots.empty())
+				return;
+			auto* saved = m_slots.data() + kept_ticks + region * context;
+			if (m_pinned[region] == tick + 1)
+				return;
+			// A late report can move the first tick into the old window. Its preceding context differs.
+			m_pinned[region] = tick + 1;
+			for (u32 back = 0; back < context && back <= tick; ++back)
+				if (const auto* source = find(tick - back))
+					saved[(tick - back) % context] = *source;
+		}
 		// Whether to write the mismatch at tick `failing`. The first one that is found is the one that matters.
 		bool take_mismatch(s32 failing) noexcept
 		{
@@ -67,13 +91,22 @@ namespace pbd::session_runtime
 		{
 			return pbd::mismatch_bundle::write(out, failing, [this](u32 tick) -> const slot&
 				{
-					return m_slots[tick % kept_ticks];
+					const auto& recent = m_slots[tick % kept_ticks];
+					if (recent.tag != tick + 1)
+						for (u32 region = 0; region < 3; ++region)
+						{
+							const auto& saved = m_slots[kept_ticks + region * context + tick % context];
+							if (saved.tag == tick + 1)
+								return saved;
+						}
+					return recent;
 				});
 		}
 
 	private:
-		static constexpr u32 kept_ticks = 128;
+		static constexpr u32 kept_ticks = 128, context = 17;
 		std::vector<slot> m_slots;
+		std::array<u32, 3> m_pinned{};
 		bool m_written = false;
 	};
 

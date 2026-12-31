@@ -4,7 +4,8 @@
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/util/pbd_fnv1a.h"
 #include "Emu/PBD/core/util/pbd_json.h"
-#include "Utilities/File.h"
+#include "Emu/PBD/core/util/pbd_file_host.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -93,40 +94,47 @@ namespace pbd::hle_slots
 			return digest.value();
 		}
 
-		// A checkpoint names the digest of the table it was made with; on any other table its slot addresses would call the
-		// wrong functions.
-		void refuse_other_table(u64 digest)
-		{
-			const char* expect = pbd::configuration::current().find("PBD_HLE_ORDER_EXPECT");
-			if (!expect || !*expect)
-				return;
-			if (std::strtoull(expect, nullptr, 16) == digest)
-			{
-				ppu_log.notice("PBD checkpoint compatible: HLE slot digest matches");
-				return;
-			}
-			ppu_log.fatal("PBD checkpoint incompatible: HLE slot digest %016x, checkpoint expects %s", digest, expect);
-			if (const auto dir = pbd::configuration::current().utf8_path("PBD_ORDINARY_OUTPUT"); !dir.empty())
-			{
-				const std::string text = pbd::json::object_writer{}
-				                             .integer("schema", 1)
-				                             .string("reason", "checkpoint_incompatible")
-				                             .integer("exit_code", 79)
-				                             .string("build_digest", fmt::format("%016x", digest))
-				                             .string("expected", expect)
-				                             .line();
-				if (fs::file out(dir + "/boot-refusal.json", fs::rewrite); out)
-				{
-					out.write_checked(text.data(), text.size());
-					out.sync_checked();
-				}
-			}
-			std::fputs("PBD: checkpoint incompatible with this build (exit 79); see native log\n", stderr);
-			std::fflush(stderr);
-			logs::listener::sync_all();
-			std::_Exit(79);
-		}
 	} // namespace
+
+	// A checkpoint names the digest of the table it was made with; on any other table its slot addresses would call the
+	// wrong functions.
+	void refuse_other_table(u64 digest)
+	{
+		const char* expect = pbd::configuration::current().find("PBD_HLE_ORDER_EXPECT");
+		if (!expect || !*expect)
+			return;
+		if (std::strtoull(expect, nullptr, 16) == digest)
+		{
+			ppu_log.notice("PBD checkpoint compatible: HLE slot digest matches");
+			return;
+		}
+		bool published = false;
+		pbd::try_optional([&]
+			{
+				ppu_log.fatal("PBD checkpoint incompatible: HLE slot digest %016x, checkpoint expects %s", digest, expect);
+				const auto dir = pbd::configuration::current().path("PBD_ORDINARY_OUTPUT");
+				if (dir.empty())
+				{
+					published = true; // No record requested.
+					return;
+				}
+				const auto text = pbd::json::object_writer{}
+				                      .integer("schema", 1)
+				                      .string("reason", "checkpoint_incompatible")
+				                      .integer("exit_code", 79)
+				                      .string("build_digest", fmt::format("%016x", digest))
+				                      .string("expected", expect)
+				                      .line();
+				published = pbd::file_host::publish_replacing(dir / "boot-refusal.json", dir / "boot-refusal.json.tmp", text,
+					pbd::file_host::kept_through::process_end);
+			});
+		if (!published)
+			std::fputs("PBD: could not publish boot-refusal.json\n", stderr);
+		std::fputs("PBD: checkpoint incompatible with this build (exit 79); see native log\n", stderr);
+		std::fflush(stderr);
+		pbd::try_optional([] { logs::listener::sync_all(); });
+		std::_Exit(79);
+	}
 
 	void describe(usz at, const char* key, u32* index)
 	{

@@ -151,6 +151,9 @@ PBD_TEST(PbdSoundOptions, ARefusalKeepsPlayingUnlessTheOwnerThreadWasNotPutBack)
 	check(play_continues({application_status::waiting, {}, false, 0}));
 	check(play_continues({application_status::refused, "clean_select_scene_required", true, 0}));
 	check(play_continues({application_status::refused, "setting_readback_mismatch", true, 4}));
+	check(std::string_view(refusal_summary({application_status::refused, "clean_select_scene_required", true, 0})) == "No sound setters completed");
+	check(std::string_view(refusal_summary({application_status::refused, "guest_call_stopped", true, 2})) == "Sound settings may be partially applied");
+	check(std::string_view(refusal_summary({application_status::refused, "setting_readback_mismatch", true, 4})) == "Sound settings could not be verified");
 	check(!play_continues({application_status::refused, "owner_context_restore_failed", false, 2}));
 }
 

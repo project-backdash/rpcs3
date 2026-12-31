@@ -5,6 +5,7 @@
 // frame boundary where the state is saved (pbd_setup_capture.h), which writes the verification record.
 
 #include "Emu/PBD/core/input/pbd_input_command_model.h"
+#include "Emu/PBD/core/session/pbd_setup_capture.h"
 
 #include <array>
 #include <filesystem>
@@ -100,9 +101,10 @@ namespace pbd
 		checkpoint_reading read_checkpoint(bool at_boundary);
 		std::vector<check> checkpoint_checks(const checkpoint_reading& capture, const pad_facts& pads, bool at_boundary) const;
 
-		// Writes the verification record and returns whether every check passed. `cia` and `lr` are where the saved
+		// Builds the verification record and returns whether every check passed. `cia` and `lr` are where the saved
 		// state holds the main thread; both zero in the record of a command refused before any boundary.
-		bool write_verification(const checkpoint_reading& capture, const std::vector<check>& checks, const pad_facts& pads, u64 poll, u32 cia, u32 lr) const;
+		setup_capture::boundary_result make_verification(const checkpoint_reading& capture, const std::vector<check>& checks,
+			const pad_facts& pads, u64 poll, u32 cia, u32 lr) const;
 
 		// The checkpoint command, in a pad poll. A state that already fails, or a game whose boundary cannot serve the
 		// request, is refused here with its record. Otherwise the request is filed and the boundary decides.
@@ -110,7 +112,7 @@ namespace pbd
 
 		// The game's main thread, held at the frame boundary before the state is saved: the same checks on the state
 		// as it now stands, and the record, which names the held position. False keeps the state from being saved.
-		bool capture_at_boundary(u32 cia, u32 lr);
+		setup_capture::boundary_result capture_at_boundary(u32 cia, u32 lr);
 		void finish(bool save);
 	};
 } // namespace pbd

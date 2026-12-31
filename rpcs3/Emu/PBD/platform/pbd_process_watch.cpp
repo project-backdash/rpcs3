@@ -32,14 +32,14 @@ namespace pbd
 	bool process_watch::ended() const
 	{
 #ifdef _WIN32
-		return WaitForSingleObject(value, 0) != WAIT_TIMEOUT;
+		return value && WaitForSingleObject(value, 0) == WAIT_OBJECT_0;
 #elif defined(__linux__)
 		if (value >= 0)
 		{
 			pollfd watch{value, POLLIN, 0};
-			return ::poll(&watch, 1, 0) > 0 && (watch.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL));
+			return ::poll(&watch, 1, 0) > 0 && exit_event(watch.revents);
 		}
-		return true;
+		return false;
 #else
 		return true;
 #endif

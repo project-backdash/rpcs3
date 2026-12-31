@@ -6,6 +6,7 @@
 #include "Emu/PBD/core/display/pbd_settings_signals.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/input/pbd_controller_display.h"
+#include "Emu/PBD/core/match/pbd_select_timer.h"
 #include "Emu/PBD/core/practice/pbd_practice_presentation.h"
 #include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/match/pbd_hidden_selection.h"
@@ -80,13 +81,19 @@ namespace pbd::practice_costume
 					current.files = custom_files::read_practice(configuration::current().path("PBD_MENU_CHANNEL") / "practice-looks.json");
 					const auto pictured = std::count_if(current.files.labels.begin(), current.files.labels.end(), [](const auto& label)
 						{
-							return !label.picture.empty();
+							return label.picture_path != nullptr;
 						});
-					pbd_customize_log.notice("Practice costume pictures: %u loaded from %u labels.", pictured, current.files.labels.size());
+					pbd_customize_log.notice("Practice costume pictures: %u paths from %u labels.", pictured, current.files.labels.size());
 				}
 				auto& menu = current.menus[side];
-				const auto customs = custom_wire::choices(current.files.table, seen->base_character);
-				const auto chosen = menu.step(*current.tables, *seen, raw, customs);
+				const auto chosen = menu.sample(*seen, raw, false, []
+					{
+						return &*current.tables;
+					},
+					[&]
+					{
+						return custom_wire::choices(current.files.table, seen->base_character);
+					});
 				if (chosen.picked)
 				{
 					current.picks[side] = chosen.picked;
@@ -142,7 +149,7 @@ namespace pbd::practice_costume
 					if (!pick)
 						continue;
 					const u32 row = guest_memory::word(game_address::selected_rows[side]);
-					const bool written = custom_look::write_record(vm::try_access, side, pick->look.row == row ? pick->look : custom_look::look{row});
+					const bool written = custom_look::write_record(pbd::guest_memory::access, side, pick->look.row == row ? pick->look : custom_look::look{row});
 					pbd_customize_log.notice(
 						"Practice select costume: side %u row %u slot %u written %u", side, row, pick->slot ? *pick->slot + 1 : 0, written);
 				}

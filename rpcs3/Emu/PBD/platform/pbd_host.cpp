@@ -1,10 +1,9 @@
-#include "Emu/PBD/core/util/pbd_host.h"
+#include "Emu/PBD/platform/pbd_host_detection.h"
 #include "Emu/PBD/core/util/pbd_platform.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 
 #include <atomic>
 #include <chrono>
-#include <tuple>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -47,7 +46,6 @@ namespace pbd::host
 
 		facts detect() noexcept
 		{
-			facts out;
 			const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
 			const auto version = ntdll ? reinterpret_cast<version_function>(GetProcAddress(ntdll, "wine_get_version")) : nullptr;
 			std::string_view force;
@@ -55,26 +53,24 @@ namespace pbd::host
 			if (const auto value = pbd::configuration::current().find("PBD_HOST_FORCE"))
 				force = value;
 #endif
-			std::tie(out.host, out.seen) = classify({true, version != nullptr, !version && wine_install(), force});
 			const auto text = [](const char* value)
 			{
 				return printable(value ? value : "");
 			};
-			if (version)
-			{
-				out.version = text(version());
-				if (const auto build = reinterpret_cast<version_function>(GetProcAddress(ntdll, "wine_get_build_id")))
-					out.build = text(build());
-				if (const auto system_version = reinterpret_cast<host_version_function>(GetProcAddress(ntdll, "wine_get_host_version")))
+			return detect_host({true, version != nullptr, !version && wine_install(), force}, [&](facts& out)
 				{
-					const char* system = nullptr;
-					const char* release = nullptr;
-					system_version(&system, &release);
-					out.system = text(system);
-					out.release = text(release);
-				}
-			}
-			return out;
+					out.version = text(version());
+					if (const auto build = reinterpret_cast<version_function>(GetProcAddress(ntdll, "wine_get_build_id")))
+						out.build = text(build());
+					if (const auto system_version = reinterpret_cast<host_version_function>(GetProcAddress(ntdll, "wine_get_host_version")))
+					{
+						const char* system = nullptr;
+						const char* release = nullptr;
+						system_version(&system, &release);
+						out.system = text(system);
+						out.release = text(release);
+					}
+				});
 		}
 
 		using probe_clock = std::chrono::steady_clock;
@@ -98,6 +94,7 @@ namespace pbd::host
 			return VirtualProtect(reinterpret_cast<void*>(page), 4096, PAGE_READWRITE, &old) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 		}
 
+		// The startup probe runs serially. The process-wide fault handler can observe only one probe page at a time.
 		void probe_page(call_timings& out, const probe_counts& counts) noexcept
 		{
 			const auto page = static_cast<volatile std::uint32_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));

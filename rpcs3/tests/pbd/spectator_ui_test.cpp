@@ -366,7 +366,10 @@ PBD_TEST(PbdSpectatorUi, TheLaunchersNoticeIsItsOwnFieldAndShowsInEveryView)
 {
 	const auto given = parse_text(base + ",\"notice\":{\"id\":\"behind:1\",\"text\":\"Skipping to live.\"}");
 	check(given.value && given.value->notice && given.value->notice->id == "behind:1" && given.value->notice->text == "Skipping to live.");
-	check(parse_text(base + ",\"notice\":null").value && !parse_text(base).value->notice);
+	const auto empty = parse_text(base + ",\"notice\":null");
+	const auto missing = parse_text(base);
+	check(empty.value && !empty.value->notice && !empty.value->left_out);
+	check(missing.value && !missing.value->notice && !missing.value->left_out);
 	for (const std::string wrong : {"\"x\"", "{}", "{\"id\":\"a b\",\"text\":\"x\"}", "{\"id\":\"n\",\"text\":\"\"}", "{\"text\":\"x\"}"})
 	{
 		const auto without = parse_text(base + ",\"notice\":" + wrong);

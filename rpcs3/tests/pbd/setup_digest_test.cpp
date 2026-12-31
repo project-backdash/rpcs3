@@ -172,12 +172,38 @@ PBD_TEST(PbdSetupDigest, TheExcludedSpansEndAtTheirEdges)
 	}
 }
 
-PBD_TEST(PbdSetupDigest, OnlyTheFirstSegmentNamesTheSetup)
+PBD_TEST(PbdSetupDigest, TheFirstSegmentBindsTheEffectiveCodeTargetAndRequiresCompleteRecords)
 {
-	// Only the session start's segment names the setup.
-	check(std::string_view(segment_mismatch_guard(1)) == "session_setup_mismatch");
+	parts setup{1, 2, 3};
+	const auto baseline = start_state(0x12345678, setup, "haswell");
+	check(baseline == 0x8610f069u, "the existing first segment word changed");
+	const auto other = start_state(0x12345678, setup, "skylake-avx512");
+	check(other && other != baseline);
+	setup.complete = false;
+	check(!start_state(0x12345678, setup, "haswell"));
+}
+
+PBD_TEST(PbdSetupDigest, AStartDifferenceDoesNotIdentifyTheSave)
+{
+	pbd::peer_announcements::session_digests here;
+	here.segment.take(1, 5);
+	here.receive({.state_segment = 1, .state = 6});
+	check(here.mismatch() && std::string_view(here.mismatch()) == "session_start_state_mismatch");
 	check(std::string_view(segment_mismatch_guard(2)) == "session_segment_state_mismatch");
 	check(std::string_view(segment_mismatch_guard(9)) == "session_segment_state_mismatch");
+}
+
+PBD_TEST(PbdSetupDigest, StartAgreementOnlyReportsWhatBothSidesSent)
+{
+	using pbd::peer_announcements::session_digests;
+	session_digests here;
+	here.options.take(session_digests::start_options_seq, 5);
+	here.receive({.options_seq = session_digests::start_options_seq, .options = 5, .state_segment = 1, .state = 7});
+	check(std::string_view(here.start_agreement()) == "Start options match. Start state was not compared.");
+	here.segment.take(1, 7);
+	check(std::string_view(here.start_agreement()) == "Start options and state match.");
+	here.segment.take(1, 8);
+	check(std::string_view(here.start_agreement()) == "Start options match. Start state differs." && here.mismatch());
 }
 
 PBD_TEST(PbdSetupDigest, TheSecondOfTwoDigestsIsComparedWhicheverPcWasFirst)
@@ -246,6 +272,28 @@ PBD_TEST(PbdSetupDigest, TheFirstDigestOfANumberCounts)
 	receive(41, value(41) ^ 1);
 	take(41);
 	check(!here.mismatch(), "a later value took the first one's place");
+}
+
+PBD_TEST(PbdSetupDigest, ReorderedDigestsCannotReplaceTheFirstCurrentValue)
+{
+	using pbd::peer_announcements::session_digests;
+	session_digests here;
+	here.options.take(session_digests::start_options_seq, 5);
+	here.receive({.options_seq = session_digests::start_options_seq, .options = 5});
+	here.options.take(7, 6);
+	here.stage.take(8, 9);
+	here.segment.take(8, 9);
+	// The peer is one ahead. Late opening options share slot zero with match eight.
+	here.receive({.stage_match = 9, .stage = 17, .options_seq = 8, .options = 16, .state_segment = 9, .state = 18});
+	here.receive({.stage_match = 1, .stage = 1, .options_seq = session_digests::start_options_seq, .options = 5, .state_segment = 1, .state = 1});
+	here.options.take(8, 16);
+	here.stage.take(9, 17);
+	here.segment.take(9, 18);
+	check(here.options.compared() && here.stage.compared() && here.segment.compared() && !here.mismatch());
+	here.receive({.stage_match = 9, .stage = 3, .options_seq = 8, .options = 3, .state_segment = 9, .state = 3});
+	check(!here.mismatch());
+	here.stage.take(9, 3);
+	check(here.mismatch() && std::string_view(here.mismatch()) == "session_stage_mismatch");
 }
 
 PBD_TEST(PbdSetupDigest, ADigestOfReadableMemoryIsComplete)

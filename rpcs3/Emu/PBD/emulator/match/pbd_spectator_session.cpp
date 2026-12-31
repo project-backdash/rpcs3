@@ -1,5 +1,6 @@
 // The start of a watch, how fast its boundaries run, and a held game's wait for what it shall show.
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/match/pbd_spectator_session.h"
 #include "Emu/PBD/emulator/match/pbd_spectator_standby.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
@@ -12,6 +13,7 @@
 #include "Emu/PBD/emulator/session/pbd_setup_checks.h"
 #include "Emu/PBD/emulator/session/pbd_emulation_stop.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/RSX/RSXThread.h"
@@ -21,10 +23,10 @@
 
 using namespace pbd::session_runtime;
 
-bool pbd::session_runtime::spectator_session::run_boundary()
+bool pbd::session_runtime::spectator_session::run_boundary(const match_pass& view)
 {
 	if (spectator.channel)
-		return spectator_boundary_steps{*this, *spectator.channel}.run();
+		return spectator_boundary_steps{*this, *spectator.channel}.run(view);
 	return false;
 }
 
@@ -39,9 +41,9 @@ bool pbd::session_runtime::spectator_session::start_clean()
 	return identity && identity->emulation_generation == engine.generation && pbd::supported_title::running() &&
 	       pbd::hidden_selection::pinned_binary() && pbd::hidden_selection::read_native_tables() && recipe && *recipe &&
 	       !engine.next_index && !engine.session.matches &&
-	       vm::try_access(pbd::supported_game::scene_address, scene.data(), sizeof(scene), false) && scene[0] == pbd::supported_game::scene::character_select &&
+	       pbd::guest_memory::read_array(pbd::supported_game::scene_address, scene) && scene[0] == pbd::supported_game::scene::character_select &&
 	       scene[1] == pbd::supported_game::scene::nothing_pending &&
-	       vm::try_access(game_address::rounds_option, &rounds, sizeof(rounds), false) && u8{rounds} == 3 && mapping_matches(0) &&
+	       pbd::guest_memory::access(game_address::rounds_option, &rounds, sizeof(rounds), false) && u8{rounds} == 3 && mapping_matches(0) &&
 	       mapping_matches(1);
 }
 
@@ -97,15 +99,6 @@ pbd::spectator_standby::policy pbd::session_runtime::watcher_policy(const sessio
 		.menu_hash_mask = session.menu_hash_mask};
 }
 
-// The view the launcher hands a held game as it binds it (pbd_watch_view.h). Without a valid file the view stays as it
-// started.
-static void take_handed_view(const std::filesystem::path& root)
-{
-	if (const auto text = pbd::json::read_text(root / pbd::watch_view::file_name); text.value)
-		if (const auto view = pbd::watch_view::handed(*text.value))
-			pbd::watch_view::hand(*view);
-}
-
 void pbd::rollback_session::configure_spectator(const std::filesystem::path& root)
 {
 	// The saved view is in place before the watch's first frame.
@@ -114,6 +107,8 @@ void pbd::rollback_session::configure_spectator(const std::filesystem::path& roo
 	m_spectator->saved_skip_draws = m_engine->pacing.skip_draws.load(std::memory_order_relaxed);
 	m_spectator->saved_exact_withhold = m_engine->pacing.suspend_exact_withhold();
 	m_engine->session.failstop = true;
+	// The shared replay can bind to a live watch after the writer starts. Prepare copies only for a requested trace.
+	m_engine->prepare_trace(m_spectator->quiet);
 	// A live watcher retires published history; a replay viewer keeps every row for rewind.
 	if (!pbd::replay_standby::requested())
 		m_engine->rows.roll_watch_history(m_playback->match_replay.requested);
@@ -125,7 +120,10 @@ void pbd::rollback_session::configure_spectator(const std::filesystem::path& roo
 		m_spectator->standby = root;
 		return;
 	}
-	auto manifest = pbd::spectator::read_manifest(root);
+	auto manifest = pbd::launcher_files::read_published([&]
+		{
+			return pbd::spectator::read_manifest(root);
+		});
 	if (!manifest.value)
 		pbd_session_log.error("Spectator: the session file was refused (%s).", manifest.error);
 	require(manifest.value.has_value(), "spectator_manifest_invalid");
@@ -151,8 +149,7 @@ const char* pbd::session_runtime::accept_spectator(rollback_engine& engine, bool
 	spectator.channel = std::make_unique<pbd::spectator::local_channel>(root, std::move(manifest), true);
 	if (!spectator.channel->healthy())
 		return "spectator_channel_invalid";
-	if (const char* refusal = configure_throw_break_playback(engine.direct_match, engine.throw_break, peer_enabled, practice, spectator))
-		return refusal;
+	configure_throw_break_playback(engine.direct_match, engine.throw_break, peer_enabled, practice, spectator);
 	return diagnostic_hooks::open_spectator_trace(spectator);
 }
 
@@ -170,13 +167,12 @@ namespace pbd::session_runtime
 				stopped
 			};
 			ppu_thread& ppu;
-			pbd::launcher_files::file_wait files{};
 			u32 looks = 0;
 
 			// Waits a little after a look that failed with `error`, while the window goes on drawing.
 			step after(std::string_view error)
 			{
-				if (!files.again(error, session_clock::now()))
+				if (!pbd::launcher_files::look_again(error))
 					return step::refused;
 				if (pbd_emulation_stopping(ppu))
 					return step::stopped;
@@ -208,7 +204,10 @@ namespace pbd::session_runtime
 				reason = files::end_reason(reason, how == emulation_stopped && pbd::session_mode::window_closed_by_player());
 				files::publish(root / standby::end_file, files::ended_text(standby::schema, reason, waited_ms()));
 				pbd_session_log.warning("Spectator standby ended unbound after %u ms: %s", waited_ms(), reason);
-				watch.finish(how);
+				if (how == guard_failed)
+					watch.end_at_guard(reason, guard_record::detail);
+				else
+					watch.finish(how);
 				return true;
 			}
 
@@ -228,50 +227,55 @@ namespace pbd::session_runtime
 			}
 
 			// A game held for a replay may be held for a set as well. The launcher then writes the file of the one it wants.
-			bool set_chosen() const
-			{
-				return pbd::replay_standby::shared() && std::filesystem::exists(root / "spectator-session.json");
-			}
-
 			bool bind_replay_or_set(const pbd::spectator_standby::ready& ready)
 			{
-				auto binding = pbd::replay_standby::read(root);
-				bool set = set_chosen();
-				for (file_wait waiting{watch.ppu}; !binding.value && !set; set = set_chosen())
+				using namespace pbd::replay_standby;
+				const auto exists = [&](std::string_view file, std::error_code& ec)
 				{
-					const auto next = waiting.after(binding.error);
+					return std::filesystem::exists(root / file, ec);
+				};
+				file_wait waiting{watch.ppu};
+				for (;;)
+				{
+					auto binding = pbd::replay_standby::read(root);
+					const auto choice = shared() ? shared_choice(binding.value.has_value(), exists) : bind_choice::replay;
+					if (choice == bind_choice::conflict)
+						return end("standby_bind_conflict");
+					if (choice == bind_choice::watch)
+					{
+						watch.watch_live_set();
+						return bind_set();
+					}
+					if (choice == bind_choice::replay && binding.value)
+						return bind_replay(*binding.value, ready);
+					const char* error = choice == bind_choice::read_failed ? "read_failed" : binding.error;
+					const auto next = waiting.after(error);
 					if (next == file_wait::step::refused)
-						return end(binding.error);
+						return end(error);
 					if (next == file_wait::step::stopped)
 						return end("emulation_stopped", emulation_stopped);
-					binding = pbd::replay_standby::read(root);
 				}
-				if (!set)
-					return bind_replay(*binding.value, ready);
-				if (binding.value || std::filesystem::exists(root / pbd::replay_standby::bind_file))
-					return end("standby_bind_conflict");
-				watch.watch_live_set();
-				return bind_set();
 			}
 
 			bool bind_replay(const pbd::replay_standby::bind_record& bound, const pbd::spectator_standby::ready& ready)
 			{
-				auto& [engine, match, playback, practice, spectator, ppu] = watch;
 				if (const char* refusal = pbd::replay_standby::identity_refusal(bound, ready))
 					return end(refusal);
-				if (engine.session.seed_set)
+				if (watch.engine.session.seed_set)
 					return end("replay_start_conflict");
-				if (!engine.direct_match.configure_file(
-						engine.generation, watcher_mode(engine, match.peer.enabled, playback.replay, practice.enabled), bound.seed, bound.file, bound.replay))
-					return end(engine.direct_match.refusal());
-				if (const char* refusal = configure_throw_break_playback(engine.direct_match, engine.throw_break, match.peer.enabled, practice, spectator))
-					return end(refusal);
-				engine.session.seed = bound.seed;
-				engine.session.seed_set = true;
+				if (!watch.engine.direct_match.configure_file(
+						watch.engine.generation, watcher_mode(watch.engine, watch.match.peer.enabled, watch.playback.replay, watch.practice.enabled), bound.seed, bound.file, bound.replay))
+					return end(watch.engine.direct_match.refusal());
+				configure_throw_break_playback(watch.engine.direct_match, watch.engine.throw_break, watch.match.peer.enabled, watch.practice, watch.spectator);
+				watch.engine.session.seed = bound.seed;
+				watch.engine.session.seed_set = true;
 				// Display only: the set score going into this game, and the view the player saved since this game booted.
-				if (const auto set = pbd::json::read_text(root / pbd::replay_set::file_name); set.value)
-					playback.replay.set = pbd::replay_set::parse(*set.value, bound.replay);
-				take_handed_view(root);
+				pbd::try_optional([&]
+					{
+						if (const auto set = pbd::json::read_text(root / pbd::replay_set::file_name); set.value)
+							watch.playback.replay.set = pbd::replay_set::parse(*set.value, bound.replay);
+					});
+				pbd::watch_view::bind_view(root);
 				if (!pbd::replay_standby::bind_presentation(root, bound))
 					return end("replay_standby_presentation_conflict");
 				if (!pbd::launcher_files::publish(root / pbd::replay_standby::bound_file, pbd::replay_standby::bound_text(bound)))
@@ -294,17 +298,17 @@ namespace pbd::session_runtime
 					if (next == file_wait::step::stopped)
 						return end("emulation_stopped", emulation_stopped);
 				}
-				auto& [engine, match, playback, practice, spectator, ppu] = watch;
 				// A standby starts without PBD_MATCH_SEED, so the first fight frame's reseed needs the bound set's seed here.
 				if (!pbd::fn_hook::bind_match_seed(manifest.value->seed))
 					return end("spectator_seed_bind_failed");
-				take_handed_view(root);
-				engine.session.seed = manifest.value->seed;
-				engine.session.seed_set = true;
-				if (const char* refusal = accept_spectator(engine, match.peer.enabled, playback.replay, practice, spectator, root, std::move(*manifest.value)))
+				pbd::watch_view::bind_view(root);
+				watch.engine.session.seed = manifest.value->seed;
+				watch.engine.session.seed_set = true;
+				if (const char* refusal = accept_spectator(watch.engine, watch.match.peer.enabled, watch.playback.replay, watch.practice, watch.spectator, root, std::move(*manifest.value)))
 					return end(refusal);
 				if (pbd::replay_standby::shared() && !pbd::held_presentation::output().bound())
 					return end("spectator_standby_presentation_conflict");
+				pbd::held_presentation::output().give();
 				pbd_session_log.notice("Spectator standby: bound to a set after %u ms; the start sync applies its seed.", waited_ms());
 				return false;
 			}

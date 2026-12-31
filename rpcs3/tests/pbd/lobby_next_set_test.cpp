@@ -328,7 +328,7 @@ PBD_TEST(PbdLobbySetDriver, NextSetFollowsACompletedSet)
 	}
 }
 
-// A next set is game 1 at 0-0 with no Rematch record, under a new identity; anything else is refused before it is acknowledged.
+// A next set starts at game 1 and 0-0 under a new identity. A Rematch load must target that start.
 PBD_TEST(PbdLobbySetDriver, OnlyAFreshSetAtGameOneContinuesACompletedOne)
 {
 	for (unsigned variant = 0; variant < 4; ++variant)

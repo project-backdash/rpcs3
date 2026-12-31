@@ -8,6 +8,7 @@
 #include "Emu/PBD/core/session/pbd_emulator_identity.h"
 #include "Emu/PBD/core/replay/pbd_replay_capture.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/rollback/pbd_rewind_ranges.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
 #include "Emu/PBD/emulator/session/pbd_setup_checks.h"
 

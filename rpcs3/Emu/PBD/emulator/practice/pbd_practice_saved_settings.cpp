@@ -112,7 +112,9 @@ void pbd::session_runtime::memory_steps::at_boundary()
 	poll_sets();
 	if (!memory->tables && read_word(pbd::supported_game::scene_address, scene) && scene == pbd::supported_game::scene::character_select)
 		memory->tables = pbd::hidden_selection::read_native_tables();
-	if (settings.view.fight_live && memory->applied_match != matches && settings.dummy.state == dummy_state::idle)
+	// The fight that a selection leaves is no new one: the game clears its practice data as soon as it takes the request.
+	const bool leaving = pause_menu.native.request || pause_menu.native.screen != screen_none;
+	if (settings.view.fight_live && !leaving && memory->applied_match != matches && settings.dummy.state == dummy_state::idle)
 		new_fight();
 	restore_options();
 	if (settings.index >= memory->next_check || settings.index + practice_store::save_interval < memory->next_check)
@@ -127,15 +129,24 @@ void pbd::session_runtime::memory_steps::at_boundary()
 void pbd::session_runtime::memory_steps::new_fight()
 {
 	auto& memory = *pause_menu.memory;
-	if (!pause_menu.menu.game_defaults)
-		pause_menu.menu.game_defaults = read_game_options(pause_menu.native, settings.reactions);
+	const auto current = read_game_options(pause_menu.native, settings.reactions);
+	if (!pause_menu.menu.game_defaults && current)
+		pause_menu.menu.game_defaults = current;
 	const auto dummy = dummy_row();
-	const u32 character = dummy && memory.tables ? memory.tables->characters[*dummy].character : ~0u;
-	if (settings.dummy.enabled && character < practice_store::character_count && memory.dummy != character)
-		new_dummy(character);
+	if (settings.dummy.enabled && memory.tables)
+	{
+		// The select can still be settling. Retry on a live boundary without taking the pause.
+		if (!dummy)
+			return;
+		const u32 character = memory.tables->characters[*dummy].character;
+		if (character < practice_store::character_count && memory.dummy != character)
+			new_dummy(character);
+	}
+	// Until the first comparison is possible, save() must not replace the player's choices with the game's defaults.
+	if (memory.saved.options && !current)
+		return;
 	memory.options_chosen();
-	const auto current = memory.saved.options && pause_menu.menu.game_defaults ? read_game_options(pause_menu.native, settings.reactions) : std::nullopt;
-	if (current && *current != *memory.saved.options)
+	if (memory.saved.options && *current != *memory.saved.options)
 	{
 		memory.restore = pbd::practice::pack_game_options(*memory.saved.options);
 		memory.restore_from = settings.index;
@@ -180,14 +191,13 @@ void pbd::session_runtime::dummy_settings::memory_apply(
 {
 	using pbd::practice::after_contact;
 	reactions.stop();
-	move_bank.get().link.reactions = rows.reactions;
+	move_bank.get().reactions = rows.reactions;
 	defense = rows.defense;
 	offense = rows.offense;
 	// Only a technique is a Movement Technique; a plain input in a saved file (a sidestep, a crouch) is Neutral.
 	if (!pbd::practice::movement::is_technique(offense.movement))
 		offense.movement = pbd::practice::movement::preset::none;
-	// Moves are the reaction exactly when moves are chosen: a Moves row without any reads as None, and moves set from the
-	// launcher's picker make the row Moves.
+	// Moves are the reaction exactly when moves are chosen: a Moves row without any reads as None.
 	if (rows.reactions.enabled())
 		offense.reaction.kind = after_contact::moves;
 	else if (offense.reaction.kind == after_contact::moves)
@@ -216,7 +226,7 @@ void pbd::session_runtime::dummy_settings::memory_apply(
 
 pbd::practice_store::dummy_rows pbd::session_runtime::dummy_settings::memory_rows()
 {
-	return {offense, defense, move_bank.get().link.reactions};
+	return {offense, defense, move_bank.get().reactions};
 }
 
 pbd::practice_store::recordings pbd::session_runtime::dummy_settings::memory_slots(u32 character)
@@ -254,9 +264,7 @@ void pbd::session_runtime::memory_steps::save()
 	profile.input_delay = settings.input_delay_frames;
 	profile.guard = settings.reactions.guard.option;
 	profile.counter_hit_random = settings.reactions.counter_hit.random;
-	const auto values = memory.applied_match == matches && !memory.restore ? read_game_options(pause_menu.native, settings.reactions) : std::nullopt;
-	if (values && memory.chosen(*values))
-		profile.options = *values;
+	profile.options = memory.options_to_save(matches, [&] { return read_game_options(pause_menu.native, settings.reactions); });
 	if (memory.dummy)
 		profile.dummies[*memory.dummy] = settings.memory_rows();
 	std::optional<practice_store::recordings> slots;
@@ -308,8 +316,7 @@ void pbd::session_runtime::memory_steps::end_restore(const char* reason)
 {
 	auto& memory = *pause_menu.memory;
 	const bool requested = memory.restore_requested;
-	memory.restore.reset();
-	memory.restore_failed = reason != nullptr;
+	memory.finish_restore(!reason);
 	// A restore that is given up must not run later either.
 	if (reason && memory.restore_queued)
 		pause_menu.calls.request.reset();

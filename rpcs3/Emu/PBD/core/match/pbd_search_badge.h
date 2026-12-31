@@ -1,7 +1,7 @@
 #pragma once
 
-// Matchmaking search status during Practice. The launcher replaces search.pbd beside menu.pbd; the session's per-frame update polls
-// it and publishes a snapshot for the RSX overlay.
+// Matchmaking search status during Practice. The launcher replaces search.pbd beside menu.pbd; the notice reader polls
+// it and the session publishes a completed snapshot for the RSX overlay.
 
 #include <chrono>
 #include <cstddef>
@@ -79,15 +79,16 @@ namespace pbd::search_badge
 	search load();
 
 	// The session's reader. search.pbd is replaced by rename, which Windows refuses while the file is open, so it is read at most
-	// four times a second and only when its write time changed; an older generation never replaces a newer one.
+	// four times a second. Recheck even an equal stamp once a second since two replacements can share it.
+	// An older generation never replaces a newer one.
 	struct reader
 	{
 		std::filesystem::path file;
-		std::chrono::steady_clock::time_point next{};
+		std::chrono::steady_clock::time_point next{}, recheck{};
 		std::filesystem::file_time_type written{};
 		bool written_valid = false;
 		search shown{};
-		std::string last_error;
+		std::string last_error, refusal;
 	};
 
 	// Returns a refusal the first time it happens, for the log; empty otherwise.

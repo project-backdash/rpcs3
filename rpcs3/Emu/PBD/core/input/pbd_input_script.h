@@ -65,7 +65,8 @@ namespace pbd
 		static pad_input_script parse(std::string_view text);
 
 		// Called under the existing pad mutex, only after the device checks succeed.
-		std::optional<input_script_output> next(std::uint32_t port);
+		bool admit_checkpoint(bool practice);
+		std::optional<input_script_output> next(std::uint32_t port, bool verify_release = false);
 
 		bool fight_anchored() const noexcept
 		{

@@ -53,6 +53,7 @@ add_library(pbd_example_host STATIC example_host.cpp ${PBD_CORE_SOURCES}
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_file_host.cpp"
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_diagnostic_file.cpp"
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_host.cpp"
+    "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_host_metrics.cpp"
     "${PBD_ROOT}/rpcs3/Emu/PBD/platform/pbd_peer_key_pipe.cpp")
 target_include_directories(pbd_example_host SYSTEM PRIVATE "${PBD_ROOT}/3rdparty/zstd/zstd/lib")
 target_compile_definitions(pbd_example_host PRIVATE PBD_EXTERNAL_PLATFORM_QUERY)
@@ -89,20 +90,23 @@ if(PBD_CORE_BUILD_TESTS)
 
     # Programs that give the readers of other people's data whatever bytes they are handed. Clang's fuzzer makes those bytes
     # up. Without it each target reads the seeds once, as a test.
+    # Supply -fsanitize=fuzzer-no-link in both CMAKE_C_FLAGS and CMAKE_CXX_FLAGS when enabling this option.
+    # It instruments the linked reader code as well as the drivers, without replacing main in the other programs.
     option(PBD_CORE_FUZZER "Link the fuzz targets with Clang's fuzzer" OFF)
     set(PBD_FUZZ_SEEDS "${CMAKE_CURRENT_BINARY_DIR}/fuzz-seeds")
     add_executable(pbd_fuzz_seeds fuzz/seeds.cpp)
     target_link_libraries(pbd_fuzz_seeds PRIVATE pbd_example_host pbd_core_gtest)
+    add_test(NAME fuzz_seed_reuse COMMAND pbd_fuzz_seeds --check-reuse)
     add_test(NAME fuzz_seeds COMMAND pbd_fuzz_seeds "${PBD_FUZZ_SEEDS}")
     set_tests_properties(fuzz_seeds PROPERTIES FIXTURES_SETUP fuzz_seeds)
-    foreach(target peer replay spectator text)
+    foreach(target link peer replay spectator text viewer)
         add_executable(pbd_fuzz_${target} fuzz/${target}.cpp)
         target_link_libraries(pbd_fuzz_${target} PRIVATE pbd_example_host pbd_core_gtest)
         if(PBD_CORE_FUZZER)
             target_link_options(pbd_fuzz_${target} PRIVATE -fsanitize=fuzzer)
         else()
             target_sources(pbd_fuzz_${target} PRIVATE fuzz/run_files.cpp)
-            add_test(NAME fuzz_${target} COMMAND pbd_fuzz_${target} "${PBD_FUZZ_SEEDS}/${target}")
+            add_test(NAME fuzz_${target} COMMAND pbd_fuzz_${target} --fixed "${PBD_FUZZ_SEEDS}/${target}")
             set_tests_properties(fuzz_${target} PROPERTIES FIXTURES_REQUIRED fuzz_seeds)
         endif()
     endforeach()

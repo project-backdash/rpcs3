@@ -1,5 +1,7 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/rollback/pbd_checkpoint_memory.h"
+#include "Emu/PBD/core/rollback/pbd_correction_records.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/PBD/emulator/session/pbd_session_samples.h"
 #include "Emu/Cell/lv2/sys_mutex.h"
@@ -20,7 +22,7 @@ namespace pbd::session_runtime
 			return false;
 		}
 		for (usz i = 0; i < pages.size(); i++)
-			if (!vm::try_access(pages[i], out.data() + i * 4096, 4096, false))
+			if (!pbd::guest_memory::access(pages[i], out.data() + i * 4096, 4096, false))
 				return false;
 		return true;
 	}
@@ -40,7 +42,7 @@ namespace pbd::session_runtime
 	}
 
 	std::string checkpoint_memory_writer::byte_differences(
-		const std::vector<u32>& pages, const std::vector<u8>& a, const std::vector<u8>& b, u64& count, u64& excluded_count)
+		const std::vector<u32>& pages, const std::vector<u8>& a, const std::vector<u8>& b, u64& count, u64& excluded_count, bool list) noexcept
 	{
 		std::string spans;
 		u32 listed = 0;
@@ -59,8 +61,19 @@ namespace pbd::session_runtime
 				while (o + 1 < 4096 && a[i * 4096 + o + 1] != b[i * 4096 + o + 1] && !policy.excluded_at(i, o + 1))
 					o++;
 				count += o + 1 - s;
-				if (listed++ < 4096)
-					spans += fmt::format("%s[%u,%u]", spans.empty() ? "" : ",", pages[i] + s, o + 1 - s);
+				if (list && listed++ < 4096)
+				{
+					try
+					{
+						correction_journal::append_row(spans, std::array<u32, 2>{pages[i] + s, o + 1 - s});
+					}
+					catch (...)
+					{
+						// A missing listing must not hide a difference from strict readback.
+						spans.clear();
+						list = false;
+					}
+				}
 			}
 		}
 		return spans;
@@ -72,7 +85,7 @@ namespace pbd::session_runtime
 		for (u32 address : game_address::lwmutexes)
 		{
 			std::array<be_t<u32>, 2> w{};
-			const bool read = vm::try_access(address, w.data(), sizeof(w), false);
+			const bool read = pbd::guest_memory::access(address, w.data(), sizeof(w), false);
 			if (!read || w[0] != 0xffffffffu || w[1] != 0u)
 				busy.rows[busy.count++] = {address, read ? u32{w[0]} : 0u, read ? u32{w[1]} : 0u};
 		}

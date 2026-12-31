@@ -23,6 +23,7 @@ namespace pbd::session_runtime
 		lobby_session lobby;
 		confirmed_rows confirmed;
 		const u32 index;
+		pbd::live_stats::leave_hold& practice_leave;
 		bool practice_menu = false;
 		pbd::live_stats::leave_hold leave_chord{};
 
@@ -57,8 +58,14 @@ namespace pbd::session_runtime
 				if (!keep_peer())
 					return replay_control_result::stopped;
 				// The caller's own finish after a stopped result then changes nothing: the first end keeps its reason.
-				if (lobby_leave_asked())
+				if (leave_requested())
 				{
+					// Practice saves its settings in the controls that follow this hold at the same boundary.
+					if (practice.enabled && !match.lobby.set)
+					{
+						engine.session.pending_end = user_stopped;
+						break;
+					}
 					finish(engine, match, user_stopped);
 					return replay_control_result::stopped;
 				}
@@ -88,6 +95,6 @@ namespace pbd::session_runtime
 		void move(s32 direction);
 		bool selection_owns_input();
 		void read_pad();
-		bool lobby_leave_asked();
+		bool leave_requested();
 	};
 } // namespace pbd::session_runtime

@@ -3,7 +3,6 @@
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_dummy_journal.h"
-#include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
 #include "Emu/PBD/core/practice/pbd_practice_takes.h"
 #include "Emu/PBD/emulator/practice/pbd_dummy_move_runtime.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
@@ -87,6 +86,12 @@ void pbd::session_runtime::practice_dummy::restart_action(const pbd::practice::m
 	play_first = plan.first;
 	flow = plan;
 	flow_given = 0;
+}
+
+void pbd::session_runtime::practice_dummy::slot_changed(u32 slot_index)
+{
+	if (state == dummy_state::playing && have_play_slot && play_slot == slot_index)
+		restart_action();
 }
 
 // Starts playback's cycle from the beginning, so the first action also starts from a dummy at rest.
@@ -224,9 +229,11 @@ void pbd::session_runtime::practice_state::clear_rewind_observations()
 	found.health_valid = false;
 	view.fighters = {};
 	found.combos = {};
+	found.combo_impacts = {};
 	found.streak.reset();
-	found.precision.reset();
 	found.punish.reset();
+	found.punish_word.reset();
+	view.indicators = {};
 	view.fight_live = false;
 }
 
@@ -382,7 +389,13 @@ std::optional<u16> pbd::session_runtime::dummy_port::dummy_word_without_cycle(u3
 		return 0;
 	}
 	if (std::exchange(reactions.wakeup_suspended, false))
+	{
+		// A dummy still falling takes the Wake-up row's choice again: its landing tech is offered only before the floor.
+		const bool falling = reactions.wakeup_control.engaged && !reactions.wakeup_control.active;
 		reactions.wakeup_control.reset();
+		if (falling)
+			arm_wakeup();
+	}
 	// Ready to record drives the dummy exactly as recording does; only recording keeps the words.
 	if (dummy.state == dummy_state::recording || dummy.state == dummy_state::ready)
 		return player_dummy_word();

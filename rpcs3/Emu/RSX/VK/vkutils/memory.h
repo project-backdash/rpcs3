@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "shared.h"
@@ -88,7 +89,7 @@ namespace vk
 
 		virtual mem_handle_t alloc(const memory_allocation_request& request) = 0;
 		virtual void free(mem_handle_t mem_handle) = 0;
-		virtual void* map(mem_handle_t mem_handle, u64 offset, u64 size) = 0;
+		virtual void* map(mem_handle_t mem_handle, u64 offset, u64 size, bool optional = false) = 0;
 		virtual void unmap(mem_handle_t mem_handle) = 0;
 		virtual VkDeviceMemory get_vk_device_memory(mem_handle_t mem_handle) = 0;
 		virtual u64 get_vk_device_memory_offset(mem_handle_t mem_handle) = 0;
@@ -117,7 +118,7 @@ namespace vk
 		mem_handle_t alloc(const memory_allocation_request& request) override;
 
 		void free(mem_handle_t mem_handle) override;
-		void* map(mem_handle_t mem_handle, u64 offset, u64 /*size*/) override;
+		void* map(mem_handle_t mem_handle, u64 offset, u64 /*size*/, bool optional = false) override;
 		void unmap(mem_handle_t mem_handle) override;
 
 		VkDeviceMemory get_vk_device_memory(mem_handle_t mem_handle) override;
@@ -147,7 +148,7 @@ namespace vk
 		mem_handle_t alloc(const memory_allocation_request& request) override;
 
 		void free(mem_handle_t mem_handle) override;
-		void* map(mem_handle_t mem_handle, u64 offset, u64 size) override;
+		void* map(mem_handle_t mem_handle, u64 offset, u64 size, bool optional = false) override;
 		void unmap(mem_handle_t mem_handle) override;
 
 		VkDeviceMemory get_vk_device_memory(mem_handle_t mem_handle) override;
@@ -163,7 +164,7 @@ namespace vk
 		virtual VkDeviceMemory get_vk_device_memory();
 		virtual u64 get_vk_device_memory_offset();
 
-		virtual void* map(u64 offset, u64 size);
+		virtual void* map(u64 offset, u64 size, bool optional = false);
 		virtual void unmap();
 
 		u64 size() const;
@@ -188,7 +189,7 @@ namespace vk
 
 		VkDeviceMemory get_vk_device_memory() override;
 		u64 get_vk_device_memory_offset() override;
-		void* map(u64 offset, u64 size) override;
+		void* map(u64 offset, u64 size, bool optional = false) override;
 		void unmap() override;
 
 		memory_block_host(const memory_block_host&) = delete;

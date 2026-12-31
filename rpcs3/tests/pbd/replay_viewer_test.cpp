@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/replay/pbd_replay_viewer_menu.h"
@@ -8,6 +9,69 @@
 
 using pbd::test::check;
 using pbd::test::check_bytes;
+
+PBD_TEST(PbdReplayViewer, RoundFocusIndexesVisibleRowsOfThisMatch)
+{
+	using namespace pbd::replay_viewer;
+	const std::vector<round_row> rows{{1, 1, 0}, {2, 1, 0}, {2, 3, 40}, {2, 4, 60}, {3, 1, 0}};
+	const auto visible = visible_rounds(rows, 2);
+	check(visible.size() == 3 && visible_focus(visible, 1) == 0 && visible_focus(visible, 2) == 0);
+	context state;
+	state.in_match = true;
+	state.round_count = static_cast<std::uint32_t>(visible.size());
+	state.round_focus = visible_focus(visible, 3);
+	controller viewer;
+	viewer.poll(0, state);
+	check(viewer.poll(triangle, state).kind == command::pause);
+	state.paused = true;
+	viewer.poll(0, state);
+	const auto selected = viewer.poll(cross, state);
+	check(selected.kind == command::round && selected.value == 1 && visible[1].round == 3);
+}
+
+PBD_TEST(PbdReplayViewer, AFailedNameCopyKeepsTheReplayControls)
+{
+	using namespace pbd::replay_viewer;
+	snapshot shown;
+	shown.enabled = shown.paused = 1;
+	shown.strip = {"0123456789abcdef", "0123456789abcdef"};
+	shared_presentation shared;
+	shared.store(shown);
+	snapshot read;
+	{
+		pbd::test::failing_allocations fail;
+		read = shared.load();
+	}
+	check(read.enabled && read.paused && (read.strip == shown.strip || !read.strip.drawn()));
+	check(shared.load().strip == shown.strip);
+	shared_presentation fresh;
+	{
+		pbd::test::failing_allocations fail;
+		fresh.store(shown);
+	}
+	check(fresh.load().enabled && fresh.load().paused);
+}
+
+PBD_TEST(PbdReplayViewer, ActiveTakeControlAcceptsMouseBindingsExceptViewerClicks)
+{
+	using namespace pbd::replay_viewer;
+	shared_presentation shared;
+	snapshot view;
+	check(!shared.blocks_mouse_binding(true));
+	view.enabled = 1;
+	shared.store(view);
+	check(shared.blocks_mouse_binding(false));
+	view.takeover = pbd::replay_takeover::phase::controlling;
+	shared.store(view);
+	check(!shared.blocks_mouse_binding(false) && shared.blocks_mouse_binding(true));
+	for (auto* barrier : {&view.menu, &view.paused, &view.fast})
+	{
+		*barrier = 1;
+		shared.store(view);
+		check(shared.blocks_mouse_binding(false));
+		*barrier = 0;
+	}
+}
 
 PBD_TEST(PbdReplayViewer, UnwatchedRecordedRoundsAreSelectableInTheLocalMatch)
 {
@@ -47,6 +111,23 @@ PBD_TEST(PbdReplayViewer, UnwatchedRecordedRoundsAreSelectableInTheLocalMatch)
 	const auto selected = list.poll(cross, c);
 	check(selected.kind == command::round && selected.value == 4 && selected.resume);
 	check(rows.back().match == 1 && rows.back().round == 5);
+}
+
+PBD_TEST(PbdReplayViewer, AGapInFightStepsCannotMoveAnObservedRoundStart)
+{
+	using namespace pbd::replay_viewer;
+	std::vector<round_row> rows;
+	const auto frame = [](std::uint32_t round) -> std::optional<std::uint32_t>
+	{
+		return round == 2 ? std::optional{2800u} : std::nullopt;
+	};
+	include_recorded_rounds(rows, 1, frame);
+	observe_round(rows, 1, 2, 2947);
+	observe_round(rows, 1, 3, 5561);
+	include_recorded_rounds(rows, 1, frame);
+	observe_round(rows, 1, 2, 3022);
+	observe_round(rows, 1, 3, 5610);
+	check(rows.size() == 2 && rows[0].fight == 2947 && rows[1].fight == 5561);
 }
 
 PBD_TEST(PbdReplayViewer, ABookmarkAsksTheLauncherForTheTakenMoment)
@@ -118,6 +199,15 @@ PBD_TEST(PbdReplayViewer, RightClickUsesBackAndRejectsOldMenus)
 	check(surface.take(page::display, pbd::replay_takeover::phase::watching, 3) == pointer_discard);
 	check(surface.back());
 	check(surface.take(page::display, pbd::replay_takeover::phase::watching, 2) == pointer_back);
+	check(surface.back());
+	surface.clear();
+	check(!surface.back());
+	surface.publish(view, {}, 0);
+	check(surface.take(page::display, pbd::replay_takeover::phase::watching, 2) == pointer_none);
+	view.enabled = false;
+	surface.publish(view, {}, 0);
+	check(!surface.back());
+	view.enabled = true;
 	view.menu = static_cast<std::uint32_t>(page::none);
 	surface.publish(view, {}, 0);
 	check(!surface.back());
@@ -200,10 +290,11 @@ PBD_TEST(PbdReplayViewer, TheArmedHelpNamesTheLengthOfTheTake)
 	for (const auto& [frames, text] : {std::pair{600u, "for 10 seconds."}, std::pair{900u, "for 15 seconds."}, std::pair{60u, "for 1 second."}})
 	{
 		s.frames_left = frames;
-		check(help_line(s).ends_with(text), help_line(s));
+		const auto help = help_line(s, menu_layout(s));
+		check(help.ends_with(text), help);
 	}
 	s.fighting = false;
-	check(help_line(s).starts_with("Wait for Fight!"));
+	check(help_line(s, menu_layout(s)) == "You take control at Fight!");
 }
 
 PBD_TEST(PbdReplayViewer, SeeksEndAtTheirRoundOrFrame)
@@ -453,10 +544,11 @@ PBD_TEST(PbdReplayViewer, TheMenuAndTheStickClickAskForTheSameTakeover)
 				press(menu_controller, down, menu_context);
 			const auto ask = press(menu_controller, cross, menu_context);
 			check(ask.kind == command::take_over && ask.value == (right_side ? 2 : 1) && menu_controller.menu == page::none);
+			check(ask.resume == !paused, "A refused take would leave the Options pause behind or lose the player's own pause");
 			controller direct_controller;
 			menu_context.paused = paused;
 			const auto direct = press(direct_controller, right_side ? r3 : l3, menu_context);
-			check(direct.kind == ask.kind && direct.value == ask.value);
+			check(direct.kind == ask.kind && direct.value == ask.value && !direct.resume);
 		}
 }
 
@@ -579,7 +671,7 @@ PBD_TEST(PbdReplayViewer, OptionsOwnTheInputDuringATakeover)
 				check(has_display && has_resume && has_try == (state == pbd::replay_takeover::phase::controlling) &&
 					  has_return == (state == pbd::replay_takeover::phase::controlling) && !has_round);
 				check(has_launcher && has_quit && layout.count == (state == pbd::replay_takeover::phase::controlling ? 6u : 4u));
-				const auto bar = prompts(options_view);
+				const auto bar = prompts(options_view, menu_layout(options_view));
 				bool move = false, back = false;
 				for (std::uint32_t i = 0; i < bar.count; ++i)
 				{
@@ -698,7 +790,10 @@ PBD_TEST(PbdReplayViewer, ATakeoverEndsAtItsDeadlineOrAfterTheFight)
 	check(takeover_finished(1601, 1600, true, 1600, 1000));
 	check(!takeover_finished(1207, 1600, false, 1200, 1000));
 	check(takeover_finished(1208, 1600, false, 1200, 1000));
-	check(!takeover_finished(1208, 1600, false, 999, 1000));
+	check(!takeover_finished(1208, 1600, false, 998, 1000));
+	// Taken on the first boundary after the round's last fight frame.
+	check(!takeover_finished(1006, 1600, false, 999, 1000));
+	check(takeover_finished(1007, 1600, false, 999, 1000));
 	check(!takeover_finished(1199, 1600, false, 1200, 1000));
 }
 
@@ -759,6 +854,8 @@ PBD_TEST(PbdReplayViewer, CommandHistoriesKeepTheirRowsThroughPublication)
 	check(history.rows[0].held == 2);
 	history.update(12, circle);
 	check(history.rows[1].input == cross && history.rows[1].held == 2);
+	history.update(12, right);
+	check(history.rows[0].input == right && history.rows[0].held == 1 && !history.rows[1].held);
 	history.update(5, right);
 	check(history.rows[0].input == right && history.rows[1].held == 0);
 	snapshot s;
@@ -783,7 +880,7 @@ PBD_TEST(PbdReplayViewer, TheControlBarNamesTheButtonsOfItsState)
 {
 	snapshot s;
 	s.enabled = 1;
-	const auto playing = prompts(s);
+	const auto playing = prompts(s, menu_layout(s));
 	check(playing.count > 0 && playing.items[0].keys == "{circle}");
 	bool options_prompt = false, view_prompt = false;
 	for (std::uint32_t i = 0; i < playing.count; ++i)
@@ -802,14 +899,15 @@ PBD_TEST(PbdReplayViewer, TheControlBarNamesTheButtonsOfItsState)
 		check(playing.items[1].label == "HUD" && playing.items[2].label == "Take control");
 		snapshot paused_view = s;
 		paused_view.paused = 1;
-		check(prompts(paused_view).items[5].keys == "{l2}/{r2}" && prompts(paused_view).items[5].label == "Prev/Next Frame");
+		const auto paused_bar = prompts(paused_view, menu_layout(paused_view));
+		check(paused_bar.items[5].keys == "{l2}/{r2}" && paused_bar.items[5].label == "Prev/Next Frame");
 		snapshot control_view = s;
 		control_view.takeover = pbd::replay_takeover::phase::controlling;
-		const auto in_control = prompts(control_view);
+		const auto in_control = prompts(control_view, menu_layout(control_view));
 		check(in_control.items[0].keys == "{start}" && in_control.items[1].keys == "{select}+{cross}" && in_control.items[2].keys == "{select}+{circle}");
 	}
 	s.takeover = pbd::replay_takeover::phase::end_prompt;
-	check(prompts(s).items[0].keys == "{cross}");
+	check(prompts(s, menu_layout(s)).items[0].keys == "{cross}");
 }
 
 PBD_TEST(PbdReplayViewer, ClicksUseTheSameMenuActionsAsThePad)
@@ -900,7 +998,8 @@ PBD_TEST(PbdReplayViewer, TakeoverPromptUsesDeadlineAndFightTail)
 	check(takeover_prompt_due(pbd::replay_takeover::phase::controlling, 1600, 1600, true, 1599, 1000));
 	check(!takeover_prompt_due(pbd::replay_takeover::phase::controlling, 1507, 1600, false, 1500, 1000));
 	check(takeover_prompt_due(pbd::replay_takeover::phase::controlling, 1508, 1600, false, 1500, 1000));
-	check(!takeover_prompt_due(pbd::replay_takeover::phase::controlling, 1508, 1600, false, 999, 1000));
+	check(!takeover_prompt_due(pbd::replay_takeover::phase::controlling, 1508, 1600, false, 998, 1000));
+	check(takeover_prompt_due(pbd::replay_takeover::phase::controlling, 1508, 1600, false, 999, 1000));
 }
 
 // A stick click the player gave an action: watching, it still takes control (the viewer reads the button itself); a taken
@@ -1062,32 +1161,36 @@ PBD_TEST(PbdReplayViewer, EachViewDrawsItsOwnGroups)
 	s.frame = 34 * 60;
 	s.strip = {"Koi", "Rook", 2, 1, 0};
 	// Full: everything; Overlay: the strip; Controls: the tools; Clean: nothing of PBD's.
-	check(parts(s, view::full, false) == hud_parts{.strip = true, .history = true, .bar = true});
-	check(parts(s, view::overlay, false) == hud_parts{.strip = true});
-	check(parts(s, view::controls, false) == hud_parts{.history = true, .bar = true});
-	check(parts(s, view::clean, false) == hud_parts{});
+	const auto closed = menu_layout(s);
+	check(parts(s, closed, view::full, false) == hud_parts{.strip = true, .history = true, .bar = true});
+	check(parts(s, closed, view::overlay, false) == hud_parts{.strip = true});
+	check(parts(s, closed, view::controls, false) == hud_parts{.history = true, .bar = true});
+	check(parts(s, closed, view::clean, false) == hud_parts{});
 	// Paused: the mark follows Controls, so Overlay and Clean give a still picture.
 	s.paused = 1;
-	check(parts(s, view::full, false).paused && parts(s, view::controls, false).paused);
-	check(!parts(s, view::overlay, false).paused && !parts(s, view::clean, false).paused);
+	check(parts(s, closed, view::full, false).paused && parts(s, closed, view::controls, false).paused);
+	check(!parts(s, closed, view::overlay, false).paused && !parts(s, closed, view::clean, false).paused);
 	s.paused = 0;
 	// An open menu brings the bar with it; a leave hold shows its countdown alone; a fighter ready to take shows its help line.
 	snapshot menu = s;
 	menu.menu = static_cast<std::uint32_t>(page::playback);
-	check(parts(menu, view::clean, false).bar && !parts(menu, view::clean, false).history && !parts(menu, view::clean, false).strip);
-	check(parts(s, view::clean, true) == hud_parts{.leave = true});
-	check(parts(s, view::full, true).bar && !parts(s, view::full, true).leave);
+	const auto layout = menu_layout(menu);
+	const auto open = parts(menu, layout, view::clean, false);
+	check(open.bar && !open.history && !open.strip);
+	check(help_line(menu, layout) == layout.rows[0].help && prompts(menu, layout).items[0].keys == "{cross}");
+	check(parts(s, closed, view::clean, true) == hud_parts{.leave = true});
+	check(parts(s, closed, view::full, true).bar && !parts(s, closed, view::full, true).leave);
 	snapshot armed = s;
 	armed.takeover = pbd::replay_takeover::phase::armed;
-	check(parts(armed, view::clean, false).help && !parts(armed, view::clean, false).bar);
-	check(!parts(armed, view::full, false).help && parts(armed, view::full, false).bar);
+	check(parts(armed, closed, view::clean, false).help && !parts(armed, closed, view::clean, false).bar);
+	check(!parts(armed, closed, view::full, false).help && parts(armed, closed, view::full, false).bar);
 	// The strip with names only, and none without names or a set.
 	snapshot named = s;
 	named.strip = {"Koi", "Rook"};
-	check(parts(named, view::full, false).strip && !named.strip.scored());
+	check(parts(named, closed, view::full, false).strip && !named.strip.scored());
 	snapshot nobody = s;
 	nobody.strip = {};
-	check(!parts(nobody, view::full, false).strip && !parts(nobody, view::overlay, false).strip);
+	check(!parts(nobody, closed, view::full, false).strip && !parts(nobody, closed, view::overlay, false).strip);
 	// The readout leaves out "Replay" while playing; paused keeps its word.
 	check(status_line(s) == "1x  \xC2\xB7  Round 2  \xC2\xB7  0:34");
 	snapshot paused = s;

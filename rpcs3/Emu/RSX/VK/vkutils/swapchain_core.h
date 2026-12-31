@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-29.
 #pragma once
 
 #ifdef HAVE_X11
@@ -212,7 +213,7 @@ namespace vk
 		void init_swapchain_images(render_device& dev, u32 preferred_count = 0) override;
 
 	public:
-		swapchain_WSI(vk::physical_device& gpu, u32 present_queue, u32 graphics_queue, u32 transfer_queue, VkFormat format, VkSurfaceKHR surface, VkColorSpaceKHR color_space, bool force_wm_reporting_off);
+		swapchain_WSI(vk::physical_device& gpu, u32 present_queue, u32 graphics_queue, u32 transfer_queue, VkSurfaceKHR surface, bool force_wm_reporting_off);
 
 		~swapchain_WSI() override = default;
 

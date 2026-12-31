@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include <QActionGroup>
@@ -73,7 +74,7 @@ public:
 	void Init();
 	void OnMissingFw();
 	static bool InstallPackages(main_window* mw, QStringList file_paths = {}, bool from_boot = false, bool from_optical_drive = false);
-	static void InstallPup(main_window* mw, QString file_path = "");
+	static bool InstallPup(main_window* mw, QString file_path = "");
 
 Q_SIGNALS:
 	void RequestLanguageChange(const QString& language);
@@ -143,7 +144,7 @@ private:
 
 	static bool InstallFileInExData(const std::string& extension, const QString& path, const std::string& filename);
 	static bool HandlePackageInstallation(main_window* mw, QStringList file_paths, bool from_boot, bool from_optical_drive);
-	static void HandlePupInstallation(main_window* mw, const QString& file_path, const QString& dir_path = "");
+	static bool HandlePupInstallation(main_window* mw, const QString& file_path, const QString& dir_path = "");
 
 	void ExtractPup();
 

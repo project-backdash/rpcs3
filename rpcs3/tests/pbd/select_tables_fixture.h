@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Emu/PBD/emulator/match/pbd_hidden_selection.h"
+#include "Emu/PBD/core/match/pbd_select_steering.h"
 
 #include <algorithm>
 #include <numeric>
@@ -30,7 +30,7 @@ namespace pbd::test
 		{
 			std::array<u16, 35> sizes{};
 			sizes.fill(2);
-			for (auto id : {0, 3, 8, 9, 10, 12, 15, 18, 34})
+			for (auto id : {0u, 3u, 8u, 9u, 10u, 12u, 15u, 18u, 34u})
 				sizes[id] = 3;
 			sizes[7] = 5;
 			sizes[24] = 4;

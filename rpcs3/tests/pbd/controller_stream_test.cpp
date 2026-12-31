@@ -9,6 +9,13 @@ using namespace pbd::controllers;
 using pbd::test::check;
 using pbd::test::check_bytes;
 
+PBD_TEST(PbdControllerStream, LauncherPidMustFitWithoutTruncation)
+{
+	check(stream_launcher_pid("42") == 42);
+	for (const auto text : {"-1", "+1", " 1", "4294967297", "42abc", "0", ""})
+		check(!stream_launcher_pid(text));
+}
+
 PBD_TEST(PbdControllerStream, TheStreamKeepsIdenticalPadsInDeviceOrder)
 {
 	std::array<std::string, count> prompts{};
@@ -59,4 +66,23 @@ PBD_TEST(PbdControllerStream, PlayerPromptsFollowTheDeviceAndOnlyTheOwnerShowsTh
 	check(remaining.active && remaining.family == "xbox" && remaining.bindings[cross].empty());
 	const auto keyboard = pad_display(pads, "keyboard", true, prompt_target::owner);
 	check(keyboard.active && keyboard.family == "keyboard" && keyboard.clip_button.empty());
+}
+
+PBD_TEST(PbdControllerStream, SkippedPollsReuseTheLineUntilFocusOrTheNextSample)
+{
+	stream_sample stream;
+	unsigned builds = 0;
+	const auto build = [&]
+	{
+		return std::to_string(++builds);
+	};
+	check(stream.due(16'000, true, false, false));
+	for (unsigned elapsed : {0, 4000, 8000, 12000})
+	{
+		check(!stream.due(elapsed, true, false, false));
+		check(stream.snapshot(build) == "1");
+	}
+	check(stream.due(16'000, true, false, false) && stream.snapshot(build) == "2");
+	check(stream.due(1, true, true, false) && stream.snapshot(build) == "3");
+	check(stream.due(2000, false, false, false));
 }

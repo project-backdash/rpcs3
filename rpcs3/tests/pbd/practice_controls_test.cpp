@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/practice/pbd_practice_button_map.h"
 #include "Emu/PBD/core/practice/pbd_practice_chords.h"
+#include "Emu/PBD/core/practice/pbd_practice_game_pause.h"
 #include "Emu/PBD/core/practice/pbd_practice_takes.h"
 #include "Emu/PBD/core/practice/pbd_practice_touchpad.h"
 
@@ -26,7 +27,7 @@ namespace
 	// lets through of the device word, which never carries SELECT.
 	struct chord_bench
 	{
-		pbd::practice::controls::touchpad_click touch;
+		pbd::practice::controls::touchpad_click touch{pbd::practice::controls::touchpad_mode::split};
 		pbd::practice::controls::chord_window window;
 		pbd::practice::controls::select_modifier modifier;
 		std::uint16_t previous = 0, game = 0;
@@ -164,6 +165,9 @@ PBD_TEST(PbdPracticeControls, InSplitModeTheHalfUnderTheFingerChooses)
 	check(touch.update(true, .2f, false) == 0, "touchpad system gestures must remain scoped to Practice");
 	touch.update(false, {}, true);
 	check(touch.update(true, .5f, true) == start, "the midpoint must belong to the right half");
+	touch.reconnect();
+	check(!touch.update(true, .2f, true) && !touch.update(true, .8f, true), "a held reconnect must wait for release");
+	check(!touch.update(false, {}, true) && touch.update(true, .2f, true) == select, "a fresh click chooses its own side");
 }
 
 PBD_TEST(PbdPracticeControls, InSplitModeAClickWithoutAContactIsSelect)
@@ -220,7 +224,7 @@ PBD_TEST(PbdPracticeControls, ATouchpadClickLeavesNothingInTheRecording)
 	using pbd::pad_bits::cross, pbd::pad_bits::square, pbd::pad_bits::select, pbd::pad_bits::start;
 	// SELECT withholds the live controller's buttons from P2's recording; SELECT+Circle or a fresh START ends it.
 	// A click without a contact supplies SELECT, so it records nothing alone and ends the take with Circle.
-	touchpad_click touch;
+	touchpad_click touch{touchpad_mode::split};
 	record_stop stop;
 	select_modifier take_filter;
 	menu_start menu;
@@ -263,6 +267,11 @@ PBD_TEST(PbdPracticeControls, ATouchpadClickLeavesNothingInTheRecording)
 	const auto result = boundary(start, false, index++);
 	check(result.start && !result.chord, "the first START press during the take ends it");
 	check(!boundary(start, false, index++).start, "a START still held does not act twice");
+	boundary(0, false, index++);
+	touch.mode = touchpad_mode::start;
+	const auto click = boundary(0, true, index++);
+	check(click.start && !click.chord, "a click in Start mode ends the recording without Circle");
+	check(!boundary(0, true, index++).start, "holding the click does not act twice");
 }
 
 PBD_TEST(PbdPracticeControls, TouchpadSelectAndCircleEndTheRecording)
@@ -271,7 +280,7 @@ PBD_TEST(PbdPracticeControls, TouchpadSelectAndCircleEndTheRecording)
 	using pbd::pad_bits::circle, pbd::pad_bits::select;
 	for (std::uint32_t early = 0; early <= late_select_frames; ++early)
 	{
-		touchpad_click touch;
+		touchpad_click touch{touchpad_mode::split};
 		record_stop stop;
 		std::uint16_t previous = 0;
 		std::size_t tail = 99, recorded = 50;
@@ -287,7 +296,7 @@ PBD_TEST(PbdPracticeControls, TouchpadSelectAndCircleEndTheRecording)
 		check(stopped && tail == early, "a Circle up to two boundaries ahead of the click is the chord's tail");
 	}
 	{
-		touchpad_click touch;
+		touchpad_click touch{touchpad_mode::split};
 		record_stop stop;
 		std::size_t tail = 99;
 		const auto pad = [&](bool circle_down, bool click)
@@ -361,7 +370,7 @@ PBD_TEST(PbdPracticeControls, ARecordingEndsAtTheFirstStartOrSelectCircle)
 	};
 	const auto stop_at = [&](const intervals& st, const intervals& s, const intervals& ci, bool held, bool touchpad)
 	{
-		touchpad_click touch;
+		touchpad_click touch{touchpad_mode::split};
 		menu_start menu;
 		record_stop stop;
 		std::uint16_t previous = 0;
@@ -605,10 +614,10 @@ PBD_TEST(PbdPracticeControls, SelectKeepsTheChordsButtonsFromTheGame)
 	}
 }
 
-PBD_TEST(PbdPracticeControls, ARestartPressedInsideALongThrowOutlastsIt)
+PBD_TEST(PbdPracticeControls, RestartRetryBudgetExceedsOneHundredEightyFrames)
 {
 	using namespace pbd::practice::controls;
-	check(restart_retry_frames > 180, "a restart pressed early in a long throw outlasts it instead of giving up inside it");
+	check(restart_retry_frames > 180);
 }
 
 PBD_TEST(PbdPracticeControls, APlainStartOpensTheMenuOnce)
@@ -673,4 +682,25 @@ PBD_TEST(PbdPracticeControls, AStartTheMenuOwnsIsNotKept)
 		check(!boundary_state.update(true, false, false, false, false, true) && !boundary_state.update(true, false, false, false, true, true),
 			"a kept START is dropped once something else owns START");
 	}
+}
+
+PBD_TEST(PbdPracticeControls, APressDuringAPassingUnreadPauseWaitsForTheNextReading)
+{
+	pbd::practice::controls::unread_pause pause;
+	constexpr auto start = pbd::pad_bits::start;
+	const auto step = [&](bool readable, std::uint16_t pressed)
+	{
+		const bool without = pause.lasts(readable, pressed, start);
+		return std::pair{without, pressed};
+	};
+	check(step(true, 0) == std::pair{false, std::uint16_t{0}});
+	check(step(false, start) == std::pair{false, std::uint16_t{0}}, "one unread boundary does not leave Practice");
+	check(step(true, 0) == std::pair{false, start}, "Start acts at the next reading");
+	check(step(true, 0) == std::pair{false, std::uint16_t{0}}, "and once only");
+	for (std::uint32_t i = 0; i < pause.passing_boundaries; ++i)
+		check(step(false, i == 0 ? start : std::uint16_t{0}) == std::pair{false, std::uint16_t{0}});
+	check(step(false, 0) == std::pair{true, std::uint16_t{0}});
+	check(step(false, pbd::pad_bits::down) == std::pair{true, pbd::pad_bits::down});
+	check(step(true, 0) == std::pair{false, start});
+	check(step(true, 0) == std::pair{false, std::uint16_t{0}});
 }

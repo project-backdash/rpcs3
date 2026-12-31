@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
 #include "hid_pad_handler.h"
@@ -118,6 +119,16 @@ namespace reports
 class DS4Device : public HidDevice
 {
 public:
+	DS4Device()
+	{
+		// Released until the first report: a zeroed one reads as Up with both sticks in a corner.
+		for (auto* common : {&report_usb.common, &report_bt.common})
+		{
+			common->x = common->y = common->rx = common->ry = 0x80;
+			common->buttons[0] = 0x08;
+		}
+	}
+
 	bool bt_controller{false};
 	bool has_calib_data{false};
 	std::array<CalibData, CalibIndex::COUNT> calib_data{};

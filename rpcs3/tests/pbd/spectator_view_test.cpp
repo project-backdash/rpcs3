@@ -33,7 +33,7 @@ PBD_TEST(PbdSpectatorChannel, TableSlotsTravelBesideTheWatchedButtons)
 PBD_TEST(PbdSpectatorChannel, BroadcastControlsFollowTheCurrentWatchGeneration)
 {
 	presentation shown;
-	shown.broadcast = true;
+	shown.mode = view_mode::broadcast;
 	publish_presentation(901, shown);
 	check(broadcast_active(901));
 	check(!broadcast_active(0) && !broadcast_active(902));
@@ -41,7 +41,7 @@ PBD_TEST(PbdSpectatorChannel, BroadcastControlsFollowTheCurrentWatchGeneration)
 	publish_presentation(901, shown);
 	check(!broadcast_active(901));
 	shown.active = true;
-	shown.broadcast = false;
+	shown.mode = view_mode::watch;
 	publish_presentation(902, shown);
 	check(!broadcast_active(901) && !broadcast_active(902));
 }
@@ -131,9 +131,9 @@ PBD_TEST(PbdSpectatorChannel, WatchScreenAndGameVisibility)
 		f.prepare();
 		f.begin(1, 0, nullptr, true, "");
 		f.control("\"type\":\"presentation\",\"hidden\":false,\"catchUp\":false,\"mode\":\"watch\",\"leftName\":\"Koi\",\"rightName\":\"Rook\",\"score\":{"
-		          "\"left\":1,\"right\":0},\"delayFrames\":180");
+				  "\"left\":1,\"right\":0},\"delayFrames\":180");
 		f.control("\"type\":\"watch_ui\",\"revision\":1,\"bar\":true,\"firstTo\":2,\"unread\":2,\"preview\":{\"id\":\"m1\",\"author\":\"Velvet\",\"text\":"
-		          "\"close one\"}");
+				  "\"close one\"}");
 		check(f.input.screen() && f.input.screen()->unread == 2 && f.input.screen()->first_to == 2);
 		const auto first = ui::load(9);
 		check(first.present && !first.shown && first.bar && first.game == 1 && first.left_name == "Koi" && first.left_score == 1);
@@ -187,7 +187,7 @@ PBD_TEST(PbdSpectatorChannel, WatchScreenAndGameVisibility)
 		// The chat opens: the same preview keeps its time; the directions and Cross report nothing, and R1 reports with the chat
 		// open and the revision it was pressed on.
 		f.control("\"type\":\"watch_ui\",\"revision\":2,\"bar\":true,\"firstTo\":2,\"unread\":0,\"preview\":{\"id\":\"m1\",\"author\":\"Velvet\",\"text\":"
-		          "\"close one\"},"
+				  "\"close one\"},"
 				  "\"chat\":{}");
 		check(ui::load(9).new_line_since_ms == since && ui::load(9).chat);
 		f.input.read_pad(0);
@@ -211,7 +211,7 @@ PBD_TEST(PbdSpectatorChannel, OpenChatStaysVisibleBetweenRounds)
 	f.prepare();
 	f.begin(1, 0, nullptr, true, "");
 	f.control("\"type\":\"presentation\",\"hidden\":false,\"catchUp\":false,\"mode\":\"watch\",\"leftName\":\"Koi\",\"rightName\":\"Rook\",\"score\":{\"left\":"
-	          "0,\"right\":0},\"delayFrames\":180");
+			  "0,\"right\":0},\"delayFrames\":180");
 	f.packet(1, 1, 0, 0);
 	check(f.input.poll_input(test_hash));
 	f.play(0, true, {5, 40, 41});
@@ -238,7 +238,7 @@ PBD_TEST(PbdSpectatorChannel, OpenChatStaysVisibleBetweenRounds)
 	check(!ui::load(9).shown);
 	f.play(1);
 	f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-	check(f.input.end(2, true) && !ui::load(9).shown);
+	check(f.finish(2) && !ui::load(9).shown);
 	f.begin(2, 2, nullptr, true, "");
 	f.packet(2, 2, 0, 2);
 	check(f.input.poll_input(test_hash));
@@ -261,7 +261,7 @@ PBD_TEST(PbdSpectatorChannel, ClicksOnTheWatcherScreenPressTheirButtons)
 	f.prepare();
 	f.begin(1, 0, nullptr, true, "");
 	f.control("\"type\":\"presentation\",\"hidden\":false,\"catchUp\":false,\"mode\":\"watch\",\"leftName\":\"Koi\",\"rightName\":\"Rook\",\"score\":{\"left\":"
-	          "0,\"right\":0},\"delayFrames\":180");
+			  "0,\"right\":0},\"delayFrames\":180");
 	f.control("\"type\":\"watch_ui\",\"revision\":1,\"bar\":true,\"firstTo\":2,\"unread\":0");
 	f.input.observe_phase(17, 5);
 	f.packet(1, 1, 0, 0);
@@ -290,6 +290,7 @@ PBD_TEST(PbdSpectatorChannel, ClicksOnTheWatcherScreenPressTheirButtons)
 	f.control("\"type\":\"watch_ui\",\"revision\":2,\"bar\":true,\"firstTo\":2,\"unread\":0,"
 			  "\"chat\":{\"tabs\":[\"All\",\"Lobby\",\"Direct\"],\"tab\":0}");
 	mouse::layout chat;
+	chat.chat = true;
 	chat.add({100.f, 198.f, 60.f, 34.f, mouse::kind::tab, 2});
 	mouse::publish(chat);
 	check(mouse::pointer(195.f, 320.f, 1920.f, 1080.f, true) && !mouse::pointer(360.f, 816.f, 1920.f, 1080.f, true));
@@ -302,13 +303,26 @@ PBD_TEST(PbdSpectatorChannel, ClicksOnTheWatcherScreenPressTheirButtons)
 	f.input.read_pad(0);
 	f.input.read_pad(0);
 	check(f.input.pad_events() == 4);
+	// Circle ends the chat, then stops watching: a second click on End Chat is dropped once the chat has closed.
+	mouse::layout end_chat;
+	end_chat.chat = true;
+	end_chat.add({56.f, 677.f, 120.f, 32.f, mouse::kind::button, pbd::pad_bits::circle});
+	mouse::publish(end_chat);
+	check(mouse::pointer(150.f, 1039.f, 1920.f, 1080.f, true) && mouse::pointer(150.f, 1039.f, 1920.f, 1080.f, true));
+	f.input.read_pad(0);
+	check(f.input.pad_events() == 5 && pressed(5, "circle"));
+	f.control("\"type\":\"watch_ui\",\"revision\":3,\"bar\":true,\"firstTo\":2,\"unread\":0");
+	for (int read = 0; read < 4; ++read)
+		f.input.read_pad(0);
+	check(f.input.pad_events() == 5, "a click on End Chat stopped the watch");
+	mouse::publish(chat);
 	// A screen without controls drops the clicks not yet read.
 	check(mouse::pointer(195.f, 320.f, 1920.f, 1080.f, true));
 	mouse::publish({});
 	check(!mouse::active() && !mouse::pointer(195.f, 320.f, 1920.f, 1080.f, true));
 	f.input.read_pad(0);
 	f.input.read_pad(0);
-	check(f.input.pad_events() == 4);
+	check(f.input.pad_events() == 5);
 }
 
 PBD_TEST(PbdSpectatorChannel, TheScoreStripShowsThroughBroadcastsAndBetweenFights)
@@ -398,7 +412,15 @@ PBD_TEST(PbdSpectatorChannel, TheWatchersTurnShowsWheneverTheWatchIsHealthy)
 		return std::move(*parsed.value);
 	};
 	present(false, "watch");
+	namespace mouse = pbd::spectator::mouse;
+	mouse::layout skip;
+	skip.add({56.f, 677.f, 120.f, 32.f, mouse::kind::button, pbd::pad_bits::start});
+	mouse::publish(skip);
+	check(mouse::pointer(150.f, 1039.f, 1920.f, 1080.f, true));
 	send_ui(1, turn + preview);
+	f.input.read_pad(0);
+	mouse::publish({});
+	check(!f.input.pad_events(), "a pending skip answered the new turn");
 	// The cover stays up until the first intro is read back. Cross still names the turn.
 	check(load_presentation(9).hidden && ui::load(9).present && ui::load(9).turn && !ui::load(9).shown && !ui::load(9).new_line);
 	press(pbd::pad_bits::cross);
@@ -463,7 +485,7 @@ PBD_TEST(PbdSpectatorChannel, TheWatchersTurnShowsWheneverTheWatchIsHealthy)
 	check(ui::load(9).turn);
 	f.play(1);
 	f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-	check(f.input.end(2, true));
+	check(f.finish(2));
 	check(load_presentation(9).hidden && ui::load(9).turn && !ui::load(9).shown);
 	press(pbd::pad_bits::cross);
 	const auto between = pad_file(7);
@@ -542,6 +564,12 @@ PBD_TEST(PbdSpectatorChannel, TheHudButtonChangesTheViewHereAndIsNeverReported)
 	while (hud::current() != hud::view::clean)
 		hud::cycle();
 	const auto hidden = hud::revision();
+	// A chat preview that arrives meanwhile keeps its time for when it can be seen.
+	f.input.observe_phase(17, 5);
+	f.control("\"type\":\"watch_ui\",\"revision\":2,\"bar\":true,\"firstTo\":2,\"unread\":1,\"preview\":{\"id\":\"m1\",\"author\":\"Velvet\","
+			  "\"text\":\"close one\"}");
+	f.input.read_pad(0);
+	check(pbd::spectator_ui::load(9).shown && pbd::spectator_ui::load(9).new_line && !pbd::spectator_ui::load(9).new_line_since_ms);
 	mouse::layout picture;
 	picture.picture = true;
 	mouse::publish(picture);
@@ -552,6 +580,7 @@ PBD_TEST(PbdSpectatorChannel, TheHudButtonChangesTheViewHereAndIsNeverReported)
 	check(!mouse::pointer(960.f, 400.f, 1920.f, 1080.f, true));
 	f.input.read_pad(0);
 	check(hud::revision() == hidden + 1 && hud::current() == hud::view::full && f.input.pad_events() == 0);
+	check(pbd::spectator_ui::load(9).new_line_since_ms);
 	mouse::publish({});
 	// A broadcast shapes its own screen: Up does nothing there.
 	present("broadcast");

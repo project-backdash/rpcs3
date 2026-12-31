@@ -2,6 +2,9 @@
 
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/emulator/game/pbd_ppu_object_name.h"
+#include "Emu/PBD/emulator/game/pbd_loaded_profile.h"
+#include "Emu/Cell/PPUAnalyser.h"
+#include "Emu/Cell/lv2/sys_sync.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -175,4 +178,34 @@ PBD_TEST(PbdPpuObjectName, ObjectWrittenOnlyWithEveryHitNamed)
 	const auto unrolled = hooks(loop, {}, {}, copy16);
 	check(!object_name::first_unnamed(hits{{0x355c80, hit_kind::copy_loop}}, unrolled, false));
 	check(object_name::first_unnamed(hits{{0x355c84, hit_kind::copy_loop}}, unrolled, false));
+}
+
+PBD_TEST(PbdPpuObjectName, AFailedMainLinkCannotSupplyCompiledFrameHooks)
+{
+	pbd::ppu_import::main_link link;
+	check(!link.retry() && !link.dispatch_error(false));
+	link.load_failed();
+	check(link.retry());
+	link.load_failed();
+	check(link.dispatch_error(true) != nullptr, "no resolver installed dispatch on either load");
+	check(!link.dispatch_error(false), "interpreter dispatch is checked separately");
+	link.resolved();
+	check(!link.retry() && !link.dispatch_error(true), "a later successful main link supplies the hooks");
+}
+
+PBD_TEST(PbdPpuObjectName, UnknownElfKeepsItsCacheIdentityButNoGameHooks)
+{
+	ppu_exec_object elf;
+	elf.progs.emplace_back(1, 5, 0x12340000, 8, 4, std::vector<uchar>{10, 20, 30, 40});
+	elf.progs.emplace_back(4, 0, 0x56780000, 8, 4, std::vector<uchar>{50, 60});
+	const auto image = pbd::identify_image(elf, pbd::executables::retail.title);
+	check(image.patch_name == "PPU-5b725e4845f0e8b1b7f5f4aee4dd5c39ee88c98f" && !image.profile && image.unknown_revision);
+	ppu_module<lv2_obj> main, part;
+	main.pbd_profile = image.profile;
+	main.pbd_unknown_revision = image.unknown_revision;
+	part.copy_part(main);
+	check(object_name::part_tags(part) == "no-profile1-");
+	const std::array hits{object_name::hook_hit{pbd::supported_game::boundary_pc, object_name::hit_kind::input}};
+	check(object_name::unnamed_hit(part, hits).has_value());
+	check(!pbd::identify_image(elf, "OTHER").unknown_revision);
 }

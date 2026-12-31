@@ -3,10 +3,11 @@
 #include "Emu/PBD/emulator/practice/pbd_practice_frame_observer.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
 #include "Emu/PBD/core/practice/pbd_move_data.h"
+#include "Emu/PBD/core/practice/pbd_punish_recovery.h"
+#include "Emu/PBD/core/practice/pbd_practice_reference.h"
 #include "Emu/PBD/core/practice/pbd_practice_wakeup_reading.h"
 #include "Emu/PBD/core/practice/pbd_practice_recording_guard.h"
 #include "Emu/PBD/core/replay/pbd_replay_viewer_model.h"
-#include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/util/pbd_exception_text.h"
@@ -19,6 +20,7 @@
 #include "Emu/System.h"
 
 #include <atomic>
+#include <span>
 
 LOG_CHANNEL(pbd_frame_data_log, "PBD Frame data");
 
@@ -30,23 +32,21 @@ namespace pbd::practice::native
 
 	namespace
 	{
-		thread_local frame_observer frame_data;
+		thread_local frame_state frame_data;
 		constexpr std::array<u32, 2> frame_actors{game_address::actor(0), game_address::actor(1)};
 		// Verify the first four words at each callback before using its frame event.
 		constexpr code_digest::digest resolver_entry = code_digest::parse("8acae2da15aaeb7a3db9d9a68ad175a9f252544e3398e5415fec6c696aa64d1e");
 		constexpr code_digest::digest recovery_read = code_digest::parse("94750e9716f3d5e5cc4fe3429ae5c0d9eac3a031a69edafb9155afb6b762a2a2");
-		constexpr code_digest::site<4> frame_code{{frame_site::commit, frame_site::transition, frame_site::terminal, frame_site::contact},
-			code_digest::parse("40c2f13b4a93a2508e08814dab8a2037468d252b3001a9d1ffffcb67b4810c03")};
 		// Writes one of the three places that hold a fighter's guard: its live flags, their kept copy or the contact check's.
 		bool write_guard(u32 actor, unsigned field, u32 value) noexcept
 		{
 			if (field == 2)
 			{
 				be_t<u16> half = static_cast<u16>(value);
-				return vm::try_access(actor + actor_field::contact_guard, &half, sizeof(half), true);
+				return pbd::guest_memory::access(actor + actor_field::contact_guard, &half, sizeof(half), true);
 			}
 			be_t<u32> flags = value;
-			return vm::try_access(actor + (field == 0 ? actor_field::live_flags : actor_field::kept_flags), &flags, sizeof(flags), true);
+			return pbd::guest_memory::access(actor + (field == 0 ? actor_field::live_flags : actor_field::kept_flags), &flags, sizeof(flags), true);
 		}
 		bool write_player_guard(unsigned field, u32 value) noexcept
 		{
@@ -124,34 +124,11 @@ namespace pbd::practice::native
 		}
 	} // namespace
 
-	void frame_observer::observe(u32 pc, unsigned side, u32 flags, u32 first, u32 last, u32 target)
-	{
-		if (!pbd::practice::requested())
-			return;
-		static pbd::configuration::decoded_switch<bool> trace;
-		if (!trace.get([](const auto& switches)
-				{
-					const auto quiet = switches.find("PBD_PRACTICE_REWIND_QUIET");
-					return !quiet || std::string_view(quiet) != "1";
-				}) ||
-			observation_count == observations.size())
-			return;
-		const u32 actor = frame_actors[side];
-		if (observation_count + 1 == observations.size())
-		{
-			observations[observation_count++] = {word(game_address::battle_counter)};
-			return;
-		}
-		observations[observation_count++] = {word(game_address::battle_counter), pc, side, word(actor + actor_field::move),
-			halfword(actor + actor_field::frame), word(actor + actor_field::queued_move), word(actor + actor_field::state), flags, first, last, target};
-	}
-
 	std::shared_ptr<const frame_state> frame_save() noexcept
 	{
 		try
 		{
-			return std::make_shared<frame_state>(
-				frame_state{frame_data.attacks, frame_data.calculator, frame_data.references, frame_data.generation, frame_data.counter, frame_data.windows});
+			return std::make_shared<frame_state>(frame_data);
 		}
 		catch (const std::bad_alloc&)
 		{
@@ -166,13 +143,7 @@ namespace pbd::practice::native
 			frame_reset();
 			return;
 		}
-		frame_data.attacks = saved->attacks;
-		frame_data.calculator = saved->calculator;
-		frame_data.references = saved->references;
-		frame_data.generation = saved->generation;
-		frame_data.counter = saved->counter;
-		frame_data.windows = saved->windows;
-		frame_data.observation_count = 0;
+		frame_data = *saved;
 	}
 	void frame_feedback(std::array<pbd::practice::feedback, 2>& out) noexcept
 	{
@@ -217,11 +188,9 @@ namespace pbd::practice::native
 		frame_data.attacks.reset();
 		frame_data.calculator.reset();
 		frame_data.windows = {};
-		frame_data.references = {};
 		frame_data.counter.reset();
-		frame_data.observation_count = 0;
 	}
-	void frame_boundary(u32 counter, bool valid) noexcept
+	void frame_boundary(u32 counter, bool valid, bool completed) noexcept
 	{
 		const u64 generation = static_cast<u64>(Emu.GetEmulationIdentifier());
 		if (!valid || generation != frame_data.generation || (frame_data.counter && counter != *frame_data.counter && counter != *frame_data.counter + 1))
@@ -231,10 +200,18 @@ namespace pbd::practice::native
 		}
 		if (valid)
 		{
+			std::array<bool, 2> guards{};
 			for (unsigned side = 0; side < frame_actors.size(); ++side)
+			{
 				frame_data.calculator.check_queue(side, word(frame_actors[side] + actor_field::move), word(frame_actors[side] + actor_field::queued_move));
+				if (completed)
+				{
+					const u32 guard = byte(frame_actors[side] + actor_field::reaction_guard);
+					guards[side] = (guard && guard != ~0u) || frames::guarding(word(frame_actors[side] + actor_field::live_flags));
+				}
+			}
 			frame_data.attacks.boundary(counter);
-			frame_data.calculator.boundary(counter);
+			frame_data.calculator.boundary(counter, guards);
 			frame_data.counter = counter;
 		}
 	}
@@ -246,9 +223,9 @@ namespace pbd::practice::native
 	{
 		return frame_data.calculator.displayed();
 	}
-	const std::array<pbd::practice::reference::result, 2>& frame_references() noexcept
+	const frames::calculator& frame_contacts() noexcept
 	{
-		return frame_data.references;
+		return frame_data.calculator;
 	}
 	std::optional<wakeup_view> read_wakeup(unsigned side) noexcept
 	{
@@ -284,14 +261,6 @@ namespace pbd::practice::native
 		if (guards.getup.boundary(down, standing, chosen_action, static_cast<u64>(Emu.GetEmulationIdentifier()), now ? now->counter : 0) && now)
 			remove_guard(frame_actors[1]);
 	}
-	std::span<const frames::event> frame_events() noexcept
-	{
-		return {frame_data.observations.data(), frame_data.observation_count};
-	}
-	void frame_events_clear() noexcept
-	{
-		frame_data.observation_count = 0;
-	}
 	namespace
 	{
 		// One event of the move code: the fighter it is about and what that fighter is doing.
@@ -300,6 +269,7 @@ namespace pbd::practice::native
 			ppu_thread& ppu;
 			u32 address, counter, actor;
 			unsigned side;
+			bool practice;
 			const u32 opponent = frame_actors[1 - side];
 			const std::shared_ptr<dummy_move::runtime> moves = dummy_move::session_bank::receiver();
 			// The move the fighter runs, the moveset it comes from, and the frame it has reached in it. contact() reads none of
@@ -315,31 +285,47 @@ namespace pbd::practice::native
 				if ((record != records && record != records + actor_field::hit_contact_bytes) || word(record) != opponent)
 					return;
 				const u32 flags = static_cast<u32>(ppu.gpr[9]);
-				frame_data.observe(address, side, flags);
-				const auto kind = contact_kind(flags);
+				const auto kind = punish::applied_kind(word(actor + actor_field::state), flags);
 				const u32 reaction = word(actor + actor_field::queued_move);
 				if (moves && kind != frames::contact::unavailable)
 					dummy_move::applied_contact(*moves, counter, side, kind == frames::contact::block);
 				const u32 reaction_moveset = moveset_of(actor, opponent, reaction);
 				frame_data.attacks.applied_contact(1 - side);
+				// Read before the reaction starts, which clears it.
+				const u32 guard = frames::guarding(word(actor + actor_field::live_flags)) ? 1 : byte(actor + actor_field::reaction_guard);
+				const bool blockable = kind == frames::contact::hit && guard && guard != ~0u;
 				// The level this frame's contact check (in the same call as this application) blocked or let through, read from
 				// the attacker, where a move property can change it part-way through the move.
-				frame_data.calculator.applied_contact(1 - side, kind, counter, frames::classify(kind, read_contact(reaction, reaction_moveset)),
-					halfword(opponent + actor_field::contact_level));
+				const auto reading = read_contact(reaction, reaction_moveset);
+				if (practice)
+					observe_punish(kind, guard, reading);
+				frame_data.calculator.applied_contact(1 - side, kind, counter, frames::classify(kind, reading),
+					halfword(opponent + actor_field::contact_level), blockable,
+					kind != frames::contact::block && !frames::throw_hold(reading.attacker_level) &&
+						frames::on_floor(reading.defender_flags, word(actor + actor_field::live_flags)));
 				if (kind != frames::contact::unavailable)
 					reread_attacker(kind);
 			}
 
-			frames::contact contact_kind(u32 flags) const noexcept
+			// This event's actor is the victim. The hit is already accepted, but its reaction has not committed yet.
+			void observe_punish(frames::contact kind, u32 guard, const frames::contact_reading& reading) const
 			{
-				if (word(actor + actor_field::state) != 0)
-					return frames::contact::unavailable;
-				switch (flags & 0xf0000000)
+				const auto display = punish_owner::receiver();
+				if (!display || display->generation != frame_data.generation)
+					return;
+				if (frames::throw_hold(reading.attacker_level))
+					return;
+				if (!side)
 				{
-				case 0xc0000000: return frames::contact::block;
-				case 0x90000000: return frames::contact::hit;
-				default: return frames::contact::unavailable;
+					display->word.dummy_contact(counter, kind);
+					display->dummy.player_contact(counter, frame_data.calculator.latest[0], {});
+					return;
 				}
+				display->dummy.dummy_contact(counter, kind);
+				punish::popup::recovery before{};
+				if (kind == frames::contact::hit && !guard && guest_code::matches(frame_site::punish_code))
+					before = punish::read_recovery(frame_data.calculator, reading, word, halfword, byte);
+				display->word.player_contact(counter, frame_data.calculator.displayed()[1], before);
 			}
 
 			// What the contact led to, from the move data: the attacker's move, the move the defender was in and the reaction the
@@ -348,12 +334,12 @@ namespace pbd::practice::native
 			{
 				frames::contact_reading reading;
 				if (const u32 attack = word(opponent + actor_field::move); moveset_with(opponent, attack))
-					reading.attacker_level = word(attack + move_field::hit_level);
+					reading.attacker_level = pbd::guest_memory::read<u32>(attack + move_field::hit_level).value_or(0);
 				if (const u32 before = word(actor + actor_field::move); moveset_of(actor, opponent, before))
-					reading.defender_flags = word(before + move_field::flags);
+					reading.defender_flags = pbd::guest_memory::read<u32>(before + move_field::flags).value_or(0);
 				if (reaction_moveset)
 				{
-					reading.reaction_flags = word(reaction + move_field::flags);
+					reading.reaction_flags = pbd::guest_memory::read<u32>(reaction + move_field::flags);
 					reading.reaction_landing = halfword(reaction + move_field::landing);
 					reading.reaction_landed = halfword(reaction + move_field::landed);
 					reading.reaction_plain = move_list::actionable(reaction_moveset, reaction, word, halfword).has_value();
@@ -389,7 +375,8 @@ namespace pbd::practice::native
 				if (direction != 1 || !cursor || cursor > length || length > 32767 || word(actor + actor_field::state) != 0)
 					return false;
 				const u32 target = word(actor + actor_field::queued_move), target_moveset = moveset_of(actor, opponent, target);
-				if (!target_moveset || read_attack(target).attacks() || frames::throw_hold(word(target + move_field::hit_level)))
+				if (!target_moveset || read_attack(target).attacks() ||
+					move_list::holds_opponent(actor, opponent, target, word, halfword))
 					return false;
 				const u32 execute = (std::clamp)(halfword(actor + actor_field::queued_cursor), cursor, length);
 				const u64 commits = u64{counter} + execute - cursor;
@@ -399,7 +386,6 @@ namespace pbd::practice::native
 					prior.outcome, word, halfword);
 				if (!queued)
 					return false;
-				frame_data.observe(address, side, 0, execute, queued->cursor, target);
 				frame_data.calculator.preview_cancel(side, move, target, counter, static_cast<u32>(commits), queued->cursor, queued->readiness);
 				return true;
 			}
@@ -439,7 +425,6 @@ namespace pbd::practice::native
 				if (first > last || direction != 1 || cursor > 32767)
 					return;
 				const u32 target = halfword(end + cancel_field::target);
-				frame_data.observe(address, side, 0, first, last, target);
 				// Only an end in standing counts. On the floor and in other ends the fighter acts by different rules.
 				if (target != move_data::standing || word(actor + actor_field::state) != 0)
 				{
@@ -458,7 +443,6 @@ namespace pbd::practice::native
 			// The game has decided to leave the move and is about to replace the old animation cursor with 1.
 			void transition() const
 			{
-				frame_data.observe(address, side);
 				const auto window = frame_data.windows[side];
 				if (window.move == move && direction == 1 && cursor >= window.start && cursor <= window.end &&
 					word(actor + actor_field::state) == 0)
@@ -467,12 +451,11 @@ namespace pbd::practice::native
 
 			void commit() const
 			{
-				if (move != static_cast<u32>(ppu.gpr[7]))
+				if (!move_data::committed_move(actor, moveset, move, static_cast<u32>(ppu.gpr[7]), word, halfword))
 				{
 					frame_reset();
 					return;
 				}
-				frame_data.observe(address, side);
 				frame_data.windows[side] = {};
 				const u32 hit_level = word(move + move_field::hit_level);
 				if (hit_level == ~0u)
@@ -484,26 +467,44 @@ namespace pbd::practice::native
 				// thrower's half of a connected throw has none but is read from its level, and starts its own result like any
 				// other attack.
 				const attack_frames window = read_attack(move);
-				const bool attack = window.attacks() || frames::throw_hold(hit_level);
-				auto& reference = frame_data.references[side];
-				if (attack)
-					reference = cursor == 1 && direction == 1 ? move_list::read_timing(word(actor + actor_field::moveset), move, word, halfword) :
-					                                            pbd::practice::reference::result{};
+				const bool holding = move_list::holds_opponent(actor, opponent, move, word, halfword);
+				const bool attack = window.attacks() || holding;
+				const bool fixed_recovery = attack && cursor == 1 && direction == 1 &&
+				                            reference::has_recovery(word(actor + actor_field::moveset), move, word, halfword);
 				const auto startup = frames::startup(window.first, window.last, window.length, attack);
 				const auto last_active = attack && window.last ? std::optional<u32>(window.last) : std::nullopt;
 				// A reaction is read as one (a stun only for it, its own inputs not counted).
-				const auto readiness = move_list::readiness(moveset, move, cursor, frames::contact::unavailable, word, halfword,
-					frame_data.calculator.reacting(side, counter));
+				const bool reacting = frame_data.calculator.reacting(side, counter);
+				const auto readiness = move_list::readiness(moveset, move, cursor, frames::contact::unavailable, word, halfword, reacting);
 				const u32 flags = word(move + move_field::flags);
+				const bool own = frames::own_motion(reacting, cursor, direction, holding, moveset == word(actor + actor_field::moveset),
+					word(actor + actor_field::state), flags);
+				auto display = practice ? punish_owner::receiver() : nullptr;
+				if (display && display->generation != frame_data.generation)
+					display.reset();
+				if (display)
+				{
+					auto& mine = side ? display->dummy : display->word;
+					auto& other = side ? display->word : display->dummy;
+					const auto forced = !own && readiness ? std::optional<u32>(counter - cursor + readiness->free) : std::nullopt;
+					other.commit(counter, own && startup ? move : 0, frame_data.calculator.latest[side], forced);
+					if (own)
+						mine.acts();
+				}
 				frame_data.calculator.commit_reading(side, move, counter, cursor, readiness, attack, last_active,
 					direction == 1 ? startup : std::nullopt, (flags & frames::wall_flag) != 0,
-					direction == 1 && winds_up(flags, attack, readiness));
-				if (frames::throw_hold(hit_level))
+					direction == 1 && winds_up(flags, attack, readiness), own);
+				if (holding)
+				{
 					frame_data.calculator.throw_connected(side);
+					if (display)
+						punish::popup::holds(side ? display->dummy : display->word, side ? display->word : display->dummy, counter,
+							frame_data.calculator.latest[1 - side]);
+				}
 				if (moves)
 					dummy_move::committed(*moves, side, counter, move);
 				frame_data.attacks.commit(side, move, cursor == 1 ? startup : std::nullopt, attack,
-					attack && reference.recovery ? std::optional<u32>(window.last) : std::nullopt);
+					fixed_recovery ? last_active : std::nullopt);
 				if (frame_data.attacks.latest[side].move == frame_data.calculator.latest[side].move)
 					frame_data.attacks.latest[side].startup = frame_data.calculator.latest[side].startup;
 			}
@@ -578,21 +579,21 @@ namespace pbd::practice::native
 			const bool practice = pbd::practice::practice_fight(mode, scene, phase);
 			if (!practice && !(pbd::replay_viewer::requested() && pbd::replay_viewer::combat_fight(mode, scene, phase)))
 				return;
-			const bool readable = fighters_linked() && pbd::guest_code::matches(frame_code);
+			const bool readable = fighters_linked() && pbd::guest_code::matches(frame_site::code);
 			const u32 counter = readable ? word(game_address::battle_counter) : ~0u;
 			if (counter == ~0u)
 			{
 				frame_reset();
 				return;
 			}
-			frame_boundary(counter, true);
+			frame_boundary(counter, true, false);
 			const u32 actor = static_cast<u32>(ppu.gpr[address == frame_site::contact ? 3 : 31]);
 			if (actor != frame_actors[0] && actor != frame_actors[1])
 				return;
 			const unsigned side = actor == frame_actors[0] ? 0 : 1;
 			if (address == frame_site::commit && practice)
 				remove_entered_guard(side, counter);
-			frame_step step{ppu, address, counter, actor, side};
+			frame_step step{ppu, address, counter, actor, side, practice};
 			if (address == frame_site::contact)
 				step.contact();
 			else

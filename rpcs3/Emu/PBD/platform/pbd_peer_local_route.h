@@ -13,6 +13,9 @@ namespace pbd::peer_local_route
 		std::uint16_t bound_port = 0;
 
 	public:
+		socket() = default;
+		socket(const socket&) = delete;
+		socket& operator=(const socket&) = delete;
 		~socket()
 		{
 			close();

@@ -26,7 +26,8 @@ namespace pbd::set_delay
 
 	// The opening agreement remains immutable. Both seats repeat their own current delay above the low byte so a late
 	// opening packet cannot change a manual choice, and above that their recent deepest rollback + 1 (0: none reported),
-	// which the other seat shows as the rollback its own delay causes.
+	// which the other seat shows as the rollback its own delay causes. Bits 12..15 are separate:
+	// measured replay capacity + 1, including on a fixed seat. Zero means no session measurement.
 	constexpr u32 report(u32 agreement, u32 delay, u32 rollback = 0) noexcept
 	{
 		return agreement | ((delay + 1) << 8) | (std::min<u32>(rollback, 255) << 16);
@@ -39,8 +40,21 @@ namespace pbd::set_delay
 
 	constexpr u32 current(u32 word) noexcept
 	{
-		const u32 value = (word >> 8) & 255;
+		const u32 value = (word >> 8) & 15;
 		return value <= launch_top + 1 ? value : 0;
+	}
+
+	constexpr u32 with_capacity(u32 word, std::optional<u32> depth) noexcept
+	{
+		return (word & ~0xf000u) | (depth && *depth <= 8 ? (*depth + 1) << 12 : 0u);
+	}
+
+	constexpr std::optional<u32> capacity(u32 word) noexcept
+	{
+		const u32 value = (word >> 12) & 15;
+		if (!value || value > 9)
+			return {};
+		return value - 1;
 	}
 
 	constexpr u32 rollback(u32 word) noexcept
@@ -52,19 +66,32 @@ namespace pbd::set_delay
 	{
 		u32 pending = 0; // delay + 1, or zero to keep the current setting
 		bool held = false, intro = false;
-		// The lowest delay a change may reach: the floor the launcher derived from the other PC's replay depth, raised to this
-		// seat's throw-break lookahead while that rule is on (the word that many ticks ahead must already be fixed when a
-		// throw escape is read). A locked set (Ranked) never changes.
+		// The lowest selectable delay. A seat can ask for less than its throw lookahead before the next game
+		// can apply it. A locked set (Ranked) never accepts a manual change.
 		u32 floor = 0;
 		bool locked = false;
+		bool manual = false; // stays set after the queued request lands, even if the player cycles back
+		bool bound = false;  // a held game remembers accepted changes across its binds
+
+		u32 target(u32 delay) const noexcept
+		{
+			return pending ? std::max(pending - 1, floor) : delay;
+		}
+
+		// A new seat keeps its own opening agreement. Queue the previous hand choice against that opening.
+		void bind(std::optional<u32> opening) noexcept;
 
 		// The set panel's Left/Right and Select + Triangle: cycle from the floor up to shortcut_top and around.
 		void step(u32 delay, int direction) noexcept;
 
 		// The in-game menu asks for a value: kept between the floor and max_delay.
 		void set(u32 delay, u32 value) noexcept;
+		bool take_menu(u32 delay) noexcept;
 		u16 shortcut(u16 word, u32 delay) noexcept;
 		bool round(bool calling, u32& delay) noexcept;
+
+	private:
+		void queue(u32 delay, u32 next) noexcept;
 	};
 
 	struct board_view
@@ -80,7 +107,7 @@ namespace pbd::set_delay
 	u32 take_request() noexcept;
 	bool request_waiting() noexcept;
 
-	// A new run, or a held game's next set, starts with nothing of the last one: no delay to show, and no menu request the
-	// last set ended before taking, which would otherwise change the next set's delay at its first boundary.
-	void reset() noexcept;
+	// Clear the visible board and any request the last set ended before taking. Only the accepted hand
+	// choice survives a return to standby and the next bind in the same held game.
+	void reset(bool held_game = false) noexcept;
 } // namespace pbd::set_delay

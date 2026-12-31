@@ -4,10 +4,12 @@
 #include "vkutils/buffer_object.h"
 
 #include "Emu/PBD/core/display/pbd_screen_check.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <atomic>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace vk
@@ -37,7 +39,8 @@ namespace pbd
 		{
 			return !!m_buffer;
 		}
-		void create(const vk::render_device& device, u64 size);
+		// False without memory for it: the picture is optional and the frame goes on without it.
+		bool create(const vk::render_device& device, u64 size);
 		void release() noexcept
 		{
 			m_buffer.reset();
@@ -63,13 +66,17 @@ namespace pbd
 		}
 
 	public:
-		// The slot of the frame being drawn; nullptr for a context that is not one of `frames`.
+		// The slot of the frame being drawn; nullptr for a context that is not one of `frames`, or without memory for the slots.
 		Slot* record(const std::vector<vk::frame_context_t>& frames, const vk::frame_context_t* frame)
 		{
 			if (!frame || frames.empty() || index_of(frames, frame) >= frames.size())
 				return nullptr;
-			if (m_slots.size() != frames.size())
+			const auto resize = [&]
+			{
 				m_slots.resize(frames.size());
+			};
+			if (m_slots.size() != frames.size() && !pbd::try_optional(resize))
+				return nullptr;
 			return &m_slots[index_of(frames, frame)];
 		}
 		// The slot of a completed frame; nullptr when none was made for it.
@@ -129,10 +136,15 @@ namespace pbd
 		u32 width = 0, height = 0;
 		bool pending = false, bgra = false;
 		u64 time_us = 0;
+		void release() noexcept
+		{
+			if (std::exchange(mapped, nullptr))
+				pixels.unmap();
+			pixels.release();
+		}
 		~clip_readback()
 		{
-			if (mapped)
-				pixels.unmap();
+			release();
 		}
 	};
 } // namespace pbd

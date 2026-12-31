@@ -24,39 +24,19 @@ namespace
 	}
 } // namespace
 
-PBD_TEST(PbdPracticeStartup, NinaUfOnePlusTwo)
+PBD_TEST(PbdPracticeStartup, SuppliedAttackWindowsWithCarriedAndDirectEntry)
 {
-	// The move has an inclusive 12..12 attack window; its 0x401 entry carries the jump cursor.
 	carried_jump(12, 12);
-}
-
-PBD_TEST(PbdPracticeStartup, DevilJinUfFour)
-{
-	// The move has an inclusive 18..18 attack window.
 	carried_jump(18, 18);
-}
-
-PBD_TEST(PbdPracticeStartup, KingUfFour)
-{
-	// The move has an inclusive 15..17 attack window.
 	carried_jump(15, 17);
-}
-
-PBD_TEST(PbdPracticeStartup, PaulUfThree)
-{
-	// The move has an inclusive 15..16 attack window.
 	carried_jump(15, 16);
-}
 
-PBD_TEST(PbdPracticeStartup, PaulUfFour)
-{
-	carried_jump(15, 17);
 	calculator sample;
 	sample.commit_reading(0, 2, 101, 1, free_on(46), true, 17, 15);
 	check(sample.latest[0].startup == 15u, "a direct cursor-1 entry retains its ordinary startup");
 }
 
-PBD_TEST(PbdPracticeStartup, JinUfThree)
+PBD_TEST(PbdPracticeStartup, ASeparateWindupDelaysTheAttackWindow)
 {
 	// The jump has no attack window and hands over to a second part, whose window is 7..9. The loaded animation's
 	// duration supplies the windup, so exercise several durations rather than substituting a length for its stored zero.
@@ -181,4 +161,22 @@ PBD_TEST(PbdPracticeStartup, PunishVerdictUsesTheWholeJumpStartup)
 	sample.applied_contact(0, contact::hit, 120);
 	const auto result = judge.boundary(sample.latest[0], sample.latest[1], 120);
 	check(result && result->startup == 20u && result->outcome == pbd::practice::punish::verdict::punished);
+}
+
+PBD_TEST(PbdPracticeStartup, BothSidesOfATradeRecoverFromTheHitTheyTook)
+{
+	for (const unsigned first : {0u, 1u})
+	{
+		calculator sample;
+		for (unsigned side = 0; side < 2; ++side)
+			sample.commit_reading(side, 10 + side, 100, 1, free_on(27), true, 11, 10);
+		for (unsigned side = 0; side < 2; ++side)
+		{
+			sample.applied_contact(side, contact::hit, 109);
+			sample.reread(side, 10 + side, free_on(27));
+		}
+		for (const unsigned side : {first, 1 - first})
+			sample.commit_reading(side, 20 + side, 110, 1, free_on(side ? 25 : 30), false);
+		check(sample.displayed()[0].advantage == -5 && sample.displayed()[1].advantage == 5);
+	}
 }

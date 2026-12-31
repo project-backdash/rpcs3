@@ -42,9 +42,9 @@ Source: `rpcs3/Emu/PBD/core/customs/pbd_custom_catalogue_format.h`. `catalogue.b
 - The launcher moves the file into place once the checkpoint is verified. Without it, setup still succeeds and stock costumes work.
 - For play the launcher names the file in `PBD_CUSTOM_CATALOGUE`. The emulator compares the file, the executable's list of costumes and
   its table of aura items with three fixed SHA-256 digests.
-- If the profile's own file is missing or damaged, a boot from that profile's checkpoint builds it again from memory.
-- If a set must show a look and there is no verified catalogue, the emulator exits with code 80 and `custom_catalogue_rejected`. A replay
-  is refused with the same reason.
+- Outside Setup, a boot with a local catalogue path can try to repair a missing or damaged file from verified game memory.
+- A set using non-default equipment without a verified catalogue exits with code 80 (`custom_catalogue_rejected`).
+  A replay needs the catalogue for any worn slot.
 
 ## Into the game
 

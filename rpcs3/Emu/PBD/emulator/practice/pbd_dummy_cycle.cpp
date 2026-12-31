@@ -361,8 +361,11 @@ namespace pbd::session_runtime
 			gap_side = sides.dummy();
 			plan = {};
 			if (action_follows)
-				plan = movement::plan_flow(loop, dummy.slots[dummy.play_slot].play_words(), gap_side,
-					defense.wavedash_end, defense.dash_end);
+			{
+				const auto& slot = dummy.slots[dummy.play_slot];
+				plan = movement::plan_flow(loop, slot.play_words(), gap_side,
+					defense.wavedash_end, defense.dash_end, slot.moves.empty() && !slot.trim_neutral);
+			}
 			const u32 flow_at = movement::may_flow(loop, action_follows, facing, dummy.gap_hit) ? plan.at : 0u;
 			frame = movement::gap_word(loop, dummy.movement_pos, dummy.wait, dummy.gap_over, gap_side, hold, flow_at);
 		}

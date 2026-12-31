@@ -4,6 +4,8 @@
 #include "Emu/PBD/emulator/practice/pbd_practice_sets.h"
 
 #include <future>
+#include <thread>
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -99,6 +101,7 @@ PBD_TEST(PbdPracticeSets, FailedSaveKeepsOldSetAndUnsavedChanges)
 	check(sets.submit(failing, dir.path, 1, edited, saved_at));
 	failing.wait_idle();
 	check(!sets.poll()[0].saved);
+	check(!sets.take_failure(14) && sets.take_failure(13) && !sets.take_failure(13));
 	check(sets.find(13, 1)->content == first);
 	check(sets.changed(edited));
 	check(load_set(dir.path, 13, 1).value.content == first);
@@ -189,6 +192,7 @@ PBD_TEST(PbdPracticeSets, NameEntryOffersOnlyWorkingOptionsAndCanBackOut)
 	check(!editor.back());
 	check(editor.choose(11) == result::cancel);
 	editor.text = "D\xC3\xA9";
+	check(editor.choices().front().help.find(" | 3/") != std::string::npos);
 	check(editor.choose(9) == result::editing && editor.text == "D");
 	editor.text.assign(max_set_name_bytes, 'x');
 	check(!editor.choices()[8].enabled);
@@ -268,7 +272,12 @@ PBD_TEST(PbdPracticeSets, PendingWritesPreserveTheOldSetAndLaterEdits)
 	auto captured = original;
 	captured.actions.slots[0].frequency = 5;
 	check(sets.submit(blocked, dir.path, 1, captured, saved_at));
-	started.get_future().wait();
+	auto entry = started.get_future();
+	while (entry.wait_for(std::chrono::seconds::zero()) != std::future_status::ready)
+	{
+		check(sets.poll().empty(), "recording write finished before entering the supplied writer");
+		std::this_thread::yield();
+	}
 	check(sets.poll().empty());
 	check(sets.find(13, 1)->content == original);
 	check(!sets.select(13, 1));

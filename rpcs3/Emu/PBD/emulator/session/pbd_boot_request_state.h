@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "Emu/PBD/emulator/session/pbd_boot_request.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/emulator/game/pbd_guest_call.h"
@@ -142,7 +144,14 @@ namespace pbd::boot_request::detail
 #endif
 	};
 
-	direct_boot& state();
+	// In-flight movie callbacks retain the request they started with.
+	struct boot_instances
+	{
+		std::shared_ptr<direct_boot> instance;
+		u64 generation = 0;
+		std::shared_ptr<direct_boot> get(u64 current);
+	};
+	std::shared_ptr<direct_boot> state();
 	// Stops the title movie or requests the mode, whichever is next. False when the boot has failed.
 	bool apply(ppu_thread& ppu, direct_boot& s);
 } // namespace pbd::boot_request::detail

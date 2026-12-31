@@ -1,10 +1,13 @@
 #include "local_fight_fixture.h"
+#include "failing_allocations.h"
 #include "pbd_test_directory.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_session.h"
 #include "Emu/PBD/emulator/rollback/pbd_correction_steps.h"
 #include "Emu/PBD/emulator/rollback/pbd_row_records.h"
 #include "Emu/PBD/emulator/rollback/pbd_undo_capture.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <future>
@@ -16,6 +19,116 @@ using namespace pbd::session_runtime;
 using pbd::test::check;
 using pbd::test::local_fight_fixture;
 using pbd::test::temporary_directory;
+
+PBD_TEST_IN(local_fight_fixture, PbdUndoCapture, WindowRecordsUseTheCountersTakenAtTheBoundary)
+{
+	local_fight_fixture session;
+	auto call = session.make_boundary();
+	auto& peer = call.match.peer;
+	peer.prediction.corrections = 4;
+	peer.link.dropped_foreign = 7;
+	peer.link.endpoint_changes = 2;
+	update_sample row{};
+	const tick_call tick{call.engine, call.match, *session.owner, 32, row};
+	const auto counts = tick.counters();
+	peer.prediction.corrections++;
+	const auto record = completed_window(call.engine.correction, call.engine.pacing, counts, true, 100);
+	check(record.boundary == 32 && record.cid == 4 && record.foreign == 7 && record.endpoint_changes == 2);
+	check(record.wall_ns == 100 && record.replay_vblank);
+}
+
+PBD_TEST(PbdUndoCapture, OnlyStartedHelpersShareTheCheckpoint)
+{
+	constexpr u32 base = 0x10080000;
+	const pbd::test::guest_memory memory{base};
+	std::vector<u32> pages;
+	for (u32 i = 0; i < 8; ++i)
+	{
+		pages.push_back(base + i * 8192);
+		vm::write8(pages.back(), static_cast<u8>(i + 1));
+	}
+	checkpoint_pages serial;
+	serial.start(pages, 0);
+	std::vector<u8> expected(serial.bytes());
+	check(serial.copy(expected.data()));
+	for (const u32 fail_at : {1u, 2u, 3u})
+	{
+		checkpoint_pages parallel;
+		u32 launches = 0;
+		parallel.start(pages, 3, [&](auto work)
+			{
+				if (++launches == fail_at)
+					throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+				return std::thread(work);
+			});
+		check(parallel.shares() == fail_at);
+		std::vector<u8> actual(serial.bytes(), 0xff);
+		check(parallel.copy(actual.data()) && actual == expected);
+	}
+}
+
+PBD_TEST(PbdUndoCapture, CheckpointReadsKeepGuestBytesAndRespectTheMappingEnd)
+{
+	constexpr u32 base = 0x10080000, end = base + 0x10000;
+	const pbd::test::guest_memory memory{base};
+	std::array<u8, 128> bytes{};
+	for (u32 i = 0; i < bytes.size(); ++i)
+	{
+		bytes[i] = static_cast<u8>(i + 1);
+		vm::write8(end - 128 + i, bytes[i]);
+	}
+	alignas(16) std::array<u8, 129> copy{};
+	check(vm::try_read_stream(end - 128, copy.data(), 128));
+	check(std::equal(bytes.begin(), bytes.end(), copy.begin()) && copy.back() == 0);
+	copy.fill(0);
+	check(vm::try_read_stream(end - 128, copy.data() + 1, 128));
+	check(copy.front() == 0 && std::equal(bytes.begin(), bytes.end(), copy.begin() + 1));
+	check(!vm::try_read_stream(end - 64, copy.data(), 128));
+
+	std::array<be_t<u16>, 2> fields{};
+	check(pbd::guest_memory::read_array(end - 4, fields));
+	check(fields[0] == 0x7d7e && fields[1] == 0x7f80);
+	check(!pbd::guest_memory::read_array(end - 2, fields));
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdUndoCapture, ReplayTakeoverRefusesLargeHostPagesBeforeArming)
+{
+	local_fight_fixture session;
+	check(!session.engine().correction.enabled && session.playback().replay.takeover_fast);
+	const bool previous = g_pbd_tick_undo_enabled.exchange(false);
+	for (const long bytes : {16384L, 65536L})
+	{
+		bool refused = false;
+		try
+		{
+			session.prepare_undo_capture(bytes);
+		}
+		catch (const session_error& error)
+		{
+			refused = error.message && std::string_view(error.message) == "undo_host_page_size";
+		}
+		check(refused && !g_pbd_tick_undo_enabled.load() && !session.engine().writes.armed());
+	}
+	g_pbd_tick_undo_enabled.store(previous);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdUndoCapture, ArmingAReplayDoesNotNeedAnotherPageList)
+{
+	local_fight_fixture session;
+	auto& writes = session.engine().writes;
+	const auto undo_enabled = g_pbd_tick_undo_enabled.load();
+	session.prepare_undo_capture();
+	tick_sample tick{};
+	bool armed = false;
+	{
+		pbd::test::failing_allocations failure(1u << 18);
+		writes.begin_tick(0, nullptr, true, tick);
+		armed = writes.armed() && writes.counts().armed_pages;
+		writes.release();
+	}
+	g_pbd_tick_undo_enabled.store(undo_enabled);
+	check(armed && !writes.armed());
+}
 
 PBD_TEST_IN(local_fight_fixture, PbdUndoCapture, AReplayAcceptsWritesWhileTheFirstPagesAreBeingArmed)
 {
@@ -229,8 +342,7 @@ PBD_TEST_IN(local_fight_fixture, PbdUndoCapture, APageAnotherThreadWroteFirstIsC
 
 		const u32 index = 4;
 		engine.correction.window.aim(index, 1, false);
-		update_sample row{};
-		check(correction_steps{{engine, call.match, *session.owner, index, row}, false}.apply_undo());
+		check(apply_undo(engine.correction.undo, engine.checkpoint.memory, engine.checkpoint.ring, engine.correction.window.first(), index));
 		check(vm::read8(owned) == 17);
 		// Undoing the shared page would take the other thread's bytes back too, so it keeps the owner's last store.
 		check(vm::read8(shared) == (capture_foreign ? 17 : 29));
@@ -279,8 +391,7 @@ PBD_TEST_IN(local_fight_fixture, PbdUndoCapture, AnOwnersFirstWriteToASharedPage
 	check(counts.shared == 1 && counts.foreign == 1 && counts.saves == 1);
 	const u32 index = 5;
 	engine.correction.window.aim(index, 1, false);
-	update_sample row{};
-	check(correction_steps{{engine, call.match, *session.owner, index, row}, false}.apply_undo());
+	check(apply_undo(engine.correction.undo, engine.checkpoint.memory, engine.checkpoint.ring, engine.correction.window.first(), index));
 	check(vm::read8(shared) == 17 && vm::read8(shared + 1) == 17);
 	check(engine.correction.undo.foreign.empty());
 }

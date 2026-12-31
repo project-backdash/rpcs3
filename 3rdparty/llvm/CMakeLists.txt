@@ -1,3 +1,4 @@
+# Modified by Project Backdash, 2026-12-10.
 if(WITH_LLVM)
 	check_cxx_compiler_flag("-msse -msse2 -mcx16" COMPILER_X86)
 	check_cxx_compiler_flag("-march=armv8-a+lse" COMPILER_ARM)

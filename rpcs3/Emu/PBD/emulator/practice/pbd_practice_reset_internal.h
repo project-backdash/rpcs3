@@ -42,18 +42,7 @@ namespace pbd::game_lifecycle::detail
 
 	// The clearance the Restart Position menu tests a wall position with, and the separation of every wall restart.
 	constexpr float wall_menu_clearance = 750.f, wall_pair_separation = 2000.f;
-	struct reset_scope
-	{
-		explicit reset_scope(const practice_reset& command, const collision_view* collision = nullptr)
-		{
-			current_reset = {.command = &command, .collision = collision};
-		}
-		~reset_scope()
-		{
-			current_reset.command = nullptr;
-			current_reset.collision = nullptr;
-		}
-	};
+
 	bool same_scope(const scope& lifetime) noexcept;
 	bool coordinate_valid(u32 bits) noexcept;
 	bool read_position(u32 actor, actor_placement& out) noexcept;
@@ -72,6 +61,6 @@ namespace pbd::game_lifecycle::detail
 	bool wall_choice_available(placement target, const scope& lifetime);
 	bool at_phase(const ppu_thread& ppu, u32 phase) noexcept;
 	bool own_tables_qualified();
-	bool bind_own_tables(ppu_thread& ppu);
+	bool bind_own_tables(ppu_thread& ppu, receipt& out);
 	bool write_pair(const placement_token& destination, std::array<actor_placement, 2>& written) noexcept;
 } // namespace pbd::game_lifecycle::detail

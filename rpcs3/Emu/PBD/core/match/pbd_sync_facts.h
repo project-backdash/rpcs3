@@ -5,6 +5,7 @@
 
 #include "Emu/PBD/core/util/pbd_bytes.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,14 @@ namespace pbd::lobby_set
 	inline constexpr std::size_t sync_record_bytes = 48;
 	// What a reader outside the players' games still takes for a real segment and scene, and the mask with all three hashes.
 	inline constexpr std::uint32_t max_sync_segment = 255, max_sync_scene = 32, all_sync_regions = 7;
+	inline constexpr std::uint32_t max_segment_base = 0xffffffffu - max_sync_segment;
+	// Leave ordinary games alone. Near the limit, allow room for the next select and loads, including
+	// a continuation whose first recorded input precedes the command that opened it.
+	constexpr std::uint32_t stream_segment_base(std::uint32_t origin) noexcept
+	{
+		constexpr std::uint32_t margin = 16;
+		return origin <= max_sync_segment - margin ? 0 : std::min(origin - margin, max_segment_base);
+	}
 	// Beside every record stand the names of its byte layout and of the facts in it. A reader refuses other names.
 	inline constexpr char sync_encoding[] = "pbd-sync-facts-v1", sync_definition[] = "pbd-peer-sync-v3";
 	// Whether a game can have written these facts: known regions, and a gate that is held or not.

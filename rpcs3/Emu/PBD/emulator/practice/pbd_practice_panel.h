@@ -61,6 +61,7 @@ namespace pbd::session_runtime
 		practice_native_state& native;
 		practice_pause_menu menu;
 		ppu_thread& ppu;
+		practice_state::reactions_state& reactions;
 
 		// owned: Practice holds the game's pause. guest_called tells whether any call ran. Stops the run when a stage load
 		// began and could not go on.

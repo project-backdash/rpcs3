@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 #include "custom_catalogue_fixture.h"
 
 #include "Emu/PBD/core/customs/pbd_custom_wire.h"
@@ -18,9 +19,9 @@ PBD_TEST(PbdCustomWire, PackedItemsAndColoursMatchTheLauncher)
 	using namespace pbd::custom_wire;
 	const look wanted{77, {101, 102, 103, 104}, {-1, 3, 11}};
 	const auto encoded = pack(wanted);
-	check(hex(encoded) == "4d0065006600670068ff030b");
 	check(unpack(encoded) == wanted);
 	const auto entry = drawn_json({10, encoded});
+	check(pbd::json::is(entry.find("bytes"), "4d0065006600670068ff030b"));
 	check(read_drawn(&entry, 77) == drawn{10, encoded});
 	check(!read_drawn(&entry, 78));
 	for (const auto invalid :
@@ -48,6 +49,12 @@ PBD_TEST(PbdCustomWire, TablesAreBoundedCanonicalAndUnambiguous)
 	check(read_table(text) == data);
 	check(resolve(pick{10, data}, 77) == drawn{10, encoded} && !resolve(pick{10, data}, 78));
 	check(!resolve(pick{1, data}, 77));
+	bool stock;
+	{
+		pbd::test::failing_allocations fail;
+		stock = !resolve(0, data, 77);
+	}
+	check(stock);
 	check(!read_table(text + "=") && !read_table(" " + text) && !read_table(text.substr(1)) && !read_table(""));
 	check(!read_table(std::string(160, '/')));
 	auto bad = text;

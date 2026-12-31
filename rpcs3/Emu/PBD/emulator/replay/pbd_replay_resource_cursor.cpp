@@ -47,7 +47,7 @@ namespace pbd::replay_carry
 		{
 			std::array<be_t<u32>, 2 * moveset_field::clip_pair_count> pairs{};
 			if (std::uint64_t{base} + moveset_field::clip_pairs + sizeof(pairs) > 0x100000000ull ||
-				!vm::try_access(base + moveset_field::clip_pairs, pairs.data(), sizeof(pairs), false))
+				!pbd::guest_memory::access(base + moveset_field::clip_pairs, pairs.data(), sizeof(pairs), false))
 				return {};
 			clip_pair_words words{};
 			std::copy(pairs.begin(), pairs.end(), words.begin());
@@ -66,7 +66,7 @@ namespace pbd::replay_carry
 			// its side slot.
 			be_t<u16> fighter{};
 			cursor_section records, samples;
-			if (!active.base || !vm::try_access(mem::actors + mem::actor_stride * slot + actor_field::fighter, &fighter, sizeof(fighter), false) ||
+			if (!active.base || !pbd::guest_memory::access(mem::actors + mem::actor_stride * slot + actor_field::fighter, &fighter, sizeof(fighter), false) ||
 				u16{fighter} != game_address::mokujin || !com_header(base) || !cursor_catalog(base, section_kind::records80, records) ||
 				!cursor_catalog(base, section_kind::samples16, samples))
 				return {};
@@ -76,15 +76,9 @@ namespace pbd::replay_carry
 				return {};
 			return stock;
 		}
-		std::string describe(const reaction_cursor_ref& ref)
+		std::string_view cursor_source(const reaction_cursor_ref& ref) noexcept
 		{
-			if (ref.kind == section_kind::none)
-				return "none";
-			if (ref.kind == section_kind::bank_offset)
-				return fmt::format("bankOffset %s+0x%x style %u", replay_bank_offset::name(ref.base), ref.byte_offset,
-					ref.bank_style);
-			return fmt::format("%s[%u]+%u style %u", replay_resource::name(ref.kind), ref.index, ref.byte_offset,
-				ref.bank_style);
+			return ref.kind == section_kind::bank_offset ? replay_bank_offset::name(ref.base) : replay_resource::name(ref.kind);
 		}
 		std::optional<u32> resolve_member(u32 side, const reaction_cursor_ref& saved)
 		{
@@ -108,12 +102,12 @@ namespace pbd::replay_carry
 				resolved = resolve_member(side, saved);
 			else if (!saved.index)
 				resolved = replay_bank_offset::resolve({saved.base, saved.byte_offset, saved.bank_style},
-					read_bank_bases(side), replay_bank_offset::cursor_alignment);
+					read_bank_bases(side, actor_field::reaction_cursor), replay_bank_offset::cursor_alignment);
 			if (!resolved)
 				return false;
 			be_t<u16> mapped{};
 			address = *resolved;
-			return vm::try_access(address, &mapped, sizeof(mapped), false);
+			return pbd::guest_memory::access(address, &mapped, sizeof(mapped), false);
 		}
 		// A member of the opponent's records or samples keeps that form; any other word is carried as a bank offset.
 		bool identify_cursor(u32 side, reaction_cursor_ref& out)
@@ -155,7 +149,7 @@ namespace pbd::replay_carry
 				u32 resolved = 0;
 				return ref.kind != section_kind::none && resolve_cursor(side, ref, resolved) && resolved == address;
 			};
-			const auto bases = read_bank_bases(side);
+			const auto bases = read_bank_bases(side, actor_field::reaction_cursor);
 			const auto offset = replay_bank_offset::identify(address, bases, replay_bank_offset::cursor_alignment);
 			if (exact(member))
 				out = member;
@@ -168,7 +162,8 @@ namespace pbd::replay_carry
 					address, side, bases.opposing.base, bases.opposing.style, bases.own.base, bases.own.style);
 				return false;
 			}
-			pbd_cursor_log.notice("Retained cursor 0x%08x (side %u) captured as %s", address, side, describe(out));
+			pbd_cursor_log.notice("Retained cursor 0x%08x (side %u) captured as %s[%u]+0x%x style %u",
+				address, side, cursor_source(out), out.index, out.byte_offset, out.bank_style);
 			return true;
 		}
 	} // namespace
@@ -179,7 +174,7 @@ namespace pbd::replay_carry
 		const u32 actor = mem::actors + mem::actor_stride * slot;
 		be_t<u16> value{};
 		if (!guest_memory::read_word(actor + actor_field::moveset, bank) || !com_header(bank) ||
-			!vm::try_access(actor + actor_field::style, &value, sizeof(value), false))
+			!pbd::guest_memory::access(actor + actor_field::style, &value, sizeof(value), false))
 			return false;
 		style = value;
 		return true;
@@ -188,7 +183,7 @@ namespace pbd::replay_carry
 	{
 		return side <= 1 && read_com_bank(1 - side, bank, style);
 	}
-	replay_bank_offset::banks read_bank_bases(u32 side)
+	replay_bank_offset::banks read_bank_bases(u32 side, u32 reaction_field)
 	{
 		replay_bank_offset::banks out;
 		if (side > 1)
@@ -206,6 +201,15 @@ namespace pbd::replay_carry
 		const auto unused = replay_bank_offset::unused_right_slot(out.own, out.opposing);
 		if (unused.base && vm::check_addr(unused.base, vm::page_readable, replay_bank_offset::max_bank_span))
 			out.stock[1] = unused;
+		u32 held = 0;
+		if ((reaction_field == actor_field::reaction_cursor || reaction_field == actor_field::reaction_result) &&
+			guest_memory::read_word(mem::actors + mem::actor_stride * side + reaction_field, held))
+		{
+			const auto width = reaction_field == actor_field::reaction_cursor ? replay_bank_offset::cursor_alignment : replay_bank_offset::result_alignment;
+			const auto slot = replay_bank_offset::retained_slot(out, held, width);
+			if (slot && vm::check_addr(slot, vm::page_readable, replay_bank_offset::max_bank_span))
+				out.retained = held;
+		}
 		return out;
 	}
 	bool read_actor_reaction_cursor(ppu_thread& ppu, u64 generation, actor_reaction_cursor& out) noexcept
@@ -236,8 +240,9 @@ namespace pbd::replay_carry
 				for (u32 side = 0; side < 2; ++side)
 					if (!resolve_cursor(side, saved.ports[side], resolved[side]))
 					{
-						pbd_cursor_log.error("Saved cursor %s does not resolve in the loaded banks (side %u)",
-							describe(saved.ports[side]), side);
+						const auto& ref = saved.ports[side];
+						pbd_cursor_log.error("Saved cursor %s[%u]+0x%x style %u does not resolve in the loaded banks (side %u)",
+							cursor_source(ref), ref.index, ref.byte_offset, ref.bank_style, side);
 						return false;
 					}
 				for (u32 side = 0; side < 2; ++side)
@@ -245,7 +250,7 @@ namespace pbd::replay_carry
 					const u32 address = mem::actors + mem::actor_stride * side + actor_field::reaction_cursor;
 					be_t<u32> value = resolved[side];
 					u32 observed = 0;
-					if (!vm::try_access(address, &value, sizeof(value), true) || !guest_memory::read_word(address, observed) ||
+					if (!pbd::guest_memory::access(address, &value, sizeof(value), true) || !guest_memory::read_word(address, observed) ||
 						observed != resolved[side])
 					{
 						pbd_cursor_log.error("Reaction cursor 0x%08x did not hold (side %u, read 0x%08x)", resolved[side], side,
@@ -254,7 +259,7 @@ namespace pbd::replay_carry
 					}
 				}
 				pbd_cursor_log.notice("Reaction cursors written: 0x%08x (%s), 0x%08x (%s)", resolved[0],
-					describe(saved.ports[0]), resolved[1], describe(saved.ports[1]));
+					cursor_source(saved.ports[0]), resolved[1], cursor_source(saved.ports[1]));
 				return true;
 			});
 	}

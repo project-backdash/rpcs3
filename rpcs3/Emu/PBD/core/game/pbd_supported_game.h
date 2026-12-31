@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/game/pbd_actor_layout.h"
+#include "Emu/PBD/core/game/pbd_executable_profile.h"
 #include "Emu/PBD/core/game/pbd_code_digest.h"
 
 #include <array>
@@ -10,48 +11,46 @@
 // at.
 namespace pbd::supported_game
 {
-	// Title id in PARAM.SFO; probe sites and the memory layout arm only for it (PPUModule.cpp).
-	inline constexpr char title_id[] = "NPUB30009";
-	// The emulator's hash of the supported executable (Emu.GetExecutableHash()). Features that ask for it
-	// (pbd_supported_executable.h) arm only for this executable; the probe sites and the memory layout check title_id alone.
-	inline constexpr char executable_hash[] = "PPU-3b68a1ecc7531d1ae170fb00e2db03d17bffcd44";
-	// The SHA-256 of the same executable's file. Every recording names it (gameExecutableSha256), so it never changes.
-	inline constexpr char executable_sha256[] =
-		"b56e25e9210ed3c4fc19f3dfae686b7246aef386cdd4f88c80e0b89141ff887d";
+	// Fixed names used by the DR driver and the existing file formats.
+	using executables::executable_hash;
+	using executables::executable_sha256;
+	using executables::title_id;
 
 	// The emulator gives the first PPU thread, the game's main thread, the first id of the PPU range.
-	inline constexpr std::uint32_t main_ppu_id = 0x01000000;
+	inline constexpr std::uint32_t main_ppu_id = executables::retail.sites.main_ppu_id;
 	// The main executable's table-of-contents base, which the main thread holds while it runs; the game's global pointers
 	// sit at fixed offsets below it.
-	inline constexpr std::uint32_t toc = 0x470540;
+	inline constexpr std::uint32_t toc = executables::retail.sites.toc;
 	// The point in the load-monitor sampler just after it queries the GPU's duration.
-	inline constexpr std::uint32_t gpu_load_probe = 0x259dfc;
+	inline constexpr std::uint32_t gpu_load_probe = executables::retail.sites.gpu_load_probe;
 
 	// The frame boundary: the per-frame point the emulator observes, which the main thread reaches once per frame.
-	inline constexpr std::uint32_t boundary_pc = 0x12d74;
+	inline constexpr std::uint32_t boundary_pc = executables::retail.sites.boundary_pc;
 	// The return address the main thread holds when it reaches boundary_pc on its per-frame pass.
-	inline constexpr std::uint32_t boundary_lr = 0x10d60;
+	inline constexpr std::uint32_t boundary_lr = executables::retail.sites.boundary_lr;
 	// After the boundary the frame loads and returns each port's input word, input_load then input_return, once per port,
 	// and reaches tick_complete after both.
-	inline constexpr std::uint32_t input_load = 0x12f80, input_return = 0x12ec0, tick_complete = 0x12efc;
+	inline constexpr std::uint32_t input_load = executables::retail.sites.input_load, input_return = executables::retail.sites.input_return, tick_complete = executables::retail.sites.tick_complete;
 	// The battle update, the unit a tick counts, and the return address of its per-frame call.
-	inline constexpr std::uint32_t battle_update = 0x15458, battle_update_return = 0x50bac;
+	inline constexpr std::uint32_t battle_update = executables::retail.sites.battle_update, battle_update_return = executables::retail.sites.battle_update_return;
+	// Where a session steps in, and the drawing its repeated steps leave out.
+	inline constexpr const auto& session_sites = executables::retail.session;
 	// Where the game reads the timebase as a frame starts.
-	inline constexpr std::uint32_t frame_start_clock = 0x36c4b8;
+	inline constexpr std::uint32_t frame_start_clock = executables::retail.sites.frame_start_clock;
 	// The semaphore system calls in which the archive reader and the decoder wait for their next work.
-	inline constexpr std::uint32_t reader_semaphore_wait = 0x9ab4c, decoder_semaphore_wait = 0x1ebaf4;
+	inline constexpr std::uint32_t reader_semaphore_wait = executables::retail.sites.reader_semaphore_wait, decoder_semaphore_wait = executables::retail.sites.decoder_semaphore_wait;
 
 	// The game mode, the first word of the game's state context.
-	inline constexpr std::uint32_t game_mode_address = 0x1008ebac;
+	inline constexpr std::uint32_t game_mode_address = executables::retail.sites.game_mode_address;
 	inline constexpr std::uint32_t versus_mode = 4, practice_mode = 10;
 	// The game's save (SYS-DATA) as the game loaded it, from offset 0.
-	inline constexpr std::uint32_t save_image = 0x10684960;
+	inline constexpr std::uint32_t save_image = executables::retail.sites.save_image;
 	// Each side's player record, the player card (pbd_game_profile.h and pbd_fight_money.h read its fields).
-	inline constexpr std::uint32_t player_records = 0x106c9934, player_record_stride = 0x1f4;
+	inline constexpr std::uint32_t player_records = executables::retail.sites.player_records, player_record_stride = executables::retail.sites.player_record_stride;
 	// The scene and subscene words, which the game updates as it moves between screens. The subscene word holds the
 	// scene the game moves to next, or scene::nothing_pending.
-	inline constexpr std::uint32_t scene_address = 0x1008f070;
-	inline constexpr std::uint32_t subscene_address = 0x1008f074;
+	inline constexpr std::uint32_t scene_address = executables::retail.sites.scene_address;
+	inline constexpr std::uint32_t subscene_address = executables::retail.sites.subscene_address;
 	// The values of the two scene words that PBD acts on. A VS game runs from the character select through select_exit
 	// and the loads around the VS screen to the battle's round_load and round_play.
 	namespace scene
@@ -98,10 +97,17 @@ namespace pbd::supported_game
 		// Pending from the result handlers until the next round's load, or until a decided match leaves the battle.
 		inline constexpr std::uint32_t round_exit = 37;
 	} // namespace battle_phase
+	// A re-executed draw is in the fight when the scene is a battle and both the current and pending updates are the
+	// fight's.
+	constexpr bool fight_tick(std::uint32_t scene, std::uint32_t current, std::uint32_t pending) noexcept
+	{
+		return battle_scene(scene) && current == battle_phase::fight && pending == battle_phase::fight;
+	}
+
 	// The game's frame counter, which the match initializer reads just before it seeds the random generator.
-	inline constexpr std::uint32_t frame_counter = 0x1008f07c;
+	inline constexpr std::uint32_t frame_counter = executables::retail.sites.frame_counter;
 	// The stage the match loads.
-	inline constexpr std::uint32_t stage_address = 0x1008f088;
+	inline constexpr std::uint32_t stage_address = executables::retail.sites.stage_address;
 	// The game's characters; costumes share one.
 	inline constexpr std::uint32_t character_count = 35;
 	// The character table has 85 rows, and the stock stage lists hold ids up to 0x25.
@@ -230,8 +236,8 @@ namespace pbd::replay_memory
 	inline constexpr std::uint32_t background_table_end = 0x10091cb0;
 	inline constexpr std::uint32_t background_limit = (background_table_end - background_table) / 4;
 
-	inline constexpr std::uint32_t actors = 0x10090040;
-	inline constexpr std::uint32_t actor_stride = 0x8d0;
+	inline constexpr std::uint32_t actors = executables::retail.sites.actors;
+	inline constexpr std::uint32_t actor_stride = executables::addresses::actor_stride;
 	// Both fighters' actors, the block the per-frame check hashes as its first region.
 	inline constexpr std::uint32_t actor_records_bytes = 2 * actor_stride;
 	inline constexpr std::uint32_t actors_toc_slot = toc - 0x7eec;

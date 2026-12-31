@@ -48,7 +48,7 @@ namespace rsx
 			const auto delay = pbd::set_delay::load();
 			if (!delay.available || delay.locked || panel.visible || snap.leave_hold_ms)
 				return words;
-			return words + "   Select + Triangle  Delay";
+			return words + "   {select}+{triangle}  Delay";
 		}
 
 		void pbd_leave_progress(layer& out, const pbd::live_stats::snapshot& snap, f32 left, f32 width, f32 centre)
@@ -105,6 +105,7 @@ namespace rsx
 			void leave_right(layer& out) const
 			{
 				constexpr f32 status_centre = 655.f;
+				out.fit_across(pbd::overlay_canvas::foot_line);
 				const auto content = pbd_leave_words(snap);
 				const rich_style style{type.caption, text_1, 16.f};
 				const f32 width = rich_text(nullptr, atlas, style, 0.f, status_centre, content);

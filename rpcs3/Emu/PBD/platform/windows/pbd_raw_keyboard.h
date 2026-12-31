@@ -11,7 +11,7 @@
 #include <vector>
 
 #ifdef _WIN32
-#include <windows.h>
+#include "Emu/PBD/platform/pbd_os_handle.h"
 
 #include <functional>
 #include <future>
@@ -49,6 +49,12 @@ namespace pbd::raw_keyboard
 	public:
 		void observe(const report& key);
 		void clear();
+		void start_fallback(auto& active)
+		{
+			// A window key can arrive as soon as it observes the inactive sink.
+			clear();
+			active.store(false);
+		}
 		template <typename Query>
 		bool pressed(std::string_view name, Query query) const
 		{
@@ -126,7 +132,8 @@ namespace pbd::raw_keyboard
 	public:
 		using deliver_fn = std::function<void(const key_message&, const modifiers&)>;
 
-		sink(deliver_fn deliver = {}, std::function<bool()> focused = {}, std::function<void()> lost = {});
+		sink(deliver_fn deliver = {}, std::function<bool()> focused = {}, std::function<void()> lost = {},
+			decltype(&CreateEventW) create_event = CreateEventW);
 		~sink();
 		sink(const sink&) = delete;
 		sink& operator=(const sink&) = delete;
@@ -139,6 +146,7 @@ namespace pbd::raw_keyboard
 		}
 		// A key message of the game window. The key levels come from these while raw input is lost.
 		void window_key(const key_message& key);
+		void fallback_message(const MSG& message);
 
 		// Registered, and still the process's keyboard target.
 		bool active() const
@@ -163,7 +171,7 @@ namespace pbd::raw_keyboard
 		std::mutex m_route_mutex;
 		translator m_keys;
 		key_levels m_levels;
-		HANDLE m_stop = nullptr;
+		os_handle m_stop;
 		std::atomic<HWND> m_window{nullptr};
 		std::atomic<bool> m_active{false};
 		std::jthread m_thread;
@@ -179,6 +187,6 @@ namespace pbd::raw_keyboard
 	};
 
 	// Raw keyboard registration is process-wide, shared by the hosted window and controller backend.
-	std::shared_ptr<sink> shared_sink();
+	std::shared_ptr<sink> shared_sink(bool create = true);
 #endif
 } // namespace pbd::raw_keyboard

@@ -5,6 +5,7 @@
 #include "Emu/PBD/emulator/session/pbd_session_samples.h"
 
 #include <filesystem>
+#include <memory>
 #include <string>
 
 namespace pbd::session_runtime
@@ -21,9 +22,7 @@ namespace pbd::session_runtime
 		// moved it.
 		u32 file_selected = 0;
 		session_clock::time_point next_poll{};
-		// Write time of the newest command file that parsed; an unchanged file is not opened again (see poll_command).
-		std::filesystem::file_time_type read_written{};
-		bool read_valid = false;
+		pbd::game_overlay::command_stamp stamp;
 		pbd::game_overlay::event_writer events;
 		u16 pad_prev = 0;
 		// Buttons the claim saw down that this PC's accepted samples have not yet shown released (pbd::game_overlay::hold_buttons,
@@ -31,6 +30,6 @@ namespace pbd::session_runtime
 		u16 hold_buttons = 0;
 		std::string last_error;
 		// search.pbd beside menu.pbd: the matchmaking search badge.
-		pbd::search_badge::reader search{};
+		std::shared_ptr<pbd::search_badge::reader> search;
 	};
 } // namespace pbd::session_runtime

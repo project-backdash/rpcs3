@@ -169,10 +169,10 @@ void pbd::session_runtime::memory_steps::poll_sets()
 				.integer("set", done.position + 1)
 				.boolean("saved", done.saved)
 				.line());
-		if (memory->dummy != done.character)
-			continue;
-		settings.view.show_notice(done.saved ? practice_store::set_name(memory->sets.find(done.character, done.position), done.position) + " saved" :
-											   "Could not save recordings",
-			std::chrono::seconds(3));
+		if (done.saved && memory->dummy == done.character)
+			settings.view.show_notice(practice_store::set_name(memory->sets.find(done.character, done.position), done.position) + " saved",
+				std::chrono::seconds(3));
 	}
+	if (memory->dummy && memory->sets.take_failure(*memory->dummy))
+		settings.view.show_notice("Could not save recordings", std::chrono::seconds(3));
 }

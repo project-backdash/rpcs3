@@ -97,6 +97,17 @@ namespace pbd::game_overlay
 		shared.current = value;
 	}
 
+	void hide_selection()
+	{
+		std::lock_guard lock(shared.mutex);
+		if (shared.current.selection_transition)
+		{
+			shared.current.selection_transition = false;
+			shared.current.visible = false;
+			shared.back_generation = 0;
+		}
+	}
+
 	snapshot load()
 	{
 		std::lock_guard lock(shared.mutex);
@@ -106,7 +117,7 @@ namespace pbd::game_overlay
 	bool request_back()
 	{
 		std::lock_guard lock(shared.mutex);
-		if (!shared.current.visible || shared.current.practice || shared.current.back.empty())
+		if (!can_go_back(shared.current))
 			return false;
 		shared.back_generation = shared.current.generation;
 		return true;
@@ -115,9 +126,10 @@ namespace pbd::game_overlay
 	bool take_back(std::uint64_t generation)
 	{
 		std::lock_guard lock(shared.mutex);
-		const bool answer = generation && shared.back_generation == generation;
+		if (!generation || shared.back_generation != generation)
+			return false;
 		shared.back_generation = 0;
-		return answer;
+		return true;
 	}
 
 	bool requested() noexcept

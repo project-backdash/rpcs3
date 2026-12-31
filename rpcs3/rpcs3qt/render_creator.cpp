@@ -1,5 +1,7 @@
+// Modified by Project Backdash, 2026-12-28.
 #include "render_creator.h"
 
+#include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "Utilities/Thread.h"
 
 #if defined(HAVE_VULKAN)
@@ -30,8 +32,7 @@ render_creator::render_creator()
 
 	auto enum_thread_v = new named_thread("Vulkan Device Enumeration Thread"sv, [&, adapters = &this->vulkan_adapters]()
 	{
-		thread_ctrl::scoped_priority low_prio(-1);
-
+		// PBD: not at low priority, because the whole start waits here. On a busy PC the search then missed the limit below.
 		vk::instance device_enum_context;
 
 		std::unique_lock lock(mtx, std::defer_lock);
@@ -66,7 +67,12 @@ render_creator::render_creator()
 	if ([&]()
 	{
 		std::unique_lock lck(mtx);
-		cond.wait_for(lck, std::chrono::seconds(10), [&] { return work_done; });
+		// PBD: a game started by the launcher draws with Vulkan only and has nobody to show the message to. It waits for the
+		// driver, and the launcher ends a game that never gets ready.
+		if (pbd::session_mode::game_host_text())
+			cond.wait(lck, [&] { return work_done; });
+		else
+			cond.wait_for(lck, std::chrono::seconds(10), [&] { return work_done; });
 		return !std::exchange(work_done, true); // If thread hasn't done its job yet, it won't anymore
 	}())
 	{

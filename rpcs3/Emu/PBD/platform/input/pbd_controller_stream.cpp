@@ -130,9 +130,8 @@ int pbd::controllers::run_controller_stream(int argc, char** argv)
 {
 	if (argc != 4)
 		return 2;
-	char* end = nullptr;
-	const unsigned launcher = static_cast<unsigned>(std::strtoul(argv[3], &end, 10));
-	if (!launcher || !end || *end)
+	const auto launcher = stream_launcher_pid(argv[3]);
+	if (!launcher)
 		return 2;
 	process_watch parent;
 	if (!parent.open(launcher))
@@ -144,7 +143,7 @@ int pbd::controllers::run_controller_stream(int argc, char** argv)
 	while (!parent.ended() && !pump_until_quit())
 	{
 		input.poll(focused(launcher), true);
-		const auto sample = input.snapshot();
+		const auto& sample = input.snapshot();
 		if (sample != previous)
 		{
 			if (std::printf("%s\n", sample.c_str()) < 0 || std::fflush(stdout) != 0)

@@ -2,17 +2,49 @@
 
 #include "Emu/PBD/core/rollback/pbd_update_script.h"
 #include "Emu/PBD/core/session/pbd_session_history.h"
+#include "Emu/PBD/core/session/pbd_match_summary.h"
 #include "Emu/PBD/core/session/pbd_session_trace.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <future>
+#include <memory>
 #include <sstream>
+#include <string>
 #include <thread>
 
 using pbd::test::check;
+
+PBD_TEST(PbdSessionHistory, AThrowingWriterDisablesTheTrace)
+{
+	pbd::session_trace::buffer<unsigned, 2> trace;
+	check(trace.push([]
+		{
+			return 1u;
+		}));
+	trace.consume([](unsigned row) -> bool
+		{
+			if (row == 1)
+				throw std::bad_alloc{};
+			return true;
+		});
+	check(trace.disabled() && !trace.push([]
+								  {
+									  return 2u;
+								  }));
+}
+
+PBD_TEST(PbdSessionHistory, EmptyHistoryCanBeReopened)
+{
+	pbd::session_history::buffer<unsigned, 8> rows(0);
+	rows.fill(42);
+	check(!rows.contains(0));
+	rows.resize(8);
+	check(rows[0] == 42 && rows.claim(0) == 42);
+}
 
 PBD_TEST(PbdSessionHistory, ALongSessionKeepsItsRowsInOneAllocation)
 {
@@ -67,6 +99,21 @@ PBD_TEST(PbdSessionHistory, AnInputScriptKeepsChangesBeyondTheRing)
 		"input script did not preserve changes beyond 65535");
 }
 
+PBD_TEST(PbdSessionHistory, ARefusedInputScriptNamesAReasonCodeApartFromItsSentence)
+{
+	std::istringstream script("NOT_A_TAPE\n");
+	std::string code;
+	try
+	{
+		pbd::parse_update_script(script);
+	}
+	catch (const pbd::update_script_error& error)
+	{
+		code = error.code;
+	}
+	check(code == "update_tape_header_invalid", "the launcher reads only lowercase reason codes");
+}
+
 PBD_TEST(PbdSessionHistory, AReadOnlyViewSeesOnlyTheRowsOfItsOwnTick)
 {
 	pbd::session_history::buffer<std::int32_t, 16> arrivals;
@@ -110,6 +157,92 @@ PBD_TEST(PbdSessionHistory, FiniteReplayRetainsEarlyAndLateRowsThroughTheContinu
 	check(!rows.contains(0) && rows[65536].p1 == 4, "online history stopped using its bounded ring");
 }
 
+PBD_TEST(PbdSessionTrace, TheWriterTakesOwnershipOfAQueuedSummaryBeforeReleasingItsSlot)
+{
+	using summary = std::shared_ptr<const std::string>;
+	pbd::session_trace::buffer<summary, 1> pending;
+	check(pending.push([]
+		{
+			return std::make_shared<const std::string>("one");
+		}));
+	unsigned delivered = 0;
+	pending.consume([&](const summary& row)
+		{
+			check(++delivered == 1);
+			check(row.use_count() == 1, "the freed slot still holds a copy");
+			check(pending.push([]
+				{
+					return std::make_shared<const std::string>("two");
+				}));
+			check(*row == "one");
+			return true;
+		});
+	pending.consume([&](const summary& row)
+		{
+			check(++delivered == 2 && row.use_count() == 1 && *row == "two");
+			return true;
+		});
+	check(delivered == 2);
+}
+
+PBD_TEST(PbdSessionTrace, OnlyAnUnwrittenSummaryCanBeAppendedAgain)
+{
+	using pbd::match_summary::append_result;
+	pbd::session_trace::buffer<unsigned, 6> pending;
+	for (unsigned i = 0; i < 6; ++i)
+		check(pending.push([i]
+			{
+				return i;
+			}));
+	std::array<unsigned, 6> writes{}, flushes{};
+	pending.consume([&](unsigned row)
+		{
+			return pbd::match_summary::store_row([&]
+				{
+					++writes[row];
+					if (row == 0 && writes[row] < 3)
+						return append_result::unwritten;
+					if (row == 1)
+						return append_result::partial;
+					if (row == 2)
+						return append_result::unwritten;
+					if (row == 4)
+						throw std::bad_alloc{};
+					return append_result::complete;
+				},
+				[&]
+				{
+					++flushes[row];
+					return row != 3 && (row != 0 || flushes[row] == 2);
+				});
+		},
+		pbd::session_trace::write_failure::drop_row);
+	check(writes == std::array<unsigned, 6>{3, 1, 3, 1, 1, 1});
+	check(flushes == std::array<unsigned, 6>{2, 0, 0, 3, 0, 1});
+	check(pending.dropped() == 4 && !pending.disabled());
+}
+
+PBD_TEST(PbdSessionTrace, AFailedSummaryCannotPublishAPartialRowOrLoseTheNextSlot)
+{
+	pbd::session_trace::buffer<std::string, 1> pending;
+	check(!pending.push([]() -> std::string
+		{
+			throw std::bad_alloc{};
+		}));
+	check(pending.dropped() == 1 && !pending.disabled());
+	check(pending.push([]
+		{
+			return std::string("next");
+		}));
+	std::string saved;
+	pending.consume([&](const std::string& row)
+		{
+			saved = row;
+			return true;
+		});
+	check(saved == "next");
+}
+
 PBD_TEST(PbdSessionTrace, SlowAndFailedStorageNeverOwnsReusedHistory)
 {
 	struct row
@@ -119,7 +252,13 @@ PBD_TEST(PbdSessionTrace, SlowAndFailedStorageNeverOwnsReusedHistory)
 	};
 	pbd::session_trace::buffer<row, 2> trace;
 	row original{1, {17}};
-	check(trace.push(original) && trace.push({2, {23}}), "trace did not accept its bounded window");
+	unsigned captures = 0;
+	const auto capture = [&]
+	{
+		++captures;
+		return original;
+	};
+	check(trace.push(capture) && trace.push(capture), "trace did not accept its bounded window");
 	std::promise<void> entered, release;
 	auto resume = release.get_future();
 	bool intact = false;
@@ -133,14 +272,21 @@ PBD_TEST(PbdSessionTrace, SlowAndFailedStorageNeverOwnsReusedHistory)
 					return false; // The diagnostic file returned a short write.
 				});
 		});
-	entered.get_future().wait();
+	if (entered.get_future().wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+	{
+		release.set_value();
+		writer.join();
+		check(false, "trace consumer never entered the writer");
+	}
 	original.values[0] = 999;
-	const bool admitted = trace.push({3, {31}});
-	const bool bounded = !trace.push({4, {41}});
+	const bool admitted = trace.push(capture);
+	const bool bounded = !trace.push(capture);
 	release.set_value();
 	writer.join();
 	check(intact && admitted && bounded, "a stalled trace writer held or observed reused game storage");
-	check(trace.disabled() && !trace.push({5, {51}}) && trace.dropped() == 2, "failed diagnostics did not disable themselves with counted loss");
+	check(captures == 3 && trace.dropped() == 1, "a full trace prepared or miscounted a dropped row");
+	check(trace.disabled() && !trace.push(capture) && trace.dropped() == 2, "failed diagnostics did not disable themselves with counted loss");
+	check(captures == 3, "a disabled trace still prepared the snapshot");
 	unsigned writes = 0;
 	trace.consume([&](const row&)
 		{

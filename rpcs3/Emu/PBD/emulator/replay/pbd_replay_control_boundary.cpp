@@ -22,13 +22,20 @@ void pbd::session_runtime::replay_steps::prepare_control_boundary()
 		log_event("seek_done", static_cast<s32>(pbd::session_runtime::match_frame(engine, index)));
 	}
 	// Take Control asked for before the fight starts on its first fight boundary.
-	if (playback.takeover.auto_start && (playback.takeover.phase != pbd::replay_takeover::phase::armed || !engine.session.in_match))
-		playback.takeover.auto_start = false;
-	else if (playback.takeover.auto_start && fighting_now)
-	{
-		playback.takeover.auto_start = false;
-		start_takeover(playback.takeover.port);
-	}
+	auto& take = playback.takeover;
+	if (!take.auto_start)
+		return;
+	using phase = pbd::replay_takeover::phase;
+	if (take.phase == phase::armed && engine.session.in_match && !fighting_now)
+		return;
+	take.auto_start = false;
+	if (take.phase != phase::armed)
+		return;
+	// A match can end during the intro. Do not carry a pending side into the next match.
+	const u32 port = std::exchange(take.port, 0);
+	take.phase = phase::watching;
+	if (engine.session.in_match)
+		start_takeover(port);
 }
 
 replay_control_result pbd::session_runtime::replay_steps::wait_control_release()

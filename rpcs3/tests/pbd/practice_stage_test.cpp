@@ -74,6 +74,22 @@ PBD_TEST(PbdPracticeStage, ALoadIsCompleteWhenTheNewArenaFights)
 	}
 }
 
+PBD_TEST(PbdPracticeStage, AFightThatStartsAtTheDeadlineIsKept)
+{
+	for (const auto first : {1897u, 1900u})
+	{
+		stage::load_watch watch;
+		auto now = arena(31);
+		watch.begin(1, 100, 31, now.rows);
+		now.scene = 2;
+		check(watch.step(now) == stage::progress::waiting);
+		now.scene = 17;
+		now.boundary = first;
+		for (unsigned frame = 0; frame < 4; ++frame, ++now.boundary, ++now.counter)
+			check(watch.step(now) == (frame == 3 ? stage::progress::complete : stage::progress::waiting));
+	}
+}
+
 PBD_TEST(PbdPracticeStage, AnotherStageFighterModeOrTheDeadlineEndsALoad)
 {
 	for (unsigned failure = 0; failure < 5; ++failure)
@@ -93,7 +109,12 @@ PBD_TEST(PbdPracticeStage, AnotherStageFighterModeOrTheDeadlineEndsALoad)
 		if (failure == 3)
 			now.mode = 4;
 		if (failure == 4)
+		{
+			// Same counter again at the deadline. A frozen fight cannot complete the load.
+			now.boundary = 1899;
+			check(watch.step(now) == stage::progress::waiting);
 			now.boundary = 1900;
+		}
 		check(watch.step(now) == (failure == 4 ? stage::progress::timed_out : stage::progress::invalid),
 			"wrong stage, fighters, mode or deadline cannot complete a load");
 	}

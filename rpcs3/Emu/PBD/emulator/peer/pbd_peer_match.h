@@ -3,11 +3,13 @@
 // A peer match: the link to the other PC and the lobby set both PCs play.
 
 #include "Emu/PBD/emulator/rollback/pbd_rollback_engine.h"
+#include "Emu/PBD/emulator/session/pbd_optional_worker.h"
 #include "Emu/PBD/platform/pbd_socket.h"
 #include "Emu/PBD/core/peer/pbd_confirmed_hash.h"
 #include "Emu/PBD/core/peer/pbd_peer_key_pipe.h"
 #include "Emu/PBD/core/peer/pbd_peer_log.h"
 #include "Emu/PBD/core/peer/pbd_set_delay.h"
+#include "Emu/PBD/core/peer/pbd_auto_delay.h"
 #include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 #include "Emu/PBD/platform/pbd_peer_local_route.h"
 #include "Emu/PBD/core/peer/pbd_prediction_limit.h"
@@ -24,6 +26,10 @@
 #include "Emu/PBD/emulator/match/pbd_rematch_native.h"
 #include "Emu/PBD/platform/pbd_peer_endpoint.h"
 
+#include <chrono>
+#include <functional>
+#include <stop_token>
+#include <thread>
 #include <vector>
 
 namespace pbd::session_runtime
@@ -32,9 +38,24 @@ namespace pbd::session_runtime
 	{
 		u64 arrival_us = 0;
 		u64 auth_epoch = 0;
+		u64 proposal = 0;
 		pbd::peer_endpoint::endpoint source{};
 		u16 size = 0;
+		bool backlog = false;
 		std::array<char, pbd::peer_auth::maximum_bytes> bytes{};
+
+		bool by_path(const pbd::peer_recovery::state& recovery)
+		{
+			return recovery.allows(source, auth_epoch, arrival_us, &proposal);
+		}
+	};
+	// The opening input delay. configured: the launched delay stands. deciding: the delay is chosen automatically and not yet in
+	// effect. decided: that choice is in effect.
+	enum class delay_opening : u8
+	{
+		configured,
+		deciding,
+		decided
 	};
 	// The peer link: transport, pacing, confirmed hashes and input delay. The game thread owns every field but three parts:
 	// link, which says of its fields who uses them, rx, which the receive thread fills, and the records (file), which another
@@ -74,26 +95,30 @@ namespace pbd::session_runtime
 		struct delay_state
 		{
 			pbd::set_delay::choice choice;
+			pbd::set_delay::measurements samples;
+			pbd::set_delay::round_exchange round;
 			u32 input_delay = 0; // PBD_PEER_INPUT_DELAY: owned input of tick t = device read of tick t-1-D, published D ahead
 			// Automatic delay uses the smallest opening round trip plus a jitter allowance, announced by role 0.
 			// Sessions decide/apply at start + 30/+40; other runs at window_begin - 20/-4, before prediction begins.
-			bool automatic = false, applied = false;
+			delay_opening opening = delay_opening::configured;
 			bool allow_auto_zero = false; // PBD_PEER_ALLOW_AUTO_ZERO: the launcher measured sufficient rollback capacity on both PCs
 			// Fixed delays below set_delay::opening_delay open at it, then switch through the same announcement as automatic delay.
 			s32 forced = -1;
 			u32 announce = 0; // decided delay + 1; 0 = not decided / not received
-			// Per-seat delay (PBD_PEER_OPPONENT_DELAY, or the bind's delayRules): each PC opens at its own delay and the other's
-			// is known to both from the handshake, so nothing is adopted. opponent_delay is the other seat's opening delay.
-			bool per_seat = false;
-			u32 opponent_delay = 0;
-			// The lowest delay this seat may change to (PBD_PEER_DELAY_FLOOR), and a set whose delay never changes (Ranked,
-			// PBD_PEER_DELAY_LOCKED=1).
+			// Named only with per-seat delay (PBD_PEER_OPPONENT_DELAY, or the bind's delayRules): each PC opens at its own delay
+			// and the other's is known to both from the handshake, so nothing is adopted. It starts at the other seat's opening
+			// delay and changes with subsequent agreements. Local steps above the agreed lookahead only change the report.
+			std::optional<u32> opponent_delay;
+			// The lowest delay this seat may change to (PBD_PEER_DELAY_FLOOR). choice.locked holds whether the set is locked against
+			// manual changes (Ranked, PBD_PEER_DELAY_LOCKED=1).
 			u32 floor = 0;
-			bool locked = false;
 			// The other seat's newest reported delay + 1 and recent rollback + 1 (0 until one arrives), and the send time that
 			// ordered them.
 			u32 remote_reported = 0, remote_rollback = 0;
 			u64 remote_reported_us = 0;
+			// Reports can cross the agreement in either direction. Compare a report from the new interval only
+			// after its first tick is reached here, and do not replace it with one from the previous interval.
+			u32 remote_reported_at = 0, reports_from = 0;
 			// A locked set's checks of the other seat once its delay applies: reports of another delay than the agreed one, and
 			// rollback boundaries whose observed lead was short of it twice in a row. Counted only.
 			u32 mismatch = 0, lead_short = 0, lead_short_run = 0;
@@ -104,19 +129,17 @@ namespace pbd::session_runtime
 		// The phase of play as the delay sees it: the lockstep phase and its floor, and where a fight or a round starts.
 		struct phase_state
 		{
-			// Phase delay, on with the live controller: docs/design/netcode-phase-delay.md.
-			bool delay_on = true;
+			// The phase delay is on with the live controller (live.enabled): docs/design/netcode-phase-delay.md.
 			u32 lock_delay = 0; // floor of L within the current lockstep phase (0 outside one)
-			bool lock_phase = false;
-			bool lock_at_select = false; // the current lockstep phase is character select (transit allowance capped at 30)
+			// The lockstep phase of the last assigned sample; character select caps its transit allowance at 30.
+			enum class lockstep_phase : u8
+			{
+				none,
+				select,
+				other
+			} lock = lockstep_phase::none;
 			// Predicted fight start (PBD_PEER_FIGHT_START) under the phase delay: docs/design/netcode-fight-start-prediction.md.
 			u32 fight_start = 0;
-			bool predict_fight_start = true;
-			// The number the peer records print for the fight-start policy: 2 predicts, 0 does not.
-			u32 fight_policy_number() const noexcept
-			{
-				return predict_fight_start ? 2 : 0;
-			}
 			// A live set with no input delay: the round's first fight tick as the game's round call names it (0 = none in
 			// sight), used like fight_start. Written on first-run lockstep boundaries only.
 			u32 round_start = 0;
@@ -127,8 +150,20 @@ namespace pbd::session_runtime
 			s32 remote_newest = -1;      // newest remote tick received so far
 			s32 remote_confirmed = -1;   // Newest tick the OTHER peer reports as confirmed (it holds all of this peer's ticks up to it)
 			u64 remote_confirmed_us = 0; // when that report last moved (or the first datagram arrived)
-			u32 resend_toggle = 0;
+			pbd::peer_recovery::input_windows windows;
 			u32 scan_from = 0;
+			// Contiguous neutral rows without a remote read ahead, half open. A jump starts another run.
+			u32 neutral_from = 0, neutral_end = 0;
+			void read_ahead(u32 index) noexcept
+			{
+				// A fighter can read after the input update returns, including on a corrected tick.
+				if (index >= neutral_from && index < neutral_end)
+					neutral_from = index + 1;
+			}
+			bool only_neutral_before(u32 end) const noexcept
+			{
+				return scan_from == end || (scan_from >= neutral_from && end <= neutral_end);
+			}
 			s32 confirmed = -1, hash_checked = -1;
 			// Received hashes for ticks not yet confirmed here, by tick, checked once confirmed. Such a tick is less than
 			// pending_hash_window past the boundary and no more than one correction behind it, so the ring keeps every one until then.
@@ -158,7 +193,6 @@ namespace pbd::session_runtime
 		struct link_state
 		{
 			// Set before the receive thread starts and only read while it runs.
-			bool learn_endpoint = false; // adopt the other peer's address:port from its messages; off only by PBD_PEER_LEARN_ENDPOINT=0
 			// PBD_PEER_ROUTE: whether the datagrams go through the relay. The connection line shows it, and require_peer_key asks
 			// whether a loopback address is the other game's own.
 			pbd::peer_endpoint::route route = pbd::peer_endpoint::route::unstated;
@@ -167,11 +201,22 @@ namespace pbd::session_runtime
 			u32 local_port = 0, remote_port = 0;
 			u16 relay_local_port = 0;
 			u64 socket_handle = ~u64{0};
+			// The first quit and the later burst of end notices use the same clock, independent of the gameplay clock.
+			std::function<u64()> end_time_us = []
+			{
+				return session_us();
+			};
+			std::function<void(std::chrono::milliseconds)> wait_between_notices = [](std::chrono::milliseconds interval)
+			{
+				std::this_thread::sleep_for(interval);
+			};
 #if defined(_WIN32) || defined(__linux__)
 			std::optional<pbd::peer_key_pipe::descriptor> key_pipe;
 			bool socket_started = false;
 			pbd::peer_local_route::socket relay_socket;
 			std::mutex socket_mutex;
+			// If supplied, this transport receives the same authenticated end datagrams as the socket.
+			std::function<void(std::span<const u8>, const pbd::peer_endpoint::endpoint&)> end_transport;
 			// Call only after the receiver and accepted owner callbacks have drained. End notices share this lock with close.
 			void release_transport() noexcept;
 #endif
@@ -191,7 +236,12 @@ namespace pbd::session_runtime
 			// Datagrams not from the current send target are dropped (and counted) before anything in them is read; learning
 			// adopts a new address:port only until the first valid message from the target, or once the target is silent (accepts).
 			std::atomic<bool> target_confirmed{false};
-			std::atomic<bool> terminal_idle{false};
+			// The next key can receive packets before the owner finishes acknowledging the new set.
+			std::atomic<u64> terminal_epoch{~u64{0}};
+			bool terminal_idle(u64 epoch) const noexcept
+			{
+				return terminal_epoch.load(std::memory_order_acquire) == epoch;
+			}
 			// Written by the receive thread, its view of the other PC: its last valid datagram (session_clock microseconds) and
 			// whether it ended or fell silent (peer_notice). Only the failstop receiver keeps them, and writes both times through
 			// the two calls below.
@@ -214,6 +264,25 @@ namespace pbd::session_runtime
 			std::mutex stop_mutex;
 			std::atomic<bool> stop_recorded{false};
 			std::atomic<bool> stop_failure_logged{false};
+			// The game thread's newest input message of a fight, empty outside one. The receive thread repeats it while the game
+			// stands still (peer_receiver::answer_for_a_still_game).
+			struct last_input
+			{
+				std::mutex mutex;
+				std::array<u8, pbd::peer_message::max_input_bytes> bytes{};
+				usz size = 0;
+				u64 epoch = 0, sent_us = 0, answered_us = 0;
+
+				void keep(std::span<const u8> message, u64 key_epoch, u64 now_us)
+				{
+					std::lock_guard lock(mutex);
+					size = message.size();
+					std::copy(message.begin(), message.end(), bytes.begin());
+					epoch = key_epoch;
+					sent_us = now_us;
+					answered_us = 0;
+				}
+			} last_input;
 			// Used by the game thread alone.
 			std::string auth_set_id;
 			u32 endpoint_changes = 0;
@@ -222,11 +291,11 @@ namespace pbd::session_runtime
 			// The newest message the game has taken: its sender's clock and its arrival here, for the echo this PC returns. The
 			// receiver hears a message before the game takes it and keeps its own times (heard, above).
 			u64 last_recv_send_us = 0, last_recv_at_us = 0;
+			bool last_recv_backlog = false;
 			// When the send target itself was last heard, or was chosen by a path command. A message by another path does not count.
 			u64 target_heard_us = 0;
 			std::unique_ptr<pbd::numbered_files::background_reader> path_reader;
 			u64 path_poll_us = 0;
-			bool path_probe_turn = false;
 			// The game follows the peer to a new address. Recovery keeps its own copy of the target for the launcher's commands.
 			void learn(const pbd::peer_endpoint::endpoint& from, u64 arrival_us)
 			{
@@ -234,18 +303,16 @@ namespace pbd::session_runtime
 				recovery.learned(from, arrival_us);
 				endpoint_changes++;
 			}
-			// Whether an authenticated message from this address is taken as the other PC's: from the current target, by a path the
-			// launchers are trying or have just left, or from an address that may become the target. Each thread passes its own
-			// time of the target's last valid message: the receiver knows it before the game reads it.
-			bool accepts(const pbd::peer_endpoint::endpoint& from, const pbd::peer_endpoint::endpoint& current, u64 epoch, u64 valid_us, u64 arrival_us) const
+			// Only an independent address may move the target. Each thread passes its own time of the target's last
+			// valid message: the receiver knows it before the game reads it.
+			bool may_learn(const pbd::peer_endpoint::endpoint& from, const pbd::peer_endpoint::endpoint& current, u64 valid_us, u64 arrival_us) const
 			{
-				return from == current || recovery.allows(from, epoch, arrival_us) ||
-				       pbd::peer_endpoint::may_learn(from, current,
-						   {.learns = learn_endpoint && auth.can_learn(),
-							   .protected_link = recovery.traffic().enabled,
-							   .confirmed = target_confirmed.load(std::memory_order_relaxed),
-							   .last_valid_us = valid_us},
-						   arrival_us);
+				return pbd::peer_endpoint::may_learn(from, current,
+					{.learns = auth.can_learn(),
+						.protected_link = recovery.traffic().enabled,
+						.confirmed = target_confirmed.load(std::memory_order_relaxed),
+						.last_valid_us = valid_us},
+					arrival_us);
 			}
 		} link;
 		// The receive thread, which stamps each datagram on arrival, and its queue.
@@ -266,8 +333,8 @@ namespace pbd::session_runtime
 			std::array<u32, 128> ring{};
 			u32 ring_count = 0;
 
-			// The smallest of the last 32 round trips: the samples include the time a datagram sat in the socket until the
-			// next boundary's poll, the smallest has the least of it.
+			// The smallest of the last 32 round trips limits path jitter for pacing. Receive stamps
+			// and echo age already exclude both game queues from every sample.
 			u32 smallest_recent() const noexcept
 			{
 				u32 smallest = ~u32{0};
@@ -280,12 +347,11 @@ namespace pbd::session_runtime
 		struct sync_state
 		{
 			u32 catchups = 0;
-			// Advantage smooths own boundary minus the remote boundary advanced by message age and half the round trip.
+			// Advantage smooths own boundary minus the remote boundary advanced by message age and half the round trip. It holds a
+			// measurement once adv_sampled_at names a boundary.
 			double adv_ewma = 0.0;
-			bool adv_valid = false;
 			// Time sync: docs/design/netcode-time-sync.md.
-			s32 remote_adv_milli = 0; // the other peer's smoothed advantage (its sign: + = IT is ahead), from its newest message
-			bool remote_adv_valid = false;
+			std::optional<s32> remote_adv_milli; // the other peer's smoothed advantage (its sign: + = IT is ahead), from its newest message
 			u32 evaluated = 0, slews = 0;
 			std::optional<u32> adv_sampled_at; // the boundary that last sampled the advantage
 			// Live boundaries that entered the hold loop, except the one just corrected (peer_end: wait_shallow_boundaries).
@@ -307,28 +373,51 @@ namespace pbd::session_runtime
 			bool pad_script = false; // A validated local pad-poll input script enters the ordinary sampled key ring.
 			// Sample once on boundary entry, then freeze, publish and inject the word at tick b + D.
 			// See docs/design/netcode-segment-barrier.md.
-			u32 entry_consumed_through = 0;
-			// The session's first messages go out before boundary 0 has read the controller; they hold no inputs instead of neutral ones.
-			bool bootstrap_sample = false;
-			u32 assigned_through = 0; // newest tick whose owned value is fixed by the push model
-			bool assigned_any = false;
-			u32 fills = 0, redundant = 0, deferred = 0, forced = 0, shrinking = 0;
+			std::optional<u32> entry_consumed_through;
+			std::optional<u32> assigned_through; // newest tick whose owned value is fixed by the push model
+			u32 fills = 0, redundant = 0, deferred = 0, forced = 0;
 			u32 bootstrap_withheld = 0, bootstrap_admitted = 0;
 			u16 suppress = 0;
 			u32 predrops = 0, predrops_changed = 0, suppressed_values = 0;
 			// Edges of buttons released inside the dropped window: docs/design/netcode-fight-start-prediction.md.
 			u16 released = 0, edge_carry = 0;
 			u32 edges_deferred = 0, beyond_script = 0;
-			bool entry_consumed_any = false;
 			u32 entry_merged = 0;
 		} live;
+		// A named fight start is predicted only under the phase delay.
+		bool predicts_fight_start() const noexcept
+		{
+			return live.enabled && phase.fight_start;
+		}
+		// The number the peer records print for the fight-start policy: 2 predicts, 0 does not.
+		u32 fight_policy_number() const noexcept
+		{
+			return predicts_fight_start() ? 2 : 0;
+		}
 	};
 	// A lobby set: its channel, selection, select countdown, VS cards and standby.
 	struct lobby_state
 	{
 		std::optional<std::filesystem::path> match_standby;
 		std::optional<bool> match_spectator_from_start;
-		std::jthread return_watch; // Waits for the launcher's request to load the start state again. Stopped with the game.
+		// Only the owner installs the return watcher. Shutdown signals a source that exists even
+		// before activation, so it never touches a thread object the owner is still assigning.
+		std::stop_source return_stop;
+		std::jthread return_watch;
+
+		bool start_return_watch(const auto& watch, const auto&... args)
+		{
+			return pbd::start_optional_worker([&]
+				{
+					return_watch = std::jthread(watch, return_stop.get_token(), args...);
+				});
+		}
+
+		~lobby_state()
+		{
+			return_stop.request_stop();
+		}
+
 		bool local_standby_done = false;
 		std::unique_ptr<pbd::set_channel::channel> channel;
 		std::optional<pbd::player_plates::document> friend_plates;
@@ -359,6 +448,8 @@ namespace pbd::session_runtime
 		std::array<std::string, 2> vs_characters;
 		std::array<std::optional<pbd::rank_stakes::placement>, 2> placements;
 		bool game_replay = false, vs_seen = false, fight_seen = false, ignored_logged = false, unreadable_command_logged = false;
+		bool output_failure_logged = false;
+		bool refusal_logged = false;
 		// The PLAYER DATA numbers announced, shown and agreed at the last barrier that could change them.
 		std::array<std::optional<pbd::game_profile::record>, 2> records_plan, records_shown;
 		std::array<std::optional<u32>, 2> ranks_plan, ranks_shown;
@@ -372,7 +463,8 @@ namespace pbd::session_runtime
 		std::optional<pbd::set_channel::command> pending_command;
 		u64 menu_generation = 0;
 		session_clock::time_point next_poll{};
-		// The first finish() caller saves the termination facts; finalization reads them after all callers have joined.
+		// The first finish() publishes the termination facts with the reason. Only competing finish calls take this lock.
+		std::mutex end_mutex;
 		pbd::lobby_set::end_facts end;
 		std::atomic<bool> leave_decided{false};
 	};
@@ -381,28 +473,27 @@ namespace pbd::session_runtime
 		peer_state peer;
 		lobby_state lobby;
 
-		// A player may change their own delay in a lobby set (at the next round call) or with per-seat delay (at once, in
-		// friend rooms too), with the live controller, once the opening delay is in effect, unless the set is locked.
+		// Once the opening is in effect, a live player can request a change in a lobby set or with per-seat delay
+		// (in friend rooms too). The lock and the next safe point for applying it are checked separately.
 		bool delay_changes() const noexcept
 		{
-			return (lobby.set || peer.delay.per_seat) && peer.live.enabled && peer.phase.delay_on && (!peer.delay.automatic || peer.delay.applied);
+			return (lobby.set || peer.delay.opponent_delay) && peer.live.enabled && peer.delay.opening != delay_opening::deciding;
 		}
 	};
 
-	// The lowest delay a change may reach: the launcher's floor, raised to this seat's throw-break lookahead while that rule is
-	// on, since a throw escape reads this seat's word that many ticks ahead.
+	// Shared steps have no per-seat offer. They must stay at or above the active throw lookahead.
 	inline void refresh_delay_floor(peer_state::delay_state& delay, u32 role, const pbd::throw_break::session_state& rule) noexcept
 	{
-		delay.choice.floor = std::max(delay.floor, rule.on ? rule.peer_lookahead[role & 1] : 0u);
+		delay.choice.floor = set_delay::selectable_floor(delay.floor, delay.opponent_delay.has_value(), rule.on ? rule.peer_lookahead[role & 1] : 0u);
 	}
 
 	// What the in-game menu and the status line show of this seat's delay.
 	inline void publish_delay_board(const peer_match& match) noexcept
 	{
 		const auto& choice = match.peer.delay.choice;
-		pbd::set_delay::publish({match.peer.delay.input_delay, choice.pending ? std::max(choice.pending - 1, choice.floor) : match.peer.delay.input_delay,
-			choice.floor, match.delay_changes() || (match.peer.delay.locked && match.peer.live.enabled), match.peer.delay.locked,
-			match.peer.delay.per_seat, match.peer.role & 1});
+		pbd::set_delay::publish({match.peer.delay.input_delay, choice.target(match.peer.delay.input_delay),
+			choice.floor, match.delay_changes() || (choice.locked && match.peer.live.enabled), choice.locked,
+			match.peer.delay.opponent_delay.has_value(), match.peer.role & 1});
 	}
 
 	// The rows the record writer and the history may drop: a peer holds published rows until their hashes are checked, or

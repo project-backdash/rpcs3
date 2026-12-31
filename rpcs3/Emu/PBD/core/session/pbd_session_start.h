@@ -6,14 +6,11 @@
 
 #include <cstdint>
 #include <bit>
+#include <optional>
 #include <string>
 
 namespace pbd::session_start
 {
-	inline constexpr bool entry_counter_recovery(bool peer, bool soft, bool after_start) noexcept
-	{
-		return after_start && (peer || soft);
-	}
 	inline constexpr std::int32_t counter_offset(std::uint32_t actual, std::uint32_t initial, std::uint32_t index) noexcept
 	{
 		return std::bit_cast<std::int32_t>(actual - initial - index);
@@ -49,8 +46,10 @@ namespace pbd::session_start
 	};
 
 	// A press withheld outside a skippable presentation stays withheld until its own port releases Start.
-	inline constexpr input filter(std::uint16_t word, const phase& next, bool previously_suppressed) noexcept
+	inline constexpr input filter(std::uint16_t word, const phase& next, bool previously_suppressed, bool in_match = true) noexcept
 	{
+		if (!in_match)
+			return {word, false};
 		const bool suppressed = (word & pad_bits::start) && (!permits_skip(next) || previously_suppressed);
 		return {static_cast<std::uint16_t>(suppressed ? word & ~pad_bits::start : word), suppressed};
 	}
@@ -62,7 +61,7 @@ namespace pbd::session_start
 		phase next{};
 		// The input counter the boundary is anchored to and its value after the update, so a counter restart reaching
 		// two PCs on different boundaries shows here.
-		std::uint32_t counter = 0, counter_after = 0;
+		std::optional<std::uint32_t> counter, counter_after;
 		bool counter_restart = false;
 	};
 

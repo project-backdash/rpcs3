@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/util/pbd_bytes.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/util/pbd_file_host.h"
+#include "Emu/PBD/core/util/pbd_json.h"
 #include "Emu/PBD/core/util/pbd_small_file.h"
 
 namespace pbd::custom_files
@@ -64,7 +65,7 @@ namespace pbd::custom_files
 		{
 			label value;
 			if (!pbd::json::number32(entry.find("row"), 0, pbd::supported_game::max_character_row, value.row) ||
-				!pbd::json::number32(entry.find("slot"), 1, 10, value.slot) || !resolve({value.slot, out.table}, value.row))
+				!pbd::json::number32(entry.find("slot"), 1, 10, value.slot) || !resolve(value.slot, out.table, value.row))
 				continue;
 			if (const auto* name = entry.find("name"); pbd::json::plain_text(name, 1, 64) &&
 													   std::count_if(name->text.begin(), name->text.end(), [](unsigned char byte)
@@ -73,14 +74,14 @@ namespace pbd::custom_files
 														   }) <= 16)
 				value.name = name->text;
 			if (const auto* file = entry.find("picture"); file && file->kind == pbd::json::json_kind::string && file->text.size() <= 4096)
-				value.picture = picture(pbd::env::from_utf8(file->text));
+				value.picture_path = std::make_shared<const std::filesystem::path>(pbd::env::from_utf8(file->text));
 			out.labels.push_back(std::move(value));
 		}
 		if (const auto* root = parsed.value->find("costumePictures"); root && root->kind == pbd::json::json_kind::string && root->text.size() <= 4096)
 			for (u32 row = 0; row < custom_look::selectable_rows; ++row)
 			{
 				const auto file = pbd::env::from_utf8(root->text) / ("costume-" + std::string(row < 10 ? "0" : "") + std::to_string(row) + ".png");
-				out.labels.push_back({row, 0, {}, picture(file)});
+				out.labels.push_back({row, 0, {}, std::make_shared<const std::filesystem::path>(file)});
 			}
 		return out;
 	}
@@ -98,12 +99,8 @@ namespace pbd::custom_files
 		if (!looks || looks->kind != pbd::json::json_kind::array || looks->items.size() > 350)
 			return out;
 		for (const auto& value : looks->items)
-			for (u32 row = 0; row < custom_look::selectable_rows; ++row)
-				if (auto look = read_drawn(&value, row))
-				{
-					out.push_back(*look);
-					break;
-				}
+			if (auto look = read_drawn(&value, std::nullopt))
+				out.push_back(*look);
 		if (const auto* defaults = parsed.value->find("captureDefaults"); defaults && defaults->kind == pbd::json::json_kind::boolean && defaults->truth)
 			for (u32 row = 0; row < custom_look::selectable_rows; ++row)
 				if (custom_look::normalise(custom_look::look{row}))
@@ -132,16 +129,14 @@ namespace pbd::custom_files
 			if ((at == 8 || at == 13 || at == 18 || at == 23) ? id->text[at] != '-' :
 																std::string_view("0123456789abcdef").find(id->text[at]) == std::string_view::npos)
 				return {};
-		std::optional<drawn> packed;
 		const auto shape = wire_json::object({{"slot", wire_json::number(out.slot)}, {"bytes", *bytes}});
-		for (u32 row = 0; row < custom_look::selectable_rows && !packed; ++row)
-			packed = read_drawn(&shape, row);
+		const auto packed = read_drawn(&shape, std::nullopt);
 		if (!packed)
 			return {};
 		out.start = *unpack(packed->value);
 		const auto* row = catalogue_row(out.start.row);
-		if (!row || !row->dressable || row->fighter >= character_ids.size() ||
-			(character->text != character_ids[row->fighter] && !(out.start.row == 31 && character->text == "panda")) || !shop_blocks(out.start))
+		const auto fighter = fighter_of(out.start.row).id;
+		if (!row || !row->dressable || fighter.empty() || character->text != fighter || !shop_blocks(out.start))
 			return {};
 		u32 previous = 0;
 		for (const auto& item : filled->items)
@@ -156,20 +151,24 @@ namespace pbd::custom_files
 		return pbd::env::from_utf8(directory->text).is_absolute() ? std::optional(std::move(out)) : std::nullopt;
 	}
 
+	bool customize::owns(u32 row) const
+	{
+		const auto asked = fighter_of(start.row).id;
+		return !asked.empty() && fighter_of(row).id == asked;
+	}
+
 	std::string result(const customize& request, std::string state, u32 slot,
 		const std::optional<look>& value)
 	{
+		if (state == "saved" && (!value || slot < 1 || slot > 10 || !normalise(*value) || !request.owns(value->row)))
+			state = "unavailable";
 		auto out = wire_json::object(
 			{{"schema", wire_json::string("pbd-customize-result-1")}, {"id", wire_json::string(request.id)}, {"state", wire_json::string(state)}});
-		const auto* worn = value ? catalogue_row(value->row) : nullptr;
-		const auto* start = catalogue_row(request.start.row);
-		if (state == "saved" && worn && start && slot >= 1 && slot <= 10 && normalise(*value) && worn->fighter == start->fighter)
+		if (state == "saved")
 		{
 			out.fields.emplace_back("slot", wire_json::number(slot));
-			out.fields.emplace_back("bytes", wire_json::string(hex(pack(*value))));
+			out.fields.emplace_back("bytes", wire_json::string(pbd::json::lower_hex(pack(*value))));
 		}
-		else if (state == "saved")
-			out.fields[2].second = wire_json::string("unavailable");
 		return pbd::json::serialize(out) + "\n";
 	}
 } // namespace pbd::custom_files

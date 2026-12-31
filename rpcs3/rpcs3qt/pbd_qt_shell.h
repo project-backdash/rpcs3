@@ -38,7 +38,7 @@ namespace pbd::game_host
 			{
 				m_windows.insert(handle);
 				if (!exclude_from_shell(handle))
-					qFatal("The game helper window could not be configured.");
+					qWarning("The game helper window could not be configured.");
 			}
 			else
 				m_windows.remove(handle);

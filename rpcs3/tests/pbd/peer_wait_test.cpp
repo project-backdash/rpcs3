@@ -5,11 +5,15 @@
 #include "Emu/PBD/emulator/session/pbd_segment_agreement.h"
 #include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 #include "Emu/PBD/core/session/pbd_session_wait.h"
+#include "Emu/system_config.h"
+#include "Input/pad_thread.h"
 
 #include <atomic>
 #include <fstream>
 #include <stop_token>
 #include <string_view>
+
+extern atomic_t<bool> g_game_window_focused;
 
 using namespace pbd;
 using namespace pbd::session_runtime;
@@ -19,6 +23,16 @@ using pbd::test::running_ppu;
 
 namespace
 {
+	// The waits without a clock parameter need a start that fits their unsigned wire time.
+	void clock_too_young()
+	{
+#ifdef GTEST_SKIP
+		GTEST_SKIP() << "steady clock too young for the live wait";
+#else
+		FAIL() << "This GoogleTest cannot report skips. Run after 181 seconds of uptime.";
+#endif
+	}
+
 	using wait_step = bool (*)(session_runtime::boundary&);
 
 	bool wait_for_start(session_runtime::boundary& call)
@@ -74,6 +88,330 @@ namespace
 		check(guest.has_share(), "the wait went on into the session without the game's share of the memory lock");
 	}
 } // namespace
+
+PBD_TEST(PbdPeerWait, ABlockedGateChecksTheRestOfTheQueueBeforeTimingOut)
+{
+	// The other player may have finished loading just as the wait expired. A missing ready report still leaves the gate closed.
+	if (session_clock::now().time_since_epoch() < std::chrono::seconds(100))
+		return clock_too_young();
+	for (const bool ready : {true, false})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		peer_message::input_message packet;
+		for (u32 i = 0; i < 256; ++i)
+			session.queue_message(packet, 0);
+		if (ready)
+		{
+			packet.gate = {.segment = 1, .ready = 1, .through = 1};
+			session.queue_message(packet, 0);
+		}
+		const running_ppu guest{*session.owner};
+		auto call = session.make_boundary();
+		const auto from = session_clock::now() - std::chrono::seconds(100);
+		check(call.segments().wait_exit_gate(1, 1, 0, from) == !ready);
+		check(guest.has_share() && session.engine().active.load() == ready);
+		if (ready)
+			check(!session.match().peer.fault && session.engine().session.gate.peer_ready.known(1));
+		else
+			check(session.match().peer.fault && std::string_view(session.match().peer.fault) == "session_exit_gate_timeout");
+	}
+}
+
+PBD_TEST(PbdPeerWait, ALoadChecksTheQueuedAnnouncementAndLastInputAtExpiry)
+{
+	// One PC is ready to change scenes but still needs the other player’s last word and scene announcement.
+	constexpr session_clock::time_point from{std::chrono::seconds(1)};
+	const auto expired = []
+	{
+		return session_clock::time_point{std::chrono::seconds(122)};
+	};
+	for (const bool last_word : {false, true})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& engine = session.engine();
+		auto& segments = engine.session.segments;
+		segments.number = 1;
+		segments.scene = supported_game::scene::resource_load;
+		peer_message::input_message packet;
+		for (u32 i = 0; i < 256; ++i)
+			session.queue_message(packet, 0);
+		packet.segment.number = 1;
+		packet.segment.first_index = 1;
+		packet.segment.scene = segments.scene;
+		session.queue_message(packet, 0);
+		if (last_word)
+		{
+			packet.count = 1;
+			packet.inputs[0] = {0, 0};
+			session.queue_message(packet, 0);
+		}
+		const running_ppu guest{*session.owner};
+		auto call = session.make_boundary();
+		const auto start = call.segments().wait_peer_segment(1, 1, from, {}, expired);
+		check(guest.has_share() && segments.peer.known(1) && engine.active.load() == last_word);
+		const auto fault = session.match().peer.fault;
+		if (last_word)
+			check(start && start->boundary == 1 && !fault);
+		else
+			check(!start && fault && std::string_view(fault) == "session_barrier_timeout");
+	}
+}
+
+PBD_TEST(PbdPeerWait, OptionsInTheFinalBatchMustStillMatch)
+{
+	// Both games must start with the same rules, even when the last packet arrives at expiry.
+	if (session_clock::now().time_since_epoch() < std::chrono::seconds(181))
+		return clock_too_young();
+	for (const u32 value : {0u, 5u, 6u})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& digests = session.engine().session.digests;
+		digests.options.take(digests.start_options_seq, 5);
+		peer_message::input_message packet;
+		for (u32 i = 0; i < 256; ++i)
+			session.queue_message(packet, 0);
+		if (value)
+		{
+			packet.digests.options_seq = digests.start_options_seq;
+			packet.digests.options = value;
+			session.queue_message(packet, 0);
+		}
+		const running_ppu guest{*session.owner};
+		auto call = session.make_boundary();
+		check(!call.segments().wait_start_digest(0, session_clock::now() - std::chrono::seconds(181)));
+		const auto fault = session.match().peer.fault;
+		if (value == 5)
+			check(!fault && digests.options.compared());
+		else
+			check(fault && std::string_view(fault) == (value ? "session_options_mismatch" : "session_start_timeout"));
+	}
+}
+
+PBD_TEST(PbdPeerWait, ABlockedInputChecksTheQueueBeforeEndingTheRecoveryLease)
+{
+	// During a disconnect a queued input can let the fight resume. Without it the recovery lease runs out.
+	if (session_clock::now().time_since_epoch() < std::chrono::seconds(91))
+		return clock_too_young();
+	for (const bool arrived : {false, true})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& peer = session.match().peer;
+		const auto from = session_clock::now() - std::chrono::seconds(91);
+		const peer_endpoint::endpoint direct{peer_endpoint::family::v4, {10, 0, 0, 2}, 47001};
+		peer.link.recovery.configure({"session-test", "set-test", 42, 7}, direct, session_us(from));
+		peer.link.recovery.received(7, session_us(from));
+		peer.link.recovery.received(7, session_us());
+		peer_message::input_message packet;
+		for (u32 i = 0; i < 256; ++i)
+			session.queue_message(packet, 0);
+		if (arrived)
+		{
+			packet.count = 1;
+			packet.inputs[0] = {0, 0x10};
+			session.queue_message(packet, 0);
+		}
+		const running_ppu guest{*session.owner};
+		auto call = session.make_boundary();
+		session_runtime::tick_dispatch tick{call, 0, session.engine().rows.claim_sample(0)};
+		bool correction = false;
+		session_runtime::peer_boundary_steps steps{tick, correction};
+		steps.lockstep = true;
+		steps.hold_from = from;
+		steps.wait_inputs();
+		if (arrived)
+			check(!peer.fault && call.readiness().remote_word(0, 0) == 0x10);
+		else
+			check(peer.fault && std::string_view(peer.fault) == "peer_recovery_timeout");
+	}
+}
+
+PBD_TEST(PbdPeerWait, AReleaseBeforeTheNextWaitShowsCancelsThePreviousHold)
+{
+	using namespace std::chrono_literals;
+	session_wait_modal waiting{session_wait::leave_kind::set};
+	waiting.from = session_clock::now() - 31950ms;
+	waiting.leave_read = session_wait::read_leave(30s, waiting.kind, 0, {});
+	waiting.leave_read = session_wait::read_leave(30s, waiting.kind, session_wait::leave_button, waiting.leave_read);
+	waiting.leave_read = session_wait::read_leave(31950ms, waiting.kind, session_wait::leave_button, waiting.leave_read);
+	check(waiting.leave_read.held_ms == 1950);
+	// There is no controller down in this fixture. The wait has not yet reached show_frame.
+	check(!waiting.poll(false) && !waiting.shown && !session_wait::showing().load());
+	check(!waiting.leave_read.held_from && !waiting.leave_read.held_ms);
+	const auto pressed = session_wait::read_leave(32060ms, waiting.kind, session_wait::leave_button, waiting.leave_read);
+	check(!pressed.chosen && !pressed.held_ms);
+}
+
+PBD_TEST(PbdPeerWait, AMomentWithoutAReadingEndsAHoldFromTheWaitBefore)
+{
+	using namespace std::chrono_literals;
+	const bool background = g_cfg.io.background_input_enabled.get();
+	g_cfg.io.background_input_enabled.set(true);
+	session_wait_modal waiting{session_wait::leave_kind::set};
+	waiting.from = session_clock::now() - 31950ms;
+	waiting.leave_read = session_wait::read_leave(30s, waiting.kind, 0, {});
+	waiting.leave_read = session_wait::read_leave(30s, waiting.kind, session_wait::leave_button, waiting.leave_read);
+	{
+		std::lock_guard busy(pad::g_pad_mutex);
+		check(!waiting.poll(false));
+	}
+	check(waiting.leave_read.released && !waiting.leave_read.held_from);
+	const auto seen = session_wait::read_leave(32060ms, waiting.kind, session_wait::leave_button, waiting.leave_read);
+	check(!seen.chosen && seen.held_from == 32060ms, "the hold starts where it is seen again");
+	g_cfg.io.background_input_enabled.set(background);
+}
+
+// The other PC answers at 12 s, goes quiet, and answers again at 16 s: Leave closes and opens again.
+PBD_TEST(PbdPeerWait, APressBeforeLeaveClosedDoesNotCountOnceItOpensAgain)
+{
+	using namespace std::chrono_literals;
+	session_wait_modal waiting{session_wait::leave_kind::set};
+	waiting.from = session_clock::now() - 12s;
+	const auto answering = session_wait::fight_leave_after;
+	waiting.open_leave_after(answering);
+	waiting.leave_read = session_wait::read_leave(10s, waiting.kind, 0, {}, answering);
+	waiting.leave_read = session_wait::read_leave(12s, waiting.kind, session_wait::leave_button, waiting.leave_read, answering);
+	waiting.open_leave_after(answering);
+	check(waiting.leave_read.released && waiting.leave_read.held_from == 12s, "an open Leave keeps its hold");
+	waiting.open_leave_after(session_wait::leave_after);
+	check(!waiting.leave_read.offered && !waiting.leave_read.released && !waiting.leave_read.held_from);
+	waiting.open_leave_after(answering);
+	const auto pressed = session_wait::read_leave(16s, waiting.kind, session_wait::leave_button, waiting.leave_read, answering);
+	check(!pressed.chosen && !pressed.held_from, "a press must begin after Leave opens again");
+}
+
+PBD_TEST(PbdPeerWait, AWaitWithoutPermissionToReadCountsNoReleaseAndNoHold)
+{
+	using namespace std::chrono_literals;
+	const bool background = g_cfg.io.background_input_enabled.get();
+	const bool focused = g_game_window_focused;
+	g_cfg.io.background_input_enabled.set(false);
+	g_game_window_focused = false;
+	session_wait_modal waiting{session_wait::leave_kind::set};
+	waiting.from = session_clock::now() - 31950ms;
+	waiting.leave_read = session_wait::read_leave(30s, waiting.kind, 0, {});
+	waiting.leave_read = session_wait::read_leave(30s, waiting.kind, session_wait::leave_button, waiting.leave_read);
+	check(!waiting.poll(false) && !waiting.leave_read.released && !waiting.leave_read.held_from);
+	// Circle still reads as down when the window returns: it has not been seen released, so no hold starts.
+	const auto pressed = session_wait::read_leave(32060ms, waiting.kind, session_wait::leave_button, waiting.leave_read);
+	check(!pressed.chosen && !pressed.held_from);
+	g_cfg.io.background_input_enabled.set(background);
+	g_game_window_focused = focused;
+}
+
+PBD_TEST(PbdPeerWait, AFullLoadingWindowPollsForTheOldestMissingWord)
+{
+	// A long load filled the lobby history while the other player’s earlier packet was missing.
+	if (session_clock::now().time_since_epoch() < std::chrono::seconds(91))
+		return clock_too_young();
+	for (const bool arrived : {false, true})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& peer = session.match().peer;
+		auto& set = *session.match().lobby.set;
+		auto& rows = session.engine().rows;
+		constexpr u32 index = 4095;
+		rows.inputs.resize(index + 2);
+		rows.extend(session.playback().match_replay.requested);
+		rows.peer_remote_arrival.fill(-1);
+		rows.claim_neutral(index) = 1;
+		check(set.begin(0, 0x8000007b, {123, 7, std::string(64, 'b'), "NPUB30009", true}));
+		for (u32 i = 0; i <= index; ++i)
+			check(lobby_test_state::add_observation(set, i, match_recording::phase::loading));
+		const auto from = session_clock::now() - std::chrono::seconds(91);
+		peer.link.recovery.configure({"session-test", "set-test", 42, 7}, peer.link.target.load(), session_us(from));
+		peer.link.recovery.received(7, session_us(from));
+		peer_message::input_message packet;
+		for (u32 i = 0; i < 256; ++i)
+			session.queue_message(packet, index);
+		if (arrived)
+		{
+			packet.count = 1;
+			packet.inputs[0] = {0, 0x10};
+			session.queue_message(packet, index);
+		}
+		const running_ppu guest{*session.owner};
+		auto call = session.make_boundary();
+		session_runtime::tick_dispatch tick{call, index, rows.claim_sample(index)};
+		bool correction = false;
+		session_runtime::peer_boundary_steps steps{tick, correction};
+		steps.lockstep = true;
+		steps.hold_from = from;
+		steps.wait_inputs();
+		if (!arrived)
+			check(peer.fault && std::string_view(peer.fault) == "peer_recovery_timeout");
+		else
+		{
+			check(!peer.fault && call.readiness().first_unconfirmed(index) == 1);
+			check(lobby_test_state::publish_rows(set, 1));
+			check(lobby_test_state::add_observation(set, index + 1, match_recording::phase::loading));
+		}
+	}
+}
+
+PBD_TEST(PbdPeerWait, AnOpeningDelayLostWhileLoadingIsWaitedFor)
+{
+	if (session_clock::now().time_since_epoch() < std::chrono::seconds(91))
+		return clock_too_young();
+	enum class role_0
+	{
+		silent,
+		announces,
+		never_announced,
+	};
+	for (const role_0 other : {role_0::silent, role_0::announces, role_0::never_announced})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& peer = session.match().peer;
+		auto& rows = session.engine().rows;
+		constexpr u32 index = session_runtime::peer_boundary_steps::opening_delay_due;
+		peer.role = 1;
+		peer.delay.opening = delay_opening::deciding;
+		peer.delay.input_delay = 4;
+		rows.inputs.resize(index + 2);
+		rows.extend(session.playback().match_replay.requested);
+		rows.peer_remote_arrival.fill(-1);
+		rows.claim_neutral(index) = 1;
+		const auto from = session_clock::now() - std::chrono::seconds(91);
+		peer.link.recovery.configure({"session-test", "set-test", 42, 7}, peer.link.target.load(), session_us(from));
+		peer.link.recovery.received(7, session_us(from));
+		if (other != role_0::silent)
+		{
+			peer_message::input_message packet;
+			packet.role = 0;
+			packet.sync.boundary = other == role_0::announces ? 31 : index;
+			packet.sync.delay_announce = other == role_0::announces ? 3 : 0;
+			session.queue_message(packet, index);
+			// A boundary counts only once every input before it has arrived.
+			if (other == role_0::never_announced)
+			{
+				for (u32 tick = 0; tick < index; tick++)
+				{
+					rows.peer_remote_value.claim(tick) = 0;
+					rows.peer_remote_arrival.claim(tick) = static_cast<s32>(tick);
+				}
+			}
+		}
+		const running_ppu guest{*session.owner};
+		auto call = session.make_boundary();
+		session_runtime::tick_dispatch tick{call, index, rows.claim_sample(index)};
+		bool correction = false;
+		session_runtime::peer_boundary_steps steps{tick, correction};
+		check(!steps.auto_input_delay() && steps.awaits_opening_delay(), "ten silent seconds of loading do not end the session");
+		steps.lockstep = true;
+		steps.hold_from = from;
+		steps.wait_inputs();
+		if (other == role_0::announces)
+			check(!peer.fault && !steps.auto_input_delay() && peer.delay.opening == delay_opening::decided && peer.delay.input_delay == 2);
+		else
+			check(peer.fault && std::string_view(peer.fault) == (other == role_0::silent ? "peer_recovery_timeout" : "peer_delay_announce_missing"));
+	}
+}
 
 PBD_TEST(PbdPeerWait, ProtectedWaitsHonorTheLobbyEnding)
 {
@@ -213,7 +551,8 @@ PBD_TEST(PbdPeerWait, AFightHeldByAPcThatIsStillHeardOffersLeave)
 	engine.rows.extend(playback.match_replay.requested);
 	const u32 index = match.peer.window_begin + 6;
 	check(!match.peer.link.recovery.traffic().recovering);
-	match.peer.prediction.stall.add(std::chrono::seconds(40));
+	match.peer.prediction.stall.enter(index);
+	match.peer.prediction.stall.add(std::chrono::seconds(12));
 	const auto stop = test.directory / "session.stop";
 	engine.stop_file.name(stop);
 	std::atomic<bool> offered{false};
@@ -222,7 +561,7 @@ PBD_TEST(PbdPeerWait, AFightHeldByAPcThatIsStillHeardOffersLeave)
 			while (!ended.stop_requested() && !session_wait::showing().load())
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			offered.store(session_wait::leave().load() == session_wait::leave_kind::set &&
-						  session_wait::leave_open(session_wait::seconds().load(), session_wait::leave().load()));
+						  session_wait::leave_open(session_wait::seconds().load(), session_wait::leave().load(), session_wait::opens_after().load()));
 			std::ofstream(stop, std::ios::binary) << "stop";
 			engine.stop_file.look();
 		});
@@ -234,7 +573,24 @@ PBD_TEST(PbdPeerWait, AFightHeldByAPcThatIsStillHeardOffersLeave)
 	player.join();
 	check(offered.load(), "a fight held by a PC that is still heard offers no way out");
 	check(engine.reason.load() == session_runtime::user_stopped && !session_wait::showing().load());
-	check(match.peer.prediction.stall.enter(index) > std::chrono::seconds(40), "the hold counts towards the next one");
+	check(match.peer.prediction.stall.enter(index) > std::chrono::seconds(12), "the hold counts towards the next one");
+}
+
+PBD_TEST(PbdPeerWait, ALoadingFriendIsHeardWithoutPathRecovery)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto call = session.make_boundary();
+	auto& link = session.match().peer.link;
+	const auto now = session_clock::now();
+	const auto from = now - std::chrono::seconds(105);
+	check(!link.recovery.traffic().enabled);
+	link.heard(session_us(now));
+	check(!call.peer().wait_timeout(from, peer_recovery::exit_gate, 0, "session_exit_gate_timeout"), "a friend still loading lost the gate after one minute");
+	check(call.peer().wait_timeout(now - std::chrono::seconds(121), peer_recovery::exit_gate, 0, "session_exit_gate_timeout"));
+	check(call.peer().wait_timeout(from, peer_recovery::input_hold, 0, "peer_hold_timeout"));
+	link.watch_no_key();
+	check(call.peer().wait_timeout(from, peer_recovery::exit_gate, 0, "session_exit_gate_timeout") && !session.match().peer.fault);
 }
 
 PBD_TEST(PbdPeerWait, AnEmptyLobbyRetainsTheProtectedRecoveryBudget)
@@ -253,13 +609,13 @@ PBD_TEST(PbdPeerWait, AnEmptyLobbyRetainsTheProtectedRecoveryBudget)
 	recovery.received(7, from_us);
 	recovery.poll(from_us + 500000);
 	const auto credit = call.peer().pause_credit();
-	check(!call.lobby().wait_end() && !call.peer().wait_expired(from, 60, credit));
+	check(!call.lobby().wait_end() && !call.peer().wait_timeout(from, peer_recovery::input_hold, credit, "peer_hold_timeout"));
 	check(engine.active.load() && !match.peer.fault && engine.callback.inside());
 	recovery.configure({"session-test", "set-test", 42, 8}, direct, from_us - 20'000'000);
 	recovery.received(8, from_us - 20'000'000);
 	recovery.poll(from_us - 19'500'000);
-	check(call.peer().wait_expired(now - std::chrono::seconds(100), 60, credit));
-	check(std::string_view(match.peer.fault) == "peer_recovery_timeout");
+	const char* timeout = call.peer().wait_timeout(now - std::chrono::seconds(100), peer_recovery::input_hold, credit, "peer_hold_timeout");
+	check(timeout && std::string_view(timeout) == "peer_recovery_timeout" && !match.peer.fault);
 	check(match.lobby.channel->last_event() == 0 && !match.lobby.set->sealed_game());
 }
 
@@ -298,7 +654,6 @@ PBD_TEST(PbdPeerWait, ZeroSessionDelaySkipsOnlyTheFreshInputWait)
 	// Per seat, the other seat's word is late only when its own delay is above zero: its latest report, or its opening
 	// delay until one arrives.
 	steps.lockstep = false;
-	match.peer.delay.per_seat = true;
 	match.peer.delay.input_delay = 0;
 	match.peer.delay.opponent_delay = 2;
 	check(steps.wait_for_fresh_input(), "this seat at zero still waits for an opponent above zero");
@@ -308,7 +663,25 @@ PBD_TEST(PbdPeerWait, ZeroSessionDelaySkipsOnlyTheFreshInputWait)
 	check(!steps.wait_for_fresh_input(), "this seat's own delay does not decide it");
 	match.peer.delay.remote_reported = 2;
 	check(steps.wait_for_fresh_input());
-	match.peer.delay.per_seat = false;
+	match.peer.delay.opponent_delay.reset();
 	engine.rows.peer_remote_arrival.claim(index) = index;
 	check(!steps.wait_for_fresh_input());
+}
+
+PBD_TEST(PbdPeerWait, AnExpiredIntervalDoesNotDependOnHostUptime)
+{
+	using namespace pbd::peer_recovery;
+	constexpr u64 start = 1'000'000;
+	peer_recovery::state unheard;
+	for (const auto limit : {peer_recovery::exit_gate, peer_recovery::scene_barrier, peer_recovery::session_start})
+	{
+		check(unheard.timeout(start, start, limit, 0, false) == wait_result::pending);
+		check(unheard.timeout(start, start + limit.unheard_us + 1, limit, 0, false) == wait_result::deadline);
+	}
+	peer_recovery::state heard;
+	const peer_endpoint::endpoint direct{peer_endpoint::family::v4, {10, 0, 0, 2}, 47001};
+	heard.configure({"session-test", "set-test", 42, 7}, direct, start);
+	heard.received(7, start);
+	for (const auto limit : {peer_recovery::opening_input, peer_recovery::input_hold})
+		check(heard.timeout(start, start + 91'000'000, limit, 0, false) == wait_result::recovery_exhausted);
 }

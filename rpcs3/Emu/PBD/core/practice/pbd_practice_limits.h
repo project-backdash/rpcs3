@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-// Sizes the dummy's recordings share with their saved files, the menu and the lessons.
+// Sizes the dummy's recordings share with their saved files and the menu.
 namespace pbd::practice
 {
 	// The Dummy Action slots of one dummy.

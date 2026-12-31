@@ -4,6 +4,7 @@
 #include "Emu/PBD/core/game/pbd_game_profile.h"
 
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -110,6 +111,7 @@ namespace pbd::rank_stakes
 		u32 count = 0;
 		void add(u32 address, u32 bytes, u32 value) noexcept
 		{
+			assert(count < writes.size());
 			if (count < writes.size())
 				writes[count++] = {address, bytes, value};
 		}

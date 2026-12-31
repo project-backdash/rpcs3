@@ -5,23 +5,26 @@
 #include <atomic>
 #include <string_view>
 
-// Whether the game that is running is the supported title. RPCS3's own files ask this before they act for a session.
-// ARCHITECTURE.md names the changes that reach every game.
 namespace pbd::supported_title
 {
 	namespace detail
 	{
-		inline std::atomic<bool> booted{false};
+		inline std::atomic<const executables::profile*> booted{nullptr};
 	}
 
-	// A boot reports the title id it read from PARAM.SFO, or none, before it compiles or runs any of the game's code.
-	inline void note_boot(std::string_view title_id) noexcept
+	inline void note_boot(const executables::profile* profile) noexcept
 	{
-		detail::booted.store(title_id == supported_game::title_id, std::memory_order_relaxed);
+		detail::booted.store(profile, std::memory_order_release);
 	}
 
+	inline const executables::profile* loaded() noexcept
+	{
+		return detail::booted.load(std::memory_order_acquire);
+	}
+
+	// All fixed-address DR helpers are unavailable until the actual ELF selects this driver.
 	inline bool running() noexcept
 	{
-		return detail::booted.load(std::memory_order_relaxed);
+		return executables::native_driver(loaded());
 	}
 } // namespace pbd::supported_title

@@ -1,4 +1,5 @@
 #include "peer_match_fixture.h"
+#include "Emu/PBD/core/display/pbd_live_stats.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_boundary_steps.h"
 #include "Emu/PBD/emulator/rollback/pbd_rollback_tick_dispatch.h"
 
@@ -24,7 +25,6 @@ namespace
 		match.peer.sync = {};
 		match.peer.sync.remote_boundary = remote;
 		match.peer.sync.remote_boundary_us = arrival_us;
-		match.peer.sync.remote_adv_valid = true;
 		match.peer.sync.remote_adv_milli = remote_adv_milli;
 		playback.replay.vblank = false;
 		const auto now = session_clock::time_point(std::chrono::microseconds(now_us));
@@ -83,7 +83,7 @@ PBD_TEST(PbdPeerTiming, HalfRateReportRemainsBehindAndGrantsVblanks)
 	// The recorded filtered values at boundary 1680 give -9.0885 ticks of symmetric error.
 	match.peer.sync.adv_ewma = -13.017;
 	match.peer.sync.remote_adv_milli = 5160;
-	const double error = (match.peer.sync.adv_ewma - match.peer.sync.remote_adv_milli / 1000.0) / 2;
+	const double error = (match.peer.sync.adv_ewma - *match.peer.sync.remote_adv_milli / 1000.0) / 2;
 	check(std::fabs(error + 9.0885) < 0.000001);
 	playback.replay.vblank = true;
 	// A grant changes no tick index, draw-withholding state or scheduled-vblank phase.
@@ -118,6 +118,60 @@ namespace
 		check(session.poll(at) && session.match().peer.rx.queue.empty());
 	}
 } // namespace
+
+PBD_TEST(PbdPeerTiming, AnOlderPathCopyKeepsItsInputButCannotReplaceThePacingReport)
+{
+	for (const bool older_first : {false, true})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& peer = session.match().peer;
+		for (const bool older : {older_first, !older_first})
+		{
+			peer_message::input_message packet;
+			packet.sync.send_us = older ? 100 : 200;
+			packet.sync.boundary = older ? 0 : 1;
+			packet.sync.advantage_valid = 1;
+			packet.sync.advantage_milli = older ? 2'000 : 0;
+			packet.count = 1;
+			packet.inputs[0] = {older ? 1u : 0u, static_cast<u16>(older ? 0x20 : 0x10)};
+			session.queue_message(packet, older == older_first ? 1 : 2);
+			peer.rx.queue.back().backlog = older;
+		}
+		check(session.poll(1) && peer.rx.queue.empty());
+		check(peer.link.last_recv_send_us == 200 && peer.link.last_recv_at_us == (older_first ? 1'002 : 1'001));
+		check(!peer.link.last_recv_backlog && peer.sync.remote_adv_milli == 0);
+		check(peer.sync.remote_boundary == 1 && peer.sync.remote_boundary_us == peer.link.last_recv_at_us);
+		check(session.engine().rows.peer_remote_value[1] == 0x20);
+	}
+}
+
+PBD_TEST(PbdPeerTiming, AnArrivedBoundaryCountsForLossBeforeItCanSetThePace)
+{
+	live_stats::block display;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	engine.live_pub = live_stats::publisher(display);
+	engine.live_pub.configure({live_stats::mode_session});
+	engine.live_stats = true;
+	engine.rows.inputs.resize(512);
+	engine.rows.extend(session.playback().match_replay.requested);
+	// 300 boundaries have settled once 64 newer ones have come.
+	for (u32 i = 0; i < 364; ++i)
+	{
+		// Packet 8 arrives with input 7 still missing. Packet 9 supplies it. Only packet 17 is lost.
+		if (i == 17)
+			continue;
+		const u32 last = i == 7 ? 6 : i;
+		poll_inputs(session, i == 9 ? 7 : i == 18 ? 17 :
+													last,
+			last, i, i + 1);
+		if (i == 8)
+			check(session.match().peer.sync.remote_boundary == 7);
+	}
+	check(live_stats::load(display).loss_permille == 3);
+}
 
 // The other PC's boundary moves this PC's pace, so it counts only as far as its inputs have come.
 PBD_TEST(PbdPeerTiming, ABoundaryCountsOnlyWithItsInputs)

@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "release_on_exit.h"
 
 #include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 #include "Emu/PBD/core/session/pbd_freeze_probe.h"
@@ -22,10 +23,10 @@ PBD_TEST(PbdFreezeHealth, HeldPeerStateLeavesHealthUnavailableAndTheDeadlineReac
 	check(network.prove(candidate, 1, 3));
 
 	// The owner stops inside its commit, holding the peer-state mutex, until the capture has been judged.
-	std::promise<void> held, release;
+	std::promise<void> held, release, started;
 	auto released = release.get_future();
 	bool published = false, committed = false;
-	std::thread owner([&]
+	std::jthread owner([&]
 		{
 			committed = network.apply({identity, 2, operation::commit, 1}, {}, [&](const endpoint&)
 				{
@@ -38,6 +39,7 @@ PBD_TEST(PbdFreezeHealth, HeldPeerStateLeavesHealthUnavailableAndTheDeadlineReac
 			if (!published)
 				held.set_value();
 		});
+	pbd::test::release_on_exit unblock([&] { release.set_value(); });
 	held.get_future().wait();
 	struct reading
 	{
@@ -45,10 +47,12 @@ PBD_TEST(PbdFreezeHealth, HeldPeerStateLeavesHealthUnavailableAndTheDeadlineReac
 	};
 	auto capture = std::async(std::launch::async, [&]
 		{
+			started.set_value();
 			return reading{network.try_traffic().has_value(), network.try_get().has_value(), pbd::freeze_probe::due(false, false, 1, 4'000'000'002ull)};
 		});
+	started.get_future().wait();
 	const bool returned_while_held = capture.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
-	release.set_value();
+	unblock.finish();
 	owner.join();
 
 	check(published, "the commit did not publish while holding the peer-state mutex");

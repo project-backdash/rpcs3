@@ -1,4 +1,6 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_loaded_profile.h"
 #include "Utilities/ppu_patch.h"
 #include "Utilities/JIT.h"
 #include "Utilities/StrUtil.h"
@@ -182,7 +184,6 @@ extern void ppu_initialize();
 extern void ppu_finalize(const ppu_module<lv2_obj>& info, bool force_mem_release = false);
 extern bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only = false, u64 file_size = 0);
 static void ppu_initialize2(class jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name);
-extern bool ppu_load_exec(const ppu_exec_object&, bool virtual_load, const std::string&, utils::serial* = nullptr);
 extern std::pair<shared_ptr<lv2_overlay>, CellError> ppu_load_overlay(const ppu_exec_object&, bool virtual_load, const std::string& path, s64 file_offset, utils::serial* = nullptr);
 extern void ppu_unload_prx(const lv2_prx&);
 extern shared_ptr<lv2_prx> ppu_load_prx(const ppu_prx_object&, bool virtual_load, const std::string&, s64 file_offset, utils::serial* = nullptr);
@@ -511,15 +512,15 @@ static ppu_intrp_func ppu_ret = {[](ppu_thread& ppu, ppu_opcode_t, be_t<u32>* th
 	return;
 }};
 
-// PBD: the rollback session runs at four places of the game's frame (pbd::rollback_session::pcs). The interpreter reaches it
+// PBD: the rollback session runs at four places of the selected image's frame. The interpreter reaches it
 // through ppu_pbd_update in place of the instruction there, compiled code through a call of ppu_pbd_update_llvm.
 
 // Whether the four instructions from a place on are the ones it was chosen for. They lie in one memory page.
-static bool pbd_slot_matches(int slot) noexcept
+static bool pbd_slot_matches(int slot, u32 pc) noexcept
 {
-	return pbd::rollback_session::slot_word_matches(slot, [slot](u32 offset, u32& value)
+	return pbd::rollback_session::slot_word_matches(slot, [pc](u32 offset, u32& value)
 		{
-			value = vm::read32(pbd::rollback_session::pcs[static_cast<usz>(slot)] + offset);
+			value = vm::read32(pc + offset);
 			return true;
 		});
 }
@@ -531,13 +532,13 @@ static void ppu_pbd_update(ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op,
 	if (ppu.state && (ppu.check_state() || actual_pc != atomic_storage<u32>::load(ppu.cia)))
 		return;
 	auto& session = g_fxo->get<pbd::rollback_session>();
-	const int slot = pbd::rollback_session::slot_for(actual_pc);
+	const int slot = pbd::executables::input_slot(pbd::supported_title::loaded(), actual_pc);
 	if (auto current = ppu_read(actual_pc); current != &ppu_pbd_update)
 	{
 		session.invalidate();
 		return (current ? current : ppu_cache(actual_pc))(ppu, {*this_op}, this_op, ppu.state ? &ppu_ret : next_fn);
 	}
-	if (slot < 0 || !pbd_slot_matches(slot))
+	if (slot < 0 || !pbd_slot_matches(slot, actual_pc))
 	{
 		session.invalidate();
 		return ppu_cache(actual_pc)(ppu, {*this_op}, this_op, ppu.state ? &ppu_ret : next_fn);
@@ -553,8 +554,8 @@ static void ppu_pbd_update(ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op,
 static void ppu_pbd_update_llvm(ppu_thread& ppu, u32 pc)
 {
 	auto& session = g_fxo->get<pbd::rollback_session>();
-	const int slot = pbd::rollback_session::slot_for(pc);
-	if (slot < 0 || !vm::check_addr(pc, vm::page_executable) || !pbd_slot_matches(slot))
+	const int slot = pbd::executables::input_slot(pbd::supported_title::loaded(), pc);
+	if (slot < 0 || !vm::check_addr(pc, vm::page_executable) || !pbd_slot_matches(slot, pc))
 	{
 		session.invalidate();
 		return;
@@ -575,12 +576,13 @@ static u64 ppu_pbd_get_tb(ppu_thread& ppu, u32 pc)
 // Called wherever the dispatch or the code of a range is replaced: the session ends when one of its places is in it.
 static void ppu_pbd_invalidate_range(u32 addr, u32 size)
 {
-	if (!g_fxo->is_init<pbd::rollback_session>() || !pbd::session_mode::rollback_input())
+	const auto* image = pbd::supported_title::loaded();
+	if (!pbd::executables::native_driver(image) || !g_fxo->is_init<pbd::rollback_session>() || !pbd::session_mode::rollback_input())
 	{
 		return;
 	}
 
-	for (u32 pc : pbd::rollback_session::pcs)
+	for (u32 pc : image->sites.input_sites())
 	{
 		if (addr <= pc && u64{addr} + size > pc)
 		{
@@ -598,7 +600,7 @@ static bool ppu_pbd_keep_hook(u32 addr, ppu_intrp_func_t current)
 		return false;
 	}
 
-	if (pbd_slot_matches(pbd::rollback_session::slot_for(addr)))
+	if (pbd_slot_matches(pbd::executables::input_slot(pbd::supported_title::loaded(), addr), addr))
 	{
 		return true;
 	}
@@ -1894,7 +1896,7 @@ std::vector<std::pair<u32, u32>> ppu_thread::dump_callstack_list() const
 
 					inst_pos.resize(new_size);
 
-					if (!vm::try_access(pos, &inst_pos[old_size], ::narrow<u32>((new_size - old_size) * sizeof(be_t<u32>)), false))
+					if (!vm::try_access(pos - (pos_dist - ::narrow<u32>(old_size)) * 4, &inst_pos[old_size], ::narrow<u32>((new_size - old_size) * sizeof(be_t<u32>)), false))
 					{
 						// Failure (this would be detected as failure by zeroes)
 					}
@@ -2266,7 +2268,7 @@ std::vector<std::pair<u32, u32>> ppu_thread::dump_callstack_list() const
 
 					inst_pos.resize(new_size);
 
-					if (!vm::try_access(pos, &inst_pos[old_size], ::narrow<u32>((new_size - old_size) * sizeof(be_t<u32>)), false))
+					if (!vm::try_access(pos - (pos_dist - ::narrow<u32>(old_size)) * 4, &inst_pos[old_size], ::narrow<u32>((new_size - old_size) * sizeof(be_t<u32>)), false))
 					{
 						// Failure (this would be detected as failure by zeroes)
 					}
@@ -3128,10 +3130,11 @@ ppu_thread::ppu_thread(utils::serial& ar)
 			{
 				bool pushed = false;
 				shared_mutex dummy;
-				std::map<u32, ppu_thread*> awake_ppus;
+				// A saved syscall promoted from sleep shares slot zero with the runnable head.
+				std::multimap<u32, ppu_thread*> awake_ppus;
 			};
 
-			g_fxo->get<awake_pushed>().awake_ppus[order] = this;
+			g_fxo->get<awake_pushed>().awake_ppus.emplace(order, this);
 
 			if (!std::exchange(g_fxo->get<awake_pushed>().pushed, true))
 			{
@@ -3141,7 +3144,7 @@ ppu_thread::ppu_thread(utils::serial& ar)
 
 					for (auto ppu : g_fxo->get<awake_pushed>().awake_ppus)
 					{
-						ensure(prev + 1 == ppu.first);
+						ensure(prev + 1 == ppu.first || (prev == 0 && ppu.first == 0));
 						prev = ppu.first;
 						lv2_obj::awake(ppu.second);
 					}
@@ -4486,6 +4489,13 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 	atomic_t<usz> fnext = 0;
 
 	lf_queue<file_info> possible_exec_file_paths;
+	const auto open_input = [](const std::string& source, u64 offset, u64 size)
+	{
+		fs::file file{source};
+		if (file && offset)
+			return make_file_view(std::move(file), offset, size);
+		return file;
+	};
 
 	// Allow to allocate 2000 times the size of each file for the use of LLVM
 	// This works very nicely with Metal Gear Solid 4 for example:
@@ -4570,26 +4580,19 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 				restore_mem = 0;
 			}
 
-			auto& [path, offset, file_size] = file_queue[func_i];
+			const auto& [source, offset, file_size] = file_queue[func_i];
+			const auto label = offset ? fmt::format("%s_x%x", source, offset) : std::string{};
+			const auto& path = offset ? label : source;
 
 			ppu_log.notice("Trying to load: %s", path);
 
 			// Load MSELF, SPRX or SELF
-			fs::file src{path};
+			fs::file src = open_input(source, offset, file_size);
 
 			if (!src)
 			{
 				ppu_log.error("Failed to open '%s' (%s)", path, fs::g_tls_error);
 				continue;
-			}
-
-			if (u64 off = offset)
-			{
-				// Adjust offset for MSELF
-				src = make_file_view(std::move(src), offset, file_size);
-
-				// Adjust path for MSELF too
-				fmt::append(path, "_x%x", off);
 			}
 
 			for (usz i = 0;; i++)
@@ -4610,7 +4613,7 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 				}
 			}
 
-			if (!src && !Emu.klic.empty() && src.open(path))
+			if (!src && !Emu.klic.empty() && (src = open_input(source, offset, file_size)))
 			{
 				src = decrypt_self(src, reinterpret_cast<u8*>(&Emu.klic[0]));
 
@@ -4750,7 +4753,7 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 			}
 
 			ppu_log.notice("Failed to precompile '%s' (prx: %s, ovl: %s): Attempting compilation as executable file", path, prx_err, ovl_err);
-			possible_exec_file_paths.push(path, offset, file_size);
+			possible_exec_file_paths.push(source, offset, file_size);
 			inc_fdone = 0;
 		}
 
@@ -4787,12 +4790,14 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 				continue;
 			}
 
-			const auto& [path, _, file_size] = *slice;
+			const auto& [source, offset, file_size] = *slice;
+			const auto label = offset ? fmt::format("%s_x%x", source, offset) : std::string{};
+			const auto& path = offset ? label : source;
 
 			ppu_log.notice("Trying to load as executable: %s", path);
 
 			// Load SELF
-			fs::file src{path};
+			fs::file src = open_input(source, offset, file_size);
 
 			if (!src)
 			{
@@ -4818,7 +4823,7 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 				}
 			}
 
-			if (!src && !Emu.klic.empty() && src.open(path))
+			if (!src && !Emu.klic.empty() && (src = open_input(source, offset, file_size)))
 			{
 				src = decrypt_self(src, reinterpret_cast<u8*>(&Emu.klic[0]));
 
@@ -4848,7 +4853,7 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 
 					auto current_cache = std::move(g_fxo->get<spu_cache>());
 
-					if (!ppu_load_exec(obj, true, path))
+					if (!ppu_load_exec(obj, true, path, pbd::identify_image(obj, Emu.GetTitleID())))
 					{
 						// Abort
 						exec_err = elf_error::header_type;
@@ -5086,18 +5091,18 @@ static void ppu_initialize_patch_helpers()
 
 // PBD: why the session cannot run in this game, or null. In the interpreter `originals` receives the function that stands at
 // each of the session's four places; compiled code calls the session itself.
-static const char* ppu_pbd_check_places(bool compiled, std::array<ppu_intrp_func_t, 4>& originals)
+static const char* ppu_pbd_check_places(const pbd::executables::profile& image, bool compiled, std::array<ppu_intrp_func_t, 4>& originals)
 {
-	if (!pbd::supported_title::running() || (!compiled && g_cfg.core.ppu_decoder != ppu_decoder_type::_static))
+	if (!compiled && g_cfg.core.ppu_decoder != ppu_decoder_type::_static)
 	{
 		return "requires_NPUB30009_static_or_LLVM_PPU";
 	}
 
 	for (u32 index = 0; index < originals.size(); index++)
 	{
-		const u32 address = pbd::rollback_session::pcs[index];
+		const u32 address = image.sites.input_sites()[index];
 
-		if (!vm::check_addr(address, vm::page_executable) || !pbd_slot_matches(static_cast<int>(index)))
+		if (!vm::check_addr(address, vm::page_executable) || !pbd_slot_matches(static_cast<int>(index), address))
 		{
 			return "update_hook_opcode_or_mapping_mismatch";
 		}
@@ -5119,21 +5124,25 @@ static const char* ppu_pbd_check_places(bool compiled, std::array<ppu_intrp_func
 }
 
 // PBD: sets the rollback session up when the game's code is in place, and lets the interpreter call it.
-static void ppu_pbd_start_session()
+static void ppu_pbd_start_session(const pbd::executables::profile& image, const pbd::ppu_import::main_link& link)
 {
 	const bool compiled = g_cfg.core.ppu_decoder == ppu_decoder_type::llvm;
 	std::array<ppu_intrp_func_t, 4> originals{};
-	const char* const failure = ppu_pbd_check_places(compiled, originals);
+	const char* failure = ppu_pbd_check_places(image, compiled, originals);
+	if (!failure)
+		failure = link.dispatch_error(compiled);
 
 	// Called with a failure too: the session records it. The interpreter's entries change only when the whole setup succeeded.
 	if (g_fxo->get<pbd::rollback_session>().configure(originals, failure, compiled) && !compiled)
 	{
-		for (u32 address : pbd::rollback_session::pcs)
+		for (u32 address : image.sites.input_sites())
 		{
 			write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(address), &ppu_pbd_update);
 		}
 	}
 }
+
+static bool ppu_initialize_module(const ppu_module<lv2_obj>& info, bool check_only, u64 file_size, pbd::ppu_import::main_link* link);
 
 extern void ppu_initialize()
 {
@@ -5259,9 +5268,10 @@ extern void ppu_initialize()
 	}
 
 	// Initialize main module cache
+	pbd::ppu_import::main_link main_link;
 	if (!_main.segs.empty())
 	{
-		ppu_initialize(_main);
+		ppu_initialize_module(_main, false, 0, &main_link);
 	}
 
 	// Initialize preloaded libraries
@@ -5272,12 +5282,13 @@ extern void ppu_initialize()
 			return;
 		}
 
-		ppu_initialize(*ptr);
+		if (ptr != &_main || main_link.retry())
+			ppu_initialize_module(*ptr, false, 0, ptr == &_main ? &main_link : nullptr);
 	}
 
-	if (pbd::session_mode::rollback_input())
+	if (const auto* image = pbd::supported_title::loaded(); pbd::executables::native_driver(image) && pbd::session_mode::rollback_input())
 	{
-		ppu_pbd_start_session();
+		ppu_pbd_start_session(*image, main_link);
 	}
 
 	ppu_initialize_patch_helpers();
@@ -5293,6 +5304,11 @@ static void ppu_vec_estimate(v128& v, u32 nj)
 }
 
 bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_size)
+{
+	return ppu_initialize_module(info, check_only, file_size, nullptr);
+}
+
+static bool ppu_initialize_module(const ppu_module<lv2_obj>& info, bool check_only, u64 file_size, pbd::ppu_import::main_link* link)
 {
 	ppu_log.notice("Entering ppu_initialize(const ppu_module&..)");
 
@@ -6178,9 +6194,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 			void operator()()
 			{
-				// Set low priority
-				thread_ctrl::scoped_priority low_prio(-1);
-
+				// PBD: at the game's own priority, because the game waits for this work (as in spu_cache::initialize).
 #ifdef __APPLE__
 				pthread_jit_write_protect_np(false);
 #endif
@@ -6201,8 +6215,6 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 						jit_compiler jit2({}, g_cfg.core.llvm_cpu.to_string(), 0x1);
 						ppu_initialize2(jit2, part, cache_path, obj_name);
 					}
-
-					ppu_log.success("LLVM: Compiled module %s", obj_name);
 				}
 
 				core_lock.unlock();
@@ -6335,6 +6347,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		}
 	}
 
+	if (failed_to_load && link && !jit_mod.init)
+		link->load_failed();
+
 	if (failed_to_load || !is_being_used_in_emulation || (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped()))
 	{
 		return compiled_new;
@@ -6436,6 +6451,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	{
 		jit_mod.init = true;
 	}
+
+	if (link)
+		link->resolved();
 
 	if (BLR_func)
 	{
@@ -6645,5 +6663,6 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 
 	// Load or compile module
 	jit.add(std::move(_module), cache_path);
+	ppu_log.success("LLVM: Generated code for module %s", obj_name);
 #endif // LLVM_AVAILABLE
 }

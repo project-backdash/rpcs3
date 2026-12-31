@@ -1,5 +1,8 @@
 #include "Emu/PBD/platform/windows/pbd_raw_keyboard.h"
 
+#include <array>
+#include <span>
+
 namespace pbd::raw_keyboard
 {
 	void key_levels::observe(const report& key)
@@ -90,10 +93,12 @@ namespace pbd::raw_keyboard
 	}
 
 #ifdef _WIN32
-	sink::sink(deliver_fn deliver, std::function<bool()> focused, std::function<void()> lost)
+	sink::sink(deliver_fn deliver, std::function<bool()> focused, std::function<void()> lost, decltype(&CreateEventW) create_event)
 		: m_deliver(std::move(deliver)), m_focused(std::move(focused)), m_lost(std::move(lost))
 	{
-		m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		m_stop.value = create_event(nullptr, TRUE, FALSE, nullptr);
+		if (!m_stop.value)
+			return;
 		std::promise<void> ready;
 		auto started = ready.get_future();
 		m_thread = std::jthread([this, ready = std::move(ready)]() mutable
@@ -105,12 +110,10 @@ namespace pbd::raw_keyboard
 
 	sink::~sink()
 	{
-		if (m_stop)
-			SetEvent(m_stop);
+		if (m_stop.value)
+			SetEvent(m_stop.value);
 		if (m_thread.joinable())
 			m_thread.join();
-		if (m_stop)
-			CloseHandle(m_stop);
 	}
 
 	void sink::route(deliver_fn deliver, std::function<bool()> focused, std::function<void()> lost)
@@ -128,6 +131,17 @@ namespace pbd::raw_keyboard
 			m_levels.observe(key.raw());
 	}
 
+	void sink::fallback_message(const MSG& message)
+	{
+		if (active())
+			return;
+		if (message.message == WM_KILLFOCUS)
+			m_levels.clear();
+		else if (message.message == WM_KEYDOWN || message.message == WM_KEYUP ||
+				 message.message == WM_SYSKEYDOWN || message.message == WM_SYSKEYUP)
+			window_key({message.message, static_cast<std::uint16_t>(message.wParam), static_cast<std::uint32_t>(message.lParam)});
+	}
+
 	void sink::release()
 	{
 		if (const HWND target = m_window.load())
@@ -138,13 +152,13 @@ namespace pbd::raw_keyboard
 
 	bool sink::registered_to(HWND target)
 	{
-		UINT count = 0;
-		if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1) || !count)
+		// Checked four times a second during play, so it takes no memory. The game and Qt register a few devices at most.
+		std::array<RAWINPUTDEVICE, 32> devices{};
+		UINT count = static_cast<UINT>(devices.size());
+		const UINT found = GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE));
+		if (found == static_cast<UINT>(-1))
 			return false;
-		std::vector<RAWINPUTDEVICE> devices(count);
-		if (GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1))
-			return false;
-		for (const auto& device : devices)
+		for (const auto& device : std::span(devices).first(found))
 			if (device.usUsagePage == 0x01 && device.usUsage == 0x06)
 				return device.hwndTarget == target;
 		return false;
@@ -197,8 +211,7 @@ namespace pbd::raw_keyboard
 	{
 		if (!m_active.load() || registered_to(window))
 			return;
-		m_active.store(false);
-		m_levels.clear();
+		m_levels.start_fallback(m_active);
 		std::lock_guard lock(m_route_mutex);
 		deliver(m_keys.release_all());
 		if (m_lost)
@@ -214,15 +227,18 @@ namespace pbd::raw_keyboard
 		RegisterClassW(&type);
 		const HWND window = CreateWindowExW(0, class_name, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, type.hInstance, this);
 		const RAWINPUTDEVICE keyboard{0x01, 0x06, RIDEV_INPUTSINK, window};
-		m_active.store(window && m_stop && RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard)) && registered_to(window));
+		m_active.store(window && RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard)) && registered_to(window));
 		m_window.store(window);
 		ready.set_value();
 		if (!window)
 			return;
 		MSG message{};
 		ULONGLONG next_check = GetTickCount64() + poll_ms;
-		while (MsgWaitForMultipleObjects(1, &m_stop, FALSE, poll_ms, QS_ALLINPUT) != WAIT_OBJECT_0)
+		for (;;)
 		{
+			const auto result = MsgWaitForMultipleObjects(1, &m_stop.value, FALSE, poll_ms, QS_ALLINPUT);
+			if (result == WAIT_OBJECT_0 || result == WAIT_FAILED)
+				break;
 			while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
 				DispatchMessageW(&message);
 			if (GetTickCount64() >= next_check)
@@ -241,13 +257,13 @@ namespace pbd::raw_keyboard
 		DestroyWindow(window);
 	}
 
-	std::shared_ptr<sink> shared_sink()
+	std::shared_ptr<sink> shared_sink(bool create)
 	{
 		static std::mutex mutex;
 		static std::weak_ptr<sink> current;
 		std::lock_guard lock(mutex);
 		auto value = current.lock();
-		if (!value)
+		if (!value && create)
 		{
 			value = std::make_shared<sink>();
 			current = value;

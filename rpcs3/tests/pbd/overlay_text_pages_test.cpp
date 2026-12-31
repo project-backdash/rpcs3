@@ -1,4 +1,6 @@
 #include "pbd_test.h"
+#include "pbd_test_directory.h"
+#include "release_on_exit.h"
 
 #include "stdafx.h"
 #include "Emu/PBD/core/match/pbd_corner_chat.h"
@@ -6,6 +8,8 @@
 #include "Emu/RSX/Overlays/overlay_controls.h"
 #include "Emu/RSX/Overlays/overlay_fonts.h"
 #include "Emu/RSX/Overlays/pbd/pbd_overlay_canvas.h"
+#include "Emu/RSX/Overlays/pbd/pbd_costume_drawing.h"
+#include <fstream>
 
 #include <algorithm>
 #include <atomic>
@@ -129,6 +133,12 @@ namespace
 		{
 		}
 
+		void finish_batch()
+		{
+			check(m_drawing.valid());
+			m_drawing.wait();
+		}
+
 		bool shows(char32_t c)
 		{
 			f32 x = 0.f, y = 0.f;
@@ -187,6 +197,20 @@ namespace
 		}
 	};
 } // namespace
+
+PBD_TEST(PbdOverlayText, WrapMovesTheCharacterThatCrossesTheEdge)
+{
+	test_font f;
+	const auto wrapped = [&](u16 width)
+	{
+		auto vertices = f.render_text(U"ああ", width, true);
+		check(vertices.size() == 8);
+		check(vertices[4].x() == 0.f && vertices[4].y() > vertices[0].y());
+	};
+	wrapped(18);
+	f.draw_waiting();
+	wrapped(static_cast<u16>(U'あ' + 1));
+}
 
 PBD_TEST(PbdOverlayText, EverydayJapaneseKoreanAndChineseTextIsWhole)
 {
@@ -301,12 +325,55 @@ PBD_TEST(PbdOverlayText, ANewCharacterTakesTheCellUnusedLongest)
 	check(cells.get_char(first + 7, x, y) == std::nullopt);
 }
 
+PBD_TEST(PbdOverlayText, ARefusedGlyphJobLeavesMissingCharactersAndTheNextBatchCanDraw)
+{
+	// Copying the draw function into the async state fails before the task can run.
+	struct refused
+	{
+		refused() = default;
+		refused(refused&&) = default;
+		refused(const refused&)
+		{
+			throw std::bad_alloc{};
+		}
+		std::vector<glyph_cells::glyph> operator()(const std::u32string&) const
+		{
+			return {};
+		}
+	};
+	for (const bool launch : {true, false})
+	{
+		test_cells cells;
+		f32 x = 0.f, y = 0.f;
+		check(cells.get_char(U'甲', x, y) && cells.get_char(U'乙', x, y));
+		if (launch)
+			check(cells.next_frame(refused{}));
+		else
+		{
+			check(!cells.next_frame([](const std::u32string&) -> std::vector<glyph_cells::glyph>
+				{
+					throw std::bad_alloc{};
+				}));
+			cells.finish_batch();
+			check(cells.next_frame({}));
+		}
+		check(!cells.get_char(U'甲', x, y) && !cells.get_char(U'乙', x, y));
+		check(cells.revision() == 0 && !cells.shows(U'丙'));
+		cells.draw_waiting();
+		check(cells.shows(U'丙') && cells.revision() == 1);
+	}
+}
+
 PBD_TEST(PbdOverlayText, FramesGoOnWhileCharactersAreDrawn)
 {
-	test_cells cells;
+	std::atomic<usz> batches = 0;
 	std::promise<void> release;
 	const auto released = release.get_future().share();
-	std::atomic<usz> batches = 0;
+	test_cells cells;
+	pbd::test::release_on_exit unblock([&]
+		{
+			release.set_value();
+		});
 	const auto slow = [&, released](const std::u32string& text)
 	{
 		++batches;
@@ -324,12 +391,12 @@ PBD_TEST(PbdOverlayText, FramesGoOnWhileCharactersAreDrawn)
 		check(!cells.shows(U'\u3042') && !cells.shows(U'\uD55C'));
 	}
 	check(batches <= 1);
-	release.set_value();
-	while (!cells.next_frame(slow))
-		std::this_thread::yield();
+	unblock.finish();
+	cells.finish_batch();
+	check(cells.next_frame(slow));
 	check(cells.shows(U'\u3042') && !cells.shows(U'\uD55C'));
-	while (!cells.next_frame(slow))
-		std::this_thread::yield();
+	cells.finish_batch();
+	check(cells.next_frame(slow));
 	check(cells.shows(U'\u3042') && cells.shows(U'\uD55C') && batches == 2);
 }
 
@@ -417,4 +484,36 @@ PBD_TEST(PbdOverlayText, AnUploadLargerThanTheHeapIsRefused)
 		check(!offset || *offset + size <= heap.size());
 		check(heap.size() <= limit);
 	}
+}
+
+PBD_TEST(PbdOverlayText, AnUnreadablePortraitLeavesRoomForTheSlotNumber)
+{
+	// The file has both markers required by the local portrait reader.
+	const std::vector<u8> bytes{0xff, 0xd8, 0xff, 0xd9};
+	const pbd::test::temporary_directory directory;
+	const auto path = directory.path / "costume-77.jpg";
+	std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+	pbd::costume_select::card card{};
+	card.picture = std::make_shared<const std::vector<u8>>(pbd::custom_files::picture(path));
+	check(*card.picture == bytes);
+	using rsx::overlays::pbd_ui::costume::thumbnail;
+	check(!thumbnail(card));
+	check(!thumbnail(card), "a cached decode failure is still unusable");
+}
+
+PBD_TEST(PbdOverlayText, MeasuredValuesKeepTheirLeadingSpaceAndMarkedRun)
+{
+	using namespace rsx::overlays;
+	using namespace rsx::overlays::pbd_ui;
+	test_font f;
+	layer out;
+	const f32 right = 300.f;
+	const f32 x = right - text_width(&f, U" +3");
+	out.draw_text(&f, white, x, 20.f, U" +");
+	out.draw_text(&f, gold, x + text_width(&f, U" +"), 20.f, U"3");
+	compiled_resource panel;
+	out.flush(panel);
+	check(panel.draw_commands.size() == 2);
+	check(panel.draw_commands[0].verts.front().x() == x + text_width(&f, U" "));
+	check(panel.draw_commands[1].verts.front().x() == right - text_width(&f, U"3"));
 }

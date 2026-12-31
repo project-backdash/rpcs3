@@ -16,19 +16,18 @@ void pbd::session_runtime::practice_control_steps::read_pad()
 	update_pause_requests();
 	// Read once per frame, so a tap shorter than a frame still opens, moves or records.
 	const u16 host_pad = pbd_local_pad_word(pbd::input_taps::reader::practice);
-	// The in-game Settings menu holds this controller while it is open and until its buttons are released after it closes,
-	// so Practice reads a neutral pad: no menu action, chord or leave hold, and the press that closed Settings acts on neither.
+	// Practice reads neutral while Settings is open. The host pad filters the closing buttons until each is up,
+	// so they cannot start a menu action, a chord or a leave hold.
 	const bool settings_claim = pbd::settings_menu::claimed();
 	const u16 pad = run.overlay.claim || settings_claim ? 0 : host_pad;
 	u16 pressed = static_cast<u16>(pad & ~practice.dummy.pad_prev);
-	trace_pad(host_pad, pad, pressed);
 	practice.dummy.pad = pad;
 	practice.dummy.pad_prev = pad;
 	// Cross pressed up to two frames before SELECT still counts as SELECT+Cross for the restart chords.
 	const u16 chord_pressed = practice.chord_window.update(pad, pressed, index);
 	const auto now = session_clock::now();
 	const bool select = (pad & pad_bits::select) != 0, start = (pad & pad_bits::start) != 0;
-	if (replays.leave_held(pad, now))
+	if (replays.leave_held({&pad, 1}, now))
 	{
 		leave();
 		return;
@@ -55,7 +54,7 @@ void pbd::session_runtime::practice_control_steps::read_pad()
 		read_pointer(pressed);
 	if (take().answer_take(pressed))
 		return;
-	if (menu_navigation(pressed, select, asked.settings_left))
+	if (menu_navigation(pressed, select))
 		return;
 	if (!run.in_match)
 		return;
@@ -74,7 +73,7 @@ void pbd::session_runtime::practice_control_steps::read_pointer(u16& pressed)
 		{practice.menu.generation, cursor().pointer_context(), static_cast<u64>(Emu.GetEmulationIdentifier()), practice.menu.mouse_revision});
 	if (!mouse)
 		return;
-	const bool accepted = pointer().act(*mouse, pressed);
+	const bool accepted = !practice.native.request && pointer().act(*mouse, pressed);
 	practice.dummy.log(practice_row("practice_mouse", index)
 			.integer("generation", mouse->owner.generation)
 			.integer("context", mouse->owner.context)
@@ -210,18 +209,19 @@ void pbd::session_runtime::take_actions::show_recorded_slot()
 
 // The open menu's controls: whatever stands on top takes them, from the move list down to the list of rows. True while the
 // menu is open.
-bool pbd::session_runtime::practice_control_steps::menu_navigation(u16 pressed, bool select, bool settings_left)
+bool pbd::session_runtime::practice_control_steps::menu_navigation(u16 pressed, bool select)
 {
 	if (!practice.menu.open)
 		return false;
 	const bool asking = practice.menu.confirm != pbd::practice::confirm_kind::none;
-	if (settings_left && practice.menu.by_escape && !asking && !practice.menu.dropdown_open)
+	if (pbd::settings_menu::take_practice_resume() && practice.menu.by_escape && !asking && !practice.menu.dropdown_open)
 	{
 		pause_menu().resume_native();
 		return true;
 	}
 	// Like the take's question, the menu acts only while it is drawn: a game running under it is paused again first.
-	if (!practice.native.paused)
+	// Let the queued choice run before another press can replace it or its restore state.
+	if (!practice.native.paused || practice.native.request)
 		return true;
 	if (practice.menu.move_list.open)
 		move_list().input(pressed, select);
@@ -331,7 +331,9 @@ auto pbd::session_runtime::practice_state::filter_port(const port_read& input, p
 			raw = 0;
 	}
 
-	if (port == 0 && input.in_match && !native.paused)
+	// An unread pause inside a fight must not let the new attack bypass the older queued word.
+	const bool playing = input.in_match && (!native.pause_valid || !native.paused);
+	if (port == 0 && playing)
 		raw = pbd::practice::controls::map_attacks(static_cast<u16>(raw), button_map);
 	// R3 itself never reaches the game: it is Remember (read from the controller itself), or, given an action, that action's
 	// attacks in the fight, which map_attacks has put in its place.
@@ -351,7 +353,7 @@ auto pbd::session_runtime::practice_state::filter_port(const port_read& input, p
 		const bool recording = dummy.enabled &&
 		                       (dummy.state == dummy_state::recording || dummy.state == dummy_state::ready);
 		// P1's automated recording get-up is not a player's delayed word; it must not remain queued when control returns.
-		const bool fight = input.in_match && native.screen == screen_none && !native.paused && !recording;
+		const bool fight = playing && native.screen == screen_none && !recording;
 		before_delay.practice_word = static_cast<u16>(raw);
 		before_delay.practice_delay = static_cast<u8>(fight ? std::min(input_delay_frames, pbd::practice::max_input_delay) : 0);
 		raw = input_delay.frame(static_cast<u16>(raw), input_delay_frames, fight);
@@ -359,7 +361,7 @@ auto pbd::session_runtime::practice_state::filter_port(const port_read& input, p
 	const bool pausing = pause.requested;
 	if (pausing)
 		raw = 0;
-	const bool practice_press = port == 0 && press_start(input.index);
+	const bool practice_press = port == 0 && native.pause_valid && press_start(input.index);
 	if (practice_press)
 		raw = pad_bits::start;
 	// A word that replaces the delayed word replaces the word before the delay too.

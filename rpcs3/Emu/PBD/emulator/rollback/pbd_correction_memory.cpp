@@ -35,28 +35,27 @@ namespace
 	}
 } // namespace
 
-bool pbd::session_runtime::correction_steps::apply_undo()
+bool pbd::session_runtime::apply_undo(undo_walk& undo, checkpoint_memory_writer& memory, std::span<const ring_entry> ring, u32 first, u32 index)
 {
-	auto& correction = engine.correction;
-	auto& checkpoint = engine.checkpoint;
+	if (first > index || (first != index && ring.empty()))
+		return false;
 	// Validate the whole window before writing; an earlier missing journal must never leave a partial rewind.
 	// Keep only the earliest preimage of each page, in the same final-write order as the full rewind.
-	auto& undo = correction.undo;
-	for (u32 t = correction.window.first(); t < index; ++t)
+	for (u32 t = first; t < index; ++t)
 	{
-		const auto& e = checkpoint.ring[t % checkpoint.ring.size()];
+		const auto& e = ring[t % ring.size()];
 		if (!journal_complete(e, t) || !undo.plan.append(t, e.undo_pages))
 			return false;
 	}
-	for (u32 t = index; t-- > correction.window.first();)
-		for (u32 f : checkpoint.ring[t % checkpoint.ring.size()].foreign_pages)
+	for (u32 t = index; t-- > first;)
+		for (u32 f : ring[t % ring.size()].foreign_pages)
 			undo.foreign.push_back({f, t});
 	const auto copies = undo.plan.copies();
 	for (auto copy = copies.rbegin(); copy != copies.rend(); ++copy)
 	{
-		const auto& e = checkpoint.ring[copy->journal % checkpoint.ring.size()];
+		const auto& e = ring[copy->journal % ring.size()];
 		const auto k = copy->slot;
-		if (!checkpoint.memory.write_page_except_ranges(copy->address, e.undo_bytes.data() + k * 4096, undo.excluded))
+		if (!memory.write_page_except_ranges(copy->address, e.undo_bytes.data() + k * 4096, undo.excluded))
 			return false;
 		undo.written.push_back({copy->address, e.undo_pcs[k], e.undo_lrs[k], copy->journal});
 	}
@@ -71,11 +70,9 @@ void pbd::session_runtime::correction_steps::write_summary(const restore_report&
 	const auto& locks = correction.locks;
 	if (!locks.free && learned())
 	{
-		std::string busy = "[";
-		for (const auto& lock : locks.busy.items())
-			correction_journal::append_row(busy, lock);
-		pbd_session_log.warning("Guest locks still busy before the restore at boundary %u after %u us: %s]%s.", index,
-			locks.wait_ns / 1000, busy, match.peer.enabled ? "; peer correction proceeds" : "");
+		// The journal already keeps the address, owner and waiter count of each lock.
+		pbd_session_log.warning("%u guest locks still busy before the restore at boundary %u after %u us%s.", locks.busy.count,
+			index, locks.wait_ns / 1000, match.peer.enabled ? "; peer correction proceeds" : "");
 	}
 	correction_journal::restore_record record{};
 	record.published = engine.rows.published.load();
@@ -183,9 +180,9 @@ bool pbd::session_runtime::correction_steps::restore_memory(ring_entry& entry, r
 	constexpr u32 first_checked = 4;
 	report.checked =
 		correction.check == restore_check::every || (correction.check == restore_check::first_four && match.peer.prediction.corrections <= first_checked);
-	const bool memory_ok = restore_checkpoint_memory(engine, ppu, entry, index, [&]()
+	const bool memory_ok = restore_checkpoint_memory(engine.restore_target(), ppu, entry, index, [&]()
 		{
-			return apply_undo();
+			return apply_undo(engine.correction.undo, engine.checkpoint.memory, engine.checkpoint.ring, correction.window.first(), index);
 		},
 		{.readback = report.checked, .strict_readback = false, .count_present_restore = correction.frames == replayed_frames::withheld}, report.memory);
 	if (!memory_ok)

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,8 +12,61 @@
 
 namespace pbd::undo_restore
 {
-	// A refusal before the first write leaves the current boundary usable. After it any failure ends the run, because the
-	// game's memory and this PC's own state may no longer belong to the same tick.
+	// The fault handler releases one protected guest page after saving its bytes. A larger host page
+	// would expose neighbours that the journal has yet to save.
+	inline constexpr std::uint32_t page_bytes = 4096;
+	constexpr bool supports_page_protection(long host_page_bytes) noexcept
+	{
+		return host_page_bytes == static_cast<long>(page_bytes);
+	}
+
+	// Once caught up, the writer goes straight to the rewind request. A busy disk can then refuse a restore
+	// before the first guest write instead of leaving the guest half restored.
+	class writer_pause
+	{
+		static constexpr std::uint64_t running = std::uint64_t{1} << 32, parked = running + 1;
+		std::atomic<std::uint64_t> target{running};
+
+	public:
+		void request(std::uint32_t published) noexcept
+		{
+			target.store(published, std::memory_order_release);
+		}
+
+		bool ready() const noexcept
+		{
+			return target.load(std::memory_order_acquire) == parked;
+		}
+
+		void release() noexcept
+		{
+			target.store(running, std::memory_order_release);
+			target.notify_one();
+		}
+
+		void pause_if_drained(std::uint32_t written) noexcept
+		{
+			if (target.load(std::memory_order_relaxed) != written)
+				return;
+			std::uint64_t expected = written;
+			if (target.compare_exchange_strong(expected, parked))
+				target.wait(parked, std::memory_order_acquire);
+		}
+	};
+
+	template <typename Acknowledge, typename Write>
+	bool publish_rewind(bool disposable, Acknowledge acknowledge, Write write)
+	{
+		if (disposable)
+			acknowledge();
+		const bool written = write();
+		if (written && !disposable)
+			acknowledge();
+		return written;
+	}
+
+	// A refusal before the first write attempt leaves the current boundary usable. Once the journal starts, even a
+	// failed write may have changed memory. The game and host may no longer be at the same tick.
 	template <typename Steps>
 	bool restore_anchor(Steps& steps)
 	{
@@ -118,7 +172,7 @@ namespace pbd::undo_restore
 		bool append(std::uint32_t journal, std::span<const std::uint32_t> pages)
 		{
 			for (const auto page : pages)
-				if (page & 4095)
+				if (page & (page_bytes - 1))
 					return false;
 			available += pages.size();
 			for (std::size_t slot = 0; slot < pages.size(); ++slot)

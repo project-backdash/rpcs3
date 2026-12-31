@@ -219,25 +219,25 @@ namespace rsx
 		const auto tag = pbd::frame_presentation::queue_tags_enabled() ?
 		                     pbd_pop_flip_token(buffer, forced) :
 		                     pbd::frame_presentation::frame_tag_queue::record{buffer};
-		auto& queued_flip = m_display.queue_frame(ctx, buffer, tag);
+		display_flip_info_t::queued_buffer queued{buffer, tag, {}, ctx->frame_skip.skip_current_frame};
 		if (pbd::frame_presentation::queue_tags_enabled())
 			pbd::frame_presentation::tag_trace::get().token_state("command_consumed", tag, 0,
 				pbd::frame_presentation::command_state_name(tag.command));
 		const bool exact = pbd_pacing.exact.load(std::memory_order_relaxed) != 0;
-		queued_flip.skip_frame = ctx->frame_skip.skip_current_frame;
 		// PBD_REPLAY_WITHHOLD_AT_RISK=1: a live frame ending while a started restore's marker is still ahead of the FIFO
 		// read position was drawn (at least partly) after the restore rewrote guest memory: withhold its image (draws already ran).
 		if (exact && !ctx->frame_skip.skip_current_frame && pbd_pacing.withhold_at_risk.load(std::memory_order_relaxed) &&
 			pbd_pacing.restores_started.load(std::memory_order_acquire) != m_pbd_marker_read)
 		{
-			queued_flip.skip_frame = true;
+			queued.skip = true;
 			pbd_pacing.frames_withheld_at_risk.fetch_add(1, std::memory_order_relaxed);
 		}
-		if (exact && !ctx->frame_skip.skip_current_frame && !queued_flip.buffer_queue.empty())
+		if (exact && !ctx->frame_skip.skip_current_frame)
 		{
 			const bool restore_ahead = m_pbd_marker_read != pbd_pacing.marker_write.load(std::memory_order_acquire) && !m_pbd_withhold_left;
-			queued_flip.buffer_queue.back().pbd_probe = m_pbd_black_probe.live_frame(restore_ahead, m_pbd_marker_read + 1, m_pbd_marker_age);
+			queued.pbd_probe = m_pbd_black_probe.live_frame(restore_ahead, m_pbd_marker_read + 1, m_pbd_marker_age);
 		}
+		m_display.queue_frame(ctx, queued);
 		if (m_pbd_replay_skip && ctx->frame_skip.skip_current_frame)
 			pbd_pacing.frames_skipped.fetch_add(1, std::memory_order_relaxed);
 		pbd_pacing.frames_ended.fetch_add(1, std::memory_order_acq_rel);
@@ -252,7 +252,7 @@ namespace rsx
 		}
 		if (pbd::frame_presentation::queue_tags_enabled())
 			pbd::frame_presentation::tag_trace::get().consume(tag,
-				m_display.get_flip_index() + pbd::frame_presentation::flip_base.load(std::memory_order_acquire), queued_flip.skip_frame,
+				m_display.get_flip_index() + pbd::frame_presentation::flip_base.load(std::memory_order_acquire), queued.skip,
 				m_pbd_replay_skip, m_pbd_withhold_left, +ctrl->get, +ctrl->put);
 	}
 

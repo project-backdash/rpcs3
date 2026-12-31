@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <numbers>
@@ -23,6 +24,23 @@
 
 namespace pbd::display_shape
 {
+	// Publish the loaded image and its code verdict together. Both answers expire at the next boot.
+	struct code_check
+	{
+		std::atomic<std::uint64_t> verdict{0};
+
+		bool matches(std::uint64_t generation, auto read) noexcept
+		{
+			const auto image = generation << 2;
+			const auto saved = verdict.load(std::memory_order_acquire);
+			if ((saved & 3) && (saved & ~std::uint64_t{3}) == image)
+				return (saved & 3) == 1;
+			const bool valid = read();
+			verdict.store(image | (valid ? 1 : 2), std::memory_order_release);
+			return valid;
+		}
+	};
+
 	enum class shape : std::uint8_t
 	{
 		wide,     // 16:9, as the game is configured
@@ -333,6 +351,8 @@ namespace pbd::display_shape
 				m_frame = camera.frame;
 				m_cut_frames = camera.cut_frames;
 			}
+			if (!follows_fighters(camera.shot))
+				return 0;
 			const double step = std::min(m_step, std::max(distance - view.nearest, 0.0));
 			return std::isfinite(step) ? step : 0;
 		}

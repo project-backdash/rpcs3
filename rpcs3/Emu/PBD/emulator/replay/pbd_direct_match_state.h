@@ -26,8 +26,9 @@ LOG_CHANNEL(pbd_replay_log, "PBD_REPLAY");
 namespace pbd::direct_match_detail
 {
 	using pbd::json::json_value;
+	using event_fields = std::vector<std::pair<std::string, json_value>>;
 	extern std::atomic<pbd::direct_match*> active;
-	std::filesystem::path game_path();
+	const std::filesystem::path::value_type* game_path() noexcept;
 	using pbd::replay_game_file::field;
 	using pbd::replay_game_file::integer;
 	using pbd::replay_restore::generators;
@@ -71,7 +72,7 @@ struct pbd::direct_match::state
 	bool external_inputs = false;
 	// A misaligned frame ends a replay. It plays on through any other hash difference and through another final score, which are
 	// noted. PBD_REPLAY_EXACT=1 holds every hash.
-	bool exact_hashes = false, hash_difference_noted = false;
+	bool exact_hashes = false, hash_difference_noted = false, missing_sync_noted = false;
 	std::array<std::string, 2> player_names;
 	std::array<u32, 2> player_ranks{};
 	std::array<pbd::game_profile::record, 2> player_records{};
@@ -88,7 +89,30 @@ struct pbd::direct_match::state
 	void begin_loading() noexcept;
 	void finish_loading() noexcept;
 	~state();
-	void event(const char* name, const char* dependency = "", std::vector<std::pair<std::string, pbd::direct_match_detail::json_value>> details = {});
+	void write_event(const char* name, const char* dependency, direct_match_detail::event_fields details);
+
+	// Even the observations and JSON fields belong to the log. Losing them cannot refuse a recorded input.
+	template <typename Build, typename... Args>
+	void event(const char* name, const char* dependency, Build build, const Args&... args) noexcept
+	{
+		if (!(*dependency ? pbd_replay_log.error : pbd_replay_log.notice))
+			return;
+		try
+		{
+			write_event(name, dependency, build(args...));
+		}
+		catch (...)
+		{
+			// Preserve the replay decision, including an actual refusal.
+		}
+	}
+	void event(const char* name) noexcept
+	{
+		event(name, "", []
+			{
+				return direct_match_detail::event_fields{};
+			});
+	}
 	struct owner_run
 	{
 		state& replay;
@@ -104,7 +128,7 @@ struct pbd::direct_match::state
 	bool refuse(const char* dependency);
 	void capture_round_start(u32 kind) noexcept;
 	std::string load_capsule(const pbd::direct_match_detail::json_value& cap);
-	void publish_notices(u32 scene, usz offset);
+	void publish_notices(u32 scene, usz offset, const session_runtime::match_pass& view);
 
 	// pbd_direct_match_carry.cpp: the values the recording carried into the game.
 	bool apply_actor_terms(ppu_thread& owner);

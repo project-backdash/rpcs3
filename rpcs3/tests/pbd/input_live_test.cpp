@@ -1,6 +1,10 @@
+#include "guest_memory.h"
 #include "pbd_test_directory.h"
 
 #include "Emu/PBD/emulator/input/pbd_input_live.h"
+#include "Emu/PBD/emulator/input/pbd_input_ring.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
+#include "Emu/PBD/core/session/pbd_setup_capture_record.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 #include "Utilities/StrFmt.h"
 
@@ -21,6 +25,11 @@ namespace pbd::test
 			m_run_id = "native-live";
 			m_enabled = true;
 		}
+		const std::string& last_row() const
+		{
+			pbd::test::check(!m_history.empty());
+			return m_history.back();
+		}
 		void press(u32 hold, u32 release, u32 number = 1)
 		{
 			std::ofstream out(directory / fmt::format("cmd-%06u.txt", number));
@@ -39,6 +48,29 @@ namespace pbd::test
 		}
 	};
 } // namespace pbd::test
+
+PBD_TEST(PbdInputRing, EachPortSeesOnlyCompletedSlotsAcrossTheWrap)
+{
+	using pbd::session_runtime::read_input_ring;
+	using pbd::test::check;
+	const pbd::test::guest_memory memory{0x104c0000};
+	pbd::input_taps::ring_reader left, right;
+	u32 written = 0;
+	constexpr auto first = pbd::game_address::input_ring;
+	constexpr auto second = first + 32;
+	constexpr auto count = pbd::game_address::input_ring_written;
+	vm::write32(count, 15);
+	vm::write16(first + 30, pbd::pad_bits::square);
+	vm::write16(second + 30, pbd::pad_bits::right);
+	check(read_input_ring(left, 0, std::nullopt, &written) == 0 && written == 15);
+	check(read_input_ring(right, 1) == 0);
+	// Slot 15 has the tap, slot 0 the release. Neither tap may survive a second read.
+	vm::write32(count, 17);
+	check(read_input_ring(left, 0, std::nullopt, &written) == pbd::pad_bits::square && written == 17);
+	check(read_input_ring(right, 1) == pbd::pad_bits::right);
+	check(read_input_ring(left, 0) == 0 && read_input_ring(right, 1) == 0);
+	check(read_input_ring(right, 1, pbd::pad_bits::cross) == pbd::pad_bits::cross);
+}
 
 PBD_TEST(PbdInputLive, CommandsReturnTheRequestedPressAndReleaseCounts)
 {
@@ -119,4 +151,54 @@ PBD_TEST(PbdInputLive, InterceptionKeepsOnlyConsumedPhaseSamples)
 		for (unsigned poll = 0; poll < 8; ++poll)
 			check(input.next({}) == std::pair<u16, u16>{0, 0}, "interception aborts the remaining press without resending");
 	}
+}
+
+PBD_TEST(PbdInputLive, RefusalStartsWithNoSamplesOfThePreviousPress)
+{
+	using pbd::test::check;
+	pbd::test::input_live_fixture input;
+	input.press(3, 6);
+	for (u32 poll = 0; poll < 32; ++poll)
+		input.next({});
+	std::ofstream(input.directory / "cmd-000002.txt") << "DR2026-LIVE-CMD 1\nrun native-live\nseq 2\nop press\nend\n";
+	for (u32 poll = 0; poll < 2; ++poll)
+		check(input.next({}) == std::pair<u16, u16>{0, 0});
+	const auto refused = input.observation(2);
+	check(pbd::json::is(refused.find("status"), "refused:press_without_buttons"));
+	check(refused.find("command_poll")->text == refused.find("poll")->text);
+	for (const auto field : {"press_offset", "release_offset", "pressed_polls", "released_polls"})
+		check(refused.find(field)->text == "0");
+}
+
+PBD_TEST(PbdInputLive, RepeatedAddressesKeepBothRequestedLengths)
+{
+	using pbd::test::check;
+	const pbd::test::guest_memory memory{0x104c0000};
+	pbd::test::input_live_fixture input;
+	std::ofstream(input.directory / "cmd-000001.txt")
+		<< "DR2026-LIVE-CMD 1\nrun native-live\nseq 1\nop observe\ndump 0x104c0000 32\ndump 0x104c0000 4\nend\n";
+	input.next({});
+	input.next({});
+	const auto observed = input.observation();
+	const auto* dumps = observed.find("dumps");
+	check(dumps && dumps->items.size() == 2);
+	check(std::filesystem::file_size(input.directory / dumps->items[0].text) == 32);
+	check(std::filesystem::file_size(input.directory / dumps->items[1].text) == 4);
+}
+
+PBD_TEST(PbdInputLive, TwoBoundsGiveOneFieldInCheckpointEvidence)
+{
+	using pbd::test::check;
+	const pbd::test::guest_memory memory{0x104c0000};
+	vm::write32(0x104c0000, 7);
+	pbd::test::input_live_fixture input;
+	std::ofstream(input.directory / "cmd-000001.txt")
+		<< "DR2026-LIVE-CMD 1\nrun native-live\nseq 1\nop wait\nack u32:0x104c0000 gt 6\nack u32:0x104c0000 lt 8\nstable_polls 2\nend\n";
+	for (u32 poll = 0; poll < 8; ++poll)
+		input.next({});
+	const auto observed = input.observation();
+	check(pbd::json::is(observed.find("status"), "acked"));
+	check(observed.find("fields")->find("u32:0x104c0000")->text == "7");
+	using namespace pbd::setup_capture;
+	check(verification_with_save_record("{\"observations\":[" + input.last_row() + "]}", save_record({}, "", "admitted")).value);
 }

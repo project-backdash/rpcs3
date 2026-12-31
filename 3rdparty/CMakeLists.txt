@@ -1,3 +1,4 @@
+# Modified by Project Backdash, 2026-12-10.
 find_package(PkgConfig)
 include(ExternalProject)
 include(CMakeDependentOption)

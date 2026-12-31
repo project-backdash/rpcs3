@@ -9,8 +9,6 @@ class cpu_thread;
 namespace pbd::ordinary_metrics
 {
 #if defined(PBD_DIAGNOSTIC_BUILD) && defined(_WIN32)
-	void hle_begin(cpu_thread&, const char*) noexcept;
-	void hle_end(cpu_thread&) noexcept;
 	// Main PPU only: a checkpoint restore rewound the consumer counter; drop frame records of the undone tick.
 	void rewind_frames(u32 counter) noexcept;
 	bool requested() noexcept;
@@ -18,16 +16,10 @@ namespace pbd::ordinary_metrics
 	// One HLE call as the ordinary metrics measure it (BIND_FUNC opens one around every bound function).
 	struct hle_scope
 	{
-		cpu_thread& cpu;
-		hle_scope(cpu_thread& value, const char* process_lifetime_function) noexcept
-			: cpu(value)
-		{
-			pbd::ordinary_metrics::hle_begin(value, process_lifetime_function);
-		}
-		~hle_scope()
-		{
-			pbd::ordinary_metrics::hle_end(cpu);
-		}
+		u64 begin = 0, cycles = 0;
+		const char* name = nullptr;
+		hle_scope(cpu_thread& cpu, const char* process_lifetime_function) noexcept;
+		~hle_scope();
 		hle_scope(const hle_scope&) = delete;
 		hle_scope& operator=(const hle_scope&) = delete;
 	};

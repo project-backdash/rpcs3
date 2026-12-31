@@ -36,7 +36,7 @@ namespace pbd::controllers::settings
 	};
 
 	// The pressed slot takes the action; the slot that held it takes the pressed slot's old job, so each action ends up
-	// on one button.
+	// on one button. An out-of-range slot does nothing. An attack cannot lose its last button.
 	assigned assign_slot(layout& mapping, std::string_view action, std::uint32_t slot);
 
 	// No button does `action` any more. Whether one did.

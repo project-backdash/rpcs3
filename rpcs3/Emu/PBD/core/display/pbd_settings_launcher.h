@@ -45,6 +45,7 @@ namespace pbd::settings_menu
 
 	// The challenge list's choice in the settings the launcher started this run with (PBD_GAME_SETTINGS_JSON).
 	std::string saved_online_strip(std::string_view text);
+	match_indicators::choices saved_indicators(std::string_view text);
 	// The existing game-control pipe publishes one choice and its revision together for the window thread.
 	void set_launcher_strip(std::string_view choice, std::uint32_t revision);
 	// Takes that choice into the menu once. True when there was a new one.

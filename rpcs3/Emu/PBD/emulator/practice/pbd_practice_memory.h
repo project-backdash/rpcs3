@@ -86,18 +86,27 @@ namespace pbd::practice_store
 		std::optional<u32> restore;
 		u32 restore_from = 0;
 		bool restore_requested = false, restore_queued = false, restore_accepted = false;
-		// The saved options could not be put back into this fight, so the game's own are not what the player chose. They are
-		// saved again once the player changes one: from then on they differ from `unchosen_options`.
-		bool restore_failed = false;
-		std::optional<std::array<u32, pbd::practice::game_option_count>> unchosen_options;
-		// Whether the game's options `now` are the player's choice.
-		bool chosen(const std::array<u32, pbd::practice::game_option_count>& now)
+		// Read only after this fight has its saved settings. If the silent restore failed,
+		// keep the saved options until a player changes the game's defaults.
+		template <typename Read>
+		std::optional<game_options> options_to_save(u32 match, Read read)
 		{
+			if (match != applied_match || restore)
+				return saved.options;
+			const auto now = read();
+			if (!now)
+				return saved.options;
 			if (restore_failed && !unchosen_options)
 				unchosen_options = now;
-			if (unchosen_options && *unchosen_options != now)
+			if (unchosen_options && *unchosen_options != *now)
 				options_chosen();
-			return !restore_failed;
+			return restore_failed ? saved.options : now;
+		}
+
+		void finish_restore(bool accepted)
+		{
+			restore.reset();
+			restore_failed = !accepted;
 		}
 		void options_chosen()
 		{
@@ -106,6 +115,9 @@ namespace pbd::practice_store
 		}
 
 	private:
+		bool restore_failed = false;
+		std::optional<game_options> unchosen_options;
+
 		void note_finished_writes();
 		void take_changes(profile current, std::optional<recordings> current_slots);
 		void write_changes(const std::string& when);

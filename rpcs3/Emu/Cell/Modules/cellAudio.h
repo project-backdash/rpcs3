@@ -1,4 +1,7 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
+
+#include "Emu/Audio/AudioOutput.h"
 
 #include "Emu/Memory/vm_ptr.h"
 #include "Emu/Cell/ErrorCodes.h"
@@ -241,6 +244,25 @@ struct cell_audio_config
 		audio_provider provider = audio_provider::none;
 	};
 
+	// Under emu_cfg_upd_m the last request owns the pending snapshot, even if it
+	// returns to the applied settings before the mixer consumes an earlier request.
+	static audio_backend_update queue_update(const raw_config& raw, raw_config& pending, const raw_config& next,
+		audio_backend_update queued, bool force_reset)
+	{
+		if (queued == audio_backend_update::NONE && !force_reset &&
+			raw.audio_device == next.audio_device &&
+			raw.desired_buffer_duration == next.desired_buffer_duration &&
+			raw.buffering_enabled == next.buffering_enabled &&
+			raw.time_stretching_threshold == next.time_stretching_threshold &&
+			raw.enable_time_stretching == next.enable_time_stretching &&
+			raw.convert_to_s16 == next.convert_to_s16 &&
+			raw.renderer == next.renderer &&
+			raw.dump_to_file == next.dump_to_file)
+			return audio_backend_update::NONE;
+		pending = next;
+		return raw.renderer != next.renderer ? audio_backend_update::ALL : audio_backend_update::PARAM;
+	}
+
 	raw_config new_raw{};
 	raw_config raw{};
 
@@ -323,7 +345,7 @@ private:
 	audio_resampler resampler{};
 
 	atomic_t<bool> backend_active = false;
-	atomic_t<bool> backend_device_changed = false;
+	audio_output::device_watch devices;
 	bool playing = false;
 
 	u64 update_timestamp = 0;
@@ -380,7 +402,7 @@ public:
 
 	bool device_changed()
 	{
-		return backend_device_changed.test_and_reset() && backend->DefaultDeviceChanged();
+		return devices.changed(*backend);
 	}
 
 	std::string_view get_backend_name() const

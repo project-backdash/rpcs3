@@ -3,6 +3,7 @@
 #include "Emu/PBD/platform/windows/pbd_game_host_visibility.h"
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
 #include "Emu/PBD/core/display/pbd_settings_launcher.h"
+#include "Emu/PBD/core/display/pbd_settings_signals.h"
 #include "Emu/PBD/core/session/pbd_output_gain.h"
 #include "Emu/PBD/platform/display/pbd_presentation_journal.h"
 #include "Emu/PBD/emulator/session/pbd_player_volume.h"
@@ -497,10 +498,33 @@ namespace pbd::game_host
 				ShowWindow(child, SW_SHOWNOACTIVATE);
 			return false;
 		}
-		SetWindowLongPtrW(child, GWL_STYLE, WS_POPUP | WS_CLIPSIBLINGS);
-		SetWindowLongPtrW(child, GWL_EXSTYLE, surface_ex_style(window_mode::over_launcher));
-		// On a top-level window this sets the owner.
-		SetWindowLongPtrW(child, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(request.parent));
+		const auto set = [child](int field, LONG_PTR value)
+		{
+			SetLastError(0);
+			return SetWindowLongPtrW(child, field, value) || !GetLastError();
+		};
+		// On a top-level window GWLP_HWNDPARENT sets the owner. Verify the hidden window before publishing the move.
+		if (!set(GWL_STYLE, popup_style) || !set(GWL_EXSTYLE, surface_ex_style(window_mode::over_launcher)) ||
+			!set(GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(request.parent)) ||
+			!owned_popup(request.parent, GetWindow(child, GW_OWNER), static_cast<DWORD>(GetWindowLongPtrW(child, GWL_STYLE)),
+				static_cast<DWORD>(GetWindowLongPtrW(child, GWL_EXSTYLE))))
+		{
+			game_host_log.error("The game window could not become an owned popup.");
+			if (GetWindow(child, GW_OWNER))
+				set(GWLP_HWNDPARENT, 0);
+			set(GWL_STYLE, WS_CHILD | WS_CLIPSIBLINGS);
+			set(GWL_EXSTYLE, surface_ex_style(window_mode::in_launcher));
+			SetParent(child, request.parent);
+			if (GetParent(child) == request.parent && (GetWindowLongPtrW(child, GWL_STYLE) & WS_CHILD))
+			{
+				resize(child);
+				if (shown)
+					ShowWindow(child, SW_SHOWNOACTIVATE);
+			}
+			else
+				game_host_log.error("The launcher child window could not be restored.");
+			return false;
+		}
 		mode.store(window_mode::over_launcher);
 		// The surface refresh runs only in the launcher window: one under way now would hold every sample of the check
 		// from here on. Following the launcher gives the window its full size back.
@@ -642,7 +666,7 @@ namespace pbd::game_host
 		const bool ready = presentation_ready();
 		const bool on_screen = !request.hosted || check.passed();
 		game_host_log.notice("Window visibility %s: ready=%d exists=%d visible=%d minimized=%d cloakKnown=%d cloaked=%d rect=%d,%d,%d,%d "
-		                     "clippedRect=%d,%d,%d,%d monitor=%d foreground=%d screen=%s %s",
+							 "clippedRect=%d,%d,%d,%d monitor=%d foreground=%d screen=%s %s",
 			action, ready, value.exists, value.visible, value.minimized, value.cloak_known, value.cloaked, observed.bounds.left, observed.bounds.top,
 			observed.bounds.right, observed.bounds.bottom, observed.clipped.left, observed.clipped.top, observed.clipped.right, observed.clipped.bottom,
 			value.on_screen, value.foreground, on_screen ? "passed" : "pending", observe_launcher_visibility(request.parent).describe());
@@ -788,16 +812,21 @@ namespace pbd::game_host
 		// An owned window takes the keyboard on a real show, once that cancels nothing. The repeats come with every focus,
 		// move and resize of the launcher; one handed back on each would take the activation in the middle of a drag by the
 		// launcher's frame. The launcher's activation is followed by foreground_event instead.
-		if (where == window_mode::over_launcher)
+		const bool popup = where == window_mode::over_launcher;
+		if (popup && !shown)
+			return;
+		if (raise_on_show(shown, foreground_within(request.parent), foreground_within(child),
+				popup && launcher_busy(), popup && mouse_button_down()))
 		{
-			if (shown)
-			{
-				hand_back_pending = true;
-				try_hand_back(child);
-			}
-		}
-		else if (shown && !foreground_within(request.parent) && !foreground_within(child))
 			come_to_front(child);
+			if (!popup)
+				return;
+		}
+		if (popup)
+		{
+			hand_back_pending = true;
+			try_hand_back(child);
+		}
 		else if (foreground_within(request.parent))
 		{
 			if (where == window_mode::separate)
@@ -878,9 +907,14 @@ namespace pbd::game_host
 		case WM_LBUTTONDOWN:
 		case WM_RBUTTONDOWN:
 		case WM_MBUTTONDOWN:
+		case WM_LBUTTONDBLCLK:
+		case WM_RBUTTONDBLCLK:
+		case WM_MBUTTONDBLCLK:
 			// The game keeps the mouse until the last button is up, also outside its window.
 			SetFocus(child);
 			SetCapture(child);
+			if (const auto down = pointer_down(message, pbd::settings_menu::showing().load()); down != message)
+				self->pointer(child, down, key, value);
 			self->pointer(child, message, key, value);
 			return 0;
 		case WM_LBUTTONUP:
@@ -891,9 +925,6 @@ namespace pbd::game_host
 			self->pointer(child, message, key, value);
 			return 0;
 		case WM_MOUSEMOVE:
-		case WM_LBUTTONDBLCLK:
-		case WM_RBUTTONDBLCLK:
-		case WM_MBUTTONDBLCLK:
 		case WM_MOUSEWHEEL: self->pointer(child, message, key, value); return 0;
 		default: break;
 		}

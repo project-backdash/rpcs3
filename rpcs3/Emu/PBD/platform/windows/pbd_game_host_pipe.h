@@ -28,12 +28,13 @@ namespace pbd::game_host
 		};
 
 		// `monitor_changed` runs on the thread of serve(). False when the pipe could not be made.
-		bool open(const wake_events& wait_for, std::function<void()> monitor_changed);
+		bool open(const wake_events& wait_for, std::function<void()> monitor_changed,
+			decltype(&CreateEventW) create_event = CreateEventW);
 		// Passes each request to `answer` until the game closes. Ends the process when the launcher's has ended.
 		void serve(const std::function<std::string_view(std::string_view)>& answer);
 
 	private:
-		os_handle m_pipe;
+		os_handle m_pipe, m_done;
 		wake_events m_events;
 		std::function<void()> m_monitor_changed;
 		bool m_error_logged = false;

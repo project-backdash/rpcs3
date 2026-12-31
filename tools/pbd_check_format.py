@@ -92,7 +92,8 @@ def main(argv=None):
     try:
         root = git(Path.cwd(), "rev-parse", "--show-toplevel").strip()
         version = run([args.clang_format, "--version"], root).stdout
-        if VERSION not in version:
+        match = re.search(r"\bclang-format version (\S+)", version)
+        if not match or match.group(1) != VERSION:
             print(f"clang-format {VERSION} is required, found: {version.strip() or 'none'}", file=sys.stderr)
             return 2
         if args.changed:

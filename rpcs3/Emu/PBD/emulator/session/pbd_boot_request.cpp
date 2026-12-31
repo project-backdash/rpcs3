@@ -93,7 +93,7 @@ namespace pbd::boot_request
 	{
 		try
 		{
-			if (const char* reason = state().failure)
+			if (const char* reason = state()->failure)
 				return reason;
 		}
 		catch (...)
@@ -107,11 +107,11 @@ namespace pbd::boot_request
 	{
 		if (bytes != movie_buffer_bytes)
 			return;
-		detail::direct_boot* boot = nullptr;
+		std::shared_ptr<detail::direct_boot> boot;
 		try
 		{
-			auto& s = state();
-			boot = &s;
+			boot = state();
+			auto& s = *boot;
 			if (!s.enabled || s.failure || cpu.get_name().find("CPamfDemuxer") == std::string::npos)
 				return;
 			std::lock_guard lock(s.mutex);
@@ -137,7 +137,7 @@ namespace pbd::boot_request
 		}
 		catch (...)
 		{
-			boot_failed(boot, "an error while noting the title movie's memory");
+			boot_failed(boot.get(), "an error while noting the title movie's memory");
 		}
 	}
 
@@ -145,11 +145,11 @@ namespace pbd::boot_request
 	{
 		if (bytes != movie_buffer_bytes)
 			return;
-		detail::direct_boot* boot = nullptr;
+		std::shared_ptr<detail::direct_boot> boot;
 		try
 		{
-			auto& s = state();
-			boot = &s;
+			boot = state();
+			auto& s = *boot;
 			if (!s.enabled || s.failure)
 				return;
 			std::lock_guard lock(s.mutex);
@@ -178,17 +178,17 @@ namespace pbd::boot_request
 		}
 		catch (...)
 		{
-			boot_failed(boot, "an error while noting the release of the title movie's memory");
+			boot_failed(boot.get(), "an error while noting the release of the title movie's memory");
 		}
 	}
 
 	void thread_exited(ppu_thread& ppu) noexcept
 	{
-		detail::direct_boot* boot = nullptr;
+		std::shared_ptr<detail::direct_boot> boot;
 		try
 		{
-			auto& s = state();
-			boot = &s;
+			boot = state();
+			auto& s = *boot;
 			if (!s.enabled || s.failure)
 				return;
 			std::lock_guard lock(s.mutex);
@@ -211,17 +211,17 @@ namespace pbd::boot_request
 		}
 		catch (...)
 		{
-			boot_failed(boot, "an error while noting the end of the title movie's thread");
+			boot_failed(boot.get(), "an error while noting the end of the title movie's thread");
 		}
 	}
 
 	bool event(ppu_thread& ppu, u32 address) noexcept
 	{
-		detail::direct_boot* boot = nullptr;
+		std::shared_ptr<detail::direct_boot> boot;
 		try
 		{
-			auto& s = state();
-			boot = &s;
+			boot = state();
+			auto& s = *boot;
 			if (!s.enabled)
 				return true;
 			if (s.failure)
@@ -241,7 +241,7 @@ namespace pbd::boot_request
 		}
 		catch (...)
 		{
-			boot_failed(boot, "an error in a step of the boot");
+			boot_failed(boot.get(), "an error in a step of the boot");
 			return false;
 		}
 	}

@@ -23,7 +23,7 @@ namespace rsx::overlays::pbd_ui
 	{
 		namespace at = pbd::set_notices::layout;
 		layer out;
-		out.rect(layer::b_under, rgb(0x050203, .68f), 0.f, 0.f, 1280.f, 720.f);
+		out.shade(layer::b_under, rgb(0x050203, .68f));
 		if (const auto* word = notices::picture(pbd::notice_art::picture::new_challenger))
 			out.image(layer::b_bars, word, white, at::challenger_art_x, at::challenger_art_y, at::challenger_art_x + at::challenger_art_w,
 				at::challenger_art_y + at::challenger_art_h);

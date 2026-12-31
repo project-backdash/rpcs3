@@ -74,6 +74,9 @@ namespace pbd::practice::dummy_move
 		u32 hits = 0, blocks = 0;
 		// The first frame the dummy can act on after the latest contact, and the frame that reading was taken on.
 		std::optional<u32> earliest, read;
+		// The same frame for a reaction that ends crouching. The game's reading covers only one that ends standing, so this
+		// comes from the reaction's move data and stays until the next contact.
+		std::optional<u32> crouch_free;
 		void applied(u32 counter, bool guard)
 		{
 			if (previous == counter)
@@ -82,6 +85,16 @@ namespace pbd::practice::dummy_move
 			++(guard ? blocks : hits);
 			earliest.reset();
 			read.reset();
+			crouch_free.reset();
+		}
+		// The move data of the contact made on frame `contact`. The attacker's next move replaces it, often before the dummy
+		// is free. True when it tells something new.
+		bool crouch_reaction(u32 contact, u32 free)
+		{
+			if (previous != contact || free <= contact || crouch_free == free)
+				return false;
+			crouch_free = free;
+			return true;
 		}
 		// The game's reading on frame `counter`; a reading from the contact's own frame belongs to the interrupted
 		// move.
@@ -93,10 +106,10 @@ namespace pbd::practice::dummy_move
 			read = counter;
 		}
 		// Whether the word chosen after frame `counter` reaches a frame the dummy can act on; only a reading of the
-		// last frame counts.
+		// last frame counts, while a crouching reaction's frame is known ahead.
 		bool free_next(u32 counter) const
 		{
-			return read == counter && earliest && counter + 1 >= *earliest;
+			return (read == counter && earliest && counter + 1 >= *earliest) || (crouch_free && counter + 1 >= *crouch_free);
 		}
 		std::array<u32, 2> take()
 		{

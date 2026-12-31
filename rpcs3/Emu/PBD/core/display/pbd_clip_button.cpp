@@ -97,6 +97,18 @@ namespace pbd::clips
 		return false;
 	}
 
+	bool home_opens_menu(const pad_button& choice, const controllers::layout& defaults, const controllers::layout& taught, bool versus, bool available)
+	{
+		if (versus || !available)
+			return !versus;
+		if (choice.source == pad_source::home)
+			return false;
+		if (choice.source != pad_source::raw)
+			return true;
+		const auto jobs = jobs_of(defaults, taught, choice.index);
+		return !(jobs & controllers::bit(controllers::home)) || reaches_select_or_start(jobs, versus);
+	}
+
 	std::string prompt_name(const pad_button& choice, const pad_buttons& pad, const controllers::layout& defaults,
 		const controllers::layout& taught, bool versus)
 	{

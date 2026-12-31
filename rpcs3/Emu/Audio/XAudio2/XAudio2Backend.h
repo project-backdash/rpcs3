@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
 #ifndef _WIN32
@@ -5,6 +6,7 @@
 #endif
 
 #include "Emu/Audio/AudioBackend.h"
+#include "Emu/Audio/AudioOutput.h"
 
 #include <initguid.h>
 #include <xaudio2.h>
@@ -26,6 +28,7 @@ public:
 
 	bool Open(std::string_view dev_id, AudioFreq freq, AudioSampleSize sample_size, AudioChannelCnt ch_cnt, audio_channel_layout layout) override;
 	void Close() override;
+	void SetWriteCallback(std::function<u32(u32, void*)> cb) override;
 
 	f64 GetCallbackFrameLen() override;
 
@@ -44,6 +47,7 @@ private:
 	std::array<u8, sizeof(float) * static_cast<u32>(AudioChannelCnt::SURROUND_7_1)> m_last_sample{};
 
 	atomic_t<bool> m_reset_req = false;
+	audio_output::voice_submissions m_submissions;
 
 	// XAudio voice callbacks
 	void OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept override;
@@ -52,7 +56,7 @@ private:
 	void OnBufferStart(void* /* pBufferContext */) noexcept override {}
 	void OnBufferEnd(void* /* pBufferContext*/) noexcept override {}
 	void OnLoopEnd(void* /* pBufferContext */) noexcept override {}
-	void OnVoiceError(void* /* pBufferContext */, HRESULT /* Error */) noexcept override {}
+	void OnVoiceError(void* /* pBufferContext */, HRESULT /* Error */) noexcept override { m_reset_req = true; }
 
 	// XAudio engine callbacks
 	void OnProcessingPassStart() noexcept override {};

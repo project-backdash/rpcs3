@@ -10,6 +10,8 @@ namespace pbd::match_summary
 	class append_file
 	{
 		fs::file m_file;
+		std::filesystem::path m_path;
+		bool m_broken = false; // a write stopped inside its line
 
 	public:
 		bool append(const std::filesystem::path& path, const std::string& text) noexcept;

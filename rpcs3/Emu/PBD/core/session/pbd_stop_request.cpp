@@ -2,6 +2,7 @@
 
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 
+#include <mutex>
 #include <system_error>
 #include <utility>
 
@@ -14,7 +15,7 @@ namespace pbd::stop_request
 			none,    // no boot with PBD_STOP_FILE has started
 			loading, // a boot is on the main thread's stack: its own checks answer STOP
 			watch,   // the boot returned: the boot watch answers STOP
-			session, // the session's reader answers STOP; the boot watch has retired
+			session, // the session answers STOP, even if the shell timer reads the file
 			ended,   // the boot watch took STOP and the run is ending
 		};
 
@@ -25,6 +26,8 @@ namespace pbd::stop_request
 			// The command-line shell's start for its main-thread timer, which looks with watch_step until it retires. A start
 			// from another thread must post to the timer's thread.
 			std::atomic<void (*)()> watch_starter{nullptr};
+			std::mutex poll_mutex;
+			session_file* poll = nullptr;
 		};
 
 		hand_over_state shared;
@@ -39,7 +42,7 @@ namespace pbd::stop_request
 	{
 		const auto file = configuration::current().path("PBD_STOP_FILE");
 		std::error_code error;
-		return !file.empty() && std::filesystem::exists(file, error);
+		return !file.empty() && std::filesystem::is_regular_file(file, error);
 	}
 
 	std::atomic<void (*)()>& watch_starter() noexcept
@@ -92,12 +95,48 @@ namespace pbd::stop_request
 			m_written.store(true, std::memory_order_release);
 	}
 
+	session_poll::session_poll(session_file& file)
+		: m_file(file)
+	{
+		{
+			std::lock_guard lock(shared.poll_mutex);
+			shared.poll = &file;
+		}
+		if (const auto start = watch_starter().load())
+		{
+			try
+			{
+				start();
+			}
+			catch (...)
+			{
+				// The record writer also polls between writes.
+			}
+		}
+	}
+
+	session_poll::~session_poll()
+	{
+		std::lock_guard lock(shared.poll_mutex);
+		if (shared.poll == &m_file)
+			shared.poll = nullptr;
+	}
+
 	watch_action watch_step(bool stopped, bool stopping)
 	{
 		const auto state = holder().load();
 		// Never tear down fixed objects from a callback reentered during their construction.
 		if (state == owner::loading)
 			return watch_action::wait;
+		if (state == owner::session || state == owner::none)
+		{
+			// The writer may start before the first boundary names the file.
+			std::lock_guard lock(shared.poll_mutex);
+			if (!shared.poll)
+				return watch_action::retire;
+			shared.poll->look();
+			return watch_action::wait;
+		}
 		if (state != owner::watch)
 			return watch_action::retire;
 		if (!requested())

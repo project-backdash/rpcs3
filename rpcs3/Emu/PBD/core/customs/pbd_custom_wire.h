@@ -3,7 +3,8 @@
 #include "Emu/PBD/core/customs/pbd_custom_look.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 
-#include <string>
+#include <span>
+#include <string_view>
 #include <vector>
 
 // Transport validation preserves the agreed bytes; catalogue validation happens only when preparing the player card.
@@ -35,12 +36,14 @@ namespace pbd::custom_wire
 	// Each block is a multiple of three bytes, so canonical base64 has no padding or unused bits.
 	std::optional<std::vector<u8>> read_table(std::string_view text);
 	std::vector<u8> table_field(const json* value);
+	std::optional<drawn> resolve(u32 slot, std::span<const u8> table, u32 row);
 	std::optional<drawn> resolve(const pick& value, u32 row);
-	// A fighter's numbered cards come only from its own table. Ambiguous rows or slots are omitted.
-	std::array<std::optional<look>, slot_count> choices(const std::vector<u8>& table, u32 fighter);
-	std::string hex(const bytes& value);
+	// The second ten hold Panda's looks where Kuma has the same slot number. The two share a fighter in the game.
+	// All other slot conflicts and ambiguous rows are omitted.
+	std::array<std::optional<look>, 2 * slot_count> choices(const std::vector<u8>& table, u32 fighter);
 	json drawn_json(const drawn& value);
-	std::optional<drawn> read_drawn(const json* value, u32 row);
+	// Local picture and Customize requests omit the expected row and accept any selectable row.
+	std::optional<drawn> read_drawn(const json* value, std::optional<u32> row);
 	bool capsule_matches(const json& capsule, const std::array<u32, 2>& rows, const pair& expected);
 	bool capsule_matches_tables(const json& capsule, const std::array<std::vector<u8>, 2>& tables);
 } // namespace pbd::custom_wire

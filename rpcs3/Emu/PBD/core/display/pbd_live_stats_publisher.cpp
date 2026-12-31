@@ -1,5 +1,7 @@
 #include "Emu/PBD/core/display/pbd_live_stats_publisher.h"
 
+#include <bit>
+
 namespace pbd::live_stats
 {
 	bool fight_pace::observe(std::uint32_t frame, std::uint64_t now_us, bool fighting) noexcept
@@ -68,23 +70,38 @@ namespace pbd::live_stats
 		m_block->leave_hold_ms.store(hold_ms, r);
 	}
 
-	void publisher::remote_boundary(std::uint32_t boundary) noexcept
+	void publisher::remote_boundary(std::uint32_t boundary, std::uint32_t first, std::uint32_t aligned) noexcept
 	{
-		if (m_remote_seen && boundary > m_remote_last)
-		{
-			const std::uint32_t gap = (std::min)(boundary - m_remote_last - 1, 60u);
-			m_loss_missed += gap;
-			m_loss_total += gap + 1;
-			if (m_loss_total >= 300)
-			{
-				m_block->loss_permille.store(sat32(m_loss_missed * 1000ull / m_loss_total), r);
-				m_loss_missed = m_loss_total = 0;
-			}
-		}
-		if (!m_remote_seen || boundary > m_remote_last)
+		constexpr std::uint32_t settle = 64;
+		if (!m_remote_seen)
 		{
 			m_remote_last = boundary;
 			m_remote_seen = true;
+			return;
+		}
+		if (boundary <= m_remote_last)
+		{
+			if (const auto late = m_remote_last - boundary; late < settle)
+				m_remote_window |= std::uint64_t{1} << late;
+			return;
+		}
+		const std::uint32_t step = boundary - m_remote_last, settled = (std::min)(step, settle);
+		m_loss_total += settled - static_cast<std::uint32_t>(std::popcount(m_skipped >> (settle - settled)));
+		m_loss_missed += settled - static_cast<std::uint32_t>(std::popcount((m_remote_window | m_skipped) >> (settle - settled)));
+		m_remote_window = (step < settle ? m_remote_window << step : 0) | 1;
+		m_skipped = step < settle ? m_skipped << step : 0;
+		// The waiting peer advertised first - 1, then resumed at aligned. Neither loss nor delivery occurred in between.
+		if (first < aligned && boundary >= aligned && m_remote_last < aligned && boundary - aligned < settle - 1)
+		{
+			const auto oldest = (std::min)(boundary - first, settle - 1);
+			m_skipped |= (~std::uint64_t{0} >> (settle - 1 - oldest)) &
+				(~std::uint64_t{0} << (boundary - aligned + 1));
+		}
+		m_remote_last = boundary;
+		if (m_loss_total >= 300)
+		{
+			m_block->loss_permille.store(sat32(m_loss_missed * 1000ull / m_loss_total), r);
+			m_loss_missed = m_loss_total = 0;
 		}
 	}
 

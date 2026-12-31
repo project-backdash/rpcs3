@@ -1,6 +1,8 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/PBD/emulator/customs/pbd_custom_editor.h"
+#include "Emu/PBD/emulator/game/pbd_savedata.h"
 #include "Emu/System.h"
 #include "Emu/VFS.h"
 #include "Emu/IdManager.h"
@@ -370,12 +372,12 @@ static error_code select_and_delete(ppu_thread& ppu)
 
 		if (return_code == CELL_MSGDIALOG_BUTTON_YES)
 		{
-			// Remove directory
-			const std::string path = base_dir + save_entries[selected].escaped;
-			fs::remove_all(path);
+			if (!pbd::savedata::remove_selected(save_entries, selected, [&](const auto& entry)
+				{
+					return fs::remove_all(base_dir + entry.escaped);
+				}))
+				return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
 
-			// Remove entry from the list and reset the selection
-			save_entries.erase(save_entries.cbegin() + selected);
 			selected = -1;
 
 			// Reset the focused index if the new list is empty
@@ -721,7 +723,8 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 	const u64 op_start_time = get_guest_system_time();
 
 	// PBD: a look the player tries on in the game's shop must not reach the game's own save. Loading is not affected.
-	if (pbd::custom_editor::blocks_saves(static_cast<u64>(Emu.GetEmulationIdentifier())) &&
+	const bool read_only = pbd::custom_editor::blocks_saves(static_cast<u64>(Emu.GetEmulationIdentifier()));
+	if (read_only &&
 		operation != SAVEDATA_OP_AUTO_LOAD && operation != SAVEDATA_OP_LIST_AUTO_LOAD &&
 		operation != SAVEDATA_OP_LIST_LOAD && operation != SAVEDATA_OP_FIXED_LOAD)
 		return CELL_SAVEDATA_ERROR_BUSY;
@@ -1211,7 +1214,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 		const auto delete_save = [&]()
 		{
-			const SaveDataEntry& entry = ::at32(save_entries, selected);
+			const SaveDataEntry& entry = selected == -1 ? save_entry : ::at32(save_entries, selected);
 			strcpy_trunc(doneGet->dirName, entry.dirName);
 			doneGet->hddFreeSizeKB = 40 * 1024 * 1024 - 256; // Read explanation in cellHddGameCheck
 			doneGet->excResult     = CELL_OK;
@@ -1220,7 +1223,9 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 			const std::string old_path = base_dir + ".backup_" + entry.escaped + "/";
 			const std::string del_path = base_dir + entry.escaped + "/";
 
-			const fs::dir _dir(del_path);
+			// A fixed deletion can name a missing slot. Report it through funcDone without touching the disk.
+			const fs::dir _dir = selected == -1 ? fs::dir{} : fs::dir(del_path);
+			const bool missing = selected == -1 || (!_dir && fs::g_tls_error == fs::error::noent);
 			u64 size_bytes = 0;
 
 			for (auto&& file : _dir)
@@ -1233,24 +1238,16 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 			doneGet->sizeKB = ::narrow<s32>(size_bytes / 1024);
 
-			if (_dir)
+			const u32 status = savedata_callback::delete_result(!!_dir, missing, [&]
 			{
-				// Remove old backup
+				// Remove old backup, then remove savedata by renaming.
 				fs::remove_all(old_path);
-
-				// Remove savedata by renaming
 				if (!vfs::host::rename(del_path, old_path, &g_mp_sys_dev_hdd0, false))
-				{
-					fmt::throw_exception("Failed to move directory %s (%s)", del_path, fs::g_tls_error);
-				}
-
-				// Cleanup
+					return false;
 				fs::remove_all(old_path);
-			}
-			else
-			{
-				doneGet->excResult = CELL_SAVEDATA_ERROR_NODATA;
-			}
+				return true;
+			});
+			doneGet->excResult = status;
 
 			std::memset(result.get_ptr(), 0, ::offset32(&CellSaveDataCBResult::userdata));
 
@@ -1261,6 +1258,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 			}
 
 			funcDone(ppu, result, doneGet);
+			return status == CELL_OK;
 		};
 
 		while (funcList)
@@ -1338,7 +1336,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 			if (operation == SAVEDATA_OP_LIST_DELETE)
 			{
-				delete_save();
+				const bool removed = delete_save();
 
 				if (const s32 res = result->result; res != CELL_SAVEDATA_CBRESULT_OK_NEXT)
 				{
@@ -1353,7 +1351,8 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 				}
 
 				// CELL_SAVEDATA_CBRESULT_OK_NEXT expected
-				save_entries.erase(save_entries.cbegin() + selected);
+				if (removed)
+					save_entries.erase(save_entries.cbegin() + selected);
 				focused = save_entries.empty() ? -1 : selected;
 				selected = -1;
 				continue;
@@ -1713,6 +1712,9 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 			return display_callback_result_error_message(ppu, *result, errDialog);
 		}
 
+		if (savedata_callback::blocked(read_only, !!statSet->setParam, CELL_SAVEDATA_FILEOP_READ))
+			return CELL_SAVEDATA_ERROR_BUSY;
+
 		if (statSet->setParam)
 		{
 			if (statSet->setParam->attribute > CELL_SAVEDATA_ATTR_NODUPLICATE)
@@ -1833,8 +1835,12 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 		}
 	}
 
+	// A load can request a new slot even before its first file callback.
+	if (read_only && !psf.empty() && save_entry.isNew)
+		return CELL_SAVEDATA_ERROR_BUSY;
+
 	// Create save directory if necessary
-	if (!psf.empty() && save_entry.isNew && !fs::create_dir(dir_path) && fs::g_tls_error != fs::error::exist)
+	if (!psf.empty() && save_entry.isNew && !pbd::savedata::create_slot(dir_path, new_path, old_path, fs::is_dir))
 	{
 		cellSaveData.warning("savedata_op(): failed to create %s (%s)", dir_path, fs::g_tls_error);
 		return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
@@ -1844,22 +1850,16 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 	std::map<std::string, std::pair<s64, s64>> all_times;
 	std::map<std::string, fs::file> all_files;
 
-	// First, preload all files (TODO: beware of possible lag, although it should be insignificant)
-	for (auto&& entry : fs::dir(dir_path))
-	{
-		if (!recreated && !entry.is_directory)
+	if (!recreated && !pbd::savedata::preload(dir_path, fs::dir(dir_path),
+		[](const auto& name) { return !check_filename(vfs::unescape(name), false, true); },
+		[&](const auto& entry, auto bytes)
 		{
-			// Read file into a vector and make a memory file
-			entry.name = vfs::unescape(entry.name);
-
-			if (check_filename(entry.name, false, true))
-			{
-				continue;
-			}
-
-			all_times.emplace(entry.name, std::make_pair(entry.atime, entry.mtime));
-			all_files.emplace(std::move(entry.name), fs::make_stream(fs::file(dir_path + entry.name).to_vector<uchar>()));
-		}
+			const auto name = vfs::unescape(entry.name);
+			all_times.emplace(name, std::make_pair(entry.atime, entry.mtime));
+			all_files.emplace(name, fs::make_stream(std::move(bytes)));
+		}))
+	{
+		return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
 	}
 
 	fileGet->excSize = 0;
@@ -1961,6 +1961,12 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 		}
 
 		// TODO: Show progress if it's not an auto load/save
+
+		if (savedata_callback::blocked(read_only, false, fileSet->fileOperation))
+		{
+			savedata_result = CELL_SAVEDATA_ERROR_BUSY;
+			break;
+		}
 
 		if (fileSet->fileOperation != CELL_SAVEDATA_FILEOP_DELETE)
 		{
@@ -2212,73 +2218,61 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 	// Write PARAM.SFO and savedata
 	if (!psf.empty() && has_modified)
 	{
-		// First, create temporary directory
-		if (fs::create_dir(new_path) || fs::g_tls_error == fs::error::exist)
+		const auto stage = [&]
 		{
-			fs::remove_all(new_path, false);
-		}
-		else
-		{
-			fmt::throw_exception("Failed to create directory %s (%s)", new_path, fs::g_tls_error);
-		}
+			// Add file list per FS order to PARAM.SFO
+			const std::string final_blist = fmt::merge(blist, "/");
+			psf::assign(psf, "RPCS3_BLIST", psf::string(utils::align(::size32(final_blist) + 1, 4), final_blist));
 
-		// add file list per FS order to PARAM.SFO
-		std::string final_blist;
-		final_blist = fmt::merge(blist, "/");
-		psf::assign(psf, "RPCS3_BLIST", psf::string(utils::align(::size32(final_blist) + 1, 4), final_blist));
+			// Write all files in the temporary directory. A short write or a delayed disk error must leave the live set alone.
+			auto& fsfo = all_files["PARAM.SFO"];
+			fsfo = fs::make_stream<std::vector<uchar>>();
+			fsfo.write(psf::save_object(psf));
 
-		// Write all files in temporary directory
-		auto& fsfo = all_files["PARAM.SFO"];
-		fsfo = fs::make_stream<std::vector<uchar>>();
-		fsfo.write(psf::save_object(psf));
-
-		for (auto&& pair : all_files)
-		{
-			if (auto file = pair.second.release())
+			for (auto& [name, stream] : all_files)
 			{
-				auto&& fvec = static_cast<fs::container_stream<std::vector<uchar>>&>(*file);
-#ifdef _WIN32
-				fs::pending_file f(new_path + vfs::escape(pair.first));
-				f.file.write(fvec.obj);
-				ensure(f.commit());
-#else
-				ensure(fs::write_file(new_path + vfs::escape(pair.first), fs::rewrite, fvec.obj));
-#endif
+				auto file = stream.release();
+				if (!file)
+				{
+					fs::g_tls_error = fs::error::inval;
+					return false;
+				}
+
+				const auto& data = static_cast<const fs::container_stream<std::vector<uchar>>&>(*file).obj;
+				const auto path = new_path + vfs::escape(name);
+				fs::file out(path, fs::write_new);
+				if (!pbd::savedata::write(out, data))
+				{
+					cellSaveData.error("savedata_op(): Failed to open, write, sync or close '%s' (%s)", path, fs::g_tls_error);
+					return false;
+				}
 			}
-		}
 
-		for (auto&& pair : all_times)
+			for (const auto& pair : all_times)
+			{
+				// Restore atime/mtime for files which have not been modified
+				fs::utime(new_path + vfs::escape(pair.first), pair.second.first, pair.second.second);
+			}
+			return true;
+		};
+
+		const auto move = [](const std::string& from, const std::string& to)
 		{
-			// Restore atime/mtime for files which have not been modified
-			fs::utime(new_path + vfs::escape(pair.first), pair.second.first, pair.second.second);
-		}
+			return vfs::host::rename(from, to, &g_mp_sys_dev_hdd0, false);
+		};
 
-		// Remove old backup
-		fs::remove_all(old_path);
-		fs::sync(new_path);
-
-#ifndef _WIN32
-		if (fs::g_tls_error != fs::error::ok)
+		using save_result = pbd::savedata::result;
+		const auto outcome = pbd::savedata::publish(!savedata_result, dir_path, new_path, old_path, stage, move);
+		if (outcome == save_result::unchanged)
 		{
-			cellSaveData.warning("savedata_op(): Failed to sync filesystem of '%s' (%s)", new_path, fs::g_tls_error);
+			cellSaveData.warning("savedata_op(): Discarded incomplete changes to '%s' after a guest error", dir_path);
 		}
-#endif
-
-		// Backup old savedata
-		if (!vfs::host::rename(dir_path, old_path, &g_mp_sys_dev_hdd0, false))
+		else if (outcome != save_result::saved)
 		{
-			fmt::throw_exception("Failed to move directory %s (%s)", dir_path, fs::g_tls_error);
+			const auto error = fs::g_tls_error;
+			cellSaveData.error("savedata_op(): Could not save '%s' (%s). Previous data kept at '%s'", dir_path, error, outcome == save_result::backup ? old_path : dir_path);
+			savedata_result = error == fs::error::nospace ? CELL_SAVEDATA_ERROR_NOSPACE : CELL_SAVEDATA_ERROR_ACCESS_ERROR;
 		}
-
-		// Commit new savedata
-		if (!vfs::host::rename(new_path, dir_path, &g_mp_sys_dev_hdd0, false))
-		{
-			// TODO: handle the case when only commit failed at the next save load
-			fmt::throw_exception("Failed to move directory %s (%s)", new_path, fs::g_tls_error);
-		}
-
-		// Remove backup again (TODO: may be changed to persistent backup implementation)
-		fs::remove_all(old_path);
 	}
 
 	if (show_auto_indicator)

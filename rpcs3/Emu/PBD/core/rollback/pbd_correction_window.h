@@ -3,6 +3,7 @@
 // Where a correction stands. It goes back from a boundary to the start of an earlier tick and runs the ticks in between
 // again: those are its window. The restore of the memory, the inputs and the records belong to others, which ask here.
 
+#include <cassert>
 #include <cstdint>
 
 namespace pbd::rollback
@@ -14,6 +15,7 @@ namespace pbd::rollback
 		// of them has arrived, because that boundary runs in lockstep.
 		void aim(std::uint32_t at, std::uint32_t depth, bool all_known) noexcept
 		{
+			assert(depth <= at);
 			m_at = at;
 			m_depth = depth;
 			m_all_known = all_known;

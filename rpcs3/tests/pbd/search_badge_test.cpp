@@ -1,6 +1,7 @@
 #include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/match/pbd_search_badge.h"
+#include "Emu/PBD/core/match/pbd_notice_art.h"
 
 #include <chrono>
 #include <filesystem>
@@ -76,7 +77,7 @@ PBD_TEST(PbdSearchBadge, PollReadsNewFilesAndKeepsTheNewestGeneration)
 	using namespace pbd::search_badge;
 	const pbd::test::temporary_directory scratch;
 	const auto file = scratch.path / "search.pbd";
-	// Each write gets its own write time, as each launcher publish (a new file renamed over the old) does.
+	// Give each replacement a distinct write time until the final two share a stamp.
 	const auto base = std::filesystem::file_time_type::clock::now();
 	int writes = 0;
 	const auto write = [&](const std::string& text)
@@ -87,22 +88,48 @@ PBD_TEST(PbdSearchBadge, PollReadsNewFilesAndKeepsTheNewestGeneration)
 	reader from;
 	from.file = file;
 	std::chrono::steady_clock::time_point now{};
-	publish({});
-	check(poll(from, now).empty() && !load().active); // no file yet
+	check(poll(from, now).empty() && !from.shown.active); // no file yet
 	write("PBD-SEARCH-1\ngeneration=5\nactive=1\nmode=ranked\nstarted=42\n");
-	check(poll(from, now).empty() && !load().active); // within 250 ms of the last read
+	check(poll(from, now).empty() && !from.shown.active); // within 250 ms of the last read
 	now += std::chrono::milliseconds(250);
-	check(poll(from, now).empty() && load().active && load().mode == search_mode::ranked && load().started_ms == 42);
+	check(poll(from, now).empty() && from.shown.active && from.shown.mode == search_mode::ranked && from.shown.started_ms == 42);
 	write("PBD-SEARCH-1\ngeneration=4\nactive=0\n");
 	now += std::chrono::milliseconds(250);
-	check(poll(from, now).empty() && load().active); // an older generation never replaces a newer one
+	check(poll(from, now).empty() && from.shown.active); // an older generation never replaces a newer one
 	write("broken");
 	now += std::chrono::milliseconds(250);
 	check(poll(from, now) == "bad_header");
 	now += std::chrono::milliseconds(250);
-	check(poll(from, now).empty() && load().active); // logged once
+	check(poll(from, now).empty() && from.shown.active); // logged once
 	write("PBD-SEARCH-1\ngeneration=6\nactive=0\n");
 	now += std::chrono::milliseconds(250);
-	check(poll(from, now).empty() && !load().active);
+	check(poll(from, now).empty() && !from.shown.active);
+	write("PBD-SEARCH-1\ngeneration=7\nactive=1\nmode=quick\nstarted=77\n");
+	now += std::chrono::milliseconds(250);
+	check(poll(from, now).empty() && from.shown.active && from.shown.generation == 7);
+	const auto stamp = std::filesystem::last_write_time(file);
+	write("PBD-SEARCH-1\ngeneration=8\nactive=0\n");
+	std::filesystem::last_write_time(file, stamp);
+	now += std::chrono::milliseconds(250);
+	check(poll(from, now).empty() && from.shown.active);
+	now += std::chrono::milliseconds(750);
+	check(poll(from, now).empty() && !from.shown.active && from.shown.generation == 8);
+}
+
+PBD_TEST(PbdSearchBadge, OnlyTheRequestingSessionPublishesACompletedRead)
+{
+	using namespace pbd::search_badge;
+	const pbd::test::temporary_directory scratch;
+	auto from = std::make_shared<reader>();
+	from->file = scratch.path / "search.pbd";
+	std::ofstream(from->file) << "PBD-SEARCH-1\ngeneration=5\nactive=1\nmode=ranked\nstarted=42\n";
+	pbd::notice_art::cache cache;
+	cache.start({}, {}, {}, true);
+	publish({});
+	const auto now = std::chrono::steady_clock::now();
+	check(cache.poll_search(from, now).empty() && !load().active);
+	cache.idle_wait()();
+	check(!load().active, "a late read cannot publish into a new session");
+	check(cache.poll_search(from, now).empty() && load().active && load().generation == 5);
 	publish({});
 }

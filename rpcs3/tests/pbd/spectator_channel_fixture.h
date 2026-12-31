@@ -82,15 +82,19 @@ namespace watch_fixture
 			return {};
 		return out;
 	}
+	struct latched_words
+	{
+		u64 raw = 0, effective = 0, held = 0, rising = 0;
+	};
 	struct port
 	{
-		bool injected = true, posted = true, stored_held_read = true, stored_rising_read = true;
-		u32 injected_r3 = 0, stored_held = 0, stored_rising = 0;
-		u64 raw = 0, effective = 0, held = 0, rising = 0;
+		bool posted = true;
+		std::optional<u32> injected_r3 = 0, stored_held = 0, stored_rising = 0;
+		std::optional<latched_words> latched = latched_words{};
 	};
 	struct row
 	{
-		bool entry_seen = true, completed = true, before_read = true, after_read = true;
+		bool entry_seen = true, completed = true, before_read = true;
 		const char* failure = nullptr;
 		const char* soft = nullptr;
 		std::array<port, 2> ports{};
@@ -103,6 +107,14 @@ namespace watch_fixture
 		u32 controls = 0;
 		explicit sample_document(bool in_game = false, std::optional<manifest> selected = {}, bool background = false)
 			: input(directory, selected.value_or(identity(in_game)), background) {}
+		bool finish(u32 boundary, bool draw = false)
+		{
+			const auto rounds = static_cast<std::int32_t>(input.identity().rounds);
+			local_channel::final_score score{{rounds, draw ? rounds : 0}, std::nullopt};
+			if (!draw)
+				score.side = 0;
+			return input.finish_game(boundary, local_channel::exit_state::left_battle, score);
+		}
 		void write(const std::string& name, const std::string& text)
 		{
 			std::ofstream out(directory / name, std::ios::binary);
@@ -110,13 +122,23 @@ namespace watch_fixture
 			out.close();
 			check(out);
 		}
-		bool control(const std::string& tail, bool valid = true, const pbd::rematch::options* actual = nullptr)
+		void queue_control(const std::string& tail)
 		{
 			++controls;
 			write("spectator-control-" + std::to_string(controls) + ".json",
 				"{\"schema\":\"pbd-spectator-control-1\",\"generation\":\"123\",\"bindingDigest\":\"" + hex(identity().binding) +
 					"\",\"serial\":" + std::to_string(controls) + "," + tail + "}");
-			const auto result = input.poll_control(actual);
+		}
+		bool control(const std::string& tail, bool valid = true, const pbd::rematch::options* actual = nullptr)
+		{
+			queue_control(tail);
+			const auto result = input.poll_control([actual](pbd::rematch::options& out)
+				{
+					if (!actual)
+						return false;
+					out = *actual;
+					return true;
+				});
 			check(result == valid);
 			return result;
 		}
@@ -192,9 +214,9 @@ namespace watch_fixture
 		{
 			row result;
 			result.ports[0].injected_r3 = 0x40;
-			result.ports[0].raw = result.ports[0].effective = 0x40;
+			result.ports[0].latched->raw = result.ports[0].latched->effective = 0x40;
 			result.ports[1].injected_r3 = 0x20;
-			result.ports[1].raw = result.ports[1].effective = 0x20;
+			result.ports[1].latched->raw = result.ports[1].latched->effective = 0x20;
 			return result;
 		}
 		void play(u32 boundary, bool expose = false, picks applied = {17, 12, 32})
@@ -295,14 +317,17 @@ namespace watch_fixture
 			{"throwBreakLookahead", pbd::throw_break::record_json(lookahead)}});
 	}
 
-	inline std::string paired_fixture(u32 variant)
+	inline std::string paired_fixture(u32 variant, u32 base = 0)
 	{
 		using pbd::json::serialize;
 		const auto m = identity();
 		const u32 source = 440 + 103 * variant, origin = source - 5 - variant, first = source + 1 - origin;
 		const u32 game = 2 + variant, segment = 4 + variant, input_segment = segment + variant;
-		const auto left = paired_capsule(m, 13 + variant, source, segment);
-		const auto right = paired_capsule(m, 21 + variant, source, segment);
+		auto left = paired_capsule(m, 13 + variant, source, segment);
+		auto right = paired_capsule(m, 21 + variant, source, segment);
+		if (base)
+			for (auto* capsule : {&left, &right})
+				capsule->fields.emplace_back("segmentBase", value::number(base));
 		const auto envelope = [&](const value& capsule, u32 generation, char identity_digit)
 		{
 			const auto text = serialize(value::object({{"schema", value::string("pbd-game-start-capsule-envelope-1")},

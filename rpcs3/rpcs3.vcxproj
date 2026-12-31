@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified by Project Backdash, 2026-12-10 to 2026-12-29. -->
 <Project DefaultTargets="Build" ToolsVersion="14.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Release|x64">
@@ -108,7 +109,8 @@
     </ResourceCompile>
     <PostBuildEvent Condition="'$(SKIP_RPCS3_EXE)' == ''">
       <Command>
-        $(QTDIR)\bin\windeployqt6 --no-compiler-runtime --no-opengl-sw --no-patchqt --no-quick --no-system-d3d-compiler --no-system-dxc-compiler --no-quick-import --plugindir "$(TargetDir)qt6\plugins" --translationdir "$(TargetDir)qt6\translations" --release "$(TargetPath)"
+        "$(QTDIR)\bin\windeployqt.exe" --no-compiler-runtime --no-opengl-sw --no-patchqt --no-quick --no-system-d3d-compiler --no-system-dxc-compiler --no-quick-import --plugindir "$(TargetDir)qt6\plugins" --translationdir "$(TargetDir)qt6\translations" --release "$(TargetPath)"
+        if errorlevel 1 exit /b %errorlevel%
         if not exist "$(TargetDir)fonts" mkdir "$(TargetDir)fonts"
         xcopy /y /d /i "$(ProjectDir)Emu\RSX\Overlays\PbdFonts\*" "$(TargetDir)fonts"
       </Command>
@@ -169,7 +171,8 @@
     </ResourceCompile>
     <PostBuildEvent Condition="'$(SKIP_RPCS3_EXE)' == ''">
       <Command>
-        $(QTDIR)\bin\windeployqt6 --no-compiler-runtime --no-opengl-sw --no-patchqt --no-quick --no-system-d3d-compiler --no-system-dxc-compiler --no-quick-import --plugindir "$(TargetDir)qt6\plugins" --translationdir "$(TargetDir)qt6\translations"  --debug "$(TargetPath)"
+        "$(QTDIR)\bin\windeployqt.exe" --no-compiler-runtime --no-opengl-sw --no-patchqt --no-quick --no-system-d3d-compiler --no-system-dxc-compiler --no-quick-import --plugindir "$(TargetDir)qt6\plugins" --translationdir "$(TargetDir)qt6\translations"  --debug "$(TargetPath)"
+        if errorlevel 1 exit /b %errorlevel%
         if not exist "$(TargetDir)fonts" mkdir "$(TargetDir)fonts"
         xcopy /y /d /i "$(ProjectDir)Emu\RSX\Overlays\PbdFonts\*" "$(TargetDir)fonts"
       </Command>
@@ -218,6 +221,7 @@
     <ClCompile Include="Input\mm_joystick_handler.cpp" />
     <ClCompile Include="Input\pad_thread.cpp" />
     <ClCompile Include="Emu\PBD\platform\input\pbd_controller_backend.cpp" />
+    <ClCompile Include="Emu\PBD\platform\input\pbd_controller_keyboard.cpp" />
     <ClCompile Include="Emu\PBD\platform\input\pbd_controller_stream.cpp" />
     <ClCompile Include="Emu\PBD\platform\input\pbd_launcher_controls.cpp" />
     <ClCompile Include="Emu\PBD\platform\input\pbd_replay_keys.cpp" />
@@ -998,7 +1002,10 @@
     <ClCompile Include="rpcs3qt\emu_settings.cpp" />
     <ClCompile Include="rpcs3qt\game_list_frame.cpp" />
     <ClCompile Include="rpcs3qt\gl_gs_frame.cpp" />
-    <ClCompile Include="rpcs3qt\gs_frame.cpp" />
+    <ClCompile Include="rpcs3qt\gs_frame.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="Emu\PBD\platform\qt\pbd_clips_controller.cpp" />
     <ClCompile Include="Emu\PBD\platform\qt\pbd_game_host.cpp" />
     <ClCompile Include="rpcs3qt\pbd_game_window.cpp" />

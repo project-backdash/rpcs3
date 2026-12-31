@@ -3,7 +3,9 @@
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "util/logs.hpp"
 
+#include <cstddef>
 #include <fstream>
+#include <new>
 
 namespace
 {
@@ -14,7 +16,8 @@ namespace pbd::presentation
 {
 	journal& journal::get()
 	{
-		static journal* const instance = new journal(folder_from_environment());
+		alignas(journal) static std::byte storage[sizeof(journal)];
+		static journal* const instance = ::new (storage) journal;
 		return *instance;
 	}
 
@@ -66,11 +69,14 @@ namespace pbd::presentation
 				}
 				text = std::exchange(m_queued, {});
 			}
-			std::ofstream out(m_file, std::ios::binary | std::ios::app);
-			out.write(text.data(), static_cast<std::streamsize>(text.size()));
-			if (!out.flush() && !std::exchange(m_failed, true))
-				pbd_presentation_log.warning("Could not append to game-presentation.jsonl in the run folder; the run "
+			try_optional([&]
+			{
+				std::ofstream out(m_file, std::ios::binary | std::ios::app);
+				out.write(text.data(), static_cast<std::streamsize>(text.size()));
+				if (!out.flush() && !std::exchange(m_failed, true))
+					pbd_presentation_log.warning("Could not append to game-presentation.jsonl in the run folder; the run "
 											 "summary will not say how frames and keys travelled.");
+			});
 		}
 	}
 } // namespace pbd::presentation

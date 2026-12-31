@@ -49,6 +49,8 @@ namespace pbd::held_presentation
 		m_mixed = false;
 		m_parked = false;
 		m_wait_vs = true;
+		m_watching = false;
+		m_given = false;
 		m_phase.store(m_purpose == purpose::none ? phase::disabled : phase::holding, std::memory_order_release);
 	}
 
@@ -67,7 +69,10 @@ namespace pbd::held_presentation
 			return false;
 		// Only the thread that binds the game writes this, before rendering can see the loading phase.
 		m_wait_vs.store(wait_for_vs, std::memory_order_release);
-		return m_phase.compare_exchange_strong(expected, phase::loading, std::memory_order_acq_rel);
+		if (!m_phase.compare_exchange_strong(expected, phase::loading, std::memory_order_acq_rel))
+			return false;
+		give();
+		return true;
 	}
 
 	void lifecycle::play(std::uint64_t boundary) noexcept
@@ -82,7 +87,10 @@ namespace pbd::held_presentation
 		if (!waits_for_vs() || !image)
 			return false;
 		const bool known = token.live && token.verified() && token.session_epoch == epoch;
-		const bool versus_screen = token.scene == supported_game::scene::pre_vs_load || token.scene == supported_game::scene::pre_battle_load;
+		// A surface can recover after either load, even during the fight.
+		const bool versus_screen = token.scene == supported_game::scene::pre_vs_load || token.scene == supported_game::scene::vs_screen ||
+			token.scene == supported_game::scene::post_vs_load || token.scene == supported_game::scene::pre_battle_load ||
+			supported_game::battle_scene(token.scene);
 		return known && versus_screen && open(token.boundary);
 	}
 
@@ -135,8 +143,26 @@ namespace pbd::held_presentation
 
 	void lifecycle::end() noexcept
 	{
+		m_watching = false;
 		if (active())
 			m_phase.store(phase::ended, std::memory_order_release);
+	}
+
+	bool standing_by(const lifecycle& held) noexcept
+	{
+		const auto& switches = pbd::configuration::current();
+		const auto named = [&](const char* name)
+		{
+			const char* value = switches.find(name);
+			return value && *value;
+		};
+		const auto on = [&](const char* name)
+		{
+			const char* value = switches.find(name);
+			return value && std::string_view(value) == "1";
+		};
+		return !held.given() && (named("PBD_MATCH_STANDBY_CHANNEL") || named("PBD_LOCAL_STANDBY_CHANNEL") ||
+									on("PBD_REPLAY_STANDBY") || on("PBD_SPECTATOR_STANDBY"));
 	}
 
 	lifecycle& output() noexcept

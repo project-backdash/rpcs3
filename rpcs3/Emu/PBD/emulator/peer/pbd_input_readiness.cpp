@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/peer/pbd_input_readiness.h"
-#include "Emu/PBD/emulator/input/pbd_input_ring.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 
 bool pbd::session_runtime::input_readiness::phase_lockstep(u32 i) const
 {
@@ -9,7 +10,7 @@ bool pbd::session_runtime::input_readiness::phase_lockstep(u32 i) const
 	const bool late = round_lifecycle && i > carried.last_fight_index + (peer.enabled ? peer.prediction.arrival_delay : ledger_delay);
 	// Fight-start prediction: from the start state's first actionable tick until the first fight boundary is detected
 	// (at most 8 ticks).
-	if (late && peer.enabled && peer.phase.predict_fight_start && i >= peer.phase.fight_start && i < peer.phase.fight_start + 8 &&
+	if (late && peer.enabled && peer.predicts_fight_start() && i >= peer.phase.fight_start && i < peer.phase.fight_start + 8 &&
 		carried.last_fight_index < peer.phase.fight_start)
 		return false;
 	return late;
@@ -53,31 +54,16 @@ bool pbd::session_runtime::input_readiness::usable(u32 t, u32 now) const
 
 u16 pbd::session_runtime::input_readiness::remote_word(u32 t, u32 now) const
 {
-	if (usable(t, now))
-		return rows.peer_remote_value[t];
-	for (u32 k = t; k-- > 0;)
-		if (usable(k, now))
-			return rows.peer_remote_value[k];
-	return 0;
-}
-
-u32 pbd::session_runtime::input_readiness::first_unusable(u32 now) const
-{
-	u32 u = peer.confirmation.scan_from;
-	while (u < now && usable(u, now))
-		u++;
-	return u;
+	return peer_inputs::predict(t, [&](u32 tick) { return usable(tick, now); }, [&](u32 tick) { return rows.peer_remote_value[tick]; });
 }
 
 // With the throw break rule a row is confirmed only once the other PC's read-ahead words are usable; returns the first
 // row from scan_from that is not.
 u32 pbd::session_runtime::input_readiness::first_unconfirmed(u32 now) const
 {
-	const u32 unusable = first_unusable(now);
-	if (!throw_break.on)
-		return unusable;
 	const u32 remote = 1 - peer.role;
-	return pbd::throw_break::first_unconfirmed(peer.confirmation.scan_from, unusable, [&](u32 t) -> const pbd::throw_break::lookahead_use&
+	return peer_inputs::first_unconfirmed(peer.confirmation.scan_from, now, [&](u32 tick) { return usable(tick, now); },
+		throw_break.on, [&](u32 t) -> const pbd::throw_break::lookahead_use&
 		{
 			return rows.sample_at(t).throw_break[remote].use;
 		},
@@ -96,7 +82,7 @@ bool pbd::session_runtime::input_readiness::lookahead_wrong(u32 t, u32 now) cons
 		{
 			if (source >= rows.extent() || rows.peer_remote_arrival[source] < 0 || !usable(source, now))
 				return std::nullopt;
-			return static_cast<u16>(mapped_mask(rows.peer_remote_value[source]));
+			return static_cast<u16>(pbd::pad_bits::mapped_mask(rows.peer_remote_value[source]));
 		});
 }
 
@@ -104,12 +90,19 @@ bool pbd::session_runtime::input_readiness::lookahead_wrong(u32 t, u32 now) cons
 // neither depends on the other running first.
 bool pbd::session_runtime::input_readiness::lookahead_arrived(u32 index) const
 {
-	if (!throw_break.on || !index || !rows.contains(index - 1))
+	if (!throw_break.on || !index)
 		return true;
 	const u32 remote = 1 - peer.role;
-	return pbd::throw_break::lookahead_arrived(rows.sample_at(index - 1).throw_break[remote], index, throw_break.peer_lookahead[remote],
-		[&](u32 source)
+	const pbd::throw_break::port_record empty{};
+	const auto& before = rows.contains(index - 1) ? rows.sample_at(index - 1).throw_break[remote] : empty;
+	return pbd::throw_break::lookahead_arrived(before, index, throw_break.peer_lookahead[remote], [&](u32 source)
 		{
-			return source >= rows.extent() || rows.peer_remote_arrival[source] >= 0;
-		});
+			// The peer at the next barrier cannot send any more select words. There is no battle latch on
+		    // the select. Still require every earlier word and every source in a fight.
+			const auto& segment = session.segments;
+			return source >= rows.extent() || rows.peer_remote_arrival[source] >= 0 ||
+		           (segment.last_scene_valid && segment.last_scene[0] == pbd::supported_game::scene::character_select &&
+					   !rows.match_at(index) && remote_left(source));
+		},
+		peer.confirmation.segment_first);
 }

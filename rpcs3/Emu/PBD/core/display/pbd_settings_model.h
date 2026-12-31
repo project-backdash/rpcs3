@@ -5,6 +5,7 @@
 // rows are), _view (what is drawn, in words), _launcher (what is told to the launcher and heard from it), _signals (the flags
 // between the threads) and _run (the kind of run).
 
+#include "Emu/PBD/core/display/pbd_match_indicator_view.h"
 #include "Emu/PBD/core/display/pbd_online_strip.h"
 #include "Emu/PBD/core/input/pbd_controller_settings.h"
 #include "Emu/PBD/core/peer/pbd_set_delay.h"
@@ -13,6 +14,7 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +39,9 @@ namespace pbd::settings_menu
 		display,
 		controls,
 		close,
+		combo_counter,
+		punish,
+		counter_hit,
 		// The challenge list's row is on the top level, not on the settings page.
 		online_strip
 	};
@@ -47,13 +52,13 @@ namespace pbd::settings_menu
 	inline constexpr std::uint32_t controls_count = 18, controls_reset = 16, controls_back = 17;
 	// The top level's rows: those that stay in the game, then the two that end this run. The recording row shows only where
 	// clips can record on this PC (shown_entries), and says Stop recording while a recording runs (entry_label). An online
-	// set shows Input Delay, Return to Game and Controls only.
+	// set also has Settings, limited to the local indicators.
 	enum class entry : std::uint32_t
 	{
 		delay,
 		resume,
-		settings,
 		controls,
+		settings,
 		record,
 		online_strip,
 		launcher,
@@ -73,6 +78,9 @@ namespace pbd::settings_menu
 	{
 		switch (r)
 		{
+		case row::combo_counter:
+		case row::punish:
+		case row::counter_hit:
 		case row::online_strip:
 		case row::volume: return timing::now;
 		case row::resolution:
@@ -107,6 +115,7 @@ namespace pbd::settings_menu
 		std::uint32_t resolution = 100;
 		bool fullscreen = true;
 		bool vsync = false;
+		match_indicators::choices indicators;
 		std::string audio_output{default_audio_output};
 		// "monitor:<identity>" as the launcher's display probe stores it; empty when the window's monitor is unknown.
 		std::string display;
@@ -175,13 +184,32 @@ namespace pbd::settings_menu
 	// Clips' state as the window last read it; true when the top level's rows or the recording row's words change.
 	bool set_clips(model& m, bool available, bool recording) noexcept;
 
-	// Recording requires clips; the challenge list belongs to Practice. An online set keeps to its own three rows.
+	// Keep Practice's original page. An online set offers only local indicators on this page.
+	inline constexpr std::array practice_rows{row::volume, row::resolution, row::window, row::vsync, row::audio_output, row::display, row::controls, row::close};
+	inline constexpr std::array match_rows{row::volume, row::resolution, row::window, row::vsync, row::audio_output, row::display,
+		row::combo_counter, row::punish, row::counter_hit, row::controls, row::close};
+	inline constexpr std::array online_rows{row::combo_counter, row::punish, row::counter_hit, row::close};
+
+	inline std::span<const row> settings_rows(const model& m) noexcept
+	{
+		if (m.practice)
+			return practice_rows;
+		if (m.online)
+			return online_rows;
+		return match_rows;
+	}
+	constexpr bool indicator_row(row r) noexcept
+	{
+		return r == row::combo_counter || r == row::punish || r == row::counter_hit;
+	}
+
+	// Recording requires clips. The challenge list belongs to Practice.
 	inline bool shows(const model& m, entry e) noexcept
 	{
 		if (e == entry::delay)
 			return m.delay.shown;
 		if (m.online)
-			return e == entry::resume || e == entry::controls;
+			return e == entry::resume || e == entry::controls || e == entry::settings;
 		return e != entry::controls && (e != entry::record || m.clips) && (e != entry::online_strip || m.practice);
 	}
 
@@ -206,6 +234,11 @@ namespace pbd::settings_menu
 	std::uint32_t chosen_index(const model& m, const values& v, row r);
 
 	void choose(model& m, row r, const option& o);
+
+	inline bool toggle_window_on_close(const model& m, bool fullscreen) noexcept
+	{
+		return m.current.fullscreen != m.applied.fullscreen && m.current.fullscreen != fullscreen;
+	}
 
 	// A row waiting to take effect: a video row until the menu closes, the device and the monitor until the next session.
 	bool pending(const model& m, row r);

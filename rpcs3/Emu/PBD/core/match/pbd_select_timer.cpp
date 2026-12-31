@@ -36,6 +36,15 @@ namespace pbd::select_timer
 		return spent >= frames ? 0 : (frames - spent + boundaries_per_second - 1) / boundaries_per_second;
 	}
 
+	bool timer::presses(u32 source, u32 from, std::optional<u32>& last) const
+	{
+		const u32 window = source - (source - from) % cadence_samples;
+		if (!pressing(source, from) || (last && window != *last && window < *last + flight_samples))
+			return false;
+		last = window;
+		return true;
+	}
+
 	void timer::observe_selection(u32 source, const view& now, u16 physical)
 	{
 		if (!character_from)
@@ -61,10 +70,7 @@ namespace pbd::select_timer
 		if (!handicap_from)
 			handicap_from = source;
 		const u32 window = source - (source - *handicap_from) % cadence_samples;
-		const bool press = pressing(source, *handicap_from) && window >= flight_until;
-		if (press)
-			confirmation_until = window + confirm_flight_samples;
-		return press;
+		return (!flight_from || window >= *flight_from + flight_samples) && presses(source, *handicap_from, confirmation_from);
 	}
 
 	u16 timer::filter_sample(u32 source, const view& now, u16 word, u16 previous, bool fresh)
@@ -77,6 +83,15 @@ namespace pbd::select_timer
 				withheld = static_cast<u16>(withheld | (physical & ~out));
 			return out;
 		};
+		// A confirmation can still reach the game without a full view. Guard its flight on the
+		// next verified samples too, and require a suppressed direction to be released.
+		if (!now.verified)
+		{
+			const u16 allowed = static_cast<u16>(word & ~(save_load | directions | withheld));
+			if (fresh && (allowed & ~previous & costume_buttons))
+				flight_from = source;
+			return admit(allowed);
+		}
 		if (!now.vs_mode)
 			return word;
 		// Neutral samples before character select cannot leak into its first boundaries.
@@ -104,14 +119,17 @@ namespace pbd::select_timer
 		const bool forced = deadline && source >= *deadline;
 		// Keep physical input from stopping the random roulette or opening a stage list.
 		const bool spinning = random_stage_ && stage_pick && !forced;
-		// During a repick, a second press could reach stage select while the costume confirmation is in flight.
-		const u16 late = chooser_ && source < flight_until ? static_cast<u16>(open & ~previous) : u16{0};
+		// A second press could replace the queued costume's slot or reach the next state of the select.
+		const u16 late = choosing && flight_from && source < *flight_from + flight_samples ? static_cast<u16>(open & ~previous) : u16{0};
 		// Only accepted costume presses extend the flight window; withheld input cannot postpone a timeout.
 		if (fresh && !forced && !spinning && (stage_state || choosing) && (open & ~late & ~previous & costume_buttons))
-			flight_until = source + confirm_flight_samples;
-		const bool in_flight = source < flight_until;
+			flight_from = source;
+		const bool in_flight = flight_from && source < *flight_from + flight_samples;
 		if (forced)
-			return admit(!in_flight && source >= confirmation_until && pressing(source, *deadline) ? cross : u16{0});
+		{
+			const bool clear = !in_flight && (!confirmation_from || source >= *confirmation_from + flight_samples);
+			return admit(clear && (stage_pick ? pressing(source, *deadline) : presses(source, *deadline, zero_from)) ? cross : u16{0});
+		}
 		if (spinning)
 			return admit(0);
 		// Mask directions so none can arrive after a return to the handicap state.
@@ -189,23 +207,21 @@ namespace pbd::select_timer
 		return out;
 	}
 
-	u16 timer::sample(u32 source, const view& now, u16 word)
+	u16 timer::sample(u32 source, const view& now, u16 word, u32 queued_ahead)
 	{
 		if (!selecting())
 			return word;
-		// The scene is read before the records, so a view whose records could not be verified still drops it. Before any other
-		// filtering, so a withheld or previous word never holds it either.
 		if (now.scene == supported_game::scene::character_select)
 			word = static_cast<u16>(word & ~save_load);
-		if (!now.verified)
-			return word;
 		// Stop filtering at battle entry, but ignore the previous game's battle while a continuation is armed.
-		if (pbd::supported_game::battle_scene(now.scene))
+		if (now.verified && pbd::supported_game::battle_scene(now.scene))
 		{
 			if (character_from)
 				done = true;
 			return word;
 		}
+		// Assignment follows filtering. Include a lead increase on the press itself and one missing entry sample.
+		flight_samples = std::max(confirm_flight_samples, queued_ahead + 2);
 		const bool fresh = !sampled || source > last_source;
 		if (fresh)
 		{

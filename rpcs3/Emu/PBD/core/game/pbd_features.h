@@ -1,11 +1,26 @@
 #pragma once
 
-#include <string_view>
+#include "Emu/PBD/core/game/pbd_executable_profile.h"
 
-// Capabilities `rpcs3 --pbd-features` prints without booting, so the launcher checks them before sending commands, keys
-// or fields an older emulator would refuse.
+#include <string>
+
 namespace pbd::features
 {
-	inline constexpr std::string_view answer =
-		R"({"schema":"pbd-features-1","features":["rank-stakes-1","ranked-notices-1","opponent-results-1","character-ranks-1","watch-fast-forward-1","watch-turn-1","watch-turn-confirm-1","watch-view-1"]})";
+	inline std::string describe(const executables::profile* loaded)
+	{
+		std::string out = R"({"schema":"pbd-features-1","features":[)";
+		if (loaded)
+			for (const auto name : loaded->features)
+			{
+				if (out.back() != '[')
+					out += ',';
+				out += '"';
+				out += name;
+				out += '"';
+			}
+		return out + "]}";
+	}
+
+	// The launcher asks about the shipped emulator before any game is booted.
+	inline const auto answer = describe(&executables::retail);
 } // namespace pbd::features

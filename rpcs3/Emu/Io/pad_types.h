@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "util/types.hpp"
@@ -451,11 +452,38 @@ struct AnalogStick
 
 	std::map<u32, u16> m_pressed_keys_min; // only used in keyboard_pad_handler
 	std::map<u32, u16> m_pressed_keys_max; // only used in keyboard_pad_handler
-	std::map<u32, u16> m_pressed_combos_min; // only used in keyboard_pad_handler
-	std::map<u32, u16> m_pressed_combos_max; // only used in keyboard_pad_handler
 	u8 m_stick_min = 0; // only used in keyboard_pad_handler
 	u8 m_stick_max = 128; // only used in keyboard_pad_handler
 	u8 m_stick_val = 128; // only used in keyboard_pad_handler
+
+	// A release can invalidate several chords. Derive the direction from the keys still down.
+	u16 keyboard_value(bool is_max, u32 code, u16 value)
+	{
+		auto& keys = is_max ? m_pressed_keys_max : m_pressed_keys_min;
+		if (value)
+			keys[code] = value;
+		else
+			keys.erase(code);
+
+		u16 result = 0;
+		for (const auto& combo : is_max ? m_key_combos_max : m_key_combos_min)
+		{
+			u16 level = 0;
+			for (const u32 key : combo)
+			{
+				const auto it = keys.find(key);
+				if (it == keys.end())
+				{
+					level = 0;
+					break;
+				}
+				level = level ? std::min(level, it->second) : it->second;
+			}
+			if (level && (!result || level < result))
+				result = level;
+		}
+		return (result + 1) / 2;
+	}
 
 	AnalogStick() {}
 	AnalogStick(u32 offset, std::vector<std::set<u32>> key_combos_min, std::vector<std::set<u32>> key_combos_max)

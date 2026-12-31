@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "device.h"
 #include "device_create.h"
 #include "instance.h"
@@ -528,7 +529,6 @@ namespace vk
 	// Render Device - The actual usable device
 	void render_device::create(vk::physical_device& pdev, u32 graphics_queue_idx, u32 present_queue_idx, u32 transfer_queue_idx)
 	{
-		float queue_priorities[1] = { 0.f };
 		pgpu = &pdev;
 
 		ensure(graphics_queue_idx == present_queue_idx || present_queue_idx == umax); // TODO
@@ -540,7 +540,7 @@ namespace vk
 		graphics_queue.flags = 0;
 		graphics_queue.queueFamilyIndex = graphics_queue_idx;
 		graphics_queue.queueCount = 1;
-		graphics_queue.pQueuePriorities = queue_priorities;
+		graphics_queue.pQueuePriorities = queue_priorities.data();
 
 		u32 transfer_queue_sub_index = 0;
 		if (transfer_queue_idx == umax)
@@ -570,7 +570,7 @@ namespace vk
 			transfer_queue.flags = 0;
 			transfer_queue.queueFamilyIndex = transfer_queue_idx;
 			transfer_queue.queueCount = 1;
-			transfer_queue.pQueuePriorities = queue_priorities;
+			transfer_queue.pQueuePriorities = queue_priorities.data();
 		}
 
 		// Set up instance information
@@ -643,7 +643,6 @@ namespace vk
 		if (pgpu->optional_features_support.full_screen_exclusive &&
 			g_cfg.video.vk.exclusive_fullscreen_mode != vk_exclusive_fs_mode::unspecified)
 		{
-			requested_extensions.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 			m_full_screen_exclusive = true;
 		}
 #endif
@@ -926,7 +925,16 @@ namespace vk
 			device.pNext = &present_wait_features;
 		}
 
-		const auto creation = create_logical_device(*pgpu, device, dev);
+		// The fallback drops only the last name, even when a presentation trace was requested.
+#ifdef _WIN32
+		if (m_full_screen_exclusive)
+		{
+			requested_extensions.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+			device.enabledExtensionCount = ::size32(requested_extensions);
+			device.ppEnabledExtensionNames = requested_extensions.data();
+		}
+#endif
+		const auto creation = create_logical_device(*pgpu, device, dev, vkCreateDevice);
 		if (creation.dropped_exclusive)
 		{
 			m_full_screen_exclusive = false;

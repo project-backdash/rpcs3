@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <type_traits>
 
 namespace pbd
 {
@@ -16,6 +17,7 @@ namespace pbd
 
 	public:
 		static_assert(std::atomic<unsigned>::is_always_lock_free);
+		static_assert(std::is_nothrow_copy_assignable_v<T> && std::is_nothrow_copy_constructible_v<T>);
 		void publish(const T& value) noexcept
 		{
 			slots[back] = value;

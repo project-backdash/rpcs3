@@ -294,6 +294,22 @@ namespace pbd::set_channel
 	result<command> parse_command(std::string_view text, const manifest& expected, std::uint64_t serial, std::uint32_t current_game)
 	{
 		auto parsed = json_parser(text).parse();
+		if (!parsed.value && parsed.error == "string_too_large")
+		{
+			// Keep the file, key and structure limits. Only a VS caption may be discarded above the string limit.
+			auto cards = json_parser(text, max_json_nodes, max_file_bytes, max_file_bytes).parse();
+			if (cards.value && is(cards.value->find("type"), "vs_cards"))
+			{
+				for (auto& [key, side] : cards.value->fields)
+					if (key == "left" || key == "right")
+						for (auto& [name, field] : side.fields)
+							if (name == "character" && field.kind == json_kind::string && field.text.size() > 4096)
+								field.text.clear();
+				std::size_t nodes = max_json_nodes;
+				if (reads_back(*cards.value, nodes))
+					parsed = std::move(cards);
+			}
+		}
 		if (!parsed.value)
 			return {{}, parsed.error};
 		const auto& value = *parsed.value;

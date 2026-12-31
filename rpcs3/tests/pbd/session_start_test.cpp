@@ -8,13 +8,9 @@
 namespace start = pbd::session_start;
 using pbd::test::check;
 
-PBD_TEST(PbdSessionStart, OnlineEntryCounterIsOnlyAWitnessAfterTheVerifiedStart)
+PBD_TEST(PbdSessionStart, CounterOffsetsRecoverTheWholeUnsignedRange)
 {
 	using namespace pbd::session_start;
-	pbd::test::check(entry_counter_recovery(true, false, true));
-	pbd::test::check(!entry_counter_recovery(true, false, false));
-	pbd::test::check(!entry_counter_recovery(false, false, true));
-	pbd::test::check(entry_counter_recovery(false, true, true));
 	for (const std::uint32_t actual : {0u, 7u, 0x7fffffffu, 0xffffffffu})
 	{
 		const auto offset = counter_offset(actual, 122, 56443);
@@ -33,6 +29,15 @@ PBD_TEST(PbdSessionStart, InputCounterCanRestartTwiceInOneBoundary)
 	pbd::test::check(!input_counter_restarted(10, 11, true));
 	pbd::test::check(!input_counter_restarted(10, 10, false));
 	pbd::test::check(!input_counter_restarted(10, 7, true));
+}
+
+PBD_TEST(PbdSessionStart, OneSceneSampleGovernsTheConfirmedWordOnBothPeers)
+{
+	const auto scene = pbd::supported_game::scene::round_play;
+	const auto applied = start::filter(0x0840, {scene, 5, true}, false, pbd::supported_game::battle_scene(scene));
+	check(applied.word == 0x0040 && applied.suppressed);
+	const auto menu = start::filter(0x0840, {pbd::supported_game::scene::character_select, 5, true}, true, false);
+	check(menu.word == 0x0840 && !menu.suppressed);
 }
 
 PBD_TEST(PbdSessionStart, StartReachesOnlyThePresentations)
@@ -110,7 +115,8 @@ PBD_TEST(PbdSessionStart, AConfirmedDecisionIsLoggedWithItsBoundary)
 	using pbd::json::number32;
 	std::uint32_t boundary = 0, port = 0, pending = 0;
 	bool masked = false, verified = false, confirmed = false;
-	start::confirmed_input value{42, 1, 0x0800, 0x0800, {17, 10, true}};
+	start::confirmed_input value{42, 1, 0x0800, 0x0800, {17, 10, true}, {}, {}};
+	check(start::describe(value).find(R"("counter":null,"counter_after":null)") != std::string::npos);
 	auto decision = json_parser(start::describe(value)).parse();
 	check(decision.value, "The Start decision is valid JSON");
 	const auto* type = decision.value->find("type");
@@ -138,7 +144,7 @@ PBD_TEST(PbdSessionStart, AConfirmedDecisionIsLoggedWithItsBoundary)
 	check(start::describe(value).empty(), "A predicted press withdrawn by confirmed input produces no decision");
 	value.raw = value.applied = 0x0040;
 	check(start::describe(value).empty(), "An unrelated button produces no Start decision");
-	value = {~0u, 0, 0x0800, 0, {17, ~0u, false}};
+	value = {~0u, 0, 0x0800, 0, {17, ~0u, false}, {}, {}};
 	decision = json_parser(start::describe(value)).parse();
 	check(decision.value);
 	check(number32(decision.value->find("boundary"), 0, ~0u, boundary) && boundary == ~0u,

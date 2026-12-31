@@ -60,7 +60,7 @@ namespace pbd::sound_options
 			for (u32 index = 0; index < bindings.size(); ++index)
 			{
 				u8 saved = 0;
-				if (!vm::try_access(bindings[index].saved_byte, &saved, 1, false) || saved != setters[index].value)
+				if (!pbd::guest_memory::access(bindings[index].saved_byte, &saved, 1, false) || saved != setters[index].value)
 					return false;
 			}
 			return true;

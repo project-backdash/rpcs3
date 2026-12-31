@@ -1,12 +1,15 @@
 #include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 
 #include "Emu/PBD/core/util/pbd_json.h"
+#include "Emu/PBD/core/peer/pbd_peer_message.h"
+
+#include <algorithm>
 
 namespace pbd::peer_recovery
 {
 	namespace
 	{
-		// How long one recovery, or one blocked wait on a peer that has been heard, may last. Past it the set ends with a named
+		// How long one recovery, or a blocked input or start wait after contact, may last. Past it the set ends with a named
 		// reason, so neither player sits in front of a stopped game for good. Resends and recovery itself never extend it.
 		constexpr std::uint64_t recovery_lease_us = 90'000'000;
 
@@ -18,12 +21,36 @@ namespace pbd::peer_recovery
 		constexpr std::uint64_t previous_path_us = 60'000'000;
 	} // namespace
 
-	std::optional<endpoint> resend_target(std::optional<endpoint> candidate, std::optional<endpoint> previous, bool& turn) noexcept
+	std::pair<std::uint32_t, std::uint32_t> input_windows::choose(std::uint32_t boundary, std::uint32_t last,
+		std::int32_t confirmed, std::uint64_t progress_us, std::uint64_t now_us, std::uint32_t segment_first) noexcept
+	{
+		constexpr auto reach = peer_message::max_inputs - 1;
+		// A jump in the lead can fix more than one packet at once. Start with the oldest unsent word.
+		// Only segment agreement closes skipped ticks. Advancing a boundary on a resend does not.
+		next = next ? std::max(next, segment_first) : boundary;
+		last = std::min(last, next + reach);
+		const auto first = last >= reach ? last - reach : 0;
+		// A tick lost in all 16 datagrams would never be resent. After 250 ms without progress,
+		// alternate the current window with the 16 ticks after the other PC's confirmation. A load can leave a gap of many
+		// windows, and each one that arrives is progress: go on without another 250 ms until the whole gap is confirmed.
+		const auto needed = static_cast<std::uint32_t>(confirmed) + 1;
+		if (progress_us && now_us - progress_us > 250'000)
+			gap_end = std::max(gap_end, first);
+		resend_turn = needed < std::min(first, gap_end) && !resend_turn;
+		if (resend_turn)
+			return {needed, needed + reach};
+		next = std::max(next, last + 1);
+		return {first, last};
+	}
+
+	std::optional<endpoint> input_windows::resend_target(std::optional<endpoint> candidate, std::optional<endpoint> previous) noexcept
 	{
 		// At 100Hz a hold must emit at most two authentication sequences per poll. Three routes would age a
 		// 250ms candidate out of the 64-packet replay window while the active route is faster.
 		if (candidate && previous)
 		{
+			// Alternating per packet would send all the older words to just one path.
+			auto& turn = resend_turn ? resend_probe : current_probe;
 			turn = !turn;
 			return turn ? candidate : previous;
 		}
@@ -184,6 +211,7 @@ namespace pbd::peer_recovery
 			}
 			value.active = active;
 			value.local_port = local_port;
+			value.relay_local_port = relay_local_port;
 			return;
 		}
 		const auto serial = value.command_serial, sequence = value.sequence + 1;
@@ -325,18 +353,21 @@ namespace pbd::peer_recovery
 		return value.recovering && now >= value.recovery_started_us && now - value.recovery_started_us >= recovery_lease_us;
 	}
 
-	wait_result state::timeout(std::uint64_t start, std::uint64_t now, std::uint64_t budget, std::uint64_t initial_credit) const
+	wait_result state::timeout(std::uint64_t start, std::uint64_t now, wait_limit limit, std::uint64_t initial_credit, bool watched_input) const
 	{
 		if (expired(now))
 			return wait_result::recovery_exhausted;
-		// A heard peer gives a blocked wait one lease from the later of wait entry and first contact.
-		// Frozen keepalives cannot renew it; an unheard peer remains under the caller's budget.
-		if (const auto heard = heard_at())
+		const auto heard = heard_at();
+		// Loading can outlast a recovery. Neither late contact, resends nor time spent recovering
+		// move the end of the load, even when the other game keeps sending the same boundary.
+		if (limit.load_us && (heard || (watched_input && !traffic().enabled)))
+			return now >= start && now - start >= limit.load_us ? wait_result::deadline : wait_result::pending;
+		if (heard)
 		{
 			const auto from = std::max(start, *heard);
 			return now >= from && now - from >= recovery_lease_us ? wait_result::recovery_exhausted : wait_result::pending;
 		}
-		return wait_elapsed(start, now, initial_credit) > budget ? wait_result::deadline : wait_result::pending;
+		return wait_elapsed(start, now, initial_credit) > limit.unheard_us ? wait_result::deadline : wait_result::pending;
 	}
 
 	std::optional<std::uint64_t> state::heard_at() const
@@ -347,12 +378,14 @@ namespace pbd::peer_recovery
 		return value.heard_us;
 	}
 
-	bool state::allows(const endpoint& source, std::uint64_t epoch, std::uint64_t now) const
+	bool state::allows(const endpoint& source, std::uint64_t epoch, std::uint64_t now, std::uint64_t* proposal) const
 	{
 		std::lock_guard lock(mutex);
-		return value.enabled && value.identity.epoch == epoch &&
-		       ((value.proposal && source == value.candidate) ||
-				   (value.previous.kind != pbd::peer_endpoint::family::none && now <= value.previous_until_us && source == value.previous));
+		const bool current = value.enabled && value.identity.epoch == epoch;
+		const auto staged = current && value.proposal && source == value.candidate ? value.proposal : 0;
+		if (proposal)
+			*proposal = staged;
+		return staged || (current && value.previous.kind != pbd::peer_endpoint::family::none && now <= value.previous_until_us && source == value.previous);
 	}
 
 	std::optional<endpoint> state::previous(std::uint64_t epoch, std::uint64_t now) const

@@ -71,7 +71,7 @@ namespace pbd::practice::movement
 	// A release takes the last frame of the tap or of the Wavedash End's forward / back, so the take still starts on the
 	// frame it would have; a one-frame End has none to give up, so its release is added and the take starts a frame later.
 	flow_plan plan_flow(const input_sequence& movement, std::span<const std::uint16_t> take, screen_side side,
-		wavedash_end end = wavedash_end::crouch_dash, dash_end dash = dash_end::into_move) noexcept;
+		wavedash_end end = wavedash_end::crouch_dash, dash_end dash = dash_end::into_move, bool keep_wait = false) noexcept;
 
 	// Whether the dummy is back after a contact: the rest reading shows it back on a stance after leaving rest; a
 	// reading that never left rest waits recovery_min_frames.

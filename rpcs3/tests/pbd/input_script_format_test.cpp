@@ -1,8 +1,23 @@
 #include "Emu/PBD/core/input/pbd_input_script_format.h"
 #include "Emu/PBD/core/input/pbd_input_script.h"
 #include "pbd_test.h"
+#include "Emu/PBD/core/input/pbd_input_command_parser.h"
 #include <string>
 #include "Emu/PBD/core/session/pbd_fight_tape.h"
+
+PBD_TEST(PbdInputScriptFormat, AnIncompleteCommandCannotSupplyFieldsToAnotherRead)
+{
+	using pbd::test::check;
+	const std::string run = "one";
+	std::string error;
+	pbd::input_command_model::command command;
+	pbd::input_command_parser parser(run, 7, command, error);
+	const std::string header = "DR2026-LIVE-CMD 1\n";
+	check(!parser.parse(header + "run one\nseq 7\nop wait\nack u8: changed\nend") && error == "ack_field");
+	check(command.op.empty() && command.ack.empty());
+	check(!parser.parse(header + "op observe\nend") && error == "incomplete");
+	check(parser.parse(header + "run one\nseq 7\nop wait\nack u8:0 changed\nend") && command.ack.size() == 1);
+}
 
 PBD_TEST(PbdInputScriptFormat, OnlyTheTwoStoredHeadersAreAccepted)
 {
@@ -95,12 +110,17 @@ PBD_TEST(PbdInputScriptFormat, FightClockUsesRoundInitializerAndAppliedDelay)
 		clock.observe(10, 3, 4, 0, delay);
 		clock.observe(20, 17, 5, 0, delay);
 		clock.observe(30, 16, 4, 1, delay);
+		clock.observe(40, {}, 4, 0, delay);
+		clock.observe(50, 17, {}, 0, delay);
+		clock.observe(60, 17, 4, {}, delay);
 		check(!clock.frame(100) && !clock.poll_frame());
 		clock.observe(100, 17, 4, 0, delay);
 		check(!clock.frame(100) && clock.frame(101) == 0);
 		check(delay ? clock.poll_frame() == delay - 1 : !clock.poll_frame());
 		for (unsigned poll = 0; poll < 10; ++poll)
 			check(delay ? clock.poll_frame() == delay - 1 : !clock.poll_frame());
+		clock.observe(110, {}, {}, {}, delay);
+		check(clock.poll_frame() == 9 + delay);
 		clock.observe(120, 16, 5, 1, delay);
 		check(clock.frame(120) == 19 && clock.poll_frame() == 19 + delay);
 		clock.observe(140, 17, 4, 0, delay);
@@ -180,4 +200,40 @@ PBD_TEST(PbdInputScriptFormat, FightFrameZeroNamesTheRecordedRoundInputOffset)
 		if (delay == 2)
 			check(sample->final && sample->sample.neutral());
 	}
+}
+
+PBD_TEST(PbdInputScriptFormat, VerifiedSaveObservesTheLastReleaseOnceAfterANeutralPoll)
+{
+	using pbd::test::check;
+	for (const bool trailing : {false, true})
+	{
+		std::string text = "DR2026-PAD-TAPE 1\n0 0 0 64 128 128 128 128\n0 1 0 0 128 128 128 128\n";
+		if (trailing)
+			text += "0 2 0 0 128 128 128 128\n";
+		auto tape = pbd::pad_input_script::parse(text);
+		check(!tape.next(0, true)->sample.neutral());
+		const auto release = tape.next(0, true);
+		check(release && !release->final && release->sample.neutral() && !release->completed_action);
+		const auto settled = tape.next(0, true);
+		check(settled && settled->final && settled->sample.neutral() && settled->completed_action == 1 && settled->completed_actions_total == 1);
+		check(!tape.next(0, true));
+	}
+}
+
+PBD_TEST(PbdInputScriptFormat, PracticeRejectsTheShorterSecondTrackBeforeEitherPoll)
+{
+	using pbd::test::check;
+	const std::string header = "DR2026-PAD-TAPE 1\n";
+	const std::string first = "0 0 0 64 128 128 128 128\n0 2 0 0 128 128 128 128\n";
+	const std::string second = "1 0 0 0 128 128 128 128\n";
+	for (const auto& text : {header + second, header + first + second})
+	{
+		auto tape = pbd::pad_input_script::parse(text);
+		check(tape.enabled() && !tape.admit_checkpoint(true));
+		check(!tape.enabled() && !tape.next(1) && !tape.next(0));
+	}
+	auto solo = pbd::pad_input_script::parse(header + first);
+	check(solo.admit_checkpoint(true) && solo.next(0)->sample.digital2 == 64);
+	auto ordinary = pbd::pad_input_script::parse(header + first + second);
+	check(ordinary.admit_checkpoint(false) && ordinary.next(1)->final && !ordinary.next(0)->final);
 }

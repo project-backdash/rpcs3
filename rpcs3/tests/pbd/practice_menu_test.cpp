@@ -29,7 +29,7 @@ PBD_TEST(PbdPracticeMenu, EachPageListsItsRowsInOrder)
 			  practice_rows::input_delay == practice_rows::times + 1 && practice_rows::restore == practice_rows::input_delay + 1 &&
 			  practice_rows::count == practice_rows::restore + 1,
 		"Offense lists Training Mode, the game's five options, Wake-up, Throw Escape, Movement, Wavedash Speed, Action After a Hit or Block, Count, After, "
-	    "Input Delay Frames, then Restore Defaults");
+		"Input Delay Frames, then Restore Defaults");
 	check(static_cast<std::uint32_t>(contact_counted::blocks) == 0 && static_cast<std::uint32_t>(contact_counted::hits) == 1 &&
 			  static_cast<std::uint32_t>(contact_counted::either) == 2 && contact_counted_count == 3,
 		"Count lists Blocks, Hits, Hits or Blocks");
@@ -396,6 +396,8 @@ PBD_TEST(PbdPracticeMenu, TheMovementListOffersTheFiveTechniques)
 
 PBD_TEST(PbdPracticeMenu, ALongMoveNameIsCutBetweenCharacters)
 {
+	for (std::size_t limit = 0; limit < 4; ++limit)
+		check(pbd::practice::menu::shortened("long", limit) == std::string(limit, '.'));
 	check(pbd::practice::menu::shortened("The longest combo name in the list", 26) == "The longest combo name..." &&
 			  pbd::practice::menu::shortened("Jab", 26) == "Jab" && pbd::practice::menu::shortened("ab\xC3\xA9\xC3\xA9\xC3\xA9", 7) == "ab\xC3\xA9...",
 		"a long move name is cut between characters and marked");

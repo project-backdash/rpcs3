@@ -17,21 +17,21 @@ bool pbd::session_runtime::boundary::choose_inputs(u32 index, update_sample& row
 		engine.update_active = true;
 		if (!engine.reexecution.active() && pbd::fight_tape_enabled())
 		{
-			u32 scene = 0, pending = ~0u, ordinal = ~0u;
-			read_word(pbd::supported_game::scene_address, scene);
-			read_word(game_address::pending_phase, pending);
-			read_word(game_address::round_ordinal, ordinal);
+			const auto word = [](u32 address)
+			{
+				return pbd::guest_memory::read<u32>(address);
+			};
+			const auto scene = engine.session.enabled ? std::optional{engine.session.segments.last_scene[0]} : word(pbd::supported_game::scene_address);
+			const auto pending = match_view.pending_phase(), ordinal = word(game_address::round_ordinal);
 			pbd::observe_fight_tape(index, scene, pending, ordinal, match.peer.enabled ? match.peer.delay.input_delay : 0);
 		}
 		row.throw_break = {};
 		if (engine.session.enabled && !engine.reexecution.active())
 		{
-			// Session mode: this tick's phase, from the scene selectors at its first dispatch (before its inputs are chosen). A
-			// re-execution keeps the live pass's flag (corrections never reach menu ticks: those are lockstep).
-			std::array<be_t<u32>, 2> scene_at{};
-			const bool read_ok = vm::try_access(pbd::supported_game::scene_address, scene_at.data(), sizeof(scene_at), false);
-			engine.rows.claim_match(index) = read_ok && pbd::supported_game::battle_scene(scene_at[0]) ? 1 : 0;
-			engine.rows.claim_neutral(index) = read_ok && !engine.rows.match_at(index) && scene_at[0] != pbd::supported_game::scene::character_select ? 1 : 0;
+			// The segment barrier saw this live scene. A correction keeps the live flags, since menu ticks are lockstep.
+			const auto scene = engine.session.segments.last_scene[0];
+			engine.rows.claim_match(index) = pbd::supported_game::battle_scene(scene);
+			engine.rows.claim_neutral(index) = !engine.rows.match_at(index) && scene != pbd::supported_game::scene::character_select;
 		}
 		row.host_start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(start - engine.origin).count();
 		row.raw =
@@ -55,19 +55,33 @@ bool pbd::session_runtime::boundary::choose_direct_input(u32 index, update_sampl
 	if (engine.direct_match.enabled() && !engine.direct_match.live_inputs())
 	{
 		u32 scene = 0, counter = 0, segment = 0;
-		if (!read_word(pbd::supported_game::scene_address, scene) || !read_word(counter_address, counter))
+		if (engine.session.enabled && !engine.reexecution.active())
+			scene = engine.session.segments.last_scene[0];
+		else if (!pbd::guest_memory::read_word(pbd::supported_game::scene_address, scene))
 		{
 			pbd_session_log.error("Direct replay input owner read failed.");
-			finish(guard_failed);
+			end_at_guard("direct_replay_scene_unreadable", guard_record::detail);
 			engine.release_callback();
 			return true;
 		}
+		// The recorded offset selects the words. The counter is only compared for playback diagnostics.
+		if (!read_word(counter_address, counter))
+		{
+			counter = engine.start.input_counter + index + static_cast<u32>(engine.carried.consumer_offset);
+			pbd_session_log.warning("Direct replay input counter unread at boundary %u; using the estimated count.", index);
+		}
+		std::optional<u16> viewer;
+		if (playback.replay.controls && playback.replay.control_port && !playback.takeover.null_input && !playback.takeover.bridge.active)
+		{
+			const u16 pad = playback.takeover.ignore_pad_until_release ? 0 : diagnostic_hooks::scripted_fighter(engine, playback.replay.pad);
+			viewer = static_cast<u16>(pad & ~(pad_bits::start | pad_bits::select));
+		}
 		const auto result = engine.direct_match.sample(index, scene, counter, row.raw, segment,
-			playback.takeover.bridge.active);
+			match_view, playback.takeover.bridge.active, viewer);
 		if (result == pbd::direct_match::sample_result::refused)
 		{
 			pbd_session_log.error("Direct replay input alignment refused.");
-			finish(guard_failed);
+			end_at_guard("direct_replay_input_refused", guard_record::detail);
 			engine.release_callback();
 			return true;
 		}
@@ -77,11 +91,19 @@ bool pbd::session_runtime::boundary::choose_direct_input(u32 index, update_sampl
 		{
 			engine.session.segments.number = segment;
 			pbd::fn_hook::current_segment.store(segment);
-			if (playback.replay.controls && playback.replay.control_port && !playback.takeover.null_input && !playback.takeover.bridge.active)
+			if (viewer)
 			{
-				const u16 pad = playback.takeover.ignore_pad_until_release ? 0 : diagnostic_hooks::scripted_fighter(engine, playback.replay.pad);
-				row.raw[playback.replay.control_port - 1] = static_cast<u16>(pad & ~(pad_bits::start | pad_bits::select));
+				auto& word = row.raw[playback.replay.control_port - 1];
+				if (playback.takeover.start == index && playback.takeover.phase == pbd::replay_takeover::phase::controlling)
+				{
+					playback.takeover.recorded_word = word;
+					playback.takeover.first_word = *viewer;
+				}
+				word = *viewer;
 			}
+			const auto next = playback.takeover.bridge.next;
+			if (playback.takeover.bridge.active && (next == pbd::replay_takeover::owner::left || next == pbd::replay_takeover::owner::right))
+				row.raw[static_cast<u32>(next) - 1] = playback.takeover.first_word;
 			if (playback.replay.controls)
 				for (usz side = 0; side < 2; ++side)
 					playback.replay.viewer_history[side].update(index, row.raw[side]);
@@ -134,22 +156,23 @@ void pbd::session_runtime::boundary::choose_peer_input(u32 index, update_sample&
 					engine.rows.entry_sample.claim(index) = peer().filter_local_sample(local_sample, index);
 				}
 				engine.rows.entry_sampled.claim(index) = 1;
-				pbd::json::object_writer sample_row;
-				sample_row.string("type", "sample")
-					.integer("boundary", index)
-					.integer("value", engine.rows.entry_sample[index])
-					.integer("for_tick", index + match.peer.delay.input_delay)
-					.boolean("read", read_ok)
-					.integer("producer", producer);
-				diagnostic_hooks::append_poll_ages(sample_row, match.peer.role);
-				const auto text = sample_row.line();
-				match.peer.file.write(text.data(), text.size());
+				match.peer.file.write_line([&]
+					{
+						pbd::json::object_writer sample_row;
+						sample_row.string("type", "sample")
+							.integer("boundary", index)
+							.integer("value", engine.rows.entry_sample[index])
+							.boolean("read", read_ok)
+							.integer("producer", producer);
+						diagnostic_hooks::append_poll_ages(sample_row, match.peer.role);
+						return sample_row.line();
+					});
 			}
 			// With no input delay this boundary's sample may feed this very tick, so it is placed here before the tick
 			// reads its word.
-			if (!engine.reexecution.active() && match.peer.phase.delay_on && match.peer.delay.input_delay == 0 && !pbd::fight_tape_enabled() &&
+			if (!engine.reexecution.active() && match.peer.live.enabled && match.peer.delay.input_delay == 0 && !pbd::fight_tape_enabled() &&
 				engine.rows.entry_sampled[index] && !engine.rows.entry_assigned[index])
-				peer().assign_phase_delay(index, row, readiness().lockstep(index));
+				peer().assign_phase_delay(index, row, readiness().lockstep(index), match_view);
 			if (!engine.reexecution.active() && !engine.rows.live_fixed[index] && pbd::fight_tape_enabled())
 				if (const auto scripted = pbd::fight_tape_at(match.peer.role, index))
 				{
@@ -165,6 +188,6 @@ void pbd::session_runtime::boundary::choose_peer_input(u32 index, update_sample&
 			}
 			row.raw[match.peer.role] = engine.rows.live_inputs[index];
 		}
-		row.raw[1 - match.peer.role] = readiness().remote_word(index, now);
+		row.raw[1 - match.peer.role] = readiness().remote_row_word(index, now);
 	}
 }

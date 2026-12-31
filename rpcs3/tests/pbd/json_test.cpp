@@ -1,11 +1,14 @@
 // Golden bytes of the JSON strings the emulator writes into the set channel's events, the in-game settings files and the
 // replay files' byte fields: the launcher reads all three, so an escaping or spelling change would change what it parses.
 #include "pbd_test.h"
+#include "release_on_exit.h"
 
 #include "Emu/PBD/core/util/pbd_json.h"
 
 #include <array>
+#include <clocale>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -49,6 +52,30 @@ PBD_TEST(PbdJson, HexDigitsReadBackAsTheirBytes)
 		check(!parse_lower_hex(text, kept), text);
 		check(kept == bytes{1, 2, 3, 4}, "a refused text leaves the bytes as they were");
 	}
+}
+
+PBD_TEST(PbdJson, MeasurementsUseJsonNumbersOrNull)
+{
+	using pbd::json::object_writer;
+	const std::string before = std::setlocale(LC_NUMERIC, nullptr);
+	pbd::test::release_on_exit restore([&]
+		{
+			std::setlocale(LC_NUMERIC, before.c_str());
+		});
+	for (const auto* name : {"de_DE.UTF-8", "German_Germany.1252", "fr_FR.UTF-8"})
+		if (std::setlocale(LC_NUMERIC, name) && std::string_view(std::localeconv()->decimal_point) == ",")
+			break;
+	const bool comma = std::string_view(std::localeconv()->decimal_point) == ",";
+	const auto text = object_writer{}.fixed("time", 1.5, 2).fixed("missing", std::numeric_limits<double>::infinity(), 1).text();
+	restore.finish();
+	check(text == R"({"time":1.50,"missing":null})");
+	check(object_writer{}.fixed("long", -1.0, 40).text() == R"({"long":-1.)" + std::string(40, '0') + "}");
+#ifdef GTEST_SKIP
+	if (!comma)
+		GTEST_SKIP() << "No comma decimal locale is installed";
+#else
+	check(comma, "this check requires a comma decimal locale");
+#endif
 }
 
 PBD_TEST(PbdJson, EachKindOfFieldHasOneSpelling)

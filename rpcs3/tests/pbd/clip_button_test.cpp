@@ -85,7 +85,7 @@ PBD_TEST(PbdClipButton, SelectStartAndTheTouchpadNeverSaveAClip)
 			"no clip choice saves on the touchpad click, which the game keeps as Select or Start");
 }
 
-PBD_TEST(PbdClipButton, ARawButtonTheGameUsesNeverSavesAClip)
+PBD_TEST(PbdClipButton, ARawChoiceCanShareActionsButRespectsSelectAndStart)
 {
 	const auto defaults = sony_layout();
 	const pad::layout untaught{};
@@ -108,6 +108,30 @@ PBD_TEST(PbdClipButton, ARawButtonTheGameUsesNeverSavesAClip)
 	retaught[pad::cross] = pad::binding{pad::binding::button, 8};
 	check(raw_pressed(8, false, retaught), "a button taught another job is no longer Select");
 	check(reaches_select_or_start(jobs_of(defaults, untaught, 9), false) && !raw_pressed(9, false, retaught), "Start keeps its button");
+}
+
+PBD_TEST(PbdClipButton, HomeHasOnlyOneOwnerAfterMapping)
+{
+	const auto defaults = sony_layout();
+	pad::layout taught{};
+	const auto home = [&](const char* setting, unsigned index, bool saves)
+	{
+		const auto choice = parse_pad_button(setting);
+		pad::raw_state state;
+		state.buttons.assign(16, false);
+		state.buttons[index] = true;
+		check(pressed(choice, {state, defaults, taught, pad::bit(pad::home), false, false, {}}) == saves);
+		check(home_opens_menu(choice, defaults, taught, false, true) == !saves);
+		check(home_opens_menu(choice, defaults, taught, false, false));
+		check(!home_opens_menu(choice, defaults, taught, true, true));
+		check(!home_opens_menu(choice, defaults, taught, true, false));
+	};
+	home("home", 12, true);
+	home("button-12", 12, true);
+	home("button-15", 12, false);
+	taught[pad::home] = pad::binding{pad::binding::button, 15};
+	home("button-12", 15, false);
+	home("button-15", 15, true);
 }
 
 PBD_TEST(PbdClipButton, AControllerPressSavesOnlyInAShownGame)
@@ -165,7 +189,7 @@ PBD_TEST(PbdClipButton, ARawClipButtonShowsItsJobOrItsNumber)
 	check(prompt_name(parse_pad_button("button-14"), {"playstation"}, dpad, none, false) == "{dpad:u}", "a direction button shows its arrow");
 }
 
-PBD_TEST(PbdClipButton, AButtonTaughtAGameJobIsNoClipButton)
+PBD_TEST(PbdClipButton, ATaughtActionNamesARawChoiceAndReservesAutomaticCapture)
 {
 	pad::layout taught{};
 	taught[pad::cross] = pad::binding{pad::binding::button, 10};

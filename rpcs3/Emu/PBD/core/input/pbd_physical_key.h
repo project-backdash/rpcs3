@@ -25,23 +25,24 @@ namespace pbd::physical_key
 		return parsed.ec == std::errc{} && parsed.ptr == end && supported(value) ? value : 0;
 	}
 
-	inline unsigned windows_scan(unsigned scan)
+	inline constexpr struct scan_pair
 	{
-		switch (scan)
-		{
-		case 89: return 0x73;
-		case 124: return 0x7d;
-		default: return scan;
-		}
-	}
+		unsigned position;
+		unsigned scan;
+	} windows_codes[] = {{89, 0x73}, {124, 0x7d}};
 
+	inline unsigned windows_scan(unsigned position)
+	{
+		for (const auto& code : windows_codes)
+			if (code.position == position)
+				return code.scan;
+		return position;
+	}
 	inline unsigned windows_position(unsigned scan)
 	{
-		switch (scan)
-		{
-		case 0x73: return 89;
-		case 0x7d: return 124;
-		default: return scan;
-		}
+		for (const auto& code : windows_codes)
+			if (code.scan == scan)
+				return code.position;
+		return scan;
 	}
 } // namespace pbd::physical_key

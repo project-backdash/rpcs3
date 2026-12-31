@@ -2,10 +2,12 @@
 #include "pbd_costume_drawing.h"
 #include "pbd_overlay_drawing.h"
 #include "pbd_versus_drawing.h"
+#include "Emu/PBD/core/customs/pbd_custom_files.h"
 #include "Emu/PBD/core/customs/pbd_picture_facing.h"
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,18 +30,17 @@ namespace rsx::overlays::pbd_ui::costume
 			return *value;
 		}
 	};
-	static const image_info* thumbnail(const pbd::costume_select::card& card, std::size_t index)
+	// The renderer keeps an uploaded picture by the address of its image, so a decoded portrait is never freed: a new one at
+	// the same address would be drawn with the old one's pixels.
+	const image_info* thumbnail(const pbd::costume_select::card& card)
 	{
-		static std::array<std::vector<u8>, 15> bytes;
-		static std::array<std::unique_ptr<image_info>, 15> images;
-		if (index >= bytes.size() || card.picture.empty())
+		static std::map<std::vector<u8>, std::unique_ptr<image_info>> images;
+		if (!card.picture)
 			return nullptr;
-		if (bytes[index] != card.picture)
-		{
-			bytes[index] = card.picture;
-			images[index] = std::make_unique<image_info>(bytes[index]);
-		}
-		return images[index].get();
+		auto& image = images[*card.picture];
+		if (!image)
+			image = std::make_unique<image_info>(*card.picture);
+		return drawable(image);
 	}
 
 	static font* caption_font()
@@ -55,9 +56,9 @@ namespace rsx::overlays::pbd_ui::costume
 		const f32 y = selected ? 98.f : 107.f, w = selected ? 106.f : 96.f, h = selected ? 178.f : 160.f;
 		out.rect(layer::b_bars, rgb(view.side ? 0x102030 : 0x2A1416), x, y, w, h);
 		outline(out, selected ? rgb(0xFF8E00) : rgb(0xC9C7C4, .55f), x, y, w, h);
-		if (const auto* photo = thumbnail(card, index))
+		if (const auto* photo = thumbnail(card))
 		{
-			const bool mirror = pbd::picture_facing::mirrored(card.picture, view.side);
+			const bool mirror = pbd::picture_facing::mirrored(*card.picture, view.side);
 			out.image(layer::b_bars, photo, white, x + 2.f, y + 2.f, x + w - 2.f, y + h - 26.f, mirror ? 1.f : 0.f, 0.f, mirror ? 0.f : 1.f, 1.f);
 		}
 		else
@@ -103,7 +104,7 @@ namespace rsx::overlays::pbd_ui::costume
 		out.image(layer::b_under, &art::get().panels[view.side], white, x, y + 30.f, x + w, 333.f);
 		outline(out, rgb(0xC9C7C4), x, y + 30.f, w, 287.f);
 		out.rect(layer::b_lines, white, x, y + 30.f, w, 3.f);
-		const auto fighter = utf8_to_u32string(pbd::costume_panel::fighter_name(chosen.look.row));
+		const auto fighter = utf8_to_u32string(pbd::custom_files::fighter_of(chosen.look.row).name);
 		out.text(type.timer, rgb(0x111111), x + 18.f, 81.f, fighter, 1.f, .18f);
 		out.text(type.timer, rgb(0xF4F6F1), x + 17.f, 79.f, fighter, 1.f, .18f);
 		draw_cards(out, type, view, focus, x + 18.f);
@@ -124,10 +125,14 @@ namespace rsx::overlays::pbd_ui::costume
 		if (!view.visible || view.side > 1 || view.cards.empty())
 			return;
 		if (view.open)
+		{
+			out.fit_across(pbd::overlay_canvas::select_line);
 			draw_panel(out, type, view);
+		}
 		const std::vector<prompt_item> prompts = view.open ?
 		                                             std::vector<prompt_item>{{"{dpad:lr}", "Costume"}, {"{l1}/{r1}", "Default / Custom"}, {"{cross}", "Confirm"}, {"{circle}", "Back"}} :
 		                                             std::vector<prompt_item>{{"{cross}", "Default 01"}, {"{square}", "Costumes"}, {"{triangle}", "Controller Setup"}};
+		out.fit_across(pbd::overlay_canvas::foot_line);
 		bar_scrim(out, 670.f);
 		prompts_right(out, atlas, type.caption, 1236.f, control_bar::centre, prompts);
 	}

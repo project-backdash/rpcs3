@@ -2,6 +2,7 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_configuration.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Emu/PBD/platform/pbd_peer_endpoint.h"
 #include "Emu/PBD/platform/pbd_socket.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
@@ -37,7 +38,7 @@ namespace pbd::peer_endpoint
 		return make_v4(v4.s_addr, port_network);
 	}
 
-	std::optional<in6_addr> v6_source_toward(const endpoint& peer) noexcept
+	std::optional<std::array<std::uint8_t, 16>> v6_source_toward(const endpoint& peer) noexcept
 	{
 		if (peer.kind != family::v6)
 			return std::nullopt;
@@ -55,81 +56,118 @@ namespace pbd::peer_endpoint
 		std::memcpy(bytes.data(), &chosen.sin6_addr, 16);
 		if (!known || (bytes[0] & 0xe0) != 0x20)
 			return std::nullopt;
-		return chosen.sin6_addr;
+		return bytes;
+	}
+
+	int to_sockaddr(const endpoint& value, sockaddr_storage& out) noexcept
+	{
+		out = {};
+		if (value.kind == family::v4)
+		{
+			auto& target = reinterpret_cast<sockaddr_in&>(out);
+			target.sin_family = AF_INET;
+			std::memcpy(&target.sin_addr, value.address.data(), 4);
+			target.sin_port = value.port;
+			return static_cast<int>(sizeof(sockaddr_in));
+		}
+		if (value.kind == family::v6)
+		{
+			auto& target = reinterpret_cast<sockaddr_in6&>(out);
+			target.sin6_family = AF_INET6;
+			std::memcpy(&target.sin6_addr, value.address.data(), 16);
+			target.sin6_port = value.port;
+			return static_cast<int>(sizeof(sockaddr_in6));
+		}
+		return 0;
+	}
+
+	endpoint from_sockaddr(const sockaddr_storage& in, int length) noexcept
+	{
+		endpoint result;
+		if (in.ss_family == AF_INET && length >= static_cast<int>(sizeof(sockaddr_in)))
+		{
+			const auto& source = reinterpret_cast<const sockaddr_in&>(in);
+			result.kind = family::v4;
+			std::memcpy(result.address.data(), &source.sin_addr, 4);
+			result.port = source.sin_port;
+		}
+		else if (in.ss_family == AF_INET6 && length >= static_cast<int>(sizeof(sockaddr_in6)))
+		{
+			const auto& source = reinterpret_cast<const sockaddr_in6&>(in);
+			result.kind = family::v6;
+			std::memcpy(result.address.data(), &source.sin6_addr, 16);
+			result.port = source.sin6_port;
+		}
+		return result;
 	}
 } // namespace pbd::peer_endpoint
 
-using namespace pbd::session_runtime;
-
-static void bind_socket(u32 local_port, pbd::socket::handle sock,
-	const std::optional<pbd::peer_endpoint::endpoint>& remote, bool remote_v6, bool loopback_only)
+namespace pbd::peer_transport
 {
-	if (remote_v6)
+	datagram receive(socket::handle receiving, std::span<char> bytes)
 	{
-		// IPv6-only, so this socket never sees IPv4-mapped traffic and every source it reports is IPv6. It binds
-		// the same port number the IPv4 path would have used.
-		pbd::socket::option_value v6only = 1;
-		require(::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only)) == 0, "peer_v6only_failed");
-		sockaddr_in6 local{};
-		local.sin6_family = AF_INET6;
-		local.sin6_port = htons(static_cast<u16>(local_port));
-		// A loopback peer binds ::1. Otherwise the socket binds the address the system sends to this peer from now:
-		// the one the launcher's handshake (bound to the zero address) just used, the only one the other side's
-		// firewall lets through. Bound to the zero address, the system chooses the source per send, so a temporary (privacy)
-		// address replaced mid-set (about daily) can move later sends to the fresh one, which that firewall drops.
-		// Without that address, or if binding it fails, the zero address (in6addr_any) is bound and accepts
-		// datagrams on every interface.
-		bool pinned = false;
-		if (loopback_only)
-			local.sin6_addr.s6_addr[15] = 1;
-		else if (const auto source = pbd::peer_endpoint::v6_source_toward(*remote))
-		{
-			local.sin6_addr = *source;
-			pinned = true;
-		}
-		bool bind_ok = ::bind(sock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0;
-		if (!bind_ok && pinned)
-		{
-			local.sin6_addr = in6_addr{};
-			pinned = false;
-			bind_ok = ::bind(sock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0;
-		}
-		require(local.sin6_port != remote->port || std::memcmp(local.sin6_addr.s6_addr, remote->address.data(), 16) != 0, "peer_self_endpoint");
-		require(bind_ok, "peer_bind_failed");
-		if (!loopback_only)
-		{
-			auto bound_at = *remote;
-			std::memcpy(bound_at.address.data(), &local.sin6_addr, 16);
-			bound_at.port = local.sin6_port;
-			pbd_session_log.notice("Netplay: IPv6 session to %s, sending from %s", pbd::peer_endpoint::private_label(*remote),
-				pinned ? pbd::peer_endpoint::private_label(bound_at) : std::string("the address the system picks per send"));
-		}
+		sockaddr_storage from{};
+		socket::address_length length = sizeof(from);
+		std::uint64_t arrival = 0;
+		const auto received = socket::receive(receiving, bytes.data(), static_cast<int>(bytes.size()), from, length, [&]
+			{
+				arrival = steady_us();
+			});
+		return {received.status, received.size, peer_endpoint::from_sockaddr(from, static_cast<int>(length)), arrival};
 	}
-	else
+
+	int send(socket::handle sending, std::span<const std::uint8_t> bytes, const peer_endpoint::endpoint& endpoint)
 	{
-		sockaddr_in local{};
-		local.sin_family = AF_INET;
-		local.sin_port = htons(static_cast<u16>(local_port));
-		// A loopback peer binds loopback; a LAN peer must accept datagrams on the real interface.
-		local.sin_addr.s_addr = loopback_only ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
-		require(local.sin_port != remote->port || std::memcmp(&local.sin_addr, remote->address.data(), 4) != 0, "peer_self_endpoint");
-		require(::bind(sock, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0, "peer_bind_failed");
+		sockaddr_storage target{};
+		const int length = peer_endpoint::to_sockaddr(endpoint, target);
+		return ::sendto(sending, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0,
+			reinterpret_cast<const sockaddr*>(&target), length);
 	}
-}
+
+	std::optional<peer_endpoint::endpoint> address(const char* text, std::uint16_t port)
+	{
+		return peer_endpoint::parse_address(text, htons(port));
+	}
+} // namespace pbd::peer_transport
+
+using namespace pbd::session_runtime;
 
 void pbd::session_runtime::open_peer_socket(const pbd::configuration::environment& switches, peer_state::link_state& link)
 {
 	require(pbd::socket::startup(), "peer_socket_startup_failed");
 	link.socket_started = true;
 	const auto remote = pbd::peer_endpoint::parse_address(link.address.data(), htons(static_cast<u16>(link.remote_port)));
-	const bool remote_v6 = remote && remote->kind == pbd::peer_endpoint::family::v6;
+	require(remote.has_value(), "peer_address_invalid");
+	const bool remote_v6 = remote->kind == pbd::peer_endpoint::family::v6;
 	const pbd::socket::handle sock = ::socket(remote_v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	require(sock != pbd::socket::invalid, "peer_socket_failed");
 	link.socket_handle = static_cast<u64>(sock);
-	require(remote.has_value(), "peer_address_invalid");
 	require_peer_key(switches, link, *remote);
 	const bool loopback_only = pbd::peer_endpoint::is_loopback(*remote);
-	bind_socket(link.local_port, sock, remote, remote_v6, loopback_only);
+	const auto error = pbd::peer_endpoint::bind_socket(*remote, htons(static_cast<u16>(link.local_port)), [&]
+		{
+			pbd::socket::option_value v6only = 1;
+			return ::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only)) == 0;
+		},
+		[&]
+		{
+			return pbd::peer_endpoint::v6_source_toward(*remote);
+		},
+		[&](const auto& local)
+		{
+			sockaddr_storage address{};
+			const auto length = pbd::peer_endpoint::to_sockaddr(local, address);
+			return ::bind(sock, reinterpret_cast<const sockaddr*>(&address), static_cast<pbd::socket::address_length>(length)) == 0;
+		},
+		[&](const auto& local, bool pinned)
+		{
+			pbd::peer_endpoint::report_binding(*remote, local, pinned, pbd::peer_endpoint::private_label,
+				[](const auto& peer, const auto& source)
+				{
+					pbd_session_log.notice("Netplay: IPv6 session to %s, sending from %s", peer, source);
+				});
+		});
+	require(!error, error);
 	if (remote_v6 && !loopback_only && link.relay_socket.open())
 		link.relay_local_port = link.relay_socket.port();
 	// The socket is not connected; datagrams go to the current target (sendto) and arrive from

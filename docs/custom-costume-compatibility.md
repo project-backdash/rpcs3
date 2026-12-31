@@ -18,5 +18,5 @@ messages carry one, and what a game needs to show it.
 - A set, a watched set and a replay show looks because their data has them. They do not need `PBD_CUSTOM_LOOKS`.
 - Practice, offline Versus and Customize read this player's own looks and need `PBD_CUSTOM_LOOKS=1`. The editor also refuses a boot that
   is not offline, not PS3 user 3 or not at the character select of VS mode.
-- Every emulator that shows a look needs the costume catalogue. Without it a set, a replay or the editor stops with
-  `custom_catalogue_rejected`; Practice and offline Versus run without the costume picker.
+- A set needs a verified catalogue for non-default equipment. A replay needs one for any worn slot, as does the editor.
+  Without it these uses fail with `custom_catalogue_rejected`. Practice and offline Versus can run without the picker.

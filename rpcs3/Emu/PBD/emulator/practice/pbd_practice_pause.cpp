@@ -14,8 +14,9 @@ using pbd::guest_memory::read_word;
 practice_pause_observation pbd::session_runtime::read_practice_pause() noexcept
 {
 	practice_pause_observation result;
-	const bool mode_read = read_word(pbd::supported_game::game_mode_address, result.mode);
-	result.counter_read = read_word(game_address::battle_counter, result.counter);
+	u32 mode = 0;
+	const bool mode_read = read_word(pbd::supported_game::game_mode_address, mode);
+	const bool counter_read = read_word(game_address::battle_counter, result.counter);
 	// The native pause predicate reads two words of the pause manager. Guard its code and storage instead of the cached
 	// inverse flag.
 	constexpr code_digest::site<11> code{{0x1ca6c, 0x1ca74, 0x1ca80, 0x1cad4, 0x154a8, 0x154c4, 0x154d8, 0x154e4, 0x154f0,
@@ -26,14 +27,13 @@ practice_pause_observation pbd::session_runtime::read_practice_pause() noexcept
 	u32 pointer = 0, pointer_after = 0;
 	std::array<be_t<u32>, 4> manager{}, manager_after{};
 	if (!read_word(game_address::input_blocked_toc_slot, pointer) || pointer != game_address::input_blocked ||
-		!vm::try_access(pointer, manager.data(), sizeof(manager), false) ||
-		!vm::try_access(pointer, manager_after.data(), sizeof(manager_after), false) ||
+		!guest_memory::read_array(pointer, manager) ||
+		!guest_memory::read_array(pointer, manager_after) ||
 		manager != manager_after || !read_word(game_address::input_blocked_toc_slot, pointer_after) || pointer_after != pointer)
 		return result;
-	result.blocked = manager[0];
-	result.request = manager[2];
+	const u32 blocked = manager[0];
 	result.menu = manager[3];
-	result.valid = mode_read && result.mode == pbd::supported_game::practice_mode && result.counter_read;
-	result.paused = !result.valid || result.blocked != 0 || result.menu != 0;
+	result.valid = mode_read && mode == pbd::supported_game::practice_mode && counter_read;
+	result.paused = !result.valid || blocked != 0 || result.menu != 0;
 	return result;
 }

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "overlays.h"
@@ -63,11 +64,6 @@ namespace rsx
 
 			f32 m_fps{0};
 			f32 m_frametime{0};
-
-			u64 m_ppu_cycles{0};
-			u64 m_spu_cycles{0};
-			u64 m_rsx_cycles{0};
-			u64 m_total_cycles{0};
 
 			u32 m_ppus{0};
 			u32 m_spus{0};

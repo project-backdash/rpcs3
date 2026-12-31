@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/util/pbd_bytes.h"
 #include "Emu/PBD/core/util/pbd_json.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +43,18 @@ namespace pbd::memory_dump
 		return header_size + index * record_size;
 	}
 
+	// Preflight the disjoint, page-aligned anchor ranges without reading any guest bytes.
+	template <typename Mapped>
+	bool fits(std::span<const range> ranges, std::uint64_t room, Mapped mapped)
+	{
+		std::uint32_t pages = 0;
+		for (const auto& area : ranges)
+			for (std::uint64_t address = area.begin; address < area.end; address += page_size)
+				if (mapped(static_cast<std::uint32_t>(address)) && record_offset(++pages) > room)
+					return false;
+		return room >= header_size;
+	}
+
 	// The page count `header` declares, when its magic is right and the file is exactly as long as that count needs.
 	std::optional<std::uint32_t> page_count(std::span<const std::uint8_t> header, std::uint64_t file_size) noexcept;
 
@@ -50,20 +63,32 @@ namespace pbd::memory_dump
 	template <typename ReadPage, typename Sink>
 	std::optional<std::uint32_t> write(std::span<const range> ranges, ReadPage&& read, Sink& out)
 	{
+		const auto earlier = [](range a, range b) { return a.begin < b.begin; };
+		std::vector<range> sorted;
+		if (!std::is_sorted(ranges.begin(), ranges.end(), earlier))
+		{
+			sorted.assign(ranges.begin(), ranges.end());
+			std::sort(sorted.begin(), sorted.end(), earlier);
+			ranges = sorted;
+		}
 		if (!out.put(magic) || !out.put(little_bytes(0)))
 			return std::nullopt;
 		std::uint32_t count = 0;
 		std::array<std::uint8_t, page_size> page{};
+		std::uint64_t next = 0;
 		for (const range& area : ranges)
-			for (std::uint64_t address = area.begin - area.begin % page_size; address < area.end; address += page_size)
+		{
+			next = std::max<std::uint64_t>(next, area.begin - area.begin % page_size);
+			for (; next < area.end; next += page_size)
 			{
-				const auto at = static_cast<std::uint32_t>(address);
+				const auto at = static_cast<std::uint32_t>(next);
 				if (!read(at, std::span<std::uint8_t, page_size>(page)))
 					continue;
 				if (!out.put(little_bytes(at)) || !out.put(page))
 					return std::nullopt;
 				++count;
 			}
+		}
 		if (!out.put_at(magic.size(), little_bytes(count)))
 			return std::nullopt;
 		return count;

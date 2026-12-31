@@ -7,6 +7,7 @@
 #include "Emu/PBD/core/match/pbd_spectator_manifest.h"
 #include "Emu/PBD/core/match/pbd_spectator_presentation.h"
 #include "Emu/PBD/emulator/match/pbd_spectator_standby.h"
+#include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
 #include "Emu/PBD/emulator/session/pbd_launcher_files.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Utilities/File.h"
@@ -195,18 +196,32 @@ PBD_TEST(PbdSpectatorStandby, ABindTakesOnlyASetWithTheStandbysInputPolicy)
 		"the reasons the wire note lists");
 }
 
-PBD_TEST(PbdSpectatorStandby, ABriefDenialOfTheBoundManifestIsPolledAgain)
+PBD_TEST(PbdSpectatorStandby, UnknownStatusCannotChooseEitherBind)
 {
-	using std::chrono::milliseconds;
-	const std::chrono::steady_clock::time_point start{};
-	file_wait wait;
-	check(wait.again("unavailable", start), "a manifest not written yet is waited for");
-	check(wait.again("read_failed", start + milliseconds(10)), "a read denied while the file is moved into place is tried again");
-	check(wait.again("read_failed", start + milliseconds(1009)), "for up to a second");
-	check(!wait.again("read_failed", start + milliseconds(1010)), "a read denied for longer ends the standby");
-	file_wait later;
-	check(later.again("read_failed", start) && later.again("unavailable", start + milliseconds(1500)));
-	check(later.again("read_failed", start + milliseconds(1600)), "a later denial has a second of its own");
-	check(!later.again("spectator_session_invalid", start + milliseconds(1610)), "a manifest that does not parse ends it");
-	check(!later.again("file_too_large", start + milliseconds(1620)));
+	using namespace pbd::replay_standby;
+	for (const bool watch : {false, true})
+	{
+		const auto choose = [&](bool denied, bool conflict = false)
+		{
+			return shared_choice(!watch, [&](std::string_view file, std::error_code& ec)
+				{
+					const bool checking_replay = file == bind_file;
+					if (denied && checking_replay == watch)
+					{
+						ec = std::make_error_code(std::errc::io_error);
+						return false;
+					}
+					return conflict || checking_replay != watch;
+				});
+		};
+		check(choose(true) == bind_choice::read_failed && look_again("read_failed"));
+		check(choose(false) == (watch ? bind_choice::watch : bind_choice::replay));
+		check(choose(false, true) == bind_choice::conflict);
+	}
+}
+
+PBD_TEST(PbdSpectatorStandby, AHeldGameLooksAgainForAnAbsentOrDeniedFileOnly)
+{
+	check(look_again("unavailable") && look_again("read_failed"));
+	check(!look_again("spectator_session_invalid") && !look_again("file_too_large"));
 }

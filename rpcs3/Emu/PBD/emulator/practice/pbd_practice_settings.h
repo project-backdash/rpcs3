@@ -99,7 +99,7 @@ namespace pbd::session_runtime
 	};
 
 	// The same row in its page's table, in the .cpp file of the page. A new row is a line there, a member of the practice_store
-	// struct that keeps it, whose initializer is what Restore Defaults brings back, and its name in pbd_practice_store_codec.h.
+	// struct that keeps it, whose initializer is what Restore Defaults brings back, and its name in pbd_practice_store_codec.cpp.
 	template <class Page>
 	struct page_line
 	{
@@ -130,26 +130,6 @@ namespace pbd::session_runtime
 
 	// Each page holds what its rows read and change, and the row in question. find() gives nothing for a row that acts at once:
 	// Restart, Remember this moment and Restore Defaults.
-
-	// The rows of both training modes: Training Mode and Input Delay Frames.
-	struct shared_page
-	{
-		dummy_settings settings;
-		pbd::practice::training_mode& training_mode;
-		pbd::practice::input_delay& input_delay;
-		practice_menu_state& menu;
-		const bool& pause_valid;
-		const u32 row;
-
-		std::optional<settings_line> find() const;
-
-	private:
-		choice_list training_mode_choices();
-		void choose_training_mode(u32 option);
-		std::string training_mode_waits();
-		choice_list input_delay_choices();
-		void choose_input_delay(u32 option);
-	};
 
 	struct offense_page
 	{

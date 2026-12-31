@@ -1,7 +1,6 @@
 #include "pbd_test.h"
 
 #include "Emu/PBD/core/input/pbd_controller_takeover.h"
-#include "Emu/PBD/core/util/pbd_steady_clock.h"
 
 #include <string>
 #include <vector>
@@ -146,11 +145,14 @@ PBD_TEST(PbdControllerTakeover, EveryTakeoverHoldsItsOwnPress)
 
 PBD_TEST(PbdControllerTakeover, ANoticeNamesThePadOnceAndShowsForItsTime)
 {
-	std::uint64_t seen = 0;
-	check(!take_new(seen), "no notice before a takeover");
-	announce(xinput_0.device);
-	const auto text = take_new(seen);
+	constexpr std::uint64_t now = 1000;
+	auto seen = current().serial;
+	auto late = seen;
+	check(!take_new(seen, now), "no notice before a takeover");
+	announce(xinput_0.device, now);
+	const auto text = take_new(seen, now + notice_ms - 1);
 	check(text && text->find(xinput_0.device) != std::string::npos, "the notice names the pad");
-	check(!take_new(seen), "each notice is taken once");
-	check(current().until_ms > pbd::steady_ms() && current().until_ms <= pbd::steady_ms() + notice_ms, "it shows for notice_ms");
+	check(!take_new(seen, now + notice_ms - 1), "each notice is taken once");
+	check(current().until_ms == now + notice_ms, "it shows for notice_ms");
+	check(!take_new(late, now + notice_ms) && late == seen, "an expired notice is consumed without showing it");
 }

@@ -24,6 +24,9 @@ namespace pbd::settings_menu
 	// Takes a controller and the Button Layout saved for it.
 	void show_controller(model& m, std::string_view device);
 
+	// Only an accepted device and layout may be saved with later changes.
+	bool submit_controls(model& m);
+
 	// The page in view.
 	enum class page : std::uint8_t
 	{
@@ -38,6 +41,7 @@ namespace pbd::settings_menu
 		none,
 		volume,
 		strip,
+		indicators,
 		apply,
 		close,
 		navigate,
@@ -86,9 +90,10 @@ namespace pbd::settings_menu
 		// Bumped on every visible change, so the overlay rebuilds only when something moved.
 		std::uint64_t revision = 1;
 
-		row focused() const noexcept
+		row focused(const model& m) const noexcept
 		{
-			return static_cast<row>(std::min(focus, row_count - 1));
+			const auto rows = settings_rows(m);
+			return rows[std::min<std::size_t>(focus, rows.size() - 1)];
 		}
 		entry chosen() const noexcept
 		{
@@ -104,6 +109,9 @@ namespace pbd::settings_menu
 
 		void hide() noexcept;
 
+		// A shortcut changes the displayed and applied level without changing the launcher's baseline.
+		void volume_key(model& m, int volume) noexcept;
+
 		// The launcher could not be asked: the top level takes input again, on the row that was chosen, and says why.
 		void cancel_leave(std::string why);
 
@@ -114,7 +122,7 @@ namespace pbd::settings_menu
 		// The open list of a row's choices: Up/Down move, Cross chooses, Circle closes the list alone.
 		effect press_list(model& m, row r, word act);
 
-		// A choice made in the open list closes it. The challenge list's row stays on its page; any other leaves the page.
+		// A choice made in the open list closes it. The challenge list and match indicators stay on their page.
 		effect choose_option(model& m, row r, const option& o);
 
 		// The Controls page: Up/Down move through the rows and wrap at either end, Left/Right change the controller on its row,

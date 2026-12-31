@@ -38,28 +38,35 @@ namespace pbd::practice::stage
 		}
 		if (now.mode != supported_game::practice_mode)
 			return finish(progress::invalid);
-		if (now.boundary - boundary >= load_limit)
-			return finish(progress::timed_out);
+		const auto waiting = [&]
+		{
+			// A fight already running needs only its last few frames.
+			return now.boundary - boundary >= load_limit && !advancing ? finish(progress::timed_out) : progress::waiting;
+		};
 		if (now.scene != supported_game::scene::round_play || now.pending != supported_game::scene::nothing_pending)
 		{
 			left_arena = true;
 			have_counter = false;
 			advancing = 0;
-			return progress::waiting;
+			return waiting();
 		}
 		if (!left_arena)
-			return progress::waiting;
+			return waiting();
 		if (now.stage != stage || now.rows != rows)
 			return finish(progress::invalid);
 		if (now.paused || !now.models_ready)
 		{
 			have_counter = false;
 			advancing = 0;
-			return progress::waiting;
+			return waiting();
 		}
+		// The first matching frame gives us the counter to check. At expiry the very next frame must advance it.
+		const bool first = !have_counter;
 		advancing = have_counter && now.counter - previous_counter == 1 ? advancing + 1 : 0;
 		previous_counter = now.counter;
 		have_counter = true;
-		return advancing >= 3 ? finish(progress::complete) : progress::waiting;
+		if (first)
+			return progress::waiting;
+		return advancing >= 3 ? finish(progress::complete) : waiting();
 	}
 } // namespace pbd::practice::stage

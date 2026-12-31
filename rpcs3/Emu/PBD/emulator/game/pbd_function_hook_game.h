@@ -5,6 +5,10 @@
 #include <atomic>
 #include <vector>
 
+#if defined(PBD_DIAGNOSTIC_BUILD) && defined(PBD_TEST_STYLE_DELAY)
+class ppu_thread;
+#endif
+
 namespace pbd::fn_hook
 {
 	// An atomic that takes a fresh one's value by assignment. That happens between two games, with every guest thread joined.
@@ -34,6 +38,10 @@ namespace pbd::fn_hook
 		// ready (0 = not yet; the session resets it at the screen's first frame), and whether the session holds that test failing in this tick.
 		per_game<u32> gate_ready_tick;
 		per_game<u32> gate_hold;
+#if defined(PBD_DIAGNOSTIC_BUILD) && defined(PBD_TEST_STYLE_DELAY)
+		per_game<u32> style_read_owner;
+		bool style_result = false, style_held = false;
+#endif
 		// The node whose state word is masked for the current readiness test (0 = none). Owner PPU thread only.
 		u32 gate_node = 0;
 		// Watcher resource readiness: 0 = ordinary guest, 1 = retain scene::mode_init, 2 = finish native loading for
@@ -44,6 +52,7 @@ namespace pbd::fn_hook
 		// Stage sync: the mob controllers initialised outside the battle since the last match start (each controller's
 		// address, in creation order). Owner PPU thread only (the probes and the session both run on it); the session digests and clears it at match start.
 		std::vector<u32> stage_controllers;
+		bool controllers_incomplete = false;
 		// The session segment the game is in; recordings and replays name their start by it.
 		per_game<u32> current_segment;
 		// Guest sys_ppu_thread_detach attempts, including failed calls. Caller and target identify the thread
@@ -51,6 +60,9 @@ namespace pbd::fn_hook
 		per_game<u32> thread_detaches;
 	};
 	inline game_state running;
+#if defined(PBD_DIAGNOSTIC_BUILD) && defined(PBD_TEST_STYLE_DELAY)
+	void delay_style_read(ppu_thread& reader);
+#endif
 
 	// The names the session, the replays and the spectators read and write them by.
 	inline constexpr auto& current_tick = running.current_tick;

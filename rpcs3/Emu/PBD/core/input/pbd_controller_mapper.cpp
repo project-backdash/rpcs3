@@ -45,6 +45,19 @@ namespace pbd::controllers
 			value.buttons |= bit(down);
 	}
 
+	void mask_buttons(state& value, pad_bits::word mask)
+	{
+		if (!mask)
+			return;
+		for (unsigned i = 0; i < count; ++i)
+			if (mask & ps3_bits[i])
+				value.buttons &= ~bit(i);
+		if (mask & (value.sticks[0] < 0 ? pad_bits::left : pad_bits::right))
+			value.sticks[0] = 0;
+		if (mask & (value.sticks[1] < 0 ? pad_bits::up : pad_bits::down))
+			value.sticks[1] = 0;
+	}
+
 	movement_mode read_movement_mode(std::string_view value, bool legacy_enabled)
 	{
 		if (value == "dpad")
@@ -80,43 +93,6 @@ namespace pbd::controllers
 		return {movement_input(value, mode, left_stick_is_dpad, has_left_stick), hud_up};
 	}
 
-	bool neutral(const raw_state& rest, const raw_state& now)
-	{
-		if (std::any_of(now.buttons.begin(), now.buttons.end(), [](bool down)
-				{
-					return down;
-				}))
-			return false;
-		if (std::any_of(now.hats.begin(), now.hats.end(), [](unsigned hat)
-				{
-					return hat != 0;
-				}))
-			return false;
-		for (unsigned i = 0; i < now.axes.size(); ++i)
-			if (!std::isfinite(now.axes[i]) || std::abs(now.axes[i] - (i < rest.axes.size() ? rest.axes[i] : 0.f)) > .20f)
-				return false;
-		return true;
-	}
-
-	std::optional<binding> learn(const raw_state& rest, const raw_state& before, const raw_state& now)
-	{
-		for (unsigned i = 0; i < now.buttons.size(); ++i)
-			if (now.buttons[i] && (i >= before.buttons.size() || !before.buttons[i]))
-				return binding{binding::button, i};
-		for (unsigned i = 0; i < now.hats.size(); ++i)
-			if (now.hats[i] && (now.hats[i] & (now.hats[i] - 1)) == 0 && (i >= before.hats.size() || before.hats[i] != now.hats[i]))
-				return binding{binding::hat, i, static_cast<int>(now.hats[i])};
-		for (unsigned i = 0; i < now.axes.size(); ++i)
-		{
-			const float origin = i < rest.axes.size() ? rest.axes[i] : 0.f;
-			const float value = now.axes[i] - origin;
-			const float previous = i < before.axes.size() ? before.axes[i] - origin : 0.f;
-			if (std::isfinite(value) && std::abs(value) > .6f && (std::abs(previous) <= .6f || value * previous < 0.f))
-				return binding{binding::axis, i, value > 0.f ? 1 : -1, origin};
-		}
-		return {};
-	}
-
 	std::string initial_owner(std::string_view launch_device, std::string_view last_used, std::string_view saved_pad)
 	{
 		if (!launch_device.empty())
@@ -128,34 +104,44 @@ namespace pbd::controllers
 
 	state selector::sample(std::span<const source> sources, bool focused, bool typing, std::string_view locked)
 	{
-		std::map<std::string, history, std::less<>> next;
 		for (const auto& input : sources)
 		{
 			if (!input.value.connected)
 				continue;
-			const auto old = m_history.find(input.id);
-			history h;
+			const auto [entry, added] = m_history.try_emplace(input.id);
+			auto& h = entry->second;
+			if (h.present)
+				continue;
+			h.present = true;
+			bool claim = !added && (input.value.buttons & ~h.buttons) != 0;
 			h.buttons = input.value.buttons;
 			// Controllers work without window focus. Keyboard input held across a focus change stays withheld until release.
 			const bool focus_lost = input.keyboard && (!focused || !m_focused);
-			h.withheld = old == m_history.end() || focus_lost ? h.buttons : old->second.withheld & h.buttons;
-			bool claim = old != m_history.end() && (h.buttons & ~old->second.buttons) != 0;
+			h.withheld = added || focus_lost ? h.buttons : h.withheld & h.buttons;
 			for (unsigned i = 0; i < h.moved.size(); ++i)
 			{
-				const bool held = old != m_history.end() && old->second.moved[i];
+				const bool held = h.moved[i];
 				const float value = std::abs(input.value.sticks[i]);
 				h.moved[i] = std::isfinite(value) && value > (held ? .20f : .35f);
-				h.withheld_axes[i] = (old == m_history.end() || focus_lost || old->second.withheld_axes[i]) && value > .20f;
-				claim |= old != m_history.end() && h.moved[i] && !held;
+				h.withheld_axes[i] = (added || focus_lost || h.withheld_axes[i]) && value > .20f;
+				claim |= !added && h.moved[i] && !held;
 			}
 			if ((!input.keyboard || (focused && m_focused)) && claim && !(typing && input.keyboard) && locked.empty())
 			{
 				m_owner = input.id;
 				++m_serial;
 			}
-			next.emplace(input.id, h);
 		}
-		m_history = std::move(next);
+		for (auto it = m_history.begin(); it != m_history.end();)
+		{
+			if (it->second.present)
+			{
+				it->second.present = false;
+				++it;
+			}
+			else
+				it = m_history.erase(it);
+		}
 		m_focused = focused;
 		if (!locked.empty())
 			m_owner = locked;

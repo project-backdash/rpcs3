@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <source_location>
 #include <stdexcept>
+#include <utility>
 
 extern "C"
 {
@@ -44,9 +46,8 @@ namespace pbd::clips
 			UINT32 length = 0;
 			if (FAILED(from->GetAllocatedString(key, &value, &length)))
 				return "unknown";
-			std::string result = wchar_to_utf8({value, length});
-			CoTaskMemFree(value);
-			return result;
+			const std::unique_ptr<void, decltype(&CoTaskMemFree)> owner(value, &CoTaskMemFree);
+			return wchar_to_utf8({value, length});
 		}
 
 		// A video format of whole pictures, 60 a second, with square pixels and the colours of pbd_clip_colours.h.
@@ -104,6 +105,7 @@ namespace pbd::clips
 		m_output.Reset();
 		m_input_credit = 0;
 		m_encoding = 0;
+		m_draining = false;
 	}
 	void video_encoder::close()
 	{
@@ -154,10 +156,18 @@ namespace pbd::clips
 		UINT32 count = 0;
 		bool on_card = false;
 		check_windows(h264_encoders(m_device.Get(), &list, &count, on_card));
+		const auto free_list = [count](IMFActivate** entries)
+		{
+			for (UINT32 i = 0; i < count; ++i)
+				if (entries[i])
+					entries[i]->Release();
+			CoTaskMemFree(entries);
+		};
+		std::unique_ptr<IMFActivate*, decltype(free_list)> owner(list, free_list);
 		std::vector<ptr<IMFActivate>> choices(count);
 		for (UINT32 i = 0; i < count; ++i)
-			choices[i].Attach(list[i]);
-		CoTaskMemFree(list);
+			choices[i].Attach(std::exchange(list[i], nullptr));
+		owner.reset();
 		clips_log.notice("Clip recorder: graphics card \"%s\" (vendor 0x%04x, device 0x%04x), H.264 encoders: %u %s",
 			card, adapter.VendorId, adapter.DeviceId, count, on_card ? "on this card" : "with no card matched");
 		require(start_first(choices, [&](const ptr<IMFActivate>& choice)
@@ -334,7 +344,7 @@ namespace pbd::clips
 	packet_ptr video_encoder::read_packet()
 	{
 		ptr<IMFSample> sample;
-		check_windows(read_video_frame(*m_encoder.Get(), [&]
+		check_windows(read_video_frame(*m_encoder.Get(), m_output_changed, [&]
 			{
 				sample.Reset();
 				return read_sample(sample);
@@ -360,6 +370,16 @@ namespace pbd::clips
 		return value;
 	}
 
+	void video_encoder::drain()
+	{
+		if (m_encoding && !m_draining)
+		{
+			check_windows(m_encoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0));
+			m_draining = true;
+			m_input_credit = 0;
+		}
+	}
+
 	void video_encoder::pump(const std::function<void(packet_ptr)>& deliver)
 	{
 		for (unsigned count = 0; count < 32; ++count)
@@ -374,7 +394,14 @@ namespace pbd::clips
 			HRESULT event_status = S_OK;
 			check_windows(event->GetStatus(&event_status));
 			check_windows(event_status);
-			if (type == METransformNeedInput)
+			if (type == METransformDrainComplete)
+			{
+				// A picture the encoder skipped never comes; the ones it made are all here.
+				m_encoding = 0;
+				m_draining = false;
+				check_windows(m_encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+			}
+			if (type == METransformNeedInput && !m_draining)
 				m_input_credit = std::min(m_input_credit + 1, 8u);
 			if (type == METransformHaveOutput)
 			{

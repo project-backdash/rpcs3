@@ -13,7 +13,7 @@ import struct
 MARKER = "PBD ATRAC failure: "
 
 
-def records(text):
+def candidates(text):
     for line in text.splitlines():
         # A bundle stores each attachment as one JSON object, with escaped log newlines.
         if line.startswith("{"):
@@ -22,13 +22,28 @@ def records(text):
             except ValueError:
                 obj = None
             if isinstance(obj, dict) and obj.get("type") == "atrac_failure":
-                yield validate(obj)
+                yield obj
                 continue
             if isinstance(obj, dict) and isinstance(obj.get("content"), str):
-                yield from records(obj["content"])
+                yield from candidates(obj["content"])
                 continue
         if MARKER in line:
-            yield validate(json.loads(line.split(MARKER, 1)[1]))
+            try:
+                yield json.loads(line.split(MARKER, 1)[1])
+            except ValueError:
+                yield None
+
+
+def records(text):
+    for row in candidates(text):
+        yield validate(row)
+
+
+def selected_record(text, position):
+    for index, row in enumerate(candidates(text), 1):
+        if index == position:
+            return validate(row)
+    raise ValueError("requested record not present")
 
 
 def validate(row):
@@ -75,10 +90,7 @@ def main():
     parser.add_argument("--record", type=int, default=1, help="one-based record position in the input")
     args = parser.parse_args()
     try:
-        rows = list(records(args.input.read_text(encoding="utf-8-sig")))
-        if not 1 <= args.record <= len(rows):
-            raise ValueError("requested record not present")
-        row = rows[args.record - 1]
+        row = selected_record(args.input.read_text(encoding="utf-8-sig"), args.record)
         size = export(row, args.output)
         print(json.dumps({"bytes": size, "ffmpeg_version": row.get("ffmpeg_version"),
                           "history": "absent; isolated packet only", "record": args.record}))

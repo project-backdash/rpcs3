@@ -3,6 +3,8 @@
 // An unassigned pad can become Player 1 in Practice, replays and spectating. The pad thread rebinds under the pad lock,
 // so each sample stays whole; peer sessions are excluded.
 
+#include "Emu/PBD/core/util/pbd_steady_clock.h"
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -95,10 +97,10 @@ namespace pbd::controller_takeover
 	};
 
 	// The same toast in the caller's own words (offline play's players, pbd_player_seats.h).
-	void announce_text(std::string text);
-	void announce(const std::string& device);
+	void announce_text(std::string text, std::uint64_t now_ms = steady_ms());
+	void announce(const std::string& device, std::uint64_t now_ms = steady_ms());
 	notice current();
 
 	// The notice's text once per takeover: `seen` holds the serial the caller showed last.
-	std::optional<std::string> take_new(std::uint64_t& seen);
+	std::optional<std::string> take_new(std::uint64_t& seen, std::uint64_t now_ms = steady_ms());
 } // namespace pbd::controller_takeover

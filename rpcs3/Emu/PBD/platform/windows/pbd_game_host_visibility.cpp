@@ -159,7 +159,8 @@ namespace pbd::game_host
 	std::string launcher_visibility::describe() const
 	{
 		return "launcherRect=" + std::to_string(bounds.left) + ',' + std::to_string(bounds.top) + ',' +
-		       std::to_string(bounds.right) + ',' + std::to_string(bounds.bottom) + (taskbar_over ? " taskbar=over" : " taskbar=under");
+		       std::to_string(bounds.right) + ',' + std::to_string(bounds.bottom) + (taskbar_over ? " taskbar=over" : taskbar_known ? " taskbar=under" :
+																																	  " taskbar=unknown");
 	}
 
 	launcher_visibility observe_launcher_visibility(HWND launcher)
@@ -171,29 +172,34 @@ namespace pbd::game_host
 		if (!monitor)
 			return result;
 
-		// Stop at the launcher in top-level z-order. A taskbar behind it or on another display does not cover it.
+		// Only a taskbar on this monitor proves the order. Continue past the launcher to distinguish behind from unknown.
 		struct search
 		{
 			HWND launcher;
 			HMONITOR monitor;
-			bool found = false;
+			bool found = false, passed_launcher = false, known = false;
 		} order{launcher, monitor};
 		EnumWindows([](HWND window, LPARAM data) -> BOOL
 			{
 				auto& current = *reinterpret_cast<search*>(data);
 				if (window == current.launcher)
-					return FALSE;
+				{
+					current.passed_launcher = true;
+					return TRUE;
+				}
 				wchar_t name[32]{};
-				if (GetClassNameW(window, name, 32) && std::wstring_view(name) == L"Shell_TrayWnd" &&
+				if (GetClassNameW(window, name, 32) && (std::wstring_view(name) == L"Shell_TrayWnd" || std::wstring_view(name) == L"Shell_SecondaryTrayWnd") &&
 					MonitorFromWindow(window, MONITOR_DEFAULTTONULL) == current.monitor)
 				{
-					current.found = true;
+					current.known = true;
+					current.found = !current.passed_launcher;
 					return FALSE;
 				}
 				return TRUE;
 			},
 			reinterpret_cast<LPARAM>(&order));
 		result.taskbar_over = order.found;
+		result.taskbar_known = order.known;
 		return result;
 	}
 } // namespace pbd::game_host

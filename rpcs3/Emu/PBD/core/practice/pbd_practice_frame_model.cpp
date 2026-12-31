@@ -28,7 +28,7 @@ namespace pbd::practice::frames
 		if (throw_hold(at.attacker_level))
 			return outcome_label::throw_hit;
 		if (knocked_down(at.defender_flags))
-			return at.defender_flags & lying_flag ? outcome_label::knockdown : outcome_label::juggle;
+			return lies_down(at.defender_flags) ? outcome_label::knockdown : outcome_label::juggle;
 		if (!at.reaction_flags)
 			return outcome_label::none;
 		if (*at.reaction_flags & wall_flag)
@@ -53,7 +53,8 @@ namespace pbd::practice::frames
 		return (value >= 0 ? "+" : "") + std::to_string(value);
 	}
 
-	advantage_display advantage_text(std::int32_t primary, std::string_view tag, std::optional<std::int32_t> alternative, branch taken)
+	advantage_display advantage_text(std::int32_t primary, std::string_view tag, std::optional<std::int32_t> alternative, branch taken,
+		std::string_view alternative_word)
 	{
 		const auto compose = [&](bool with_tag, bool with_alternative)
 		{
@@ -69,6 +70,11 @@ namespace pbd::practice::frames
 			if (with_alternative && alternative)
 			{
 				out.text += " (";
+				if (!alternative_word.empty())
+				{
+					out.text += alternative_word;
+					out.text += ' ';
+				}
 				const std::size_t at = out.text.size();
 				out.text += signed_frames(*alternative);
 				if (taken == branch::alternative)
@@ -98,6 +104,8 @@ namespace pbd::practice::frames
 		const std::string_view tag = !label.empty()       ? label :
 		                             out.defender_chooses ? readiness_tag(out.defender_state, true) :
 		                                                    readiness_tag(out.attacker_state, false);
+		if (!out.alternative && out.guard_advantage)
+			return advantage_text(*out.advantage, tag, out.guard_advantage, branch::none, "block");
 		return advantage_text(*out.advantage, tag, out.alternative, out.taken);
 	}
 

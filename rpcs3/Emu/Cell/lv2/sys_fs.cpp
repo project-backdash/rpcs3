@@ -1,6 +1,8 @@
+// Modified by Project Backdash, 2026-12-27 to 2026-12-28.
 #include "stdafx.h"
 #include "sys_sync.h"
 #include "sys_fs.h"
+#include "split_filename.h"
 #include "sys_memory.h"
 #include "util/asm.hpp"
 
@@ -14,6 +16,9 @@
 #include "Emu/system_utils.hpp"
 #include "Emu/System.h"
 #include "Emu/Cell/lv2/sys_process.h"
+#if defined(PBD_DIAGNOSTIC_BUILD) && defined(PBD_TEST_STYLE_DELAY)
+#include "Emu/PBD/emulator/game/pbd_function_hook_game.h"
+#endif
 
 #include <span>
 #include <shared_mutex>
@@ -742,6 +747,9 @@ u64 lv2_file::schedule_read(u64 size, u64 start, u64 offset) const
 
 void lv2_file::wait_read(ppu_thread& ppu, u64 end)
 {
+#if defined(PBD_DIAGNOSTIC_BUILD) && defined(PBD_TEST_STYLE_DELAY)
+	pbd::fn_hook::delay_style_read(ppu);
+#endif
 	if (!end)
 	{
 		return;
@@ -1806,20 +1814,6 @@ error_code sys_fs_opendir(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u32> fd)
 		}
 	}
 
-	// A split file arrives as the parts ".66600" to ".66699", which lv2_file::open_raw gathers back into one
-	// This matches all but the first, the part whose name a game asks for
-	const auto is_split_file_tail = [](std::string_view name)
-	{
-		if (name.size() <= 6 || !name.substr(name.size() - 6).starts_with(".666"sv))
-		{
-			return false;
-		}
-
-		const std::string_view index = name.substr(name.size() - 2);
-
-		return index != "00"sv && index[0] >= '0' && index[0] <= '9' && index[1] >= '0' && index[1] <= '9';
-	};
-
 	// Build directory as a vector of entries
 	std::vector<fs::dir_entry> data;
 
@@ -1838,24 +1832,12 @@ error_code sys_fs_opendir(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u32> fd)
 				continue;
 			}
 
-			if (mp.mp != &g_mp_sys_dev_hdd1 && !data.back().is_directory)
-			{
-				std::string& name = data.back().name;
-
-				// Drop the suffix off the first part, again if what is left ends in one too
-				// A name made of nothing but a suffix keeps it, since there is no name underneath
-				while (name.size() > 6 && name.ends_with(".66600"))
+			if (mp.mp != &g_mp_sys_dev_hdd1 && !data.back().is_directory &&
+				!split_file::listed_name(data.back().name, [&](const std::string& first)
 				{
-					name.resize(name.size() - 6);
-				}
-
-				if (is_split_file_tail(name))
-				{
-					// Only the first part stands for the file
-					data.resize(data.size() - 1);
-					continue;
-				}
-			}
+					return fs::is_file(local_path + "/" + vfs::escape(first));
+				}))
+				data.pop_back();
 		}
 
 		data.resize(data.size() - 1);

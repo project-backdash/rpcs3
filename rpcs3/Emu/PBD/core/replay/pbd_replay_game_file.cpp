@@ -60,15 +60,16 @@ namespace pbd::replay_game_file
 			out.generators = field(value, "generatorContext");
 			if (complete)
 			{
-				const auto& carry = field(value, "carryOver");
+				const auto* found = value.find("carryOver");
+				const json carry = found ? *found : json::object({});
 				auto decoded = pbd::replay_carry::decode_game_values(carry);
-				if (!decoded.value || !decoded.value->history || !decoded.value->flow || !decoded.value->records ||
-					!std::ranges::all_of(pbd::replay_carry::carried_fields, [&](auto name)
+				// The game plays from its own start, so a round without all of these values still plays.
+				if (decoded.value && decoded.value->history && decoded.value->flow && decoded.value->records &&
+					std::ranges::all_of(pbd::replay_carry::carried_fields, [&](auto name)
 						{
 							return carry.find(name) != nullptr;
 						}))
-					throw std::invalid_argument("replay_round_carry_over");
-				out.carry = std::move(*decoded.value);
+					out.carry = std::move(*decoded.value);
 			}
 			if (out.kind != kind_value || out.ordinal != ordinal || out.input_offset >= inputs.size() ||
 				inputs[out.input_offset].segment != out.segment || out.generators.kind != kind::object)
@@ -88,6 +89,43 @@ namespace pbd::replay_game_file
 			return out;
 		}
 
+		// Each change gives both held words until the next change or the end of this segment.
+		const char* read_segment(game& out, const json& segment)
+		{
+			const auto ticks = integer(segment, "ticks", static_cast<std::uint32_t>(max_inputs));
+			const auto counter = integer(segment, "counter"), source = integer(segment, "sourceSegment");
+			if (!ticks || integer(segment, "startTick") != out.inputs.size() || ticks > max_inputs - out.inputs.size() ||
+				counter > ~0u - (ticks - 1))
+				return "replay_input_ticks";
+			const auto& changes = field(segment, "changes");
+			if (changes.kind != kind::array || changes.items.empty() || changes.items.size() > ticks)
+				return "replay_input_changes";
+			input held{source, counter, {}};
+			std::uint32_t next = 0;
+			bool first = true;
+			const auto append_until = [&](std::uint32_t end)
+			{
+				while (next < end)
+				{
+					held.counter = counter + next++;
+					out.inputs.push_back(held);
+				}
+			};
+			for (const auto& change : changes.items)
+			{
+				if (change.kind != kind::array || change.items.size() != 3)
+					return "replay_input_change";
+				const auto offset = integer(change.items[0], ticks - 1);
+				if (first ? offset != 0 : offset <= next)
+					return "replay_input_change_order";
+				first = false;
+				append_until(offset);
+				held.words = {static_cast<std::uint16_t>(integer(change.items[1], 65535)), static_cast<std::uint16_t>(integer(change.items[2], 65535))};
+			}
+			append_until(ticks);
+			return nullptr;
+		}
+
 		const char* read_inputs(game& out, const json& row, const json& timeline)
 		{
 			const auto& segments = field(row, "inputStream");
@@ -95,36 +133,8 @@ namespace pbd::replay_game_file
 				return "replay_input_stream";
 			for (const auto& segment : segments.items)
 			{
-				const auto ticks = integer(segment, "ticks", static_cast<std::uint32_t>(max_inputs));
-				const auto counter = integer(segment, "counter"), source = integer(segment, "sourceSegment");
-				if (!ticks || integer(segment, "startTick") != out.inputs.size() || ticks > max_inputs - out.inputs.size() ||
-					counter > ~0u - (ticks - 1))
-					return "replay_input_ticks";
-				const auto& changes = field(segment, "changes");
-				if (changes.kind != kind::array || changes.items.empty() || changes.items.size() > ticks)
-					return "replay_input_changes";
-				std::vector<input> held;
-				std::vector<std::uint32_t> offsets;
-				for (const auto& change : changes.items)
-				{
-					if (change.kind != kind::array || change.items.size() != 3)
-						return "replay_input_change";
-					const auto offset = integer(change.items[0], ticks - 1);
-					if (offsets.empty() ? offset != 0 : offset <= offsets.back())
-						return "replay_input_change_order";
-					offsets.push_back(offset);
-					held.push_back({source, 0,
-						{static_cast<std::uint16_t>(integer(change.items[1], 65535)), static_cast<std::uint16_t>(integer(change.items[2], 65535))}});
-				}
-				std::size_t change = 0;
-				for (std::uint32_t offset = 0; offset < ticks; ++offset)
-				{
-					if (change + 1 < offsets.size() && offsets[change + 1] == offset)
-						++change;
-					auto sample = held[change];
-					sample.counter = counter + offset;
-					out.inputs.push_back(sample);
-				}
+				if (const auto* error = read_segment(out, segment))
+					return error;
 			}
 			if (out.inputs.empty() || integer(timeline, "ticks") != out.inputs.size() ||
 				integer(timeline, "endTick") != out.inputs.size())

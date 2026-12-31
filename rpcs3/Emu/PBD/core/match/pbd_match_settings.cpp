@@ -82,14 +82,16 @@ namespace pbd::match_settings
 				const auto floor = optional_number("PBD_PEER_DELAY_FLOOR", "peer_delay_floor_invalid");
 				require(!floor || out.opponent_delay, "peer_delay_floor_invalid");
 				out.delay_floor = floor.value_or(0);
+				const auto extra = optional_number("PBD_PEER_AUTO_EXTRA", "peer_auto_delay_invalid");
+				const auto depth = optional_number("PBD_PEER_AUTO_DEPTH", "peer_auto_delay_invalid");
+				if (extra || depth || given("PBD_PEER_AUTO_BOTH"))
+				{
+					require(extra && (is("PBD_PEER_AUTO_BOTH", "0") || on("PBD_PEER_AUTO_BOTH")), "peer_auto_delay_invalid");
+					out.auto_delay = set_delay::auto_policy{extra.value_or(0), depth, on("PBD_PEER_AUTO_BOTH")};
+				}
 				const auto rule = throw_break::read_setting(switches.find("PBD_THROW_BREAK"));
 				require(rule != throw_break::setting::invalid, "throw_break_switch_invalid");
 				out.throw_break = rule == throw_break::setting::on;
-#ifdef PBD_DIAGNOSTIC_BUILD
-				const auto tech = throw_break::read_setting(switches.find("PBD_THROW_BREAK_TECH_ROLLS"));
-				require(tech != throw_break::setting::invalid, "throw_break_switch_invalid");
-				out.tech_rolls = tech == throw_break::setting::on;
-#endif
 			}
 
 			void delay(settings& out)
@@ -103,7 +105,7 @@ namespace pbd::match_settings
 			void process(settings& out)
 			{
 				out.arrival_delay = number("PBD_PEER_DELAY");
-				// A scripted or measured run may turn these off; a set of players never does.
+				// Only a scripted or measured run may defer arrived words.
 				out.use_arrived = !is("PBD_PEER_USE_ARRIVED", "0");
 				if (const auto* wait = given("PBD_PEER_WAIT_MS"))
 				{
@@ -114,7 +116,6 @@ namespace pbd::match_settings
 				}
 				out.live = on("PBD_PEER_LIVE");
 				out.scripted_pad = given("PBD_INPUT_TAPE") != nullptr;
-				out.learn_endpoint = !is("PBD_PEER_LEARN_ENDPOINT", "0");
 				out.key_required = on("PBD_PEER_AUTH_REQUIRED");
 				require(out.key_required || !given("PBD_PEER_AUTH_REQUIRED"), "peer_auth_contract_invalid");
 				out.allow_auto_zero = on("PBD_PEER_ALLOW_AUTO_ZERO");
@@ -136,6 +137,7 @@ namespace pbd::match_settings
 			out.set_id = bound.set_id;
 			out.route = bound.route;
 			out.throw_break = bound.throw_break.value_or(false);
+			out.auto_delay = bound.auto_delay;
 			if (bound.delay_rules)
 			{
 				out.delay_locked = bound.delay_rules->locked;
@@ -163,6 +165,8 @@ namespace pbd::match_settings
 				return "peer_address_too_long";
 			if (value.input_delay && *value.input_delay > set_delay::launch_top)
 				return "peer_input_delay_invalid";
+			if (value.auto_delay && !value.auto_delay->valid(value.input_delay.value_or(0)))
+				return "peer_auto_delay_invalid";
 			if (value.opponent_delay)
 			{
 				if (*value.opponent_delay > set_delay::max_delay)

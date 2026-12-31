@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-27.
 #include "Emu/RSX/VK/vkutils/descriptors.h"
 #include "stdafx.h"
 #include "Emu/PBD/core/session/pbd_stall_metrics.h"
@@ -536,8 +537,6 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		std::ref(m_instancing_buffer_ring_info)
 	});
 
-	m_flushable_data_heaps = vk::data_heap_manager::to_list().filter(FN(x->has_shadow()));
-
 	const auto shadermode = g_cfg.video.shadermode.get();
 
 	if (shadermode == shader_mode::async_with_interpreter || shadermode == shader_mode::interpreter_only)
@@ -551,6 +550,8 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 			std::ref(m_fragment_instructions_buffer)
 		});
 	}
+
+	m_flushable_data_heaps = vk::data_heap_manager::to_list().filter(FN(x->has_shadow()));
 
 	// Initialize optional allocation information with placeholders
 	m_vertex_env_buffer_info = { *m_vertex_env_ring_info.heap, 0, VK_WHOLE_SIZE };
@@ -1310,7 +1311,8 @@ void VKGSRender::on_init()
 
 	create_frame_context();
 
-	if (Emu.GetBootMode() == boot_mode::application)
+	const bool application = Emu.GetBootMode() == boot_mode::application;
+	if (application)
 	{
 		preload_shaders();
 		if (pbd::shader_precompile_close::abandoned())
@@ -1323,6 +1325,23 @@ void VKGSRender::on_init()
 	if (!g_cfg.video.shader_compiler_threads_count)
 	{
 		vk::resize_pipe_compiler(g_cfg.video.shader_compiler_threads_count);
+	}
+
+	// PBD: each set is a new process, so every interpreter variant a fight needs was built again at its first draw. The
+	// builder thread builds the variants draws ask for, off the RSX thread. The variants draws needed are recorded beside
+	// the pipeline cache, in the same per-depth-format folders, and built again while the game boots, parks and loads.
+	if (application && g_cfg.video.shadermode == shader_mode::async_with_interpreter)
+	{
+		std::string record_dir;
+		if (!g_cfg.video.disable_on_disk_shader_cache)
+		{
+			if (const std::string cache_path = rpcs3::cache::get_ppu_cache(); !cache_path.empty())
+			{
+				record_dir = cache_path + "shaders_cache/interpreter/" + (m_device->get_formats_support().d24_unorm_s8 ? "vulkan" : "vulkan-d32s8") + "/v1/";
+			}
+		}
+
+		m_shader_interpreter.start_builder(std::move(record_dir));
 	}
 
 	// If we survived init - loading shaders, etc, then we can re-enable protection.
@@ -1367,23 +1386,6 @@ void VKGSRender::preload_shaders()
 			// TODO: Handle window resize messages during loading on GPUs without OUT_OF_DATE_KHR support
 			m_shaders_cache->load(&dlg);
 		}
-	}
-
-	// PBD: each set is a new process, so every interpreter variant a fight needs was built again at its first draw. The
-	// builder thread builds the variants draws ask for, off the RSX thread. The variants draws needed are recorded beside
-	// the pipeline cache, in the same per-depth-format folders, and built again while the game boots, parks and loads.
-	if (g_cfg.video.shadermode == shader_mode::async_with_interpreter)
-	{
-		std::string record_dir;
-		if (!g_cfg.video.disable_on_disk_shader_cache)
-		{
-			if (const std::string cache_path = rpcs3::cache::get_ppu_cache(); !cache_path.empty())
-			{
-				record_dir = cache_path + "shaders_cache/interpreter/" + (m_device->get_formats_support().d24_unorm_s8 ? "vulkan" : "vulkan-d32s8") + "/v1/";
-			}
-		}
-
-		m_shader_interpreter.start_builder(std::move(record_dir));
 	}
 }
 

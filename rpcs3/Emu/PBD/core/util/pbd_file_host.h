@@ -1,14 +1,33 @@
 #pragma once
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 namespace pbd::numbered_files
 {
 	struct publication_result;
 }
 namespace pbd::file_host
 {
+	template <typename Publish>
+	auto replace_file(Publish publish)
+	{
+		// A sharing denial can clear as the previous reader closes. Repeat only that failure, without sleeping.
+		const auto result = publish();
+		return result.denied ? publish() : result;
+	}
+
+	template <typename Move>
+	bool move_if_link_unsupported(std::error_code& error, Move move)
+	{
+		if (error != std::errc::operation_not_supported && error != std::errc::operation_not_permitted && error != std::errc::function_not_supported)
+			return false;
+		error = move();
+		return !error;
+	}
+
 	enum class serial_publication
 	{
 		published,
@@ -21,6 +40,29 @@ namespace pbd::file_host
 		process_end, // A message for the launcher: another program reads it at once, and the disk may take it later.
 		power_loss   // What the player saved: its bytes are on the disk before it takes the old file's place.
 	};
+
+	template <typename Publish, typename Pause, typename Now>
+	auto replace_file(Publish publish, kept_through through, Pause pause, Now now)
+	{
+		// Only the background save writer can wait. Count the writes and flushes against the same budget.
+		if (through != kept_through::power_loss)
+			return replace_file(publish);
+		using namespace std::chrono_literals;
+		const auto deadline = now() + 50ms;
+		auto result = publish();
+		while (result.denied)
+		{
+			const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now());
+			if (left <= 0ms)
+				break;
+			pause(left < 10ms ? left : 10ms);
+			if (now() > deadline)
+				break;
+			result = publish();
+		}
+		return result;
+	}
+
 	serial_publication publish_serial(const std::filesystem::path& destination, std::string_view text);
 	// The time now in UTC, with milliseconds: "2026-10-01T00:00:00.000Z". Empty when the clock cannot be read.
 	std::string utc_now();

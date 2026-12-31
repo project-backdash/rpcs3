@@ -4,6 +4,7 @@
 #include "pbd_replay_capsule_start.h"
 #include "pbd_replay_file_source.h"
 #include "pbd_replay_standby.h"
+#include "Emu/PBD/core/match/pbd_character_rule.h"
 #include "Emu/PBD/core/match/pbd_rank_stakes.h"
 #include "Emu/PBD/core/replay/pbd_replay_difference.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
@@ -30,8 +31,6 @@ namespace
 			return "replay_test_switches";
 		return nullptr;
 	}
-
-	using event_fields = std::vector<std::pair<std::string, json_value>>;
 
 	event_fields configured_fields(u64 generation, u32 available_rounds, bool per_frame_sync, bool exact_hashes, const std::string& recorded_by)
 	{
@@ -91,9 +90,17 @@ bool pbd::direct_match::configure(u64 generation, bool isolated, u32 seed) noexc
 		return (data->generation == generation && data->seed == seed && isolated) || refuse_start("replay_start_conflict");
 	if (!requested())
 		return true;
+	const auto* path = game_path();
 	if (pbd::replay_standby::requested())
-		return (isolated && !seed && game_path().empty()) || refuse_start("replay_start_conflict");
-	return configure_file(generation, isolated, seed, game_path(), {});
+		return (isolated && !seed && !path) || refuse_start("replay_start_conflict");
+	try
+	{
+		return configure_file(generation, isolated, seed, path ? std::filesystem::path(path) : std::filesystem::path{}, {});
+	}
+	catch (...)
+	{
+		return refuse_start("replay_file_path");
+	}
 }
 bool pbd::direct_match::configure_file(u64 generation, bool isolated, u32 seed,
 	const std::filesystem::path& source, std::string_view expected_sha256) noexcept
@@ -138,7 +145,7 @@ bool pbd::direct_match::configure_file(u64 generation, bool isolated, u32 seed,
 		if (!take_game(std::move(s)))
 			return refuse_start("replay_start_conflict");
 		data->event("configured", "",
-			configured_fields(generation, data->captured_round_mask.load(), !data->sync.empty(), data->exact_hashes, parsed.value->emulator));
+			configured_fields, generation, data->captured_round_mask.load(), !data->sync.empty(), data->exact_hashes, parsed.value->emulator);
 		return true;
 	}
 	catch (...)
@@ -183,7 +190,7 @@ bool pbd::direct_match::configure_capsule_start(
 		s->rank_screens = pbd::rank_stakes::read_values(parsed.value->find("rankScreens"));
 		if (!take_game(std::move(s)))
 			return refuse_start("replay_start_conflict");
-		data->event("capsule_start_configured", "", capsule_start_fields(generation, source_game, data->preserve_ambient));
+		data->event("capsule_start_configured", "", capsule_start_fields, generation, source_game, data->preserve_ambient);
 		return true;
 	}
 	catch (...)

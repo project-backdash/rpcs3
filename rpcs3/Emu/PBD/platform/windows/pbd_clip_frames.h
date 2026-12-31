@@ -13,6 +13,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "mfplat.lib")
@@ -42,8 +44,9 @@ namespace pbd::clips
 
 	// A format change invalidates the output buffer requirements. Each read asks the encoder for them again.
 	template <class Encoder, class Read>
-	HRESULT read_video_frame(Encoder& encoder, const Read& read)
+	HRESULT read_video_frame(Encoder& encoder, bool& changed, const Read& read)
 	{
+		changed = false;
 		// A driver that keeps rejecting its own format must not prevent recorder shutdown.
 		constexpr unsigned max_changes = 8;
 		for (unsigned changes = 0;; ++changes)
@@ -58,7 +61,28 @@ namespace pbd::clips
 			result = encoder.SetOutputType(0, type.Get(), 0);
 			if (FAILED(result))
 				return result;
+			changed = true;
 		}
+	}
+
+	// An MP4 keeps its opening parameter sets. Finish that part before accepting a different stream.
+	template <class Recent, class Recording, class Finish>
+	void video_header(std::vector<std::uint8_t>& current, std::vector<std::uint8_t> next,
+		Recent& recent, Recording& recording, std::int64_t since, Finish finish)
+	{
+		if (current == next)
+			return;
+		if (!current.empty())
+		{
+			recent.clear();
+			if (recording.active())
+			{
+				if (auto part = recording.stop())
+					finish(std::move(part));
+				recording.start(since);
+			}
+		}
+		current = std::move(next);
 	}
 
 	// Hardware H.264 encoders in Media Foundation's order, through `list` and `count` as MFTEnumEx returns them; the caller

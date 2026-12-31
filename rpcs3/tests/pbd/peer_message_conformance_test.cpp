@@ -50,10 +50,14 @@ namespace
 
 	void refuse_input(std::span<const std::uint8_t> wire, const message::input_message& expected)
 	{
-		auto out = expected;
-		check(message::read_input(wire, expected.role ^ 1, expected.sync.session, out) != message::input_check::valid,
-			"a malformed datagram is refused");
-		check(out == expected, "refusal leaves every output field untouched");
+		// A prefix copied from the valid message would be invisible if the output already held that prefix.
+		for (const auto& before : {message::input_message{}, expected})
+		{
+			auto out = before;
+			check(message::read_input(wire, expected.role ^ 1, expected.sync.session, out) != message::input_check::valid,
+				"a malformed datagram is refused");
+			check(out == before, "refusal leaves every output field untouched");
+		}
 	}
 } // namespace
 

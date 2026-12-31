@@ -22,11 +22,11 @@ namespace pbd::rematch
 			u8 configured_rounds = 0;
 			std::array<be_t<u16>, 2> handicap{};
 			// The first select precedes round init, which copies this configured byte into the applied match word.
-			const bool rounds_read = initial_select ? vm::try_access(game_address::rounds_option, &configured_rounds, sizeof(configured_rounds), false) :
+			const bool rounds_read = initial_select ? pbd::guest_memory::access(game_address::rounds_option, &configured_rounds, sizeof(configured_rounds), false) :
 			                                          guest_memory::read(game_address::rounds_to_win, rounds);
 			if (!rounds_read || !guest_memory::read(game_address::round_time_index, time) ||
-				!vm::try_access(game_address::handicaps[0], &handicap[0], 2, false) ||
-				!vm::try_access(game_address::handicaps[1], &handicap[1], 2, false))
+				!pbd::guest_memory::access(game_address::handicaps[0], &handicap[0], 2, false) ||
+				!pbd::guest_memory::access(game_address::handicaps[1], &handicap[1], 2, false))
 				return false;
 			out = {initial_select ? configured_rounds : rounds, time, {u16{handicap[0]}, u16{handicap[1]}}};
 			return valid(out);
@@ -40,14 +40,8 @@ namespace pbd::rematch
 		{
 			u32 left = 0, right = 0, stage = 0;
 			return guest_memory::read(game_address::selected_rows[0], left) && guest_memory::read(game_address::selected_rows[1], right) &&
-			       guest_memory::read(pbd::supported_game::stage_address, stage) && (repick == 0 || left == expected.rows[0]) &&
-			       (repick == 1 || right == expected.rows[1]) && stage == expected.stage;
+			       guest_memory::read(pbd::supported_game::stage_address, stage) && loaded_selection(expected, repick, {{left, right}, stage});
 		}
-		// A load that goes straight to VS reaches its battle within this many boundaries of the previous game's end.
-		constexpr u32 load_boundaries = 4096;
-		// A repick also plays the stock select: the chooser's character countdown (a set admits at most 99 s), its zero press and the
-		// handicap, and the stage the stage owner's PC steers through at most two lists.
-		constexpr u32 repick_boundaries = load_boundaries + 99 * 60 + 2048;
 		bool models_ready()
 		{
 			u32 left = 0, right = 0, pause = 1;
@@ -85,7 +79,6 @@ namespace pbd::rematch
 		pending = target{value.selected, value.rules, value.repick};
 		generation = runtime;
 		first_boundary = boundary;
-		requested = false;
 		return true;
 	}
 
@@ -100,7 +93,6 @@ namespace pbd::rematch
 		pending = target{selected, rules, {}, true};
 		generation = runtime;
 		first_boundary = boundary;
-		requested = false;
 		return true;
 	}
 
@@ -114,15 +106,17 @@ namespace pbd::rematch
 				owner.id != supported_game::main_ppu_id || owner.cia != supported_game::boundary_pc || owner.lr != supported_game::boundary_lr ||
 				owner.gpr[2] != supported_game::toc || pbd::practice::native::in_native_call())
 				return {progress::refused, "rematch_owner_changed"};
-			if (boundary < first_boundary || boundary - first_boundary > (pending->repick ? repick_boundaries : load_boundaries))
-				return {progress::refused, "rematch_load_boundary_exceeded"};
 			u32 scene = 0, subscene = 0, mode = 0;
 			if (!guest_memory::read(supported_game::scene_address, scene) || !guest_memory::read(supported_game::subscene_address, subscene) ||
 				!guest_memory::read(supported_game::game_mode_address, mode) || mode != supported_game::versus_mode)
 				return {progress::refused, "rematch_flow_unreadable"};
-			if (requested)
+			const u32 gated_ticks = pending->gates.observe(boundary, scene, straight_to_vs());
+			const bool reached_battle = pending->requested && supported_game::battle_scene(scene);
+			if (!within_load_limit(first_boundary, boundary, pending->repick.has_value(), gated_ticks, reached_battle))
+				return {progress::refused, "rematch_load_boundary_exceeded"};
+			if (pending->requested)
 			{
-				if (!supported_game::battle_scene(scene))
+				if (!reached_battle)
 					return {progress::loading};
 				if (!matching_selection(pending->selected, pending->repick) || !matching_options(pending->rules) || !models_ready())
 					return {progress::refused, "rematch_loaded_state_changed"};
@@ -138,7 +132,7 @@ namespace pbd::rematch
 			// and every watcher replay it from the recorded words. Nothing is requested; the battle readback above checks it.
 			if (pending->repick)
 			{
-				requested = true;
+				pending->requested = true;
 				return {progress::loading};
 			}
 			const pbd::replay_native::choices selected{pending->selected.rows[0], pending->selected.rows[1], pending->selected.stage};
@@ -152,7 +146,7 @@ namespace pbd::rematch
 				return {progress::refused, refusal};
 			if (!matching_selection(pending->selected, pending->repick) || !matching_options(pending->rules, pending->initial_select))
 				return {progress::refused, "rematch_resource_readback_changed"};
-			requested = true;
+			pending->requested = true;
 			return {progress::loading};
 		}
 		catch (...)

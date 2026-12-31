@@ -10,27 +10,29 @@ void pbd::session_runtime::write_corrected_row(const pbd::configuration::environ
 {
 	// A re-executed window tick: recorded separately, and only in a measured game. It is never published.
 	if (switches.launch().measured)
-	{
-		const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(session_clock::now() - correction.begin).count();
-		auto& text = correction.row_text;
-		text.clear();
-		fmt::append(text,
-			"{\"type\":\"corrected_update\",\"index\":%u,\"elapsed_ns\":%u,\"completed\":%s,"
-			"\"failure\":%s,\"raw\":[%u,%u],\"before_counter\":%u,\"after_counter\":%u,\"ports\":[",
-			index, elapsed, json_bool(row.completed), nullable_quoted(row.failure),
-			row.raw[0], row.raw[1], row.before_counter, row.after_counter);
-		for (u32 port = 0; port < 2; port++)
-		{
-			const auto& p = row.ports[port];
-			fmt::append(text,
-				"%s{\"port\":%u,\"injected\":%s,\"posted\":%s,\"injected_r3\":%u,\"raw\":%u,"
-				"\"effective\":%u,\"held\":%u,\"rising\":%u,\"stored_held\":%u,\"stored_rising\":%u}",
-				port ? "," : "", port, json_bool(p.injected), json_bool(p.posted), p.injected_r3,
-				p.raw, p.effective, p.held, p.rising, p.stored_held, p.stored_rising);
-		}
-		text += "]}\n";
-		correction.file.write(pbd::correction_journal::kind::corrected_update, text.data(), text.size());
-	}
+		correction.file.write_line(pbd::correction_journal::kind::corrected_update, [&]
+			{
+				const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(session_clock::now() - correction.begin).count();
+				auto& text = correction.row_text;
+				text.clear();
+				fmt::append(text,
+					"{\"type\":\"corrected_update\",\"index\":%u,\"elapsed_ns\":%u,\"completed\":%s,"
+					"\"failure\":%s,\"raw\":[%u,%u],\"before_counter\":%s,\"after_counter\":%s,\"input_counter_gap\":%s,\"ports\":[",
+					index, elapsed, json_bool(row.completed), nullable_quoted(row.failure),
+					row.raw[0], row.raw[1], number_or_null(row.before_read, row.before_counter), number_or_null(row.after_counter), json_bool(row.counter_gap));
+				for (u32 port = 0; port < 2; port++)
+				{
+					const auto& p = row.ports[port];
+					const auto words = p.latched.value_or(latched_words{});
+					fmt::append(text,
+						"%s{\"port\":%u,\"injected\":%s,\"posted\":%s,\"injected_r3\":%u,\"raw\":%u,"
+						"\"effective\":%u,\"held\":%u,\"rising\":%u,\"stored_held\":%u,\"stored_rising\":%u}",
+						port ? "," : "", port, json_bool(p.injected_r3.has_value()), json_bool(p.posted), p.injected_r3.value_or(0),
+						words.raw, words.effective, words.held, words.rising, p.stored_held.value_or(0), p.stored_rising.value_or(0));
+				}
+				text += "]}\n";
+				return std::string_view(text);
+			});
 	if (row.completed)
 		pacing.replay_completed.fetch_add(1, std::memory_order_relaxed); // record only
 }
@@ -40,84 +42,92 @@ void pbd::session_runtime::write_predicted_row(const pbd::configuration::environ
 {
 	if (!switches.launch().measured)
 		return;
-	auto& text = correction.row_text;
-	text.clear();
-	fmt::append(text,
-		"{\"type\":\"predicted_update\",\"index\":%u,\"completed\":%s,\"failure\":%s,\"raw\":[%u,%u],\"after_counter\":%u,"
-		"\"held\":[%u,%u],\"rising\":[%u,%u]}\n",
-		index, json_bool(row.completed), nullable_quoted(row.failure), row.raw[0], row.raw[1], row.after_counter,
-		row.ports[0].held, row.ports[1].held, row.ports[0].rising, row.ports[1].rising);
-	correction.file.write(pbd::correction_journal::kind::predicted_update, text.data(), text.size());
+	correction.file.write_line(pbd::correction_journal::kind::predicted_update, [&]
+		{
+			auto& text = correction.row_text;
+			text.clear();
+			const std::array held{row.ports[0].latched.value_or(latched_words{}), row.ports[1].latched.value_or(latched_words{})};
+			fmt::append(text,
+				"{\"type\":\"predicted_update\",\"index\":%u,\"completed\":%s,\"failure\":%s,\"raw\":[%u,%u],\"after_counter\":%s,\"input_counter_gap\":%s,"
+				"\"held\":[%u,%u],\"rising\":[%u,%u]}\n",
+				index, json_bool(row.completed), nullable_quoted(row.failure), row.raw[0], row.raw[1], number_or_null(row.after_counter), json_bool(row.counter_gap),
+				held[0].held, held[1].held, held[0].rising, held[1].rising);
+			return std::string_view(text);
+		});
 }
 
 void pbd::session_runtime::write_peer_end(const tick_rows& rows, const pbd::replay_pacing::channel& pacing, peer_state& peer)
 {
-	// sync_stalls stays in the record at zero: time sync never stalls a peer.
-	// Read before the rows are built: the vblank and receive threads keep advancing slewed_us and rx_overflow.
-	const u32 published = rows.published.load();
-	const s32 slewed_us = static_cast<s32>(pacing.slewed_us.load());
-	const u32 rx_overflow = peer.rx.overflow.load();
-	const auto& rtt = peer.rtt;
-	const auto rtt_us = pbd::json::object_writer{}
-	                        .integer("last", rtt.last_us)
-	                        .integer("min", rtt.count ? rtt.min_us : 0)
-	                        .integer("max", rtt.max_us)
-	                        .integer("mean", rtt.count ? rtt.sum_us / rtt.count : 0)
-	                        .integer("count", rtt.count)
-	                        .text();
-	const auto text = pbd::json::object_writer{}
-	                      .string("type", "peer_end")
-	                      .integer("sent", peer.link.sent)
-	                      .integer("received", peer.link.received)
-	                      .integer("duplicates", peer.link.duplicates)
-	                      .integer("holds", peer.prediction.holds)
-	                      .integer("hold_ns", peer.prediction.hold_ns)
-	                      .integer("corrections", peer.prediction.corrections)
-	                      .integer("confirmed", peer.confirmation.confirmed)
-	                      .integer("hash_checked", peer.confirmation.hash_checked)
-	                      .integer("published", published)
-	                      .value("rtt_us", rtt_us)
-	                      .integer("endpoint_changes", peer.link.endpoint_changes)
-	                      .integer("dropped_foreign", peer.link.dropped_foreign)
-	                      .integer("input_delay", peer.delay.input_delay)
-	                      .integer("hash_deferred", peer.confirmation.hash_deferred)
-	                      .integer("states_compared", peer.confirmation.session_states.compared + peer.confirmation.segment_states.compared)
-	                      .integer("states_missing", peer.confirmation.session_states.missing + peer.confirmation.segment_states.missing)
-	                      .integer("wait_skipped", peer.prediction.wait_skipped)
-	                      .integer("sync_stalls", 0)
-	                      .integer("sync_catchups", peer.sync.catchups)
-	                      .integer("sync_slews", peer.sync.slews)
-	                      .integer("sync_requested_us", static_cast<s32>(peer.sync.requested_us))
-	                      .integer("slewed_us", slewed_us)
-	                      .integer("rx_overflow", rx_overflow)
-	                      .integer("wait_shallow_boundaries", peer.sync.wait_shallow_boundaries)
-	                      .integer("samples_merged", peer.live.entry_merged)
-	                      .boolean("seat_delay", peer.delay.per_seat)
-	                      .integer("opponent_input_delay", peer.delay.opponent_delay)
-	                      .integer("delay_steps", peer.delay.steps)
-	                      .integer("peer_delay_mismatch", peer.delay.mismatch)
-	                      .integer("peer_lead_short", peer.delay.lead_short)
-	                      .line();
-	peer.file.write(text.data(), text.size());
+	peer.file.write_line([&]
+		{
+			// Read before the rows are built. The vblank and receive threads keep advancing slewed_us and rx_overflow.
+		    // Time sync never stalls a peer, so sync_stalls stays at zero.
+			const u32 published = rows.published.load();
+			const s32 slewed_us = static_cast<s32>(pacing.slewed_us.load());
+			const u32 rx_overflow = peer.rx.overflow.load();
+			const auto& rtt = peer.rtt;
+			const auto rtt_us = pbd::json::object_writer{}
+		                            .integer("last", rtt.last_us)
+		                            .integer("min", rtt.count ? rtt.min_us : 0)
+		                            .integer("max", rtt.max_us)
+		                            .integer("mean", rtt.count ? rtt.sum_us / rtt.count : 0)
+		                            .integer("count", rtt.count)
+		                            .text();
+			return pbd::json::object_writer{}
+		        .string("type", "peer_end")
+		        .integer("sent", peer.link.sent)
+		        .integer("received", peer.link.received)
+		        .integer("duplicates", peer.link.duplicates)
+		        .integer("holds", peer.prediction.holds)
+		        .integer("hold_ns", peer.prediction.hold_ns)
+		        .integer("corrections", peer.prediction.corrections)
+		        .integer("confirmed", peer.confirmation.confirmed)
+		        .integer("hash_checked", peer.confirmation.hash_checked)
+		        .integer("published", published)
+		        .value("rtt_us", rtt_us)
+		        .integer("endpoint_changes", peer.link.endpoint_changes)
+		        .integer("dropped_foreign", peer.link.dropped_foreign)
+		        .integer("input_delay", peer.delay.input_delay)
+		        .integer("hash_deferred", peer.confirmation.hash_deferred)
+		        .integer("states_compared", peer.confirmation.session_states.compared + peer.confirmation.segment_states.compared)
+		        .integer("states_missing", peer.confirmation.session_states.missing + peer.confirmation.segment_states.missing)
+		        .integer("wait_skipped", peer.prediction.wait_skipped)
+		        .integer("sync_stalls", 0)
+		        .integer("sync_catchups", peer.sync.catchups)
+		        .integer("sync_slews", peer.sync.slews)
+		        .integer("sync_requested_us", static_cast<s32>(peer.sync.requested_us))
+		        .integer("slewed_us", slewed_us)
+		        .integer("rx_overflow", rx_overflow)
+		        .integer("wait_shallow_boundaries", peer.sync.wait_shallow_boundaries)
+		        .integer("samples_merged", peer.live.entry_merged)
+		        .boolean("seat_delay", peer.delay.opponent_delay.has_value())
+		        .integer("opponent_input_delay", peer.delay.opponent_delay.value_or(0))
+		        .integer("delay_steps", peer.delay.steps)
+		        .integer("peer_delay_mismatch", peer.delay.mismatch)
+		        .integer("peer_lead_short", peer.delay.lead_short)
+		        .line();
+		});
 	// The push model's totals (phase delay and fight-start prediction).
-	const auto pushed_end = pbd::json::object_writer{}
-	                            .string("type", "phase_delay_end")
-	                            .integer("fight_start", peer.phase.fight_start)
-	                            .integer("fight_mode", peer.phase.fight_policy_number())
-	                            .integer("fills", peer.live.fills)
-	                            .integer("redundant", peer.live.redundant)
-	                            .integer("deferred", peer.live.deferred)
-	                            .integer("forced", peer.live.forced)
-	                            .integer("bootstrap_withheld", peer.live.bootstrap_withheld)
-	                            .integer("bootstrap_admitted", peer.live.bootstrap_admitted)
-	                            .integer("predrops", peer.live.predrops)
-	                            .integer("predrops_changed", peer.live.predrops_changed)
-	                            .integer("suppressed_values", peer.live.suppressed_values)
-	                            .integer("edges_deferred", peer.live.edges_deferred)
-	                            .integer("beyond_tape", peer.live.beyond_script)
-	                            .integer("align_holds", peer.sync.align_holds)
-	                            .line();
-	peer.file.write(pushed_end.data(), pushed_end.size());
+	peer.file.write_line([&]
+		{
+			return pbd::json::object_writer{}
+		        .string("type", "phase_delay_end")
+		        .integer("fight_start", peer.phase.fight_start)
+		        .integer("fight_mode", peer.fight_policy_number())
+		        .integer("fills", peer.live.fills)
+		        .integer("redundant", peer.live.redundant)
+		        .integer("deferred", peer.live.deferred)
+		        .integer("forced", peer.live.forced)
+		        .integer("bootstrap_withheld", peer.live.bootstrap_withheld)
+		        .integer("bootstrap_admitted", peer.live.bootstrap_admitted)
+		        .integer("predrops", peer.live.predrops)
+		        .integer("predrops_changed", peer.live.predrops_changed)
+		        .integer("suppressed_values", peer.live.suppressed_values)
+		        .integer("edges_deferred", peer.live.edges_deferred)
+		        .integer("beyond_tape", peer.live.beyond_script)
+		        .integer("align_holds", peer.sync.align_holds)
+		        .line();
+		});
 }
 
 void pbd::session_runtime::write_host_timing(pbd::host_timing::state& timing, correction_state& correction, write_capture& writes,

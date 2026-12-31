@@ -8,16 +8,9 @@
 namespace pbd::session_runtime
 {
 	// One boundary's view of the confirmed rows (boundary::confirmed). Its references expire with the boundary call.
-	struct confirmed_rows
+	struct confirmed_rows : session_step
 	{
-		rollback_engine& engine;
-		peer_match& match;
 		match_replay_state& recording;
-
-		void finish(u32 reason) noexcept
-		{
-			session_runtime::finish(engine, match, reason);
-		}
 
 		// Hands every row below `through` to the recording, the lobby and the trace, then moves the published mark there.
 		void publish_through(u32 through);

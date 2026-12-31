@@ -69,7 +69,11 @@ namespace pbd::spectator
 		bool applied = false, policy_present = false, start_skip = true, exit_gate = true, keyed_draws = false;
 		bool ban_jinpachi = false, direct_start = false;
 		u32 capsule_game = 0, watch_source_game = 0, watch_first_frame = 0, source_origin = 0, source_segment = 0, watch_game_origin = 0;
-		u32 input_segment = 0;
+		u32 input_segment = 0, segment_base = 0;
+		u32 session_segment() const
+		{
+			return segment_base + source_segment;
+		}
 		std::string start_capsule;
 		bool watch_paired = false;
 		// The spectate ends at any difference from the players' game. Without it, one that joined a later game plays on.

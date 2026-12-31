@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "Emu/Io/PadHandler.h"
@@ -109,6 +110,8 @@ protected:
 	std::map<hid_enumerated_device_type, std::wstring> m_enumerated_serials;
 	std::map<hid_enumerated_device_type, std::wstring> m_new_enumerated_serials;
 	std::mutex m_enumeration_mutex;
+	bool m_scan_ready = false;
+	bool m_retry_add = false;
 	std::unique_ptr<named_thread<std::function<void()>>> m_enumeration_thread;
 
 	void enumerate_devices();

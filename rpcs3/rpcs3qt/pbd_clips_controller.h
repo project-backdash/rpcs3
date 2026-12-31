@@ -15,6 +15,7 @@ namespace pbd::clips
 		~controller();
 		void save();
 		void record();
+		void set_recording(bool on);
 		// What the in-game menu offers: Start recording or Stop recording, only while clips can record on this PC.
 		bool available() const;
 		bool recording() const;

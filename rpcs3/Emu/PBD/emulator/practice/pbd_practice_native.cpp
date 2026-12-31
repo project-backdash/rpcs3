@@ -115,7 +115,7 @@ namespace pbd::practice::native
 		constexpr committed_options scratch_indices{0, 2, 3, 4, 5, 6, 7};
 		const u32 scratch_address = current.practice + 0x3fc;
 		std::array<be_t<u32>, 8> scratch{};
-		if (!vm::try_access(scratch_address, scratch.data(), sizeof(scratch), false))
+		if (!pbd::guest_memory::access(scratch_address, scratch.data(), sizeof(scratch), false))
 			return false;
 		const auto before = read_options(current.practice);
 		if (!before || word(current.practice + saved_freestyle) != before->front())
@@ -130,6 +130,7 @@ namespace pbd::practice::native
 		}
 		else
 			desired[selected] = command.value;
+		pbd::practice::prepare_game_options(desired);
 		for (u32 i = 0; i < desired.size(); ++i)
 			scratch[scratch_indices[i]] = desired[i];
 		// The Dummy Action has a second scratch copy, written only when the action is chosen. A restore that changes
@@ -143,8 +144,8 @@ namespace pbd::practice::native
 			{
 				auto observed = scratch;
 				return vm::check_addr(scratch_address, vm::page_readable | vm::page_writable, sizeof(observed)) &&
-			           vm::try_access(scratch_address, observed.data(), sizeof(observed), true) &&
-			           vm::try_access(scratch_address, observed.data(), sizeof(observed), false) && observed == scratch;
+			           pbd::guest_memory::access(scratch_address, observed.data(), sizeof(observed), true) &&
+			           pbd::guest_memory::access(scratch_address, observed.data(), sizeof(observed), false) && observed == scratch;
 			}).done();
 		const auto after = inspect(true);
 		out.readback = out.preserved && after.practice == current.practice && after.generation == current.generation &&

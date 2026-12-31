@@ -10,7 +10,8 @@
 #include <filesystem>
 #include <mutex>
 #include <optional>
-#include <string>
+#include <string_view>
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 namespace pbd::session_runtime
 {
@@ -27,7 +28,12 @@ namespace pbd::session_runtime
 		{
 			return opened && !stopped.load(std::memory_order_relaxed);
 		}
-		void append(const std::string& text) noexcept;
+		void append(std::string_view text) noexcept;
+		void write_row(auto make) noexcept
+		{
+			if (active() && !pbd::try_optional([&] { append(make()); }))
+				stopped = true;
+		}
 		void flush() noexcept;
 
 	private:

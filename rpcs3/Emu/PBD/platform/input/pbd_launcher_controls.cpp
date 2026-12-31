@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Emu/PBD/platform/input/pbd_launcher_controls.h"
+#include "Emu/PBD/platform/input/pbd_controller_keyboard.h"
 #include "Emu/PBD/core/input/pbd_physical_key.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
 
@@ -112,11 +113,14 @@ namespace pbd::controllers
 		const auto keyboard_keys = controls().value("keyboardKeys");
 		const auto saved = keyboard_keys.toObject();
 		const auto& defaults = keyboard_keys.isObject() ? legacy_keys : default_keys;
+		platform::saved_actions specified{};
 		for (unsigned i = 0; i < count; ++i)
 		{
 			auto& keys = m_keys[i];
 			keys.clear();
-			if (const auto name = name_of(names[i]); saved.contains(name))
+			const auto name = name_of(names[i]);
+			specified[i] = saved.contains(name);
+			if (specified[i])
 			{
 				for (const auto& key : saved.value(name).toArray())
 					keys.push_back(key.toString().toStdString());
@@ -128,8 +132,13 @@ namespace pbd::controllers
 				if (i >= up)
 					keys.push_back(std::string(arrows[i - up]));
 			}
-			m_key_labels[i] = keys.empty() ? std::string() : keyboard_label(keys.front());
 		}
+#ifdef _WIN32
+		if (keyboard_keys.isObject())
+			platform::controller_keyboard::resolve_keys(m_keys, specified);
+#endif
+		for (unsigned i = 0; i < count; ++i)
+			m_key_labels[i] = m_keys[i].empty() ? std::string() : keyboard_label(m_keys[i].front());
 	}
 
 	settings::layout launcher_controls::buttons() const

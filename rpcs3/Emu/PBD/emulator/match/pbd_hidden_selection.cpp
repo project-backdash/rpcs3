@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "pbd_hidden_selection.h"
+#include "Emu/PBD/core/match/pbd_character_rule.h"
 #include "Emu/PBD/emulator/match/pbd_character_rule_native.h"
+#include "Emu/PBD/core/game/pbd_executable_profile.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/Cell/PPUAnalyser.h"
 #include "Emu/Cell/lv2/sys_sync.h"
@@ -14,8 +16,6 @@
 #include "Emu/PBD/core/util/pbd_bytes.h"
 #include "Emu/PBD/core/util/pbd_json.h"
 #include <algorithm>
-#include <utility>
-
 #include <initializer_list>
 #include <utility>
 
@@ -23,11 +23,18 @@ namespace pbd::hidden_selection
 {
 	namespace
 	{
-		constexpr std::array<std::uint8_t, 20> pinned_loader_sha1{
-			0x3b, 0x68, 0xa1, 0xec, 0xc7, 0x53, 0x1d, 0x1a, 0xe1, 0x70, 0xfb, 0x00, 0xe2, 0xdb, 0x03, 0xd1, 0x7b, 0xff, 0xcd, 0x44};
+		constexpr auto pinned_loader_sha1 = []
+		{
+			constexpr auto hash = executables::retail.ppu_hash;
+			static_assert(hash.starts_with("PPU-"));
+			std::array<std::uint8_t, 20> digest{};
+			if (!json::hex_detail::parse_lower_hex(hash.substr(4), digest))
+				code_digest::malformed_digest_text();
+			return digest;
+		}();
 		bool bytes(u32 address, void* out, std::size_t size)
 		{
-			return vm::try_access(address, out, size, false);
+			return pbd::guest_memory::access(address, out, size, false);
 		}
 		using pbd::bytes::be16;
 		using pbd::bytes::be32;
@@ -37,227 +44,7 @@ namespace pbd::hidden_selection
 		}
 	} // namespace
 
-	bool cursor_available(const tables& value, u32 cursor)
-	{
-		return pbd::character_rule::cursor_available(value.ban_jinpachi ? pbd::character_rule::rule::ban_jinpachi :
-																		  pbd::character_rule::rule::stock,
-			value, cursor);
-	}
-
-	std::optional<u32> directional_neighbor(const tables& value, u32 source, std::size_t direction)
-	{
-		if (!value.verified || !supported_availability(value.availability) || source >= value.grid.size() || direction >= directions.size())
-			return {};
-		auto cursor = source;
-		// Like the stock select, follow the same directional neighbor until the fighter there is available.
-		for (std::size_t skipped = 0; skipped < value.grid.size(); ++skipped)
-		{
-			cursor = value.grid[cursor].neighbor[direction];
-			if (cursor >= value.grid.size())
-				return {};
-			if (cursor_available(value, cursor))
-				return cursor;
-		}
-		return {};
-	}
-
-	std::optional<plan> resolve(const tables& value, u32 wanted)
-	{
-		if (!value.verified || wanted >= value.characters.size() || !supported_availability(value.availability))
-			return {};
-		const auto base = value.characters[wanted].character;
-		if (value.ban_jinpachi && base == pbd::character_rule::jinpachi)
-			return {};
-		if (base >= value.costumes.size() || !(value.availability & (std::uint64_t{1} << base)))
-			return {};
-		const auto& rows = value.costumes[base].rows;
-		if (rows.empty() || rows.size() > 5)
-			return {};
-		const auto count = rows.size();
-		const auto offset = count <= 2 ? 0u : count == 3 && base == 7 ? 5u :
-		                                  count == 3                  ? 10u :
-		                                  count == 4                  ? 15u :
-		                                                                20u;
-		u16 button = 0;
-		for (std::size_t i = 0; i < confirms.size(); ++i)
-			if (value.buttons[offset + i] < count && rows[value.buttons[offset + i]] == wanted)
-			{
-				button = confirms[i];
-				break;
-			}
-		if (!button)
-			return {};
-		std::optional<u32> cursor;
-		for (u32 i = 0; i < value.grid.size(); ++i)
-		{
-			for (const auto next : value.grid[i].neighbor)
-				if (next >= value.grid.size())
-					return {};
-			if (value.grid[i].character == base)
-			{
-				if (cursor)
-					return {};
-				cursor = i;
-			}
-		}
-		if (!cursor || *cursor == pbd::character_rule::random_cursor)
-			return {};
-		return plan{*cursor, base, wanted, button};
-	}
-
-	std::optional<u16> move_toward(const tables& value, u32 source, u32 wanted)
-	{
-		if (!value.verified || !supported_availability(value.availability) || source >= value.grid.size() || !cursor_available(value, wanted))
-			return {};
-		if (source == wanted)
-			return u16{0};
-		std::array<int, 36> first{};
-		first.fill(-1);
-		first[source] = 4;
-		std::array<u32, 36> queue{};
-		std::size_t head = 0, tail = 1;
-		queue[0] = source;
-		while (head < tail)
-		{
-			const auto cursor = queue[head++];
-			for (int direction = 0; direction < 4; ++direction)
-			{
-				const auto next = directional_neighbor(value, cursor, static_cast<std::size_t>(direction));
-				if (!next)
-					return {};
-				if (first[*next] >= 0)
-					continue;
-				first[*next] = cursor == source ? direction : first[cursor];
-				queue[tail++] = *next;
-				if (*next == wanted)
-					return directions[static_cast<std::size_t>(first[*next])];
-			}
-		}
-		return {};
-	}
-
-	u16 driver::choose_character(const observation& now, bool press, const tables* live)
-	{
-		if (now.cursor >= mapping.grid.size())
-			return reject("selection_cursor_unverified");
-		if (now.cursor != local.cursor)
-		{
-			const auto direction = move_toward(mapping, now.cursor, local.cursor);
-			if (!direction)
-				return reject("selection_cursor_unreachable");
-			return press ? *direction : 0;
-		}
-		// Resolve the live metadata again at confirmation; cached row arithmetic cannot bless a costume.
-		const auto current = live ? resolve(*live, local.row) : std::optional<plan>{};
-		if (!current || current->cursor != local.cursor || current->confirm != local.confirm || now.base_character != local.character)
-			return reject("selection_costume_unverified");
-		return press ? local.confirm : 0;
-	}
-
-	u16 driver::choose_stage(const observation& now, bool press)
-	{
-		if (now.stage_owner != wanted.local_role || now.stage_mode > 2 || now.new_stages.size() > 21 || now.old_stages.size() > 21)
-			return reject("selection_stage_unverified");
-		const auto find = [&](const std::vector<u32>& list)
-		{
-			return std::find(list.begin(), list.end(), wanted.stage);
-		};
-		const auto fresh = find(now.new_stages), old = find(now.old_stages);
-		if (fresh == now.new_stages.end() && old == now.old_stages.end())
-			return reject("selection_stage_unavailable");
-		const auto mode = fresh != now.new_stages.end() ? 0u : 2u;
-		if (now.stage_mode != mode)
-			return press ? pad_bits::up : 0;
-		const auto& list = mode ? now.old_stages : now.new_stages;
-		if (now.stage_cursor >= list.size())
-			return reject("selection_stage_cursor_unverified");
-		if (list[now.stage_cursor] == wanted.stage)
-			return press ? pad_bits::cross : 0;
-		return press ? pad_bits::right : 0;
-	}
-
-	u16 driver::choose(u32 source, const observation& now, u16 physical, const tables* live)
-	{
-		if (complete_)
-			return physical;
-		if (source < origin || source - origin > wanted.limit)
-			return reject("selection_timeout");
-		if (!now.verified || now.mode != supported_game::versus_mode || now.grid_mode != game_address::fighter_grid ||
-			now.subscene != supported_game::scene::nothing_pending)
-			return reject("selection_state_unverified");
-		if (now.scene == supported_game::scene::round_play)
-		{
-			if (!now.applied_verified || (wanted.repick != 0u && now.applied_left != wanted.left_row) ||
-				(wanted.repick != 1u && now.applied_right != wanted.right_row) ||
-				now.applied_stage != wanted.stage || now.applied_rounds != wanted.rounds)
-				return reject("selection_applied_mismatch");
-			complete_ = true;
-			return 0; // Release starts with a neutral sample; held confirmation cannot become a combat input.
-		}
-		// Scenes the VS continuation passes without selector input stay neutral under the same checks and timeout;
-		// completion still needs the agreed battle readback.
-		if (now.scene <= supported_game::scene::resource_load ||
-			(now.scene >= supported_game::scene::select_exit && now.scene <= supported_game::scene::last_before_battle) ||
-			now.scene == supported_game::scene::round_load)
-			return 0;
-		if (now.scene != supported_game::scene::character_select || now.pad_role != wanted.local_role)
-			return reject("selection_state_unsupported");
-		const bool press = (source - origin) % pbd::select_timer::cadence_samples < pbd::select_timer::press_samples;
-		// A repick chooser's own word reaches its select except in the stage state; its L1 never does, as that
-		// would load this PC's save into its side.
-		if (wanted.repick == wanted.local_role && now.state != pbd::select_timer::state_stage)
-			return static_cast<u16>(physical & ~pbd::select_timer::save_load);
-		if (now.state == pbd::select_timer::state_character)
-			return choose_character(now, press, live);
-		if (now.state == pbd::select_timer::state_handicap)
-		{
-			if (now.handicap != pbd::select_timer::even_handicap || now.committed_row != local.row)
-				return reject("selection_handicap_unsupported");
-			return press ? pad_bits::cross : 0;
-		}
-		if (now.state == pbd::select_timer::state_stage)
-			return choose_stage(now, press);
-		return pbd::select_timer::waiting_state(now.state) ? 0 : reject("selection_state_unsupported");
-	}
-
-	bool driver::begin(request value, tables native, u32 first_source)
-	{
-		if (begun || value.local_role > 1 || value.rounds != 3 || value.stage > supported_game::max_stage_id || (value.repick && *value.repick > 1) ||
-			!value.limit)
-		{
-			reject("selection_request_unsupported");
-			return false;
-		}
-		const auto left = resolve(native, value.left_row), right = resolve(native, value.right_row);
-		if ((value.repick != 0u && !left) || (value.repick != 1u && !right))
-		{
-			reject("selection_row_unavailable");
-			return false;
-		}
-		wanted = value;
-		mapping = std::move(native);
-		origin = first_source;
-		begun = true;
-		if (value.repick != value.local_role)
-			local = value.local_role ? *right : *left;
-		return true;
-	}
-
-	u16 driver::sample(u32 source, const observation& now, u16 physical, const tables* live)
-	{
-		if (!begun || error_)
-			return 0;
-		if (sampled && source == last_source)
-			return last_pad;
-		if (sampled && source < last_source)
-			return reject("selection_source_rewound");
-		sampled = true;
-		last_source = source;
-		last_pad = choose(source, now, physical, live);
-		return last_pad;
-	}
-
-	bool pinned_binary()
+	bool retail_reader::pinned()
 	{
 		const auto* main = g_fxo->try_get<main_ppu_module<lv2_obj>>();
 		if (!pbd::supported_title::running() || !main || !main->applied_patches.empty() ||
@@ -276,13 +63,13 @@ namespace pbd::hidden_selection
 		// The loader digest binds all LOAD data to the pinned ELF. The live words, by digest, additionally reject a patched
 		// handler.
 		constexpr code_digest::site<30> guards{{0x5a694, 0x5a69c, 0x5b3e8, 0xaf670, 0xaf67c, 0xaf680, 0xaf684, 0xaf68c,
-												0xaf514, 0xaf51c, 0xaf520, 0xaf524, 0xaf528, character_rule::availability_check,
-												0x59004, 0x59008, 0x5900c, 0xb00c4, 0xb0380, 0xb03dc, 0xb0990, 0xb099c, 0xb09ac, 0xb09b8,
-												stage_choice_handler, 0xb1400, 0xb1424, 0xb1694, 0xb16a0, 0xb1968},
+												   0xaf514, 0xaf51c, 0xaf520, 0xaf524, 0xaf528, character_rule::availability_check,
+												   0x59004, 0x59008, 0x5900c, 0xb00c4, 0xb0380, 0xb03dc, 0xb0990, 0xb099c, 0xb09ac, 0xb09b8,
+												   stage_choice_handler, 0xb1400, 0xb1424, 0xb1694, 0xb16a0, 0xb1968},
 			code_digest::parse("9ea32673ec8e360cfc9587eeb2d49a24cb3cc619143abd0ae46b71428be4aff9")};
 		return pbd::guest_code::matches(guards);
 	}
-	std::optional<tables> read_native_tables(std::string* refusal)
+	std::optional<tables> retail_reader::read_tables(std::string* refusal)
 	{
 		if (refusal)
 			refusal->clear();
@@ -368,7 +155,7 @@ namespace pbd::hidden_selection
 		value.verified = true;
 		return value;
 	}
-	std::optional<observation> read_native_observation(u32 role)
+	std::optional<observation> retail_reader::operator()(u32 role) const
 	{
 		if (role > 1)
 			return {};
@@ -436,5 +223,18 @@ namespace pbd::hidden_selection
 		}
 		value.verified = true;
 		return value;
+	}
+
+	bool pinned_binary()
+	{
+		return retail_reader::pinned();
+	}
+	std::optional<tables> read_native_tables(std::string* refusal)
+	{
+		return retail_reader::read_tables(refusal);
+	}
+	std::optional<observation> read_native_observation(u32 role)
+	{
+		return retail_reader{}(role);
 	}
 } // namespace pbd::hidden_selection

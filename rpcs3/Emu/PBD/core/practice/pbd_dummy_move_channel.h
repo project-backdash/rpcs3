@@ -1,11 +1,8 @@
 #pragma once
 
 #include "Emu/PBD/core/practice/pbd_dummy_move.h"
-#include "Emu/PBD/core/util/pbd_json_reader.h"
 
-#include <filesystem>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace pbd::practice::dummy_move
@@ -23,22 +20,6 @@ namespace pbd::practice::dummy_move
 		u32 character = 0, row = 0;
 		std::vector<picker_row> moves;
 	};
-	struct configure_request
-	{
-		std::string id, generation;
-		u32 character = 0;
-		settings reactions;
-	};
-	json::result<configure_request> parse_configure(std::string_view text);
-	// Whether the fighter on screen can do every chosen move.
-	bool available(const settings& configured, const picker_catalog& catalog);
-	struct channel
-	{
-		settings reactions;
-		std::filesystem::path root;
-		std::string generation, seen, ack, error;
-		bool apply(const configure_request& request, const picker_catalog& catalog);
-		bool poll(const picker_catalog& catalog);
-		std::string status(const picker_catalog& catalog, u32 player_row = 0xffffffffu) const;
-	};
+	// What the launcher reads about the running Practice (moves/status.json). It takes the player's character from it.
+	std::string picker_status(const picker_catalog& catalog, const settings& reactions, u32 player_row);
 } // namespace pbd::practice::dummy_move

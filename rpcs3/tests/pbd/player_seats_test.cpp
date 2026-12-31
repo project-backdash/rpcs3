@@ -29,6 +29,27 @@ namespace
 
 } // namespace
 
+PBD_TEST(PbdPlayerSeats, ANewSelectDropsTheAnswerButKeepsTheReleaseBarrier)
+{
+	for (const bool setup : {false, true})
+	{
+		bench b;
+		b.pads = {{"stick", "Stick"}};
+		check(b.table.claim(1, "stick"));
+		b.poll();
+		b.tap(0, bit(pbd::controllers::select));
+		if (setup)
+			b.tap(0, bit(down));
+		b.pads[0].buttons = bit(cross);
+		check(b.poll() == (setup ? seats::outcome::setup : seats::outcome::seated));
+		b.table.reset();
+		check(b.table.answered().empty() && !b.table.seated("stick") && b.table.withheld("stick"));
+		b.pads[0].buttons = 0;
+		b.poll();
+		check(!b.table.withheld("stick"));
+	}
+}
+
 PBD_TEST(PbdPlayerSeats, LocalPlayersKeepTheirControllers)
 {
 	bench b;
@@ -56,6 +77,18 @@ PBD_TEST(PbdPlayerSeats, LocalPlayersKeepTheirControllers)
 	b.pads[0].buttons = bit(start) | bit(pbd::controllers::select);
 	b.poll();
 	check(!b.table.snapshot().question.open, "Start + Select asks nothing");
+	b.pads[0].buttons = 0;
+	b.poll();
+
+	// The same hold with Select a moment earlier: the question gives way and the controller keeps both buttons.
+	b.pads[0].buttons = bit(pbd::controllers::select);
+	b.poll();
+	check(b.table.snapshot().question.open && b.table.withheld("pad-a"));
+	b.pads[0].buttons = bit(start) | bit(pbd::controllers::select);
+	b.poll();
+	check(!b.table.snapshot().question.open && !b.table.withheld("pad-a"), "Select + Start is the leave hold too");
+	b.poll();
+	check(!b.table.snapshot().question.open && !b.table.withheld("pad-a"));
 	b.pads[0].buttons = 0;
 	b.poll();
 
@@ -97,6 +130,14 @@ PBD_TEST(PbdPlayerSeats, LocalPlayersKeepTheirControllers)
 	check(b.table.snapshot().question.player == 0, "Left and Right wait while Button setup is focused");
 	check(b.tap(1, bit(cross)) == seats::outcome::setup && b.table.answered() == "pad-b", "Button setup opens for its controller");
 	check(b.table.player(0) == "pad-b", "Button setup changes no player");
+}
+
+PBD_TEST(PbdPlayerSeats, ReconnectingCannotDisplaceTheNewOwnerOfAVacatedSeat)
+{
+	bench b;
+	b.pads = {{"pad-a", "Stick A"}, {"pad-b", "Pad B"}, {"pad-c", "Stick C"}};
+	check(b.table.claim(1, "pad-a") && b.table.claim(0, "pad-b"));
+	b.poll();
 
 	// Unplugged, a player's controller leaves it free; the next controller pressed takes that side, the other stays.
 	b.pads.erase(b.pads.begin() + 1);

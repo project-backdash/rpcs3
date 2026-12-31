@@ -2,7 +2,11 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <deque>
 #include <filesystem>
+#include <memory>
+#include <utility>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -63,6 +67,67 @@ namespace pbd::atrac_failure
 
 	public:
 		write_result append(std::uint64_t current, const std::filesystem::path& folder, const std::string& line) noexcept;
+	};
+
+	// The decoder never owns the file lock. At most one drain and a bounded set of owned lines can outlive it.
+	class queued_writer
+	{
+		struct row
+		{
+			std::uint64_t generation;
+			std::filesystem::path folder;
+			std::string line;
+		};
+		struct state
+		{
+			std::mutex mutex;
+			std::deque<row> rows;
+			bool active = false;
+			file_writer file;
+
+			void drain()
+			{
+				std::unique_lock lock(mutex);
+				while (!rows.empty())
+				{
+					auto next = std::move(rows.front());
+					rows.pop_front();
+					lock.unlock();
+					if (file.append(next.generation, next.folder, next.line) == write_result::failed)
+						std::fputs("Could not append atrac-failure.jsonl in the run folder; file recording is disabled for this generation.\n", stderr);
+					lock.lock();
+				}
+				active = false;
+			}
+		};
+		std::shared_ptr<state> data = std::make_shared<state>();
+
+	public:
+		template <typename Launch>
+		bool offer(std::uint64_t generation, std::filesystem::path folder, std::string line, Launch launch)
+		{
+			std::lock_guard lock(data->mutex);
+			if (data->rows.size() >= record_limit)
+				return false;
+			data->rows.push_back({generation, std::move(folder), std::move(line)});
+			if (!data->active)
+			{
+				try
+				{
+					launch([owner = data]
+						{
+							owner->drain();
+						});
+					data->active = true;
+				}
+				catch (...)
+				{
+					data->rows.pop_back();
+					return false;
+				}
+			}
+			return true;
+		}
 	};
 
 	// Fixed host storage keeps timestamps out of guest state and savestates; missing opens give an unknown age, never

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
 #include "hid_pad_handler.h"
@@ -158,11 +159,26 @@ namespace reports
 class DualSenseDevice : public HidDevice
 {
 public:
+	DualSenseDevice()
+	{
+		reset_report();
+	}
+
 	enum class DualSenseDataMode
 	{
 		Simple,
 		Enhanced
 	};
+
+	void reset_report()
+	{
+		// The d-pad byte in either layout is L2 in the other.
+		report = {};
+		for (auto& point : report.points)
+			point.contact = reports::DUALSENSE_TOUCH_POINT_INACTIVE;
+		report.x = report.y = report.rx = report.ry = 0x80;
+		(data_mode == DualSenseDataMode::Simple ? report.z : report.buttons[0]) = 0x08;
+	}
 
 	enum class DualSenseFeatureSet
 	{

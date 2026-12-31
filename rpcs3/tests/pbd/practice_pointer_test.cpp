@@ -2,6 +2,8 @@
 
 #include "Emu/PBD/core/practice/pbd_practice_menu_model.h"
 #include "Emu/PBD/core/practice/pbd_practice_mouse.h"
+#include "Emu/PBD/core/display/pbd_game_overlay_model.h"
+#include "Emu/PBD/core/practice/pbd_practice_stage.h"
 
 #include <array>
 #include <cstdint>
@@ -172,6 +174,15 @@ PBD_TEST(PbdPracticePointer, TheFrequencyPickerStepsDownAndUp)
 	check(pointer(900, 174, 1280, 720, true), "the rest of the slot row still opens its dropdown");
 	const auto slot = take(menu.owner);
 	check(slot && slot->kind == action::choose_row && slot->value == 0, "a row click outside the picker chooses the row");
+	menu.owner.context = 1u << 16;
+	publish(menu);
+	wheel(false);
+	check(pointer(800, 174, 1280, 720, true));
+	const auto next = take(menu.owner);
+	check(next && next->kind == action::scroll);
+	menu.owner.context = 2u << 16;
+	publish(menu);
+	check(!take(menu.owner), "the previous slot's arrow cannot change the next frequency");
 }
 
 PBD_TEST(PbdPracticePointer, AnOpenListTakesEveryClick)
@@ -297,4 +308,79 @@ PBD_TEST(PbdPracticePointer, ClosingTheMenuClearsItsTargetsAndKeepsAHeldButton)
 	check(!take(view.owner), "right-click on a closed menu cannot become a game input");
 	check(captured_buttons().load(), "a closing click must still own its held button until Qt receives release");
 	captured_buttons().store(false);
+}
+
+namespace
+{
+	// The page as Practice lays it out for the next picture.
+	template <typename Count>
+	pbd::practice::page_window laid_out(Count rows, std::uint32_t selected, const pbd::practice::page_window& before)
+	{
+		using pbd::practice::visible_menu_rows;
+		constexpr std::uint32_t capacity = pbd::game_overlay::max_rows;
+		if constexpr (requires { visible_menu_rows(rows, selected, capacity, before.first); })
+			return visible_menu_rows(rows, selected, capacity, before.first);
+		else
+			return visible_menu_rows(rows, selected, capacity);
+	}
+
+	// The rows in view as the renderer publishes them (list_row): each hit box carries its row's place in the whole page.
+	pbd::practice::mouse::layout publish(const pbd::practice::page_window& page)
+	{
+		pbd::practice::mouse::layout menu;
+		menu.owner = {5, 0, 1, 1};
+		menu.active = true;
+		for (std::uint32_t i = 0; i < page.count; ++i)
+			menu.rows[menu.row_count++] = {396, 160.f + 30 * static_cast<float>(i), 812, 28, page.first + i};
+		pbd::practice::mouse::publish(menu);
+		return menu;
+	}
+
+	// The player scrolls to the last row, points at each row in view in turn and clicks the one the pointer rests on.
+	void every_row_under_the_pointer_is_the_one_clicked(std::uint32_t rows)
+	{
+		using namespace pbd::practice::mouse;
+		for (std::uint32_t at = 0; at < pbd::game_overlay::max_rows; ++at)
+		{
+			auto page = laid_out(rows, rows - 1, {});
+			auto menu = publish(page);
+			const std::uint32_t aimed = page.first + at;
+			const float y = 174.f + 30 * static_cast<float>(at);
+			check(pointer(800, y, 1280, 720, false), "the pointer is on a row");
+			const auto hover = take(menu.owner);
+			check(hover && hover->kind == action::hover_row && hover->value == aimed, "the pointer highlights the row it is on");
+			page = laid_out(rows, hover->value, page);
+			menu = publish(page);
+			check(pointer(800, y, 1280, 720, true), "the click is on a row");
+			const auto click = take(menu.owner);
+			check(click && click->kind == action::choose_row && click->value == aimed, "the click chooses the row the player pointed at");
+		}
+		pbd::practice::mouse::publish({});
+	}
+} // namespace
+
+PBD_TEST(PbdPracticePointer, PointingAtAStageKeepsItUnderThePointer)
+{
+	every_row_under_the_pointer_is_the_one_clicked(pbd::practice::stage::row_count);
+}
+
+PBD_TEST(PbdPracticePointer, PointingAtADefenseRowKeepsItUnderThePointer)
+{
+	every_row_under_the_pointer_is_the_one_clicked(pbd::practice::practice_row_count(pbd::practice::training_mode::defense));
+}
+
+PBD_TEST(PbdPracticePointer, APageMovesOnlyAsFarAsTheSelectedRowNeeds)
+{
+	constexpr std::uint32_t capacity = pbd::game_overlay::max_rows;
+	for (const std::uint32_t rows : {1u, 6u, capacity, capacity + 1, 18u, 35u})
+	{
+		pbd::practice::page_window page;
+		for (std::uint32_t step = 0; step < 6 * rows; ++step)
+		{
+			const std::uint32_t selected = step < 2 * rows ? step % rows : step < 4 * rows ? (rows - 1 - step % rows) : (step * 7) % rows;
+			page = laid_out(rows, selected, page);
+			check(page.first + page.selected == selected && page.selected < page.count, "the selected row is in view");
+			check(page.count == (rows < capacity ? rows : capacity) && page.first + page.count <= rows, "the page is full and ends with the last row");
+		}
+	}
 }

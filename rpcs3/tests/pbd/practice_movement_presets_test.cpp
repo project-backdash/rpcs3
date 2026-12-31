@@ -366,6 +366,11 @@ PBD_TEST(PbdPracticeMovementPresets, ADashEndShapesOnlyADashLoopsHandOver)
 			  movement::plan_flow(kbd_loop, db4, screen_side::left).at == kbd_loop.flow_at - movement::dash_neutral_frames &&
 			  movement::plan_flow(fd_loop, db4, screen_side::left).at == fd_loop.flow_at,
 		"Into Move rolls the dash's own direction into a d/f (d/b) take");
+	std::vector<std::uint16_t> waiting(1700, 0);
+	waiting.push_back(df1.front());
+	const auto kept = movement::plan_flow(fd_loop, waiting, screen_side::left, wavedash_end::crouch_dash, movement::dash_end::into_move, true);
+	check(!kept.first && kept.at == fd_loop.flow_at && !kept.release_frames);
+	check(movement::plan_flow(fd_loop, waiting, screen_side::left).first == 1700);
 	const auto stop_df = movement::plan_flow(fd_loop, df1, screen_side::left, wavedash_end::crouch_dash, movement::dash_end::stop_first);
 	check(stop_df.at == fd_loop.flow_at && stop_df.neutral_frames == movement::dash_stop_neutral_frames, "Stop First keeps its neutral");
 }
@@ -391,7 +396,7 @@ PBD_TEST(PbdPracticeMovementPresets, AnInputThatIsAMovementPlaysThatMovementAfte
 {
 	using movement::reaction_input;
 	// The plain inputs play once after the counted hit or block: a one-shot its motion, a held one for one second.
-	for (const auto [input, kind] : std::array<std::pair<reaction_input, preset>, 6>{{{reaction_input::backdash, preset::backdash},
+	for (const auto& [input, kind] : std::array<std::pair<reaction_input, preset>, 6>{{{reaction_input::backdash, preset::backdash},
 			 {reaction_input::sidestep_left, preset::sidestep_left}, {reaction_input::sidestep_right, preset::sidestep_right},
 			 {reaction_input::sidewalk_left, preset::sidewalk_left}, {reaction_input::sidewalk_right, preset::sidewalk_right},
 			 {reaction_input::crouch, preset::crouch}}})

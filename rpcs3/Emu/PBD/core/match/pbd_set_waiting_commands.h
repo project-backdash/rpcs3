@@ -25,7 +25,7 @@ namespace pbd::lobby_set
 		       (value.kind == command_kind::choice_rejected && panel.kind == panel_kind::choice_rejected);
 	}
 	// A panel can be read before the command file it names, because command files arrive on the reader thread's own
-	// poll. Serials only grow, so a shown panel at or past the command's serial applies it; otherwise it waits.
+	// poll. The command waits for the panel that names it.
 	inline std::optional<command> take_menu_command(command value, const pbd::game_overlay::snapshot& shown, std::optional<command>& pending,
 		std::uint64_t& before)
 	{

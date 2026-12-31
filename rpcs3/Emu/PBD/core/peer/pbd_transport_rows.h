@@ -61,7 +61,7 @@ namespace pbd::transport_rows
 
 	std::string delay_decided(u32 boundary, u32 smallest_rtt_us, u32 median_rtt_us, u32 samples, u32 delay);
 
-	// The delay a session opens with. Per seat the line also names the other seat's, for the set's connection report.
+	// The opening or a subsequent agreement. Per seat include the other seat's agreed value when known.
 	inline std::string delay_applied(u32 boundary, u32 delay, std::optional<u32> opponent)
 	{
 		json::object_writer row;

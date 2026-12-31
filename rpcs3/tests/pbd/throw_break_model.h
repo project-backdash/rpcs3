@@ -46,11 +46,38 @@ namespace throw_fixture
 		return static_cast<u16>(pbd::pad_bits::mapped_mask(raw));
 	}
 
+	template <typename Byte>
+	constexpr u16 read16(const Byte& byte, u32 address)
+	{
+		return static_cast<u16>(byte(address) << 8 | byte(address + 1));
+	}
+
+	template <typename Byte>
+	constexpr u32 read32(const Byte& byte, u32 address)
+	{
+		return u32{read16(byte, address)} << 16 | read16(byte, address + 2);
+	}
+
+	template <typename Byte, typename T>
+	bool read_field(const Byte& byte, u32 at, T& value)
+	{
+		u32 field = 0;
+		for (u32 i = 0; i < sizeof(T); ++i)
+			field = (field << 8) | byte(at + i);
+		value = static_cast<T>(field);
+		return true;
+	}
+
 	// Guest memory: big-endian, zero where nothing was written.
 	struct memory
 	{
 		std::vector<std::pair<u32, std::array<u8, 4096>>> pages;
 
+		template <typename T>
+		bool operator()(u32 address, T& value) const
+		{
+			return read_field(*this, address, value);
+		}
 		u8 operator()(u32 address) const
 		{
 			for (const auto& [page, bytes] : pages)
@@ -110,6 +137,11 @@ namespace throw_fixture
 		const memory* banks = nullptr;
 		memory state;
 
+		template <typename T>
+		bool operator()(u32 address, T& value) const
+		{
+			return read_field(*this, address, value);
+		}
 		u8 operator()(u32 address) const
 		{
 			return address >= bank_space ? (*banks)(address) : state(address);
@@ -166,7 +198,7 @@ namespace throw_fixture
 		u16 entry = 1;                      // the frame the target starts at
 		u16 option = 0;                     // beyond the 0x01 the loader sets on a cancel without a command
 		u16 group = 0;                      // a group jump's group
-		u32 extra = 0;                      // the extra word cancel_field::extra points to
+		u32 extra = 0x80;                   // a plain entry unless the cancel specifies another class
 	};
 
 	struct move_def
@@ -251,6 +283,10 @@ namespace throw_fixture
 		{
 			const u32 base = layout::base[bank], groups = base + 0x8000, sequences = base + 0x60000;
 			u32 cancel = base + 0x10000, requirement = base + 0x30000, extra = base + 0x50000, presses = base + 0x61000;
+			out.banks.put32(base + moveset_field::moves, base + 0x1000);
+			out.banks.put32(base + moveset_field::move_count, static_cast<u32>(set.moves.size()));
+			out.banks.put32(base + moveset_field::cancels, cancel);
+			out.banks.put32(base + moveset_field::extras, extra);
 			out.banks.put32(base + moveset_field::group_cancels, groups);
 			out.banks.put32(base + moveset_field::sequences, sequences);
 			for (u32 at = 0; at < set.sequences.size(); ++at)
@@ -286,7 +322,8 @@ namespace throw_fixture
 				out.banks.put16(at + cancel_field::first, c.first);
 				out.banks.put16(at + cancel_field::last, c.last);
 				out.banks.put16(at + cancel_field::start, c.start);
-				out.banks.put16(at + cancel_field::option, static_cast<u16>(c.option | (c.direction || c.buttons ? 0 : moves::option_unread)));
+				const u16 taken = c.target < 0 ? 0 : pbd::move_data::option_taken;
+				out.banks.put16(at + cancel_field::option, static_cast<u16>(c.option | taken | (c.direction || c.buttons ? 0 : moves::option_unread)));
 				out.banks.put32(at + cancel_field::extra, extra);
 				out.banks.put32(extra, c.extra);
 				extra += 4;
@@ -306,7 +343,7 @@ namespace throw_fixture
 			}
 			for (u32 m = 0; m < set.moves.size(); ++m)
 			{
-				const u32 move = base + 0x1000 + 0x40 * m;
+				const u32 move = base + 0x1000 + move_field::bytes * m;
 				out.moves[bank].push_back(move);
 				out.banks.put32(move + move_field::cancels, cancel);
 				for (const cancel_def& c : set.moves[m].cancels)
@@ -317,6 +354,9 @@ namespace throw_fixture
 				out.banks.put16(cancel, moves::cancel_end);
 				cancel += cancel_field::bytes;
 			}
+			out.banks.put32(base + moveset_field::cancels + 4, (cancel - base - 0x10000) / cancel_field::bytes);
+			out.banks.put32(base + moveset_field::group_cancels + 4, entry);
+			out.banks.put32(base + moveset_field::extras + 4, (extra - base - 0x50000) / 4);
 		}
 		return out;
 	}
@@ -338,6 +378,7 @@ namespace throw_fixture
 	{
 		none,
 		rule,
+		miss_command, // the first read of the held move cannot supply its command buttons
 		forget_used,  // the rule, but it forgets the presses it used, so their copies in the stock words fire again
 		without_view, // the rule, but the scan sees the stock direction fields
 	};
@@ -368,10 +409,11 @@ namespace throw_fixture
 		// Ticks with life 0, the game's no-fresh frame, a paused simulation, a step word Practice blanks, and input mode 0,
 		// which sets actor_field::previous_held to the word instead of stepping.
 		std::vector<u32> closed_gate{}, no_fresh{}, paused{}, blanked{}, edge_reset{};
-		bool practice = false; // the words come from the rows as Practice keeps them: the word before the delay, 2048 rows
-		bool shared = false;   // a mirror match in which both fighters run one loaded moveset
+		bool practice = false;    // the words come from the rows as Practice keeps them: the word before the delay, 2048 rows
+		bool version_two = false; // replay a recording made under the old bank rule
+		bool shared = false;      // a mirror match in which both fighters run one loaded moveset
 		bool computer = false;
-		bool tech_rolls = false; // PBD_THROW_BREAK_TECH_ROLLS=1 counts landing options as escapes
+		bool tech_rolls = false; // only version 2 can count landing options as escapes
 		u32 actor = side_0;
 		u16 port = 0;
 		u16 attacker_choice = 0;               // what requirement 208 compares with
@@ -566,6 +608,7 @@ namespace throw_fixture
 		state.put32(c.actor + actor_field::move_moveset, layout::base[bank]);
 		state.put16(c.actor + actor_field::frame, frame);
 		state.put16(c.actor + actor_field::move_class, klass);
+		state.put32(c.actor + actor_field::queued_move, 0);
 		state.put16(c.actor + actor_field::queued_class, 0);
 		state.put8(c.actor + actor_field::escape_wanted, 0);
 		state.put8(c.actor + actor_field::escape_matched, 0);
@@ -635,7 +678,16 @@ namespace throw_fixture
 		{
 			return [this, &g](u32 move, u32 moveset)
 			{
-				return spans.get(g, move, moveset);
+				if (c.hooks == hook::miss_command && t == c.grab)
+				{
+					const auto buttons = read32(g, move + move_field::cancels) + cancel_field::buttons;
+					return spans.get([&](u32 at, auto& value)
+						{
+							return at != buttons && g(at, value);
+						},
+						move, moveset, record.bank_rule);
+				}
+				return spans.get(g, move, moveset, record.bank_rule);
 			};
 		}
 
@@ -643,12 +695,14 @@ namespace throw_fixture
 		{
 			if (!on() || c.computer)
 				return;
+			if (c.version_two)
+				record.bank_rule = true;
 			if (c.hooks == hook::forget_used)
 			{
 				record.escape.early = {};
 				record.escape.used_held = 0;
 			}
-			step_plan plan = at_word_load(f.g, c.actor, c.port, t, ahead, row, c.tech_rolls, span_of(f.g), held_at);
+			step_plan plan = at_word_load(f.g, c.actor, *read_actor_checked(f.g, c.actor), c.port, t, ahead, row, c.tech_rolls, span_of(f.g), held_at);
 			if (plan.refusal)
 			{
 				f.refusal = plan.refusal;
@@ -664,25 +718,42 @@ namespace throw_fixture
 		}
 		void latch(fighter& f, u16 held, u16 pressed)
 		{
-			note_step(record, read_actor(f.g, c.actor), held);
+			const auto actor = read_actor_checked(f.g, c.actor);
+			note_step(record, *actor, held);
 			if (!on())
 				return;
-			f.refusal = check_latch_entry(f.g, c.actor, t, row, c.tech_rolls, {held, pressed}, span_of(f.g));
-			if (!f.refusal && record.loaded && record.slot != record.stock)
+			f.refusal = check_latch_entry(f.g, c.actor, *actor, record, {held, pressed});
+			if (!f.refusal && record.loaded() && record.slot != record.stock)
 				f.g.state.put32(slot_of(c.port), record.stock);
 		}
 		bool view() const
 		{
-			return on() && record.loaded && record.view;
+			return on() && record.loaded() && record.view;
 		}
 		void enter_scan(fighter& f)
 		{
+			if (on() && record.loaded() && record.scan_latch && !record.blanked)
+			{
+				const u32 at = c.actor + actor_field::escape_latch;
+				f.g.state.put32(at, latch_word(read32(f.g, at), *record.scan_latch));
+			}
+			if (on() && record.loaded() && record.scan_buttons.mask && !record.blanked)
+			{
+				const u32 at = c.actor + actor_field::buttons;
+				record.saved_buttons = read16(f.g, at);
+				f.g.state.put16(at, record.scan_buttons.apply(*record.saved_buttons));
+			}
 			stock_fields = read32(f.g, c.actor + actor_field::direction_held);
 			if (view())
 				f.g.state.put32(c.actor + actor_field::direction_held, record.view_fields);
 		}
 		void leave_scan(fighter& f)
 		{
+			if (record.saved_buttons)
+			{
+				f.g.state.put16(c.actor + actor_field::buttons, *record.saved_buttons);
+				record.saved_buttons.reset();
+			}
 			if (view())
 				f.g.state.put32(c.actor + actor_field::direction_held, stock_fields);
 		}
@@ -776,6 +847,7 @@ namespace throw_fixture
 			f.slot_changed = f.slot_changed || read32(g, slot_of(port)) != held_mask(executed);
 			if (!(g(a + actor_field::escape_wanted) && g(a + actor_field::escape_latch)))
 				state.put8(a + actor_field::escape_latch, static_cast<u8>(classify(held, pressed)));
+			state.put16(a + actor_field::buttons, static_cast<u16>(nibble(pressed) | (nibble(held) << 4)));
 			state.put32(a + actor_field::direction_held, fields);
 			f.history.push_back({nibble(pressed), nibble(held), static_cast<u16>(fields >> 16), static_cast<u16>(fields)});
 			state.put32(a + actor_field::previous_held, held);
@@ -788,6 +860,9 @@ namespace throw_fixture
 		probes.enter_scan(f);
 		const u16 now_frame = read16(g, a + actor_field::frame);
 		step_fields now = f.history.empty() ? step_fields{} : f.history.back();
+		const u16 buttons = read16(g, a + actor_field::buttons);
+		now.fresh = buttons & 15;
+		now.held = (buttons >> 4) & 15;
 		now.direction = read16(g, a + actor_field::direction_held);
 		now.changed = read16(g, a + actor_field::direction_changed);
 		const auto consider = [&](const cancel_def& cancel)
@@ -814,6 +889,8 @@ namespace throw_fixture
 			}
 			// A queue of the fighter's own writes the cancel's class word.
 			f.queued = queued_move{cancel.target, cancel.start, cancel.entry};
+			const auto target = set.index(cancel.target);
+			state.put32(a + actor_field::queued_move, c.w->lay.moves[c.shared ? 0 : set.moves[target].bank][target]);
 			state.put16(a + actor_field::queued_class, static_cast<u16>(cancel.extra & 0x3fff));
 			return true;
 		};

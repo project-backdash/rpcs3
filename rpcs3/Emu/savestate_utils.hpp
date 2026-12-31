@@ -1,6 +1,9 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
+#include "util/endian.hpp"
 #include "util/serialization_ext.hpp"
+#include "hle_locks.hpp"
 
 #include <map>
 #include <mutex>
@@ -27,30 +30,10 @@ struct savestate_header
 	b8 flag_versions_is_following_data;
 };
 
-struct hle_locks_t
-{
-	hle_locks_t();
-	const bool record_calls;
-	atomic_t<s64> lock_val{0};
-	// PBD: the calls that hold the lock, by thread. Each thread notes its own: the thread that saves must not read the name
-	// from a PPU thread that runs.
-	std::mutex calls_mutex;
-	std::map<std::thread::id, std::vector<std::string>> calls;
-	std::string open_calls();
-
-	enum states : s64
-	{
-		waiting_for_evaluation = -1,
-		finalized = -2,
-	};
-
-	[[noreturn]] void lock();
-	bool try_lock();
-	void unlock();
-	bool try_finalize(std::function<bool()> test);
-};
-
+bool valid_savestate_game_directory(const std::string& name);
+std::string used_savestate_path(const std::string& path);
 std::shared_ptr<utils::serial> make_savestate_reader(const std::string& path);
+std::shared_ptr<utils::serial> make_savestate_reader(const std::string& path, fs::file&& save);
 bool load_and_check_reserved(utils::serial& ar, usz size);
 bool is_savestate_version_compatible(const std::vector<version_entry>& data, bool is_boot_check);
 std::vector<version_entry> get_savestate_versioning_data(fs::file&& file, std::string_view filepath);
@@ -60,3 +43,12 @@ std::vector<version_entry> read_used_savestate_versions();
 std::string get_savestate_file(std::string_view title_id, std::string_view boot_path, s64 rel_id, u64 aggregate_file_size = umax);
 bool boot_current_game_savestate(bool testing, u32 index);
 void clean_savestates(std::string_view title_id, std::string_view boot_path, usz max_files, usz max_files_size);
+
+// Ordinary saves for an ELF use the boot filename as their directory until cleanup is complete.
+inline void finish_savestate(std::string& boot, const std::string& saved, bool suspend, bool ordinary, auto cleanup)
+{
+	if (ordinary)
+		cleanup(boot);
+	if (!suspend)
+		boot = saved;
+}

@@ -1,11 +1,23 @@
 #include "local_fight_fixture.h"
+#include "failing_allocations.h"
+#include "test_switches.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_reset_internal.h"
+#include "Emu/PBD/emulator/practice/pbd_practice_frame_observer.h"
+#include "Emu/PBD/core/practice/pbd_practice_precision.h"
+#include "Emu/PBD/core/display/pbd_settings_signals.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
+#include "Emu/PBD/emulator/customs/pbd_custom_photo.h"
 #include "Emu/PBD/emulator/practice/pbd_dummy_move_runtime.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_menu_builder.h"
+#include "Emu/emu_callbacks.h"
 
 #include <array>
+#include <chrono>
+#include <functional>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -114,29 +126,16 @@ PBD_TEST(PbdPracticeSession, FrameHooksObserveOnlyTheCurrentLiveMoveBank)
 	check(!initial.play.active());
 }
 
-PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, OpeningAndLessonInputsBelongToTheirOwnSession)
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, OpeningInputBelongsToItsOwnSession)
 {
 	local_fight_fixture session;
 	auto& first = session.practice();
 	first.dummy.enabled = first.native.pause_valid = true;
 	first.opening.input_held = true;
-	first.lessons.play.words = {0x2000, 0x4000};
-	first.lessons.play.port = 1;
-	first.lessons.permitted = true;
-	check(first.dummy_route().driven);
-	check(first.lessons.input(1, true, false) == 0x2000);
 	check(first.opening.holds_port(0) && first.opening.holds_port(1));
 	const auto other = std::make_unique<practice_state>();
 	other->dummy.enabled = other->native.pause_valid = true;
 	check(!other->opening.holds_port(0) && !other->opening.holds_port(1));
-	check(!other->dummy_route().driven && !other->lessons.input(1, true, false));
-	other->lessons.finish("not_ready");
-	first.lessons.play.observe(false);
-	check(first.lessons.input(1, true, false) == 0x2000);
-	first.lessons.play.observe(true);
-	check(first.lessons.input(1, true, false) == 0x4000);
-	first.lessons.finish("complete");
-	check(!first.dummy_route().driven);
 }
 
 PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, FrameReportsCompareBothRevisionsWithinOneSession)
@@ -185,7 +184,7 @@ PBD_TEST(PbdPracticeSession, OpeningConsumesOnceAndPublishesOnlyAfterSuccessfulW
 {
 	local_fight_fixture session;
 	auto& practice = session.practice();
-	const auto now = session_clock::now();
+	constexpr session_clock::time_point now{std::chrono::seconds(1)};
 	auto& entry = practice.opening;
 	const auto root = session.directory.path / "opening";
 	check(std::filesystem::create_directory(root));
@@ -202,34 +201,138 @@ PBD_TEST(PbdPracticeSession, OpeningConsumesOnceAndPublishesOnlyAfterSuccessfulW
 	check(!entry.wanted && entry.refusal.empty() && std::filesystem::exists(command));
 	entry = {};
 	entry.root = root;
+	// The request cannot be moved aside for a moment.
+	check(std::filesystem::create_directory(consumed));
+	entry.inspect(now - std::chrono::milliseconds(100));
+	check(!entry.wanted && entry.refusal.empty() && std::filesystem::exists(command));
+	check(std::filesystem::remove(consumed));
 	entry.inspect(now);
 	check(entry.wanted && entry.wanted->id == "one" && entry.deadline == now + std::chrono::seconds(65));
 	check(!std::filesystem::exists(command) && json::read_text(consumed).value == request);
-	entry.publish_result(10);
+	entry.result_mode = 10;
+	entry.publish_result(now);
 	check(!entry.published && !std::filesystem::exists(result));
 	check(std::filesystem::create_directory(temporary));
 	entry.loaded.wanted = {{26, 35}, 23};
 	entry.loaded.advancing = 3;
 	entry.ready = true;
-	entry.publish_result(10);
+	entry.publish_result(now);
 	check(!entry.published && !std::filesystem::exists(result));
 	check(std::filesystem::remove(temporary));
-	entry.publish_result(10);
+	entry.publish_result(now + std::chrono::milliseconds(249));
+	check(!entry.published && !std::filesystem::exists(result));
+	entry.publish_result(now + std::chrono::milliseconds(250));
 	const std::string expected =
 		R"({"schema":"pbd-practice-start-result-1","id":"one","state":"ready","characterRow":26,"costume":0,"playerRow":26,"dummyRow":35,"stage":23,"mode":10,"advancingFrames":3,"reason":""})"
 		"\n";
 	check(entry.published && json::read_text(result).value == expected);
-	entry.publish_result(4);
+	entry.result_mode = 4;
+	entry.publish_result(now + std::chrono::seconds(1));
 	check(json::read_text(result).value == expected);
 	check(std::filesystem::remove(result) && std::filesystem::remove(consumed));
 
 	entry = {};
 	entry.root = root;
 	check(std::filesystem::create_directory(consumed));
+	check(practice_store::commit_text(command, request));
+	entry.inspect(now);
+	check(!entry.wanted);
+	entry.inspect(now + std::chrono::seconds(1));
+	check(entry.wanted && entry.refusal.empty(), "a request that cannot be moved aside still starts");
+	entry = {};
+	entry.root = root;
 	check(practice_store::commit_text(command, "{}"));
 	entry.inspect(now);
 	check(entry.refusal == "invalid_practice_start" && entry.failed_at == now);
 	check(std::filesystem::remove(command) && std::filesystem::remove(consumed) && std::filesystem::remove(root));
+}
+
+namespace
+{
+	auto& ready_opening(local_fight_fixture& session)
+	{
+		auto& overlay = session.engine().game_overlay;
+		overlay.enabled = true;
+		overlay.dir = session.directory.path;
+		auto& entry = session.practice().opening;
+		entry.root = overlay.dir;
+		entry.generation = static_cast<u64>(Emu.GetEmulationIdentifier());
+		entry.wanted.emplace();
+		entry.inspected = entry.prepared = entry.input_held = entry.ready = true;
+		entry.result_mode = supported_game::practice_mode;
+		return entry;
+	}
+} // namespace
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AReadyFightReleasesBothPadsEvenWhenItsReplyCannotBeWritten)
+{
+	local_fight_fixture session;
+	auto& entry = ready_opening(session);
+	const auto temporary = entry.root / "practice-start-result.json.tmp";
+	check(std::filesystem::create_directory(temporary));
+	bool restored = false;
+	auto call = session.make_boundary();
+	practice_control_steps steps{call, 31, restored};
+	check(!steps.opening_request());
+	check(entry.released && !entry.published && !entry.holds_port(0) && !entry.holds_port(1));
+	check(session.practice().dummy.ignore_until_release);
+	check(std::filesystem::remove(temporary));
+	entry.next_publish = {};
+	session.practice().dummy.ignore_until_release = false;
+	check(!steps.opening_request() && entry.published);
+	check(!session.practice().dummy.ignore_until_release && entry.refusal.empty());
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AReleasedFightRetriesItsReplyOnTheStoreWriter)
+{
+	std::thread::id writer;
+	std::string reply;
+	local_fight_fixture session;
+	auto& entry = ready_opening(session);
+	auto& store = session.practice().store;
+	store = std::make_unique<practice_store::memory>([&](const auto&, const auto& text)
+		{
+			writer = std::this_thread::get_id();
+			reply = text;
+			return true;
+		});
+	const auto temporary = entry.root / "practice-start-result.json.tmp";
+	check(std::filesystem::create_directory(temporary));
+	bool restored = false;
+	auto call = session.make_boundary();
+	practice_control_steps steps{call, 31, restored};
+	check(!steps.opening_request() && entry.released && !entry.published);
+	check(std::filesystem::remove(temporary));
+	entry.next_publish = {};
+	check(!steps.opening_request());
+	store->files.wait_idle();
+	check(writer != std::thread::id{} && writer != std::this_thread::get_id());
+	check(reply.find(R"("state":"ready")") != std::string::npos);
+	check(!steps.opening_request() && entry.published && !entry.input_held);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, APortraitRetriesAfterAnotherPictureReleasesTheRenderer)
+{
+	local_fight_fixture session;
+	auto& entry = ready_opening(session);
+	entry.wanted->portrait = entry.looks_written = entry.published = true;
+	entry.portrait_frames = 29;
+	bool restored = false;
+	auto call = session.make_boundary();
+	practice_control_steps steps{call, 30, restored};
+	auto& channel = custom_photo::pending;
+	const auto previous = practice::load();
+	const bool claimed = practice::input_claim().load();
+	const auto other = channel.request(entry.generation, 0);
+	check(other);
+	const auto held = steps.opening_request();
+	channel.cancel(other);
+	check(held == replay_control_result::go && !entry.portrait_ticket);
+	const auto retry = steps.opening_request();
+	channel.cancel(entry.portrait_ticket);
+	practice::input_claim().store(claimed);
+	practice::publish(previous);
+	check(retry == replay_control_result::go && entry.portrait_ticket);
 }
 
 PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, BoundariesBorrowOnlyTheLiveStoreAndCloseDrainsWrites)
@@ -282,7 +385,7 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, InternalMoveTimingKeepsMove
 	for (const u16 word : {movement::forward, u16{0}, movement::down})
 	{
 		practice.completed.words[0] = word;
-		watch.input_precision();
+		watch.input_history();
 	}
 	vm::write32(actor + 0xc4, allocation);
 	vm::write16(actor + 0x96, 1);
@@ -293,7 +396,7 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, InternalMoveTimingKeepsMove
 	vm::write16(allocation + 0x44, 11);
 	vm::write16(allocation + 0x46, 12);
 	practice.completed.words[0] = movement::down | movement::forward | pbd::practice::precision::two;
-	watch.input_precision();
+	watch.input_history();
 	check(practice.view.toast == "BACKDASH CANCEL - PERFECT", "Move timing replaced the movement streak toast");
 	check(practice.view.notice_until == until, "Move timing changed the movement streak duration");
 }
@@ -317,6 +420,73 @@ namespace
 		}
 	}
 } // namespace
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, TheFirstFrameAfterTheOpeningDeadlineCanStillProveTheFight)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	auto& entry = ready_opening(session);
+	entry.ready = false;
+	entry.load_requested = entry.published = true;
+	entry.deadline = {};
+	entry.loaded.wanted = {{26, 25}, 23};
+	vm::write32(supported_game::scene_address, supported_game::scene::round_play);
+	vm::write32(supported_game::subscene_address, supported_game::scene::nothing_pending);
+	vm::write32(game_address::pending_phase, 17);
+	vm::write32(supported_game::stage_address, entry.loaded.wanted.stage);
+	constexpr u32 bank = 0x10050000, move = bank + 0x1000;
+	vm::write32(bank + moveset_field::moves, move);
+	vm::write32(bank + moveset_field::move_count, 1);
+	for (u32 side = 0; side < 2; ++side)
+	{
+		const auto row = entry.loaded.wanted.rows[side];
+		vm::write32(game_address::selected_rows[side], row);
+		vm::write16(game_address::actor(side) + actor_field::row, static_cast<u16>(row));
+		vm::write32(game_address::actor(side) + actor_field::moveset, bank);
+		vm::write32(game_address::actor(side) + actor_field::move, move);
+	}
+	const auto overlay = game_overlay::load();
+	const auto previous = practice::load();
+	const bool claimed = practice::input_claim().load();
+	bool restored = false;
+	auto call = session.make_boundary();
+	for (u32 frame = 0; frame <= 3; ++frame)
+	{
+		vm::write32(game_address::battle_counter, frame);
+		practice_control_steps{call, frame, restored}.opening_request();
+	}
+	game_overlay::publish(overlay);
+	practice::input_claim().store(claimed);
+	practice::publish(previous);
+	check(entry.refusal.empty() && entry.ready && entry.released && entry.loaded.advancing == 3);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, BothRestartLegendsNameTheCentreShortcut)
+{
+	local_fight_fixture session;
+	auto& practice = session.practice();
+	auto call = session.make_boundary();
+	bool restored = false;
+	u32 index = 1;
+	practice_control_steps steps{call, index, restored};
+	practice.view.displays.training_overlay = practice.view.displays.control_hints = true;
+	steps.publish_control_hints(true, false, false);
+	practice.menu.page = pbd::practice::categories::restart_settings;
+	practice_control_steps::native_menu menu{steps, false, false, false, 0, false};
+	menu.restart_rows();
+	for (const auto* bar : {&practice.view.prompts, &practice.view.list_legend})
+	{
+		bool found = false;
+		for (const auto& item : bar->shown())
+			if (item.keys == "{select}+{cross}")
+			{
+				check(item.label == "Centre Restart");
+				found = true;
+			}
+		check(found);
+	}
+}
 
 // Every value row of the settings pages: choosing an option puts it in effect, and a new session, Restore Defaults and a
 // store with nothing in it all mean the option the list marks as the default.
@@ -431,6 +601,7 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, EverySettingTakesEffectIsSa
 					const auto& request = practice.native.request;
 					check(request && request->kind == native::operation::option_commit && static_cast<u32>(request->choice) == *game);
 					write_game_option(*game, request->value);
+					practice.reactions.option_accepted(*request);
 				}
 				check(steps.row_choices(row).current == option, "the chosen option is not in effect");
 			}
@@ -489,6 +660,7 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, EverySettingTakesEffectIsSa
 		const auto values = unpack_game_options(practice.native.request->value);
 		for (u32 option = 0; option < values.size(); ++option)
 			write_game_option(option, values[option]);
+		practice.reactions.options_restored();
 	}
 	check_defaults("Restore Defaults left a row on another option");
 
@@ -499,6 +671,322 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, EverySettingTakesEffectIsSa
 	steps.store().save();
 	check(store.saved == fresh, "Restore Defaults saves something other than the store's own defaults");
 	check(store.library.at(character) == practice_store::empty_recordings(character));
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, CountingDummyContactsNeedsNoSettingsFolder)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	session.owner->cia = supported_game::boundary_pc;
+	session.owner->gpr[2] = supported_game::toc;
+	session.owner->state.store({});
+	constexpr u32 bank = 0x10050000;
+	vm::write32(game_address::actor(1) + actor_field::moveset, bank);
+	practice::dummy_move::runtime current;
+	current.identity = {bank};
+	current.generation = static_cast<u64>(Emu.GetEmulationIdentifier());
+	current.catalog.emplace();
+	practice::dummy_move::boundary(current, *session.owner, {}, {.live = true, .react_allowed = true}, nullptr, {});
+	practice::dummy_move::applied_contact(current, 1, 1, true);
+	practice::dummy_move::applied_contact(current, 2, 1, false);
+	check(current.live && current.contacts.blocks == 1 && current.contacts.hits == 1);
+
+	// A chosen move learns its first free frame from the reaction's move data as from the game's own reading.
+	check(current.play.arm({0x8000}, 1));
+	practice::dummy_move::recovery(current, 2, 1, 0, 42);
+	check(current.play.earliest == 44u);
+	// Once the game has taken it, a long recording plays on past the wait for a reaction to start.
+	check(current.play.arm(std::vector<u16>(1800, 0x4000), 1));
+	current.play.started = true;
+	for (const bool taken : {true, false})
+	{
+		current.play.accepted = taken;
+		current.prior_counter = 899;
+		practice::dummy_move::boundary(current, *session.owner, {}, {.live = true, .react_allowed = true, .counter = 900}, nullptr, {});
+		check(current.play.active() == taken);
+	}
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, ChangingTrimRestartsThePlayingSlotOnlyOnce)
+{
+	local_fight_fixture session;
+	auto& state = session.practice();
+	auto call = session.make_boundary();
+	bool restored = false;
+	practice_control_steps steps{call, 31, restored};
+	state.training_mode = practice::training_mode::defense;
+	state.menu.page = practice::categories::practice_settings;
+	auto& dummy = state.dummy;
+	dummy.enabled = dummy.have_play_slot = true;
+	dummy.state = dummy_state::playing;
+	dummy.play_slot = 0;
+	dummy.slots[0].trim_neutral = false;
+	const auto row = practice::practice_rows::first + practice::dummy_rows::trim;
+	dummy.play_pos = 30;
+	steps.choose_row(row, 0);
+	check(dummy.slots[0].trim_neutral && !dummy.play_pos);
+	dummy.play_pos = 5;
+	steps.choose_row(row, 0);
+	check(dummy.play_pos == 5);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, ResumeSurvivesAnUnreadPauseWithoutLeavingPractice)
+{
+	local_fight_fixture session;
+	auto& practice = session.practice();
+	auto call = session.make_boundary();
+	bool restored = false;
+	practice_control_steps steps{call, 31, restored};
+	practice.menu.open = practice.menu.rail_focus = true;
+	practice.native.pause_valid = false;
+	u16 pressed = pad_bits::start;
+	for (unsigned i = 0; i < 12; ++i)
+	{
+		check(steps.read_without_pause(pressed) && call.engine.session.pending_end == collecting);
+		pressed = 0;
+	}
+	practice.native.pause_valid = practice.native.paused = true;
+	check(!steps.read_without_pause(pressed) && pressed == pad_bits::start);
+	check(steps.menu_navigation(pressed, false));
+	check(practice.pause.resume_native && !practice.menu.open && call.engine.session.pending_end == collecting);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, ReturnToGameWaitsForTheOpenMenusPause)
+{
+	local_fight_fixture session;
+	auto& practice = session.practice();
+	auto call = session.make_boundary();
+	bool restored = false;
+	practice_control_steps steps{call, 31, restored};
+	practice.menu.open = practice.menu.by_escape = true;
+	practice.native.pause_valid = false;
+	settings_menu::request_practice_resume();
+	steps.read_requests(0, false, false);
+	practice.native.pause_valid = practice.native.paused = true;
+	practice.dummy.ignore_until_release = true;
+	steps.read_requests(0, false, false);
+	check(steps.release_practice_input(0, false, 0));
+	steps.read_requests(0, false, false);
+	check(!steps.release_practice_input(0, false, 0));
+	check(steps.menu_navigation(0, false) && !settings_menu::take_practice_resume());
+	check(!practice.menu.open && practice.pause.resume_native && call.engine.session.pending_end == collecting);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, ARefusedCounterHitChangeKeepsTheAcceptedChoice)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	auto& state = session.practice();
+	state.menu.open = state.native.pause_valid = true;
+	state.menu.page = practice::categories::practice_settings;
+	state.training_mode = practice::training_mode::offense;
+	session.owner->cia = 0;
+	auto call = session.make_boundary();
+	bool restored = false, called = false;
+	const auto row = practice::practice_rows::first + static_cast<u32>(practice::native::option::counter);
+	for (const bool random : {true, false})
+	{
+		state.reactions.counter_hit.choose(random);
+		practice_control_steps first{call, 31, restored};
+		first.choose_row(row, random ? 0u : 2u);
+		check(state.native.request);
+		practice_control_steps last{call, 32 + practice_store::restore_limit, restored};
+		check(!last.native_calls(called) && !called && !state.native.request);
+		check(state.reactions.counter_hit.random == random);
+	}
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, ARefusedRestoreKeepsRandomCounterHit)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	auto& state = session.practice();
+	state.menu.open = state.native.pause_valid = true;
+	state.menu.page = practice::categories::practice_settings;
+	state.menu.game_defaults.emplace();
+	state.training_mode = practice::training_mode::offense;
+	state.reactions.counter_hit.choose(true);
+	session.owner->cia = 0;
+	auto call = session.make_boundary();
+	bool restored = false, called = false;
+	practice_control_steps first{call, 31, restored};
+	first.restore_defaults();
+	check(state.native.request && state.reactions.counter_hit.random);
+	practice_control_steps last{call, 32 + practice_store::restore_limit, restored};
+	check(!last.native_calls(called) && !called && !state.native.request);
+	check(state.reactions.counter_hit.random, "the game kept its last draw, so the draws go on");
+}
+
+namespace
+{
+	// Capture the close request without running the game's main loop.
+	struct practice_close
+	{
+		decltype(g_emu_callbacks.call_from_main_thread) saved = g_emu_callbacks.call_from_main_thread;
+		u32 asked = 0;
+		practice_close()
+		{
+			g_emu_callbacks.call_from_main_thread = [this](std::function<void()>, atomic_t<u32>*)
+			{
+				++asked;
+			};
+		}
+		~practice_close()
+		{
+			g_emu_callbacks.call_from_main_thread = saved;
+		}
+	};
+} // namespace
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AFailedStageLoadReportsItsReasonAndStillClosesIfTheWriteFails)
+{
+	for (const bool writable : {true, false})
+	{
+		local_fight_fixture session;
+		practice_close main_loop;
+		auto call = session.make_boundary();
+		auto& channel = call.engine.game_overlay;
+		channel.enabled = true;
+		channel.dir = session.directory.path;
+		const auto file = channel.dir / "practice-ended.json";
+		if (!writable)
+			std::filesystem::create_directory(file);
+		bool restored = false;
+		practice_control_steps steps{call, 1900, restored};
+		session.practice().native.load.begin(static_cast<u64>(Emu.GetEmulationIdentifier()), 1, 17, {0, 1});
+		check(steps.observe_stage_load() == replay_control_result::stopped && main_loop.asked == 1);
+		if (writable)
+			check(json::read_text(file).value == "{\"schema\":\"pbd-practice-ended-1\",\"reason\":\"stage_load_failed\"}\n");
+		else
+			check(std::filesystem::is_directory(file));
+	}
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AnAnswerGivenDuringAnUnreadPauseStaysWithItsQuestion)
+{
+	practice_close main_loop;
+	for (const u32 choice : {practice::answer_no, practice::answer_yes})
+	{
+		local_fight_fixture session;
+		auto& practice = session.practice();
+		auto call = session.make_boundary();
+		bool restored = false;
+		practice_control_steps steps{call, 31, restored};
+		practice.menu.open = true;
+		call.engine.game_overlay.enabled = true;
+		call.engine.game_overlay.dir = session.directory.path;
+		practice.menu.page = practice::categories::exit_practice;
+		practice.menu.confirm = practice::confirm_kind::exit_practice;
+		practice.menu.confirm_choice = choice;
+		practice.native.pause_valid = false;
+		u16 pressed = pad_bits::cross;
+		for (unsigned i = 0; i < 12; ++i)
+		{
+			steps.read_without_pause(pressed);
+			pressed = 0;
+		}
+		check(practice.menu.confirm == practice::confirm_kind::none);
+		check((call.engine.session.pending_end == collecting) == (choice == practice::answer_no));
+		check(main_loop.asked == (choice == practice::answer_yes ? 1u : 0u));
+		check(!std::filesystem::exists(session.directory.path / "practice-ended.json"));
+	}
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, SettingsPausesOnceTheGamesPauseCanBeRead)
+{
+	local_fight_fixture session;
+	auto& practice = session.practice();
+	auto call = session.make_boundary();
+	bool restored = false;
+	practice_control_steps steps{call, 31, restored};
+	settings_menu::showing().store(true);
+	for (const bool restarting : {false, true})
+	{
+		settings_menu::request_practice_pause();
+		practice.native.pause_valid = restarting;
+		if (restarting)
+			practice.restart.reset_request.emplace();
+		check(!steps.read_requests(0, false, false).settings_opened);
+		practice.native.pause_valid = true;
+		practice.restart.reset_request.reset();
+		check(steps.read_requests(0, false, false).settings_opened);
+		check(!steps.read_requests(0, false, false).settings_opened, "one opening pauses once");
+	}
+	settings_menu::request_practice_pause();
+	practice.native.pause_valid = false;
+	steps.read_requests(0, false, false);
+	settings_menu::showing().store(false);
+	steps.read_requests(0, false, false);
+	practice.native.pause_valid = true;
+	settings_menu::showing().store(true);
+	check(!steps.read_requests(0, false, false).settings_opened, "a closed Settings leaves no pause behind");
+	settings_menu::showing().store(false);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AnUnavailableMenuCallCannotHoldResumeForever)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	vm::write32(game_address::game_paused, 1);
+	session.owner->cia = 0;
+	auto& practice = session.practice();
+	practice.pause.resume_native = true;
+	auto call = session.make_boundary();
+	bool restored = false, called = false;
+	practice_control_steps first{call, 31, restored};
+	first.calls().queue_sound(pbd::practice::native::sound::cursor);
+	first.calls().queue_native(pbd::practice::native::operation::command_list);
+	check(!first.native_calls(called) && !called);
+	check(!practice.press_start(31) && practice.native.request && !practice.sounds.empty());
+	const u32 later = 32 + practice_store::restore_limit;
+	practice_control_steps last{call, later, restored};
+	check(!last.native_calls(called) && !called);
+	check(!practice.native.request && practice.sounds.empty());
+	check(practice.press_start(later) && !practice.press_start(later + 1));
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, ANewFightRetriesAnUnreadableDummyAndOptionsBeforeAutosave)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	auto& practice = session.practice();
+	practice.store = std::make_unique<practice_store::memory>([](const auto&, const auto&)
+		{
+			return true;
+		});
+	auto& store = *practice.store;
+	store.tables.emplace().characters[34].character = 7;
+	store.library[7] = practice_store::empty_recordings(7);
+	store.library[7].slots[1].words = {0x0040};
+	const practice_store::game_options wanted{0, 1, 0, 1, 0};
+	store.saved.options = wanted;
+	practice.view.fight_live = practice.dummy.enabled = practice.native.pause_valid = true;
+	practice.native.paused = false;
+	auto call = session.make_boundary();
+	bool restored = false;
+	const auto observe = [&](u32 index)
+	{
+		practice_control_steps steps{call, index, restored};
+		steps.store().at_boundary();
+	};
+	const auto option = replay_memory::left_wins + game_address::practice_option::committed[1];
+	vm::write32(game_address::selected_rows[1], ~0u);
+	observe(1);
+	check(!store.dummy && !practice.pause.requested);
+	vm::write32(game_address::selected_rows[1], 34);
+	vm::write32(option, ~0u);
+	observe(2);
+	check(store.dummy == 7 && practice.dummy.slots[1].playable());
+	check(!practice.pause.requested && !store.restore);
+	vm::write32(option, 0);
+	observe(2 + practice_store::save_interval);
+	check(store.saved.options == wanted && store.restore == practice::pack_game_options(wanted));
+	check(practice.pause.requested);
 }
 
 // The game refuses the saved options, or the fight never lets them be put back. Its own options are not the player's then.
@@ -566,6 +1054,28 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, OptionsTheGameDoesNotTakeBa
 	}
 }
 
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, ANeutralTakeDoesNotPreventSavingTheOtherActions)
+{
+	local_fight_fixture session;
+	auto call = session.make_boundary();
+	bool restored = false;
+	practice_control_steps steps{call, 31, restored};
+	auto& dummy = session.practice().dummy;
+	auto slots = practice_store::empty_recordings(7);
+	slots.slots[1].words = {0x0040};
+	steps.settings().memory_apply({}, slots);
+	dummy.start_record(30);
+	dummy.pending.words = {0, 0, 0, 0x0020};
+	dummy.stop_record(31, "select_circle", 1);
+	dummy.accept({}, 31);
+	const practice_store::set_content live{steps.settings().memory_slots(7), {}};
+	check(!dummy.slots[0].playable() && dummy.slots[1].playable());
+	check(practice_store::valid_content(live));
+	const auto text = practice_store::serialize_set({live, "2026-01-02T03:04:05Z", "Practice"});
+	const auto loaded = practice_store::parse_set(text, 7);
+	check(loaded.value && loaded.value->content == live);
+}
+
 PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, MovePickerMarksOtherSlotsWithoutRestrictingThem)
 {
 	local_fight_fixture session;
@@ -600,4 +1110,303 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, MovePickerMarksOtherSlotsWi
 	menu.move_list();
 	check(shown.lines[1].name == "Jab" && shown.help.find("at random") != std::string::npos,
 		"Offense's multiple-move picker changed");
+}
+
+PBD_TEST(PbdPracticeSession, AFailedTraceRowStopsOnlyTheCapture)
+{
+	const pbd::test::temporary_directory dir;
+	practice_input_capture capture;
+	check(capture.open(dir.path / "practice-inputs.jsonl"));
+	{
+		pbd::test::failing_allocations fail;
+		capture.write_row([] { return std::string(256, 'x'); });
+	}
+	check(!capture.active());
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, TheClosedMenuDropsLabelsAndScrollingChangesThePublishedPair)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	const auto prior_panel = game_overlay::load();
+	const auto prior_view = practice::load();
+	const bool prior_claim = practice::input_claim().load();
+	auto& state = session.practice();
+	state.native.pause_valid = true;
+	state.native.paused = false;
+	state.dummy.enabled = true;
+	state.dummy.state = practice::dummy_state::idle;
+	auto call = session.make_boundary();
+	bool restored = true;
+	practice_control_steps steps{call, 1, restored};
+	steps.publish();
+	check(!state.view.native_menu && state.view.dummy_slot.empty() && state.view.rail_help.empty());
+	state.menu.open = state.native.paused = true;
+	state.menu.page = practice::categories::practice_settings;
+	state.training_mode = practice::training_mode::defense;
+	state.menu.row = 14;
+	steps.publish();
+	const auto first = game_overlay::load();
+	check(state.view.native_menu && !state.view.section.empty() && !state.view.rail_help.empty());
+	check(first.selected == 14 && !state.view.mouse_row_base && first.generation == state.view.menu_generation);
+	state.menu.row = 15;
+	steps.publish();
+	const auto shifted = game_overlay::load();
+	check(state.view.mouse_row_base == 1 && shifted.selected == 14 && shifted.generation == state.view.menu_generation);
+	check(game_overlay::choose_draw(first, true, state.view.menu_generation) == game_overlay::menu_draw::hidden);
+	steps.publish();
+	check(shifted.generation == state.view.menu_generation);
+	state.menu.open = state.native.paused = false;
+	steps.publish();
+	check(state.view.section.empty() && state.view.rail_help.empty());
+	for (const auto& page : state.view.pages)
+		check(page.empty());
+	practice::input_claim().store(prior_claim);
+	practice::publish(prior_view);
+	game_overlay::publish(prior_panel);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AnActorGapKeepsTheOriginalDummySettingsUntilRelease)
+{
+	local_fight_fixture session;
+	enter_practice_memory();
+	auto& state = session.practice();
+	state.native.pause_valid = state.dummy.enabled = true;
+	state.native.paused = false;
+	state.dummy.state = practice::dummy_state::recording;
+	auto call = session.make_boundary();
+	bool restored = false;
+	practice_control_steps steps{call, 1, restored};
+	auto route = steps.native_route();
+	constexpr u32 at = replay_memory::left_wins + game_address::practice_option::dummy_action;
+	vm::write32(at, 2);
+	vm::write32(at + 4, 3);
+	check(route.route_dummy(1) == practice::dummy_action::controller && state.native.route.controlled());
+	state.dummy.state = practice::dummy_state::idle;
+	vm::write16(game_address::actor(1) + actor_field::port, 0);
+	route.route_dummy(2);
+	check(state.native.route.controlled());
+	vm::write16(game_address::actor(1) + actor_field::port, 1);
+	vm::write32(at + 4, 4);
+	check(route.route_dummy(3) == 2 && !state.native.route.controlled());
+	check(vm::read32(at) == 2u && vm::read32(at + 4) == 4u);
+}
+
+PBD_TEST(PbdPracticeSession, AQueuedStageGetsTheFullLoadingIntervalAfterDispatch)
+{
+	namespace stage = pbd::practice::stage;
+	practice::native::request queued{};
+	queued.kind = practice::native::operation::stage_load;
+	queued.boundary = 100;
+	queued.value = 31;
+	auto accepted = queued;
+	accepted.dispatch_at(300);
+	stage::load_watch watch;
+	stage::snapshot now{1, 1900, 10, 2, 44, 31, 1000, {78, 77}, false, true};
+	watch.begin(1, accepted.boundary, accepted.value, now.rows);
+	check(queued.boundary == 100 && watch.step(now) == stage::progress::waiting);
+	now.scene = 17;
+	for (unsigned frame = 0; frame < 4; ++frame, ++now.counter)
+	{
+		++now.boundary;
+		check(watch.step(now) == (frame == 3 ? stage::progress::complete : stage::progress::waiting));
+	}
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AStunBreakRestartsAttackInfoWithoutChangingTheGameOrViewerWords)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	const pbd::test::test_switches settings{{"PBD_PRACTICE_REWIND", {}}};
+	enter_practice_memory();
+	constexpr u32 hits = replay_memory::left_wins + game_address::practice_combo_hits;
+	constexpr u32 damage = replay_memory::left_wins + game_address::practice_combo_damage;
+	vm::write32(hits, 3);
+	vm::write32(damage, 10);
+	auto& state = session.practice();
+	frame_watch watch{state.found, state.completed, state.chosen, state.dummy, state.view, *session.owner, 1};
+	const auto previous = practice::native::frame_save();
+	const auto saved = std::make_shared<practice::native::frame_state>();
+	auto& data = saved->calculator;
+	namespace frames = practice::frames;
+	data.commit_reading(0, 130, 100, 1, {}, true);
+	data.applied_contact(0, frames::contact::hit, 114);
+	frames::readiness_reading reaction{51, frames::ready_state::stun, 23, 221};
+	data.commit_reading(1, 220, 115, 1, reaction, false);
+	data.commit_reading(0, 140, 126, 1, {}, true);
+	data.applied_contact(0, frames::contact::hit, 140);
+	for (const u32 mode : {supported_game::practice_mode, supported_game::versus_mode})
+	{
+		vm::write32(supported_game::game_mode_address, mode);
+		vm::write32(game_address::actor(0) + actor_field::life, 100u << 16);
+		vm::write32(game_address::actor(1) + actor_field::life, 88u << 16);
+		state.found.health_valid = true;
+		state.found.health_previous = {100u << 16, 100u << 16};
+		state.found.combos[0] = {true, 3, 10, 26};
+		state.found.combo_impacts[0] = 114;
+		practice::native::frame_restore(saved);
+		watch.damage({true, false, 0, 140}, true, false);
+		practice::native::frame_restore(previous);
+		check(state.view.fighters[0].hits == 1 && state.view.fighters[0].combo_damage == 12);
+		check(vm::read32(hits) == 3u && vm::read32(damage) == 10u);
+	}
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AGapInLifeReadingsKeepsTheTotalButCannotExtendIt)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	auto& state = session.practice();
+	frame_watch watch{state.found, state.completed, state.chosen, state.dummy, state.view, *session.owner, 1};
+	for (bool jump : {false, true})
+	{
+		state.found.health_valid = true;
+		state.found.combos[0] = {true, 3, 25, 10};
+		watch.damage({true, true, 0, 100}, false, false);
+		check(state.found.combos[0].active);
+		vm::write32(game_address::actor(1) + actor_field::life, ~0u);
+		watch.damage({true, false, 0, jump ? 150u : 101u}, !jump, jump);
+		check(!state.found.health_valid && state.found.combos[0].hits == 3 && state.found.combos[0].damage == 25);
+		vm::write32(game_address::actor(0) + actor_field::life, 100u << 16);
+		vm::write32(game_address::actor(1) + actor_field::life, 100u << 16);
+		watch.damage({true, false, 0, 151}, true, false);
+		vm::write32(game_address::actor(1) + actor_field::life, 93u << 16);
+		watch.damage({true, false, 0, 152}, true, false);
+		check(state.view.fighters[0].hits == 1 && state.view.fighters[0].combo_damage == 7);
+	}
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AForcedFallOutlastsTheMissingRestTimeoutForTheDummyAttacker)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	auto& state = session.practice();
+	frame_watch watch{state.found, state.completed, state.chosen, state.dummy, state.view, *session.owner, 1};
+	state.found.health_valid = true;
+	state.found.health_previous = {100u << 16, 100u << 16};
+	vm::write32(game_address::actor(1) + actor_field::life, 100u << 16);
+	const auto previous = practice::native::frame_save();
+	const auto saved = std::make_shared<practice::native::frame_state>();
+	auto& data = saved->calculator;
+	namespace frames = practice::frames;
+	// d/f+2 hits on 14, recovers on 46 and the first possible jab connects on 56, before the fall.
+	data.commit_reading(1, 130, 1, 1, {}, true);
+	data.applied_contact(1, frames::contact::hit, 14);
+	for (u32 now = 14; now <= 56; ++now)
+	{
+		if (now == 15)
+			data.commit_reading(0, 220, now, 1, frames::readiness_reading{91, frames::ready_state::down}, false);
+		if (now == 47)
+			data.commit_reading(1, 140, now, 1, {}, true);
+		if (now == 56)
+			data.applied_contact(1, frames::contact::hit, now);
+		vm::write32(game_address::actor(0) + actor_field::life, (now == 56 ? 73u : 79u) << 16);
+		practice::native::frame_restore(saved);
+		watch.damage({true, false, 0, now}, true, false);
+	}
+	practice::native::frame_restore(previous);
+	check(state.view.fighters[1].hits == 2 && state.view.fighters[1].combo_damage == 27);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AFloorTechWindowDoesNotTimeOutTheDummyAttackersGroundHit)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	auto& state = session.practice();
+	frame_watch watch{state.found, state.completed, state.chosen, state.dummy, state.view, *session.owner, 1};
+	state.found.health_valid = true;
+	state.found.health_previous = {100u << 16, 100u << 16};
+	state.found.combos[1] = {true, 8, 48, 40};
+	state.found.combo_impacts[1] = 5993;
+	vm::write32(game_address::actor(0) + actor_field::life, 100u << 16);
+	vm::write32(game_address::actor(1) + actor_field::life, 100u << 16);
+	const auto previous = practice::native::frame_save();
+	const auto saved = std::make_shared<practice::native::frame_state>();
+	auto& data = saved->calculator;
+	namespace frames = practice::frames;
+	data.commit_reading(1, 130, 5980, 1, {}, true);
+	data.applied_contact(1, frames::contact::hit, 5993);
+	data.commit_reading(0, 220, 5994, 1, frames::readiness_reading{50, frames::ready_state::down, 70, 221}, false);
+	for (u32 now = 6034; now < 6044; ++now)
+	{
+		practice::native::frame_restore(saved);
+		watch.damage({true, false, 0, now}, true, false);
+	}
+	data.applied_contact(1, frames::contact::hit, 6044);
+	vm::write32(game_address::actor(0) + actor_field::life, 96u << 16);
+	practice::native::frame_restore(saved);
+	watch.damage({true, false, 0, 6044}, true, false);
+	practice::native::frame_restore(previous);
+	check(state.view.fighters[1].hits == 9 && state.view.fighters[1].combo_damage == 52);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AnEarlierGuardSurvivesThePracticeSaveBeforeTheDash)
+{
+	local_fight_fixture session;
+	const supported_game_identity identity;
+	enter_practice_memory();
+	auto& state = session.practice();
+	frame_watch watch{state.found, state.completed, state.chosen, state.dummy, state.view, *session.owner, 1};
+	namespace native = practice::native;
+	const auto previous = native::frame_save();
+	native::frame_reset();
+	native::frame_boundary(6054, true);
+	auto saved = std::make_shared<native::frame_state>(*native::frame_save());
+	saved->calculator.applied_contact(0, practice::frames::contact::hit, 5993);
+	native::frame_restore(saved);
+	vm::write8(game_address::actor(1) + actor_field::reaction_guard, 0x10);
+	native::frame_boundary(6055, true);
+	saved = std::make_shared<native::frame_state>(*native::frame_save());
+	vm::write8(game_address::actor(1) + actor_field::reaction_guard, 0);
+	native::frame_reset();
+	saved->calculator.commit_reading(0, 130, 6069, 1, {}, true);
+	saved->calculator.applied_contact(0, practice::frames::contact::hit, 6084);
+	native::frame_restore(saved);
+	state.found.health_valid = true;
+	state.found.health_previous = {100u << 16, 100u << 16};
+	state.found.combos[0] = {true, 8, 48, 90};
+	state.found.combo_impacts[0] = 5993;
+	vm::write32(game_address::actor(0) + actor_field::life, 100u << 16);
+	vm::write32(game_address::actor(1) + actor_field::life, 93u << 16);
+	watch.damage({true, false, 0, 6084}, true, false);
+	native::frame_restore(previous);
+	check(state.view.fighters[0].hits == 1 && state.view.fighters[0].combo_damage == 7);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AStanceThatCanGuardSplitsTheCountAsTheReactionPropertyDoes)
+{
+	local_fight_fixture session;
+	enter_practice_memory();
+	namespace native = practice::native;
+	const auto previous = native::frame_save();
+	native::frame_reset();
+	native::frame_boundary(2587, true);
+	auto saved = std::make_shared<native::frame_state>(*native::frame_save());
+	saved->calculator.applied_contact(0, practice::frames::contact::hit, 2534);
+	native::frame_restore(saved);
+	vm::write8(game_address::actor(1) + actor_field::reaction_guard, 0);
+	vm::write32(game_address::actor(1) + actor_field::live_flags, 0x1952);
+	native::frame_boundary(2588, true);
+	saved = std::make_shared<native::frame_state>(*native::frame_save());
+	saved->calculator.applied_contact(0, practice::frames::contact::hit, 2597);
+	const bool split = saved->calculator.latest[0].starts_combo();
+	native::frame_restore(previous);
+	check(split);
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeSession, AnUnavailableLookupStackLeavesTheBindMarkerAlone)
+{
+	local_fight_fixture session;
+	session.owner->gpr[1] = ~u64{0};
+	pbd::game_lifecycle::receipt outcome;
+	outcome.statistics_attempted = true;
+	check(!pbd::game_lifecycle::detail::bind_own_tables(*session.owner, outcome));
+	check(!outcome.attempted);
+	outcome.attempted = true;
+	check(!pbd::game_lifecycle::detail::bind_own_tables(*session.owner, outcome));
+	check(outcome.attempted && !outcome.preserved);
 }

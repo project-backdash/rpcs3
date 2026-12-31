@@ -38,6 +38,7 @@ namespace
 
 PBD_TEST(PbdReplayGameFile, AFileOfAnotherFormatOrDraftIsRefused)
 {
+	// A viewer opened a different kind of file or a revision this reader cannot interpret.
 	check(replay::parse(closed_game).value);
 	for (const auto wrong : {"pbd-replay-v1", "pbd-replay-v3"})
 		check(!replay::parse(replace(closed_game, "pbd-replay-v2", wrong)).value, wrong);
@@ -69,6 +70,7 @@ PBD_TEST(PbdReplayGameFile, ADrawnGameReadsAndHasNoWinner)
 
 PBD_TEST(PbdReplayGameFile, RecordedTerminalResultMustMatchBothScores)
 {
+	// A saved result must agree with the rounds won by both players, including a double knockout.
 	const auto three_rounds = replace(replace(closed_game, "\"roundsToWin\":1", "\"roundsToWin\":3"),
 		"\"roundsToWin\":1", "\"roundsToWin\":3");
 	const auto recorded = replay::parse(replace(three_rounds, "\"left\":1,\"right\":0", "\"left\":3,\"right\":1"));
@@ -155,7 +157,12 @@ PBD_TEST(PbdReplayGameFile, TheThrowBreakRuleComesFromEachRound)
 	check(with_rule.value && with_rule.value->rounds[0].throw_break == recorded, "the round's L");
 	round.fields.back().second = json::object({{"version", json::number(2)}, {"left", json::number(0)}, {"right", json::number(0)}});
 	check(replay::parse(file_with(round)).error == "replay_round_throw_break", "a round naming no L refuses the file");
-	round.fields.back().second = json::object({{"version", json::number(3)}, {"left", json::number(3)}, {"right", json::number(3)}});
+	round.fields.back().second = json::object({{"version", json::number(2)}, {"left", json::number(3)}, {"right", json::number(3)}});
+	const auto old = replay::parse(file_with(round));
+	check(old.value && old.value->rounds[0].throw_break && old.value->rounds[0].throw_break->lookahead == recorded.lookahead &&
+			  old.value->rounds[0].throw_break != recorded,
+		"the same L under version 2 keeps the original rule");
+	round.fields.back().second = json::object({{"version", json::number(4)}, {"left", json::number(3)}, {"right", json::number(3)}});
 	check(replay::parse(file_with(round)).error == "replay_round_throw_break", "and so does a round of another rule");
 	round.fields.back().second = json::object({{"version", json::number(1)}, {"left", json::number(3)}, {"right", json::number(3)}});
 	check(replay::parse(file_with(round)).error == pbd::throw_break::retired_refusal, "a round of the retired rule, with its own reason");
@@ -189,6 +196,7 @@ PBD_TEST(PbdReplayGameFile, EveryBuildPlaysAFileOnlyWithItsSyncFacts)
 
 PBD_TEST(PbdReplayGameFile, ALaterGameRequiresItsCarryAndSyncFacts)
 {
+	// Starting a rematch directly skips the game that produced its carried state.
 	// parse ties the game's number to its match's.
 	const auto second = replace(replace(closed_game, "\"games\":[{\"number\":1,", "\"games\":[{\"number\":2,"),
 		"\"match\":{\"number\":1,", "\"match\":{\"number\":2,");
@@ -248,6 +256,7 @@ PBD_TEST(PbdReplayGameFile, AStopIsInTheLastRecordedRoundStartedAtOrBeforeIt)
 
 PBD_TEST(PbdReplayGameFile, AllTruncatedPrefixesOversizedInputAndDuplicateKeysAreRefused)
 {
+	// A partial copy or ambiguous edit must fail before a viewer starts playback.
 	for (std::size_t size = 0; size < closed_game.size(); size++)
 		check(!replay::parse(std::string_view(closed_game).substr(0, size)).value);
 	check(!replay::parse(std::string(replay::max_file_bytes + 1, ' ')).value);
@@ -258,7 +267,7 @@ PBD_TEST(PbdReplayGameFile, AllTruncatedPrefixesOversizedInputAndDuplicateKeysAr
 PBD_TEST(PbdReplayGameFile, DenseLauncherRecordingKeepsEveryInputAndSyncFact)
 {
 	// Each frame changes input and carries a complete, independently generated sync row.
-	constexpr std::uint32_t ticks = 9000, segment = 26, first_boundary = 101;
+	constexpr std::uint32_t ticks = 9000, segment = 512, first_boundary = 101;
 	const auto count = std::to_string(ticks);
 	std::string changes;
 	changes.reserve(ticks * 14);
@@ -295,10 +304,29 @@ PBD_TEST(PbdReplayGameFile, DenseLauncherRecordingKeepsEveryInputAndSyncFact)
 	for (std::uint32_t i = 0; i < 9000; ++i)
 	{
 		const auto& input = file.value->inputs[i];
-		check(input.segment == 26 && input.counter == i &&
+		check(input.segment == segment && input.counter == i &&
 			  input.words == std::array<std::uint16_t, 2>{i % 2 ? std::uint16_t{32} : std::uint16_t{64}, 0});
-		check(file.value->sync[i].boundary == 101 + i && file.value->sync[i].segment == 26);
+		check(file.value->sync[i].boundary == 101 + i && file.value->sync[i].segment == segment);
 	}
+}
+
+PBD_TEST(PbdReplayGameFile, EachChangeHoldsBothWordsUntilTheNextOne)
+{
+	const auto timeline = replace(closed_game, R"("ticks":1,"endTick":1)", R"("ticks":6,"endTick":6)");
+	const auto text = replace(timeline, R"("ticks":1,"counter":0,"sourceSegment":0,"startTick":0,"changes":[[0,0,0]])",
+		R"("ticks":6,"counter":92,"sourceSegment":3,"startTick":0,"changes":[[0,32,0],[2,0,64],[5,16,8]])");
+	const auto file = replay::parse(text);
+	check(file.value && file.value->inputs.size() == 6);
+	using pair = std::array<std::uint16_t, 2>;
+	constexpr pair expected[]{{32, 0}, {32, 0}, {0, 64}, {0, 64}, {0, 64}, {16, 8}};
+	for (std::uint32_t i = 0; i < std::size(expected); ++i)
+	{
+		const auto& input = file.value->inputs[i];
+		check(input.segment == 3 && input.counter == 92 + i);
+		check(input.words == expected[i]);
+	}
+	for (const auto* bad : {"[1,32,0],[2,0,64]", "[0,32,0],[0,0,64]", "[0,32,0],[5,0,64]"})
+		check(replay::parse(replace(text, "[0,32,0],[2,0,64]", bad)).error == "replay_input_change_order");
 }
 
 PBD_TEST(PbdReplayGameFile, EveryAdmittedFrameMayStartItsOwnInputSegment)
@@ -326,7 +354,8 @@ PBD_TEST(PbdReplayGameFile, EveryAdmittedFrameMayStartItsOwnInputSegment)
 
 PBD_TEST(PbdReplayGameFile, MissingIdentityAndUnsafeInputExtentsAreRefused)
 {
-	for (const auto [before, after] : {
+	// A damaged file cannot identify the game or supply a bounded input timeline.
+	for (const auto& [before, after] : {
 			 std::pair{"\"build\":", "\"missingBuild\":"},
 			 std::pair{"\"emulatorSha256\":", "\"emulator\":"},
 			 std::pair{"\"emulatorSha256\":\"0", "\"emulatorSha256\":\""},
@@ -404,8 +433,8 @@ PBD_TEST(PbdReplayGameFile, CompleteRoundPointsKeepFlowAndFighterRecords)
 	const auto& saved = *read.value->rounds[0].ready.carry;
 	check(saved.flow && saved.flow->words == values.flow->words && saved.records && *saved.records == records,
 		"a complete round point changed its flow words or fighter bytes");
-	check(!replay::parse(replace(file, "\"actorRecords\":", "\"missingRecords\":")).value,
-		"a complete round point admits absent fighter records");
+	const auto partial = replay::parse(replace(file, "\"actorRecords\":", "\"missingRecords\":"));
+	check(partial.value && !partial.value->rounds[0].ready.carry, "a round without its fighter records costs the replay or keeps half a start");
 	check(replay::parse(replace(file, "\"spawnSelector\":0,", "")).value, "a value that playback does not use is required");
 	const auto legacy = replay::parse(replace(file, "pbd-round-start-capsule-draft-2", "pbd-round-start-capsule-draft-1"));
 	check(legacy.value && !legacy.value->rounds[0].ready.carry,
@@ -414,6 +443,7 @@ PBD_TEST(PbdReplayGameFile, CompleteRoundPointsKeepFlowAndFighterRecords)
 
 PBD_TEST(PbdReplayGameFile, SyncFactsRefuseWrongExtentAlphabetAndNativePolicy)
 {
+	// The viewer needs a complete sync record for each input before playback can compare the two.
 	for (const auto& text : {std::string(63, 'A'), std::string(65, 'A'), std::string(64, '!'), std::string(64, 'A')})
 	{
 		bool refused = false;

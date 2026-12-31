@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Emu/PBD/core/peer/pbd_auto_delay.h"
 #include "Emu/PBD/core/peer/pbd_peer_endpoint.h"
 
 #include <cstdint>
@@ -30,19 +31,21 @@ namespace pbd::match_settings
 		// Automatic: the game measures the path and decides. Neither: no delay from the first tick, as in a scripted run.
 		bool automatic_delay = false;
 		std::optional<std::uint32_t> input_delay;
-		// A set whose delay never changes (Ranked), or each seat at its own: the other seat's opening delay and the lowest one
+		// Only a launcher-negotiated Auto number has a policy for later decisions.
+		std::optional<set_delay::auto_policy> auto_delay;
+		// A manually locked set (Ranked), or each seat at its own: the other seat's opening delay and the lowest one
 		// this seat may change to.
 		bool delay_locked = false;
 		std::optional<std::uint32_t> opponent_delay;
 		std::uint32_t delay_floor = 0;
-		bool throw_break = false, tech_rolls = false;
+		bool throw_break = false;
 
 		// The process's own, from its switches: the same for every match a held game plays.
 		std::uint32_t arrival_delay = 0; // PBD_PEER_DELAY: ticks before an arrived input is used, without use_arrived
 		bool use_arrived = true;
 		std::uint64_t wait_ns = 10'000'000;
 		bool live = false, scripted_pad = false;
-		bool learn_endpoint = true, key_required = false;
+		bool key_required = false;
 		bool allow_auto_zero = false;
 		std::uint32_t fight_start = 0;
 		bool read_back_restores = false;

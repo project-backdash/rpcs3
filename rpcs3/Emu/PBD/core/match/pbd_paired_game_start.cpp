@@ -4,6 +4,7 @@
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/replay/pbd_replay_carry_codec.h"
+#include "Emu/PBD/core/replay/pbd_replay_notices.h"
 #include "Emu/PBD/core/replay/pbd_start_capsule.h"
 #include "Emu/PBD/core/util/pbd_json.h"
 
@@ -140,6 +141,23 @@ namespace pbd::paired_start
 							hash = value::string(std::string(emulator));
 		}
 
+		// Each player's launcher sends the placement counts in its own time, so one game can start without the other's. They are
+		// only drawn, and never in a spectator's game. False when they have another form.
+		bool leave_out_placements(value& envelope)
+		{
+			for (auto& [name, capsule] : envelope.fields)
+				if (name == "capsule")
+				{
+					if (const auto* counts = capsule.find("placements"); counts && !pbd::replay_notices::read(counts))
+						return false;
+					std::erase_if(capsule.fields, [](const auto& field)
+						{
+							return field.first == "placements";
+						});
+				}
+			return true;
+		}
+
 		// The facts both games recorded of the first frame after the start, read to `bytes`.
 		broken_part read_first_facts(const value& proof, std::uint32_t boundary, std::uint32_t segment, std::uint32_t first,
 			std::array<std::uint8_t, pbd::lobby_set::sync_record_bytes>& bytes)
@@ -257,6 +275,8 @@ namespace pbd::paired_start
 			if (!side)
 				if (const auto found = difference(*envelopes[side].find("capsule"), selected, "selected"))
 					return refused(*found);
+			if (!leave_out_placements(envelopes[side]))
+				return refused(name + ".envelope.capsule.placements");
 		}
 		// The builds agree by now: only their files may differ.
 		set_emulator(envelopes[1], emulator);

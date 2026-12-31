@@ -6,6 +6,7 @@
 #include <util/types.hpp>
 
 #include "Emu/PBD/core/session/pbd_stage_sync.h"
+#include "Emu/PBD/core/game/pbd_executable_profile.h"
 #include "Emu/PBD/emulator/game/pbd_function_hook_game.h"
 
 #include <filesystem>
@@ -24,16 +25,14 @@ namespace pbd::fn_hook
 		fatal = 2,
 	};
 
-	// Compile-time side (read once per process, before the first PPU module is compiled). observe_at, skippable_at and the
-	// emitted lists answer false or empty unless the loaded title is the supported one, so other titles get no probe sites.
-	bool requested() noexcept;                            // any compile-time list non-empty
-	bool observe_at(u32 address) noexcept;                // emit the probe call here
-	bool skippable_at(u32 address) noexcept;              // emit the probe call and the skip path here
-	const std::string& variant() noexcept;                // tag of the complete lists ("" when not requested)
-	const std::vector<u32>& emitted_observers() noexcept; // sorted
-	const std::vector<u32>& emitted_skippable() noexcept; // sorted, never also a probe
-	// The complete compile-time lists, whatever title is loaded: what a run of the supported title emits. Only the
-	// --pbd-ppu-codegen identity reads them; it is asked with no title loaded.
+	// Virtual precompilation can load another ELF beside the main one. A module's profile decides whether
+	// it can emit any of the DR driver's sites, independently of the game that owns the process.
+	bool requested() noexcept;
+	bool observe_at(const executables::profile* image, u32 address) noexcept;
+	bool skippable_at(const executables::profile* image, u32 address) noexcept;
+	const std::string& variant() noexcept;
+	// The complete compile-time lists, whatever title is loaded: what a run of the supported title emits. The object namer also uses them
+	// for a verified virtual ELF, and --pbd-ppu-codegen uses them with no game loaded.
 	const std::vector<u32>& configured_observers() noexcept;
 	const std::vector<u32>& configured_skippable() noexcept;
 
@@ -41,13 +40,16 @@ namespace pbd::fn_hook
 	// configuration stops the launch.
 	bool validate_configuration(const std::vector<std::pair<u32, u32>>& code_ranges);
 	[[noreturn]] void reject_configuration_launch() noexcept;
-	[[noreturn]] void reject_boot_launch(std::string_view reason, int code, const char* description) noexcept;
+	[[noreturn]] void reject_boot_launch(std::string_view reason, int code, const char* description, std::string_view detail = {}) noexcept;
+	// Ends the process if this is a game nobody sees yet (held_presentation::standing_by), with the first line of `text`
+	// in the record. Returns for any other game.
+	void end_hidden_game(std::string_view reason, std::string_view text) noexcept;
 
 	// Run-time side.
 	// The generated code calls this at every probe point.
 	hook_action event(ppu_thread& ppu, u32 address) noexcept;
-	// Off unless PBD_VOICE_CLAIM_LOCK=1: acquired before suspending guest CPUs; a timeout is a counted fault that ends
-	// emulation without saving.
+	// With PBD_VOICE_CLAIM_LOCK=1, wait for outstanding claims before suspending guest CPUs.
+	// A stopped thread never starts a restore.
 	bool voice_restore_begin(ppu_thread& ppu) noexcept;
 	void voice_restore_end() noexcept;
 	// Snapshot before reading the ring's guest pages; inspect while the exclusive restore lease is held.

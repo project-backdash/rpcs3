@@ -153,23 +153,36 @@ namespace rsx::overlays::pbd_ui
 			notices::chrome(&out, edge(pbd::set_notices::layout::menu_x), centre, words, em, gold_words, side_align());
 		}
 
+		// Both players' placement plates and lamps stand side by side at Set complete, which takes the whole canvas's width: their
+		// places count from the canvas's edges, and the layer brings them into the picture.
+		void block()
+		{
+			out.fit_across(pbd::overlay_canvas::menu_line);
+		}
+		static f32 block_x(bool on_right, f32 inset, f32 w = 0.f)
+		{
+			return on_right ? pbd::overlay_canvas::width - inset - w : inset;
+		}
+
 		// Set complete's big placement plate with its lamps and what is left, the counter flipping once the set is rated.
 		void placement()
 		{
 			namespace at = pbd::set_notices::layout;
 			const auto& count = panel.placement;
 			const auto flip = pbd::set_notices::flip_at(count, flip_elapsed_ms);
+			block();
 			// The count it flips to is set before the flip, so the flip itself never waits for its lettering.
 			notices::placing_letters(count.after, count.total);
 			const notices::plate big{notices::plate::kind::placing, 0, flip.count, count.total};
-			notices::draw_plate(out, big, from_edge(at::placing_plate_x, at::big_placing_w), at::placing_plate_top, at::big_placing_w, at::big_placing_h);
-			draw_lamps(out, count.total, flip.lamps, flip.flash, from_edge(at::placing_lamps_x, at::big_lamps_w), at::placing_lamps_top,
+			notices::draw_plate(out, big, block_x(right(), at::placing_plate_x, at::big_placing_w), at::placing_plate_top, at::big_placing_w, at::big_placing_h);
+			draw_lamps(out, count.total, flip.lamps, flip.flash, block_x(right(), at::placing_lamps_x, at::big_lamps_w), at::placing_lamps_top,
 				at::big_lamps_w, at::big_lamps_h);
 			if (flip.to_go > 0.f)
-				notices::caption(out, edge(84.f), at::placing_caption_y, pbd::set_notices::sets_to_go(count.after, count.total), side_align(),
+				notices::caption(out, block_x(right(), 84.f), at::placing_caption_y, pbd::set_notices::sets_to_go(count.after, count.total), side_align(),
 					rgb(0xAEBDBD, flip.to_go));
 			else if (!panel.subtitle.empty())
-				notices::line(out, edge(84.f), at::placing_caption_y, panel.subtitle, side_align(), text_2);
+				notices::line(out, block_x(right(), 84.f), at::placing_caption_y, panel.subtitle, side_align(), text_2);
+			out.natural();
 		}
 
 		// RANK UP or RANK ATTAINED and the rank's plate on one line, the rating as its caption.
@@ -208,10 +221,12 @@ namespace rsx::overlays::pbd_ui
 			};
 			if (result.shown.shown == notices::plate::kind::placing)
 			{
-				notices::draw_plate(out, result.shown, x(at::placing_plate_x, at::big_placing_w), at::placing_plate_top, at::big_placing_w, at::big_placing_h);
-				draw_lamps(out, result.shown.total, result.shown.done, false, x(at::placing_lamps_x, at::big_lamps_w), at::placing_lamps_top,
+				block();
+				notices::draw_plate(out, result.shown, block_x(on_right, at::placing_plate_x, at::big_placing_w), at::placing_plate_top, at::big_placing_w, at::big_placing_h);
+				draw_lamps(out, result.shown.total, result.shown.done, false, block_x(on_right, at::placing_lamps_x, at::big_lamps_w), at::placing_lamps_top,
 					at::big_lamps_w, at::big_lamps_h);
-				notices::caption(out, x(84.f), at::placing_caption_y, pbd::set_notices::opponent_caption(result), align);
+				notices::caption(out, block_x(on_right, 84.f), at::placing_caption_y, pbd::set_notices::opponent_caption(result), align);
+				out.natural();
 				return;
 			}
 			notices::draw_plate(out, result.shown, x(at::menu_x, at::big_rank_w), at::rank_line_y - at::big_rank_h / 2.f, at::big_rank_w, at::big_rank_h);

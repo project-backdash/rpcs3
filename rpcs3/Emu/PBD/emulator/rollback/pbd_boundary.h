@@ -13,6 +13,9 @@
 #include "Emu/PBD/emulator/match/pbd_spectator_standby.h"
 #include "Emu/PBD/emulator/rollback/pbd_checkpoint_restore.h"
 
+#include <functional>
+#include <optional>
+
 namespace pbd::session_runtime
 {
 	// The parts of configure() a held game repeats at its bind, and the throw break rule's playback and round start.
@@ -25,7 +28,7 @@ namespace pbd::session_runtime
 	{
 		return spectator.channel && (!direct_match.enabled() || direct_match.live_inputs());
 	}
-	const char* configure_throw_break_playback(const pbd::direct_match& direct_match, pbd::throw_break::session_state& throw_break,
+	void configure_throw_break_playback(const pbd::direct_match& direct_match, pbd::throw_break::session_state& throw_break,
 		bool peer_enabled, const practice_state& practice, const spectator_state& spectator) noexcept;
 	std::optional<pbd::throw_break::lookahead_setting> throw_break_round_start(const pbd::throw_break::session_state& state, const tick_rows& rows,
 		bool round) noexcept;
@@ -34,11 +37,12 @@ namespace pbd::session_runtime
 	void configure_match_replay(rollback_engine& engine, replay_playback& playback);
 	void configure_live_recording(rollback_engine& engine, peer_match& match, replay_playback& playback, const practice_state& practice);
 	void start_peer_receiver(const checkpoint_state& checkpoint, const session_state& session, peer_state& peer);
+	void check_start_observations(rollback_engine& engine, const std::string& players_hash);
 	void check_start_state(rollback_engine& engine);
 	void finish_match_summary(rollback_engine& engine, const peer_state& peer, bool completed);
 	// Writes session-peer-stop.json, which asks the host to end the session; true when this call wrote it.
 	bool write_peer_stop(peer_state::link_state& link, u32 role, u32 session, const std::filesystem::path& directory, const char* reason,
-		u32 remote_reason, u32 remote_tick, u64 last_valid_us) noexcept;
+		u32 remote_reason, u32 remote_tick, u64 last_valid_us, const std::function<bool()>& current = {}) noexcept;
 } // namespace pbd::session_runtime
 
 namespace pbd::session_runtime
@@ -50,25 +54,41 @@ namespace pbd::session_runtime
 	struct segment_agreement;
 	struct spectator_session;
 
-	struct boundary
+	// Only for this owner's pre-update pass. The next callback, including a restored entry at the same
+	// index, starts empty. A failed transfer leaves the next reader free to sample the guest.
+	class match_pass
 	{
-		rollback_engine& engine;
-		peer_match& match;
+		void refresh_after_wait() const noexcept;
+		mutable u64 generation = 0;
+		mutable std::optional<u32> pending;
+		mutable std::optional<std::array<u32, 2>> wins;
+
+	public:
+		std::optional<u32> pending_phase() const noexcept;
+		void read_score(pbd::match_recording::observation& observed) const noexcept;
+
+		bool read_pending_phase(u32& word) const noexcept
+		{
+			const auto value = pending_phase();
+			if (value)
+				word = *value;
+			return value.has_value();
+		}
+	};
+
+	struct boundary : session_step
+	{
 		replay_playback& playback;
 		practice_state& practice;
 		spectator_state& spectator;
 		ppu_thread& ppu;
 		const u32 pc;
+		match_pass match_view{};
 
 		// The start of a live frame. A frame that a correction runs again reaches the same instruction and is not one.
 		bool fresh_boundary() const noexcept
 		{
 			return pc == boundary_pc && !engine.update_active && !engine.reexecution.active();
-		}
-
-		void finish(u32 reason) noexcept
-		{
-			session_runtime::finish(engine, match, reason);
 		}
 
 		// The replay's controls, kept moments and restores at this boundary.
@@ -78,7 +98,7 @@ namespace pbd::session_runtime
 		{
 			if (engine.session.pending_end != guard_failed)
 				return false;
-			finish(guard_failed);
+			finish(engine.session.pending_end);
 			return true;
 		}
 
@@ -102,7 +122,7 @@ namespace pbd::session_runtime
 		void run_steps();
 		bool check_checkpoint_compatibility();
 		bool prepare_live_boundary();
-		bool open_boundary_presentation();
+		void open_boundary_presentation();
 		void start_match_recording();
 		bool reclaim_session_history(u32 index);
 		bool claim_practice_history(u32 index);
@@ -110,6 +130,7 @@ namespace pbd::session_runtime
 		void dispatch_tick(u32 index, update_sample& row, session_clock::time_point start);
 		bool hold_game_overlay(u32 index);
 		bool wait_for_replay_boot();
+		bool refuse_replay_boot(const char* reason);
 		bool match_standby();
 		bool local_standby();
 		void take_stop_request();
@@ -119,6 +140,7 @@ namespace pbd::session_runtime
 		// The original stages and the sound options.
 		bool open_original_stages();
 		bool apply_sound_options();
+		bool finish_sound_options(const pbd::sound_options::application_result& result);
 
 		// run()'s later steps.
 		bool apply_replay_controls(u32 index);

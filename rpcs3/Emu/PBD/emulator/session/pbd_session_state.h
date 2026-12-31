@@ -1,6 +1,9 @@
 #pragma once
 
 #include "Emu/PBD/core/peer/pbd_peer_announcements.h"
+#include "Emu/PBD/core/peer/pbd_auto_delay.h"
+#include "Emu/PBD/core/session/pbd_exit_gate_rule.h"
+#include "Emu/PBD/core/session/pbd_session_wait.h"
 #include "Emu/PBD/emulator/rollback/pbd_combat_history.h"
 #include "Emu/PBD/emulator/session/pbd_session_samples.h"
 
@@ -16,6 +19,7 @@ namespace pbd::session_runtime
 	struct announced_segment
 	{
 		u32 number = 0, index = 0, scene = 0, counter = 0, rank_stakes = 0, records = 0, look_slot = 0;
+		u32 delay_offer = 0;
 	};
 	// Session mode: menus and matches in one index space, segments, start policy and leaving.
 	struct session_state
@@ -71,8 +75,9 @@ namespace pbd::session_runtime
 			// change only to numbers both announced.
 			u32 records = 0, prev_records = 0;
 			u32 look_slot = 0, prev_look_slot = 0;
+			pbd::set_delay::offer delay_offer, prev_delay_offer;
 		} segments;
-		// The exit gate of the pre-battle screens.
+		// The exit gate of the pre-battle screens and of the rounds' result screens.
 		struct gate_state
 		{
 			// Hold the final readiness check until both peers can leave the loading screen together.
@@ -86,8 +91,27 @@ namespace pbd::session_runtime
 			bool waiting = false;
 			session_clock::time_point waiting_from{};
 			u64 waiting_credit = 0;
-			// The other peer's first ready index + 1 by gated segment, and its recorded-through index by its current segment.
+			pbd::session_wait::input_stall stall{}; // the waits at this gate as the player sees them, on this PC only
+			// The other peer's latest ready index + 1 by gated segment, and its recorded-through index by its current segment.
 			peer_ring<announced_word> peer_ready{}, peer_through{};
+			// The gated segment is a battle, whose rounds' result screens `round` follows.
+			bool rounds = false;
+			pbd::exit_gate_rule::round_exit round{};
+
+			// Nothing of segment `number` has been tested yet.
+			void arm(u32 number, bool battle) noexcept
+			{
+				seg = number;
+				ready = 0;
+				opened = waiting = false;
+				rounds = battle;
+				round.restart();
+			}
+			// The other peer's ready index + 1 for the screen held now, 0 while it has announced none.
+			u32 peer_ready_at(u32 number) const noexcept
+			{
+				return pbd::exit_gate_rule::ready_for(peer_ready, number, rounds ? round.from() : 0u);
+			}
 		} gate;
 		pbd::peer_announcements::session_digests digests;
 	};

@@ -1,7 +1,7 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_checkpoint_capture.h"
 #include "Emu/PBD/core/session/pbd_stall_metrics.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "util/asm.hpp"
 
 #include <algorithm>
@@ -13,17 +13,6 @@ pbd::session_runtime::checkpoint_pages::~checkpoint_pages()
 	m_generation.notify_all();
 	for (auto& t : m_threads)
 		t.join();
-}
-
-void pbd::session_runtime::checkpoint_pages::start(std::vector<u32> addresses, u32 helpers)
-{
-	m_addresses = std::move(addresses);
-	share_out(helpers + 1);
-	for (u32 k = 1; k <= helpers; k++)
-		m_threads.emplace_back([this, k]
-			{
-				help(m_shares[k]);
-			});
 }
 
 bool pbd::session_runtime::checkpoint_pages::copy(u8* out) noexcept
@@ -39,7 +28,7 @@ bool pbd::session_runtime::checkpoint_pages::copy(u8* out) noexcept
 	for (u32 spin = 0; m_done.load(std::memory_order_acquire) < helpers; spin++)
 	{
 		if (spin < 200000)
-			_mm_pause();
+			utils::pause();
 		else
 			std::this_thread::yield();
 	}
@@ -70,11 +59,11 @@ bool pbd::session_runtime::checkpoint_pages::copy_share(const std::vector<run>& 
 	pbd::stall_metrics::scope measure_copy("checkpoint_shard_copy");
 	bool ok = true;
 	for (const auto& r : runs)
-		ok = vm::try_read_stream(r.address, out + r.offset, r.bytes) && ok;
+		ok = pbd::guest_memory::read_stream(r.address, out + r.offset, r.bytes) && ok;
 	return ok;
 }
 
-void pbd::session_runtime::checkpoint_pages::help(const std::vector<run>& runs) noexcept
+void pbd::session_runtime::checkpoint_pages::help(u32 share) noexcept
 {
 	// A helper that sleeps has to be woken by the next copy, and the game waits for it. A correction copies once for every
 	// tick it runs again, so a helper first looks for the next copy for about as long as one such tick takes. With an
@@ -87,7 +76,7 @@ void pbd::session_runtime::checkpoint_pages::help(const std::vector<run>& runs) 
 		u32 g = m_generation.load(std::memory_order_acquire);
 		for (u32 spin = 0; g == seen && spin < looks_before_sleep && !m_stop.load(std::memory_order_relaxed); spin++)
 		{
-			_mm_pause();
+			utils::pause();
 			g = m_generation.load(std::memory_order_acquire);
 		}
 		if (g == seen && !m_stop.load(std::memory_order_relaxed))
@@ -98,7 +87,7 @@ void pbd::session_runtime::checkpoint_pages::help(const std::vector<run>& runs) 
 		if (m_stop.load(std::memory_order_relaxed))
 			return;
 		seen = g;
-		if (!copy_share(runs, m_destination.load(std::memory_order_acquire)))
+		if (!copy_share(m_shares[share], m_destination.load(std::memory_order_acquire)))
 			m_failed.store(true, std::memory_order_release);
 		m_done.fetch_add(1, std::memory_order_acq_rel);
 	}

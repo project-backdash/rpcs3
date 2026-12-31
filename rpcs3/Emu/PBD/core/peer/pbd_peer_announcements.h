@@ -31,6 +31,7 @@ namespace pbd::peer_announcements
 		{
 			return slot(number).number == number;
 		}
+		// First-report retention lasts only while the number occupies its ring slot. Callers filter obsolete numbers.
 		// What a PC announces for a number never changes, so the first record counts and no later one replaces it.
 		void keep(const Record& announced) noexcept
 		{
@@ -55,10 +56,13 @@ namespace pbd::peer_announcements
 			number = taken_number;
 			value = digest;
 		}
-		void receive(u32 announced_number, u32 digest) noexcept
+		void receive(u32 announced_number, u32 digest, u32 opening = 0) noexcept
 		{
-			if (announced_number)
-				peer.keep({.number = announced_number, .value = digest});
+			// Once we have moved on, a late digest must not evict one still being compared in the same slot.
+			// The opening options precede match one even though their number is larger.
+			if (!announced_number || (number && number != opening && (announced_number == opening || announced_number < number)))
+				return;
+			peer.keep({.number = announced_number, .value = digest});
 		}
 		// Whether the other PC's digest for this PC's newest number has arrived.
 		bool compared() const noexcept
@@ -100,8 +104,19 @@ namespace pbd::peer_announcements
 		void receive(const peer_message::digest_fields& fields) noexcept
 		{
 			segment.receive(fields.state_segment, fields.state);
-			options.receive(fields.options_seq, fields.options);
+			options.receive(fields.options_seq, fields.options, start_options_seq);
 			stage.receive(fields.stage_match, fields.stage);
+		}
+		// The start wait releases on options alone. Only name comparisons that have actually taken place.
+		const char* start_agreement() const noexcept
+		{
+			if (options.number != start_options_seq || !options.compared())
+				return "Start options were not compared.";
+			if (options.differs())
+				return "Start options differ.";
+			if (segment.number != 1 || !segment.compared())
+				return "Start options match. Start state was not compared.";
+			return segment.differs() ? "Start options match. Start state differs." : "Start options and state match.";
 		}
 		// The guard that ends the session, or nullptr while every digest that both PCs have taken is equal.
 		const char* mismatch() const noexcept

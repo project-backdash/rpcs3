@@ -1,7 +1,6 @@
 # Session input files and mismatch records
 
-Two formats of test and problem files: an older text file with the inputs of a session, and the binary file that holds both sides of a difference
-between two games.
+A session script supplies both players' inputs. A mismatch file holds selected state from one PC.
 
 ## Session input file
 
@@ -13,20 +12,20 @@ separated by spaces or tabs.
 
 | Line | Fields | Meaning |
 | --- | --- | --- |
-| Header, first | `pbd-tape-1` or `DR2026_SESSION_REPLAY 1` | Both name the same format |
+| First record | `pbd-tape-1` or `DR2026_SESSION_REPLAY 1` | Both name the same format |
 | `seg` | segment, offset, player 1, player 2 | From this frame of this segment on, the two pads hold these values, 0 to 65535 |
-| `sync` | segment, frame counter | The game's frame counter at the start of the segment. Once for each segment. |
+| `sync` | segment, frame counter | The game's frame counter at the start of the segment. Optional, at most once per segment. |
 
-- Within a segment the offsets must grow. A wrong line refuses the file with `session_replay_invalid_row`, a file without inputs with
-  `session_replay_empty`.
+- Offsets must increase within a segment. See [session ends](session-ends.md) for `session_replay_bad_header`,
+  `session_replay_invalid_row` and `session_replay_empty`.
 - A segment is what lies between two scene changes, as in a session of two players. Because inputs are found by segment and offset, a loading
   screen of another length does not shift them.
-- At each segment the frame counter is set from the `sync` line, and the random numbers of the menus from `PBD_MATCH_SEED`.
+- A supplied `sync` sets the segment counter. Seeded menus use the session seed and segment number.
 
 ## Mismatch record
 
-Two games compare checksums of their confirmed steps. At the first difference that ends the set each writes `mismatch-<tick>.bin` into the folder of its trace, once
-in a session. Comparing the two files shows which bytes differ. One address in each fighter, the root of
+At the first terminal mismatch each reporting PC tries to write one local `mismatch-<tick>.bin` in its trace folder.
+Either file may be incomplete. Compare matching ticks from both PCs. One address in each fighter, the root of
 its bones, may differ without harm (`combat_pointer_spans`); the checksum leaves it out. Source: `rpcs3/Emu/PBD/core/session/pbd_mismatch_bundle.h` and
 `pbd_mismatch_transition.h`.
 
@@ -34,9 +33,9 @@ its bones, may differ without harm (`combat_pointer_spans`); the checksum leaves
 | --- | --- | --- |
 | Magic | 8 | `DRMM0002` |
 | Step | 4 | The step that differs |
-| Records | 8,232 each, at most 17 | The sixteen steps before it and the step itself, as far as the ring of 128 steps still has them |
+| Records | 8,232 each, at most 17 | The failing tick and up to 16 preceding ticks from the 128-step ring or preserved windows |
 
-A complete file has 139,956 bytes. An older `DRMM0001` file has the same parts without the observations.
+A complete file has `12 + 8232 × min(17, tick + 1)` bytes, at most 139,956.
 
 | Part of a record | Size in bytes | Content |
 | --- | --- | --- |

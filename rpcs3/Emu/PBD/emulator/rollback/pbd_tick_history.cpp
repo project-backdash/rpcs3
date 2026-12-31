@@ -1,5 +1,7 @@
 #include "Emu/PBD/emulator/rollback/pbd_tick_history.h"
 
+#include <new>
+
 namespace pbd::session_runtime
 {
 	void tick_rows::extend(bool match_observations, bool retain_all)
@@ -21,9 +23,19 @@ namespace pbd::session_runtime
 		input_neutral_ticks.resize(through, retain_all);
 		lockstep_ticks.resize(through, retain_all);
 		if (match_observations)
+			keep_match_observations(through, retain_all);
+	}
+
+	void tick_rows::keep_match_observations(std::size_t through, bool retain_all) noexcept
+	{
+		try
 		{
+			// The flags last: their size says how far both arrays reach.
 			match_replay_observations.resize(through, retain_all);
 			match_replay_observed.resize(through, retain_all);
+		}
+		catch (const std::bad_alloc&)
+		{
 		}
 	}
 

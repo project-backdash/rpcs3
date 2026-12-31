@@ -33,6 +33,13 @@ namespace throw_fixture
 		return c;
 	}
 
+	// Keep the original broad sweeps as playback tests of the version that advanced these commands.
+	inline scenario version_two(scenario c)
+	{
+		c.version_two = true;
+		return c;
+	}
+
 	// The press patterns a sweep tries at boundary k: one press, a short and a long hold, the wrong press first, the wrong
 	// press held into the right one, a wrong press held from before the grab plus the right one, the right buttons one
 	// at a time a frame apart, and mashing.
@@ -95,10 +102,8 @@ namespace throw_fixture
 		u32 compared = 0, differ_without = 0;
 	};
 
-	// For every pattern at every boundary from `first` (10 before the grab) to `last` frames after the grab and every D from
-	// 0 to 6: online with the rule runs as offline, on the same ticks, and Practice does from its words before the delay,
-	// presses made too early for a window included. No press ever fires twice. Without the rule the delay changes some
-	// outcomes.
+	// Compare every pattern at every boundary with offline timing. Online sweeps delays 0 through 6 and checks that
+	// no press fires twice. Practice uses the words before its delay at 3. Without the rule some outcomes change.
 	template <typename Patterns>
 	sweep_counts sweep(const scenario& base, s64 last, Patterns&& patterns_at, s64 first = -10)
 	{
@@ -274,9 +279,13 @@ namespace throw_fixture
 	{
 		moveset_def set;
 		set.sequences = {{59, {2, 2, 2, 2, 2, 2, 3}}, {59, {2, 2, 2, 2, 3}}, {30, {1, 1, 2}}};
+		auto escape = on(0, 0x2002, 5, 1, 4, 10);
+		auto reversal = on(0, 0x2003, 6, 18, 19, 20);
+		escape.extra = 0x5ad6;
+		reversal.extra = pair_class;
 		set.moves = {
 			{0},
-			{1, {on(0, 0x2002, 5, 1, 4, 10), on(0, 0x2003, 6, 18, 19, 20), automatic(7, 120)}},
+			{1, {escape, reversal, automatic(7, 120)}},
 			{1, {on(0x8007, 0, 6, 1, 60), on(0x8008, 0, 5, 18, 65), automatic(7, 95)}},
 			{1, {on(0x8009, 0, 5, 1, 20), break_cancel(break_class::one, 8, 10, 23, 24), automatic(7, 44)}},
 			{1, {automatic(7, 60)}},

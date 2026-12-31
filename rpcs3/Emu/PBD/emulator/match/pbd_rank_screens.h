@@ -24,6 +24,8 @@ namespace pbd::rank_screens
 	// Players arm agreed values when applying a game command; viewers arm recorded values at values_may_change boundaries.
 	// `held` contains the ranks currently written by the profile writer.
 	void arm(const pbd::rank_stakes::game_values& values, const std::array<u32, 2>& held) noexcept;
+	// A fighter changed in the select brings another rank: the probes put back the one shown now.
+	void hold(const std::array<u32, 2>& held) noexcept;
 	// The values the probes write.
 	pbd::rank_stakes::game_values armed() noexcept;
 

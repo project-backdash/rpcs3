@@ -15,6 +15,7 @@ pbd::memory_wait::memory_wait(cpu_thread& thread) noexcept
 
 pbd::memory_wait::~memory_wait()
 {
+	++s_generation;
 	if (m_released)
 		take_memory_share(m_thread);
 }

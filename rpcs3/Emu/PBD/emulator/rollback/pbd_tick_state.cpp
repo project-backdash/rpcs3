@@ -29,7 +29,7 @@ bool pbd::session_runtime::tick_recorder::read_counters(bool soft_mode)
 	}
 	// Without the round lifecycle a run stays inside one round, where the battle has used as many inputs as the game counted.
 	// At the round's end the input counter starts again and the battle's goes on; PBD_ROUND_TRANSITIONS only records that.
-	if (!engine.round_lifecycle && tick.battle_counters[battle_counter::inputs_used] != row.before_counter)
+	if (row.before_read && !engine.round_lifecycle && tick.battle_counters[battle_counter::inputs_used] != row.before_counter)
 	{
 		if (!soft_mode)
 		{
@@ -50,7 +50,7 @@ void pbd::session_runtime::tick_recorder::hash_combat(bool relaxed_scope)
 	{
 		std::array<u8, combat_regions[0].second> bytes{}; // The players' region is the largest.
 		const auto [address, size] = combat_regions[region];
-		const bool read = vm::try_access(address, bytes.data(), size, false);
+		const bool read = pbd::guest_memory::access(address, bytes.data(), size, false);
 		tick.combat_read = read && tick.combat_read;
 		pbd::fnv1a64 hash;
 		for (u32 i = 0; i < size; i++)
@@ -72,8 +72,8 @@ void pbd::session_runtime::tick_recorder::hash_generator(bool relaxed_scope)
 	tick.generator_base = static_cast<u32>(ppu.gpr[13]);
 	std::array<u8, 4> seed{}; // guest byte order
 	std::array<u8, random_tls::tail_bytes> tail{};
-	tick.generator_read = vm::try_access(tick.generator_base - random_tls::seed_before_r13, seed.data(), seed.size(), false) &&
-	                      vm::try_access(tick.generator_base + random_tls::flag_after_r13, tail.data(), tail.size(), false);
+	tick.generator_read = pbd::guest_memory::access(tick.generator_base - random_tls::seed_before_r13, seed.data(), seed.size(), false) &&
+	                      pbd::guest_memory::access(tick.generator_base + random_tls::flag_after_r13, tail.data(), tail.size(), false);
 	tick.generator_seed = read_from_ptr<be_t<u32>>(seed);
 	pbd::fnv1a64 digest;
 	digest.add_bytes(seed);
@@ -96,9 +96,7 @@ void pbd::session_runtime::tick_recorder::hash_generator(bool relaxed_scope)
 
 void pbd::session_runtime::tick_recorder::read_clocks()
 {
-	be_t<u16> countdown{};
-	tick.countdown_read = vm::try_access(game_address::actor(0) + actor_field::countdown, &countdown, sizeof(countdown), false);
-	tick.countdown = countdown;
+	tick.countdown = pbd::guest_memory::read<u16>(game_address::actor(0) + actor_field::countdown);
 	tick.battle_time = engine.battle_clock.enabled() ? engine.battle_clock.time_at(index) : 0;
 	tick.battle_reads = engine.battle_clock.reads();
 	tick.battle_clock_version = engine.battle_clock.version();
@@ -117,7 +115,7 @@ void pbd::session_runtime::tick_recorder::keep_transition()
 	auto& out = kept->transition;
 	out.capture([](u32 address, void* dst, u32 size)
 		{
-			return vm::try_access(address, dst, size, false);
+			return pbd::guest_memory::access(address, dst, size, false);
 		},
 		kept->r0);
 	out.polls = std::exchange(pbd::loader_observation::pending, {});
@@ -185,12 +183,12 @@ bool pbd::session_runtime::tick_recorder::verify_phase(bool soft_mode)
 		const auto& previous = engine.rows.tick_at(index - 1);
 		const auto& now = tick.battle_counters;
 		const auto& before = previous.battle_counters;
-		tick.checked = true;
 		const bool step = now[battle_counter::inputs_used] == before[battle_counter::inputs_used] + 1;
-		tick.one_tick = (before[battle_counter::paused] == 0 || engine.session.enabled) &&
-		                now[battle_counter::updates] == before[battle_counter::updates] + 1 && step &&
-		                now[battle_counter::round_timer] == before[battle_counter::round_timer] - 1 &&
-		                now[battle_counter::round_calls] == before[battle_counter::round_calls] + 1;
+		const bool one_tick = (before[battle_counter::paused] == 0 || engine.session.enabled) &&
+		                      now[battle_counter::updates] == before[battle_counter::updates] + 1 && step &&
+		                      now[battle_counter::round_timer] == before[battle_counter::round_timer] - 1 &&
+		                      now[battle_counter::round_calls] == before[battle_counter::round_calls] + 1;
+		tick.one_tick = one_tick;
 		if (engine.round_lifecycle)
 		{
 			// The two kinds of step are in docs/pbd-session-contract.md, "One step of a session". In a step that is no fight
@@ -207,7 +205,7 @@ bool pbd::session_runtime::tick_recorder::verify_phase(bool soft_mode)
 				pbd_session_log.warning("Session: a new match set the battle's count of used inputs from %u to %u at menu boundary %u.",
 					before[battle_counter::inputs_used], now[battle_counter::inputs_used], index);
 			}
-			if (step && !tick.one_tick)
+			if (step && !one_tick)
 			{
 				fail("tick_witness_not_exactly_one_tick");
 				return true;
@@ -226,7 +224,7 @@ bool pbd::session_runtime::tick_recorder::verify_phase(bool soft_mode)
 			if (step)
 				engine.carried.last_fight_index = index;
 		}
-		else if (!tick.one_tick)
+		else if (!one_tick)
 		{
 			if (!soft_mode)
 			{

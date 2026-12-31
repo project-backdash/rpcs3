@@ -149,6 +149,12 @@ namespace pbd::practice::streak
 		}
 		else if (!n && !b && !db)
 			m_released = false;
+		// Forward or up ends the backdash, so a later d/b does not cancel it, and a cancel already made leads into nothing.
+		if (dirs & (movement::forward | movement::up))
+		{
+			m_backdash_at.reset();
+			m_cancel_at.reset();
+		}
 		// A single cancel ends on the first b after its d/b, held or released to neutral first; anything else drops it.
 		std::optional<streak> single;
 		if (m_single_at)

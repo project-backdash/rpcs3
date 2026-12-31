@@ -9,17 +9,11 @@
 namespace pbd::session_runtime
 {
 	// One boundary's view of the lobby (boundary::lobby). Its references expire with the boundary call.
-	struct lobby_session
+	struct lobby_session : session_step
 	{
-		rollback_engine& engine;
-		peer_match& match;
 		const std::unique_ptr<pbd::spectator::local_channel>& watched;
 		ppu_thread& ppu;
 
-		void finish(u32 reason) noexcept
-		{
-			session_runtime::finish(engine, match, reason);
-		}
 		profile_steps profiles() noexcept
 		{
 			return {engine.session, engine.direct_match, match.lobby, match.peer.enabled, watched};
@@ -33,6 +27,7 @@ namespace pbd::session_runtime
 		// to it, and the caller publishes them. wait_end returns true when the session has ended.
 		[[nodiscard]] bool poll_command();
 		bool wait_end();
+		bool output_ended_session();
 		bool play_on_past(const std::string& error);
 		void log_ignored_fields(const pbd::set_channel::command& command);
 		void display_command(const pbd::set_channel::command& command);
@@ -40,7 +35,7 @@ namespace pbd::session_runtime
 
 		// What the lobby shows over the game.
 		void publish_vs_cards(u32 scene);
-		void publish_set_notices(u32 scene);
+		void publish_set_notices(u32 scene, const match_pass& view = {});
 		void publish_game_overlay();
 
 		// The Leave of a wait for the other PC.
@@ -48,7 +43,7 @@ namespace pbd::session_runtime
 		void leave_session_wait(u32 boundary);
 
 		void selection_audio();
-		pbd::select_timer::view select_view();
+		pbd::select_timer::view select_view(pbd::hidden_selection::selection_pass& selection);
 
 		// Whether a menu the player has open keeps the game at its first boundary until it is closed: the in-game selection
 		// takes the controller after it.

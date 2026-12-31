@@ -1,5 +1,6 @@
 {
   "version": 3,
+  "vendor": {"backdash.gg/notice": "Modified by Project Backdash, 2026-12-10 to 2026-12-22."},
   "configurePresets": [
     {
       "name": "gcc",

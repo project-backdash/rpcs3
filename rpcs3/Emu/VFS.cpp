@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #include "stdafx.h"
 #include "IdManager.h"
 #include "emu_callbacks.h"
@@ -522,7 +523,7 @@ static usz utf8_sequence_size(std::string_view name, usz pos)
 	if (b0 >= 0xc2 && b0 <= 0xdf && b1 >= 0x80 && b1 <= 0xbf) size = 2;
 	else if (b0 == 0xe0 && b1 >= 0xa0 && b1 <= 0xbf) size = 3;
 	else if (b0 == 0xed && b1 >= 0x80 && b1 <= 0x9f) size = 3;
-	else if (b0 >= 0xe1 && b0 <= 0xef && b1 >= 0x80 && b1 <= 0xbf) size = 3;
+	else if (b0 >= 0xe1 && b0 <= 0xef && b0 != 0xed && b1 >= 0x80 && b1 <= 0xbf) size = 3;
 	else if (b0 == 0xf0 && b1 >= 0x90 && b1 <= 0xbf) size = 4;
 	else if (b0 == 0xf4 && b1 >= 0x80 && b1 <= 0x8f) size = 4;
 	else if (b0 >= 0xf1 && b0 <= 0xf3 && b1 >= 0x80 && b1 <= 0xbf) size = 4;
@@ -1106,7 +1107,8 @@ bool vfs::host::rename(const std::string& from, const std::string& to, const lv2
 			break;
 		}
 
-		if (Emu.IsStopped() || fs::g_tls_error != fs::error::acces)
+		// Another program that keeps the folder open would hold the game here for good. The caller keeps the old files.
+		if (Emu.IsStopped() || fs::g_tls_error != fs::error::acces || std::chrono::steady_clock::now() - retry_start >= std::chrono::seconds(10))
 		{
 			res = false;
 			break;
@@ -1114,7 +1116,7 @@ bool vfs::host::rename(const std::string& from, const std::string& to, const lv2
 
 		retry_count++;
 
-		// Report a retry loop which is taking long, it may never end if the error is persistent
+		// Report a retry loop which is taking long
 		if (const auto now = std::chrono::steady_clock::now(); now - retry_report >= std::chrono::seconds(1))
 		{
 			retry_report = now;

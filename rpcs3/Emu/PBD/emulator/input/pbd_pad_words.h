@@ -9,6 +9,13 @@
 // This PC's controllers as the game's 16-bit word (pbd_pad_bits.h), read from the host rather than through the game, so
 // they still answer while the game is paused.
 
+struct Pad;
+
+// One port's report as the word, the left stick folded into the directions. `own` is a once-per-frame reader's view of this
+// PC's controller (held now and tapped since its previous read) and stands in for the report's buttons, which also hold
+// the taps kept for the game's next read. Empty for any other pad or reader.
+u16 pbd_report_word(const Pad& pad, std::optional<u16> own) noexcept;
+
 // The first connected controller on the two ports; 0 without one (Emu/Cell/Modules/pbd_pad_words.cpp).
 u16 pbd_local_pad_word() noexcept;
 // The same for one reader that reads it once per frame: a button tapped since that reader's previous read reads as held.

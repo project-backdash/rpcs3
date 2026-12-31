@@ -14,7 +14,7 @@
 
 namespace pbd::session_runtime
 {
-	struct practice_prefix
+	struct update_totals
 	{
 		u64 completed = 0, injected = 0;
 	};
@@ -23,7 +23,7 @@ namespace pbd::session_runtime
 		bool valid = false;
 		tick_sample tick{};
 		u8 match = 0, neutral = 0, start = 0;
-		practice_prefix prefix{};
+		update_totals prefix{};
 	};
 	// The owner thread writes a row and moves `published` past it once it can no longer change; other threads read only the
 	// rows below `published`. Practice maps a frame to its rolling window, the other modes keep the absolute frame number.
@@ -32,11 +32,31 @@ namespace pbd::session_runtime
 		std::vector<pbd::update_inputs> inputs;
 		// Moves only over confirmed rows, so the rows of a correction stay unpublished until they ran with the confirmed inputs.
 		std::atomic<u32> published{0};
+		// Owner total across rewinds. The status writer reads it only after the last callback.
+		u64 published_steps = 0;
+		// Health may outlive the history slot even when the writer has stopped accepting trace rows.
+		std::atomic<bool> published_battle{false};
+
+		void publish(u32 through) noexcept
+		{
+			const auto previous = published.load(std::memory_order_relaxed);
+			if (through > previous)
+				published_steps += through - previous;
+			published_battle.store(through && contains(through - 1) && match_at(through - 1), std::memory_order_release);
+			published.store(through, std::memory_order_release);
+		}
+
 		pbd::session_history::buffer<update_sample, rollback_session::max_updates> samples{0};
 		bool practice_continuous = false;
+		bool quiet_spectator = false;
+		// A shared standby can instead bind to a replay, whose retained rows support writer rewind.
+		bool quiet_watch() const noexcept
+		{
+			return quiet_spectator && session_history_rolling;
+		}
 		bool session_continuous = false, session_history_rolling = false;
 		pbd::practice::rolling::window<2048> practice_window;
-		practice_prefix practice_produced{}, practice_rewind_prefix{};
+		update_totals owner_totals{}, practice_rewind_prefix{};
 		practice_anchor_metadata practice_anchor{};
 		pbd::session_history::buffer<tick_sample, rollback_session::max_updates> ticks{0};
 		pbd::session_history::buffer<u8, rollback_session::max_updates> entry_assigned{};
@@ -67,6 +87,9 @@ namespace pbd::session_runtime
 		// Every per-tick record grows together, to the session's extent; the replay observations only when a match is
 		// recorded.
 		void extend(bool match_observations, bool retain_all = false);
+		// The replay observations of every tick below `through`. They only feed a recording's markers, so short of memory
+		// they stay shorter than the other records and the recording is refused, never the match.
+		void keep_match_observations(std::size_t through, bool retain_all = false) noexcept;
 		u32 extent() const noexcept;
 
 		// A watch lasts as long as the set it follows, so a watcher's session has no last update and its history rolls, as a

@@ -1,4 +1,6 @@
+// Modified by Project Backdash, 2026-12-27 to 2026-12-30.
 #include "main_window.h"
+#include "util/pbd_boot_pause.h"
 #include "qt_utils.h"
 #include "vfs_dialog.h"
 #include "save_manager_dialog.h"
@@ -76,6 +78,7 @@
 #include "Emu/Cell/timers.hpp"
 
 #include "Crypto/unpkg.h"
+#include "Crypto/package_install.h"
 #include "Crypto/unself.h"
 #include "Crypto/unzip.h"
 #include "Crypto/decrypt_binaries.h"
@@ -416,7 +419,7 @@ void main_window::handle_shortcut(gui::shortcuts::shortcut shortcut_key, const Q
 	case gui::shortcuts::shortcut::mw_pause:
 	{
 		if (status == system_state::running)
-			Emu.Pause();
+			pbd::desktop_pause(Emu);
 		break;
 	}
 	case gui::shortcuts::shortcut::mw_start:
@@ -454,7 +457,7 @@ void main_window::OnPlayOrPause()
 	{
 	case system_state::ready: Emu.Run(true); return;
 	case system_state::paused: Emu.Resume(); return;
-	case system_state::running: Emu.Pause(); return;
+	case system_state::running: pbd::desktop_pause(Emu); return;
 	case system_state::stopped:
 	{
 		if (m_selected_game)
@@ -556,13 +559,7 @@ void main_window::Boot(const std::string& path, const std::string& title_id, boo
 
 void main_window::BootElf()
 {
-	bool stopped = false;
-
-	if (Emu.IsRunning())
-	{
-		Emu.Pause();
-		stopped = true;
-	}
+	const pbd::picker_pause pause(Emu);
 
 	const QString path_last_elf = m_gui_settings->GetValue(gui::fd_boot_elf).toString();
 	const QString file_path = QFileDialog::getOpenFileName(this, tr("Select (S)ELF To Boot"), path_last_elf, tr(
@@ -578,10 +575,6 @@ void main_window::BootElf()
 
 	if (file_path.isEmpty())
 	{
-		if (stopped)
-		{
-			Emu.Resume();
-		}
 		return;
 	}
 
@@ -597,13 +590,7 @@ void main_window::BootElf()
 
 void main_window::BootTest()
 {
-	bool stopped = false;
-
-	if (Emu.IsRunning())
-	{
-		Emu.Pause();
-		stopped = true;
-	}
+	const pbd::picker_pause pause(Emu);
 
 #ifdef _WIN32
 	const QString path_tests = QString::fromStdString(fs::get_config_dir()) + "/test/";
@@ -620,10 +607,6 @@ void main_window::BootTest()
 
 	if (file_path.isEmpty())
 	{
-		if (stopped)
-		{
-			Emu.Resume();
-		}
 		return;
 	}
 
@@ -635,13 +618,7 @@ void main_window::BootTest()
 
 void main_window::BootSavestate()
 {
-	bool stopped = false;
-
-	if (Emu.IsRunning())
-	{
-		Emu.Pause();
-		stopped = true;
-	}
+	const pbd::picker_pause pause(Emu);
 
 	const QString file_path = QFileDialog::getOpenFileName(this, tr("Select Savestate To Boot"), QString::fromStdString(fs::get_config_dir() + "savestates/"), tr(
 		"Savestate files (*.SAVESTAT *.SAVESTAT.zst *.SAVESTAT.gz);;"
@@ -650,10 +627,6 @@ void main_window::BootSavestate()
 
 	if (file_path.isEmpty())
 	{
-		if (stopped)
-		{
-			Emu.Resume();
-		}
 		return;
 	}
 
@@ -665,23 +638,13 @@ void main_window::BootSavestate()
 
 void main_window::BootGame()
 {
-	bool stopped = false;
-
-	if (Emu.IsRunning())
-	{
-		Emu.Pause();
-		stopped = true;
-	}
+	const pbd::picker_pause pause(Emu);
 
 	const QString path_last_game = m_gui_settings->GetValue(gui::fd_boot_game).toString();
 	const QString dir_path = QFileDialog::getExistingDirectory(this, tr("Select Game Folder"), path_last_game, QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
 
 	if (dir_path.isEmpty())
 	{
-		if (stopped)
-		{
-			Emu.Resume();
-		}
 		return;
 	}
 
@@ -693,23 +656,13 @@ void main_window::BootGame()
 
 void main_window::BootISO()
 {
-	bool stopped = false;
-
-	if (Emu.IsRunning())
-	{
-		Emu.Pause();
-		stopped = true;
-	}
+	const pbd::picker_pause pause(Emu);
 
 	const QString path_last_game = m_gui_settings->GetValue(gui::fd_boot_game).toString();
 	const QString path = QFileDialog::getOpenFileName(this, tr("Select ISO"), path_last_game, tr("ISO files (*.iso);;All files (*.*)"));
 
 	if (path.isEmpty())
 	{
-		if (stopped)
-		{
-			Emu.Resume();
-		}
 		return;
 	}
 
@@ -727,24 +680,13 @@ void main_window::BootVSH()
 
 void main_window::BootRsxCapture(std::string path)
 {
+	const pbd::picker_pause pause(Emu, path.empty());
 	if (path.empty())
 	{
-		bool is_stopped = false;
-
-		if (Emu.IsRunning())
-		{
-			Emu.Pause();
-			is_stopped = true;
-		}
-
 		const QString file_path = QFileDialog::getOpenFileName(this, tr("Select RSX Capture"), QString::fromStdString(fs::get_config_dir() + "captures/"), tr("RRC files (*.rrc *.RRC *.rrc.gz *.RRC.GZ);;All files (*.*)"));
 
 		if (file_path.isEmpty())
 		{
-			if (is_stopped)
-			{
-				Emu.Resume();
-			}
 			return;
 		}
 		path = file_path.toStdString();
@@ -1075,7 +1017,7 @@ bool main_window::HandlePackageInstallation(main_window* mw, QStringList file_pa
 
 	qt_events_aware_op(5, [&, readers_size = ::narrow<int>(readers.size())]()
 	{
-		if (reader_it == readers_size || result.error != package_install_result::error_type::no_error)
+		if (pkg_install::stop_polling(reader_it, readers_size, worker == thread_state::finished))
 		{
 			// Exit loop
 			return true;
@@ -1326,14 +1268,14 @@ void main_window::ExtractMSELF()
 	}
 }
 
-void main_window::InstallPup(main_window* mw, QString file_path)
+bool main_window::InstallPup(main_window* mw, QString file_path)
 {
 	if (file_path.isEmpty())
 	{
 		if (!mw)
 		{
 			gui_log.error("Firmware: Cancelled installation. Filepath empty");
-			return;
+			return false;
 		}
 
 		const QString path_last_pup = mw->m_gui_settings->GetValue(gui::fd_install_pup).toString();
@@ -1345,7 +1287,7 @@ void main_window::InstallPup(main_window* mw, QString file_path)
 			QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
 		{
 			gui_log.notice("Firmware: Cancelled installation from drop. File: %s", file_path);
-			return;
+			return false;
 		}
 	}
 
@@ -1361,9 +1303,10 @@ void main_window::InstallPup(main_window* mw, QString file_path)
 		}
 		else
 		{
-			HandlePupInstallation(nullptr, file_path);
+			return HandlePupInstallation(nullptr, file_path);
 		}
 	}
+	return !file_path.isEmpty();
 }
 
 void main_window::ExtractPup()
@@ -1454,7 +1397,7 @@ void main_window::ExtractTar()
 	}
 }
 
-void main_window::HandlePupInstallation(main_window* mw, const QString& file_path, const QString& dir_path)
+bool main_window::HandlePupInstallation(main_window* mw, const QString& file_path, const QString& dir_path)
 {
 	const auto critical = [mw](QString str)
 	{
@@ -1470,12 +1413,12 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 	{
 		gui_log.error("Error while installing firmware: provided path is empty.");
 		critical(tr("Firmware installation failed: The provided path is empty."));
-		return;
+		return false;
 	}
 
 	if (mw && !mw->m_gui_settings->GetBootConfirmation(mw))
 	{
-		return;
+		return false;
 	}
 
 	if (mw)
@@ -1492,7 +1435,7 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 	{
 		gui_log.error("Error opening PUP file %s (%s)", path, fs::g_tls_error);
 		critical(tr("Firmware installation failed: The selected firmware file couldn't be opened."));
-		return;
+		return false;
 	}
 
 	pup_object pup(std::move(pup_f));
@@ -1503,19 +1446,19 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 	{
 		gui_log.error("%s", pup.get_formatted_error());
 		critical(tr("Firmware installation failed: The provided file is empty."));
-		return;
+		return false;
 	}
 	case pup_error::header_magic:
 	{
 		gui_log.error("Error while installing firmware: provided file is not a PUP file.");
 		critical(tr("Firmware installation failed: The provided file is not a PUP file."));
-		return;
+		return false;
 	}
 	case pup_error::expected_size:
 	{
 		gui_log.error("%s", pup.get_formatted_error());
 		critical(tr("Firmware installation failed: The provided file is incomplete. Try redownloading it."));
-		return;
+		return false;
 	}
 	case pup_error::header_file_count:
 	case pup_error::file_entries:
@@ -1530,13 +1473,13 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 
 		gui_log.error("%s", error);
 		critical(tr("Firmware installation failed: The provided file is corrupted."));
-		return;
+		return false;
 	}
 	case pup_error::hash_mismatch:
 	{
 		gui_log.error("Error while installing firmware: Hash check failed.");
 		critical(tr("Firmware installation failed: The provided file's contents are corrupted."));
-		return;
+		return false;
 	}
 	case pup_error::ok:
 		break;
@@ -1550,22 +1493,23 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 	{
 		gui_log.error("Error while installing firmware: Couldn't find installation packages database.");
 		critical(tr("Firmware installation failed: The provided file's contents are corrupted."));
-		return;
+		return false;
 	}
 
+	const auto destination = dir_path.isEmpty() ? g_cfg_vfs.get_dev_flash() : dir_path.toStdString();
 	fs::device_stat dev_stat{};
-	if (!fs::statfs(g_cfg_vfs.get_dev_flash(), dev_stat))
+	if (!fs::statfs(destination, dev_stat))
 	{
-		gui_log.error("Error while installing firmware: Couldn't retrieve available disk space. ('%s')", g_cfg_vfs.get_dev_flash());
+		gui_log.error("Error while installing firmware: Couldn't retrieve available disk space. ('%s')", destination);
 		critical(tr("Firmware installation failed: Couldn't retrieve available disk space."));
-		return;
+		return false;
 	}
 
 	if (dev_stat.avail_free < update_files_size)
 	{
-		gui_log.error("Error while installing firmware: Out of disk space. ('%s', needed: %d bytes)", g_cfg_vfs.get_dev_flash(), update_files_size - dev_stat.avail_free);
+		gui_log.error("Error while installing firmware: Out of disk space. ('%s', needed: %d bytes)", destination, update_files_size - dev_stat.avail_free);
 		critical(tr("Firmware installation failed: Out of disk space."));
-		return;
+		return false;
 	}
 
 	tar_object update_files(update_files_f);
@@ -1578,17 +1522,18 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 		{
 			gui_log.error("Error while extracting firmware: Failed to mount '%s'", dir_path);
 			critical(tr("Firmware extraction failed: VFS mounting failed."));
-			return;
+			return false;
 		}
 
 		if (!update_files.extract("/pup_extract", true))
 		{
 			gui_log.error("Error while installing firmware: TAR contents are invalid.");
 			critical(tr("Firmware installation failed: Firmware contents could not be extracted."));
+			return false;
 		}
 
 		gui_log.success("Extracted PUP file to %s", dir_path);
-		return;
+		return true;
 	}
 
 	// In regular installation we select specfic entries from the main TAR which are prefixed with "dev_flash_"
@@ -1604,7 +1549,7 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 	{
 		gui_log.error("Error while installing firmware: No dev_flash_* packages were found.");
 		critical(tr("Firmware installation failed: The provided file's contents are corrupted."));
-		return;
+		return false;
 	}
 
 	static constexpr std::string_view cur_version = "4.93";
@@ -1625,14 +1570,14 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 	{
 		gui_log.error("Error while installing firmware: No version data was found.");
 		critical(tr("Firmware installation failed: The provided file's contents are corrupted."));
-		return;
+		return false;
 	}
 
 	if (version_string < cur_version && mw &&
 		QMessageBox::question(mw, tr("RPCS3 Firmware Installer"), tr("Old firmware detected.\nThe newest firmware version is %1 and you are trying to install version %2\nContinue installation?").arg(QString::fromUtf8(cur_version.data(), ::size32(cur_version)), QString::fromStdString(version_string)),
 			QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::No)
 	{
-		return;
+		return false;
 	}
 
 	if (const std::string installed = utils::get_firmware_version(); !installed.empty())
@@ -1643,7 +1588,7 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 			QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::No)
 		{
 			gui_log.warning("Reinstallation of firmware aborted.");
-			return;
+			return false;
 		}
 	}
 
@@ -1773,6 +1718,7 @@ void main_window::HandlePupInstallation(main_window* mw, const QString& file_pat
 			mw->CreateFirmwareCache();
 		}
 	}
+	return progress == update_filenames.size();
 }
 
 void main_window::DecryptSPRXLibraries()
@@ -1985,6 +1931,8 @@ void main_window::OnEmuRun(bool /*start_playtime*/)
 	ui->toolbar_stop->setToolTip(stop_tooltip);
 
 	EnableMenus(true);
+	ui->sysPauseAct->setEnabled(!pbd::session_mode::active());
+	ui->toolbar_start->setEnabled(!pbd::session_mode::active());
 
 	update_gui_pad_thread();
 
@@ -2005,6 +1953,8 @@ void main_window::OnEmuResume()
 	ui->toolbar_start->setToolTip(pause_tooltip);
 	ui->toolbar_stop->setToolTip(stop_tooltip);
 
+	ui->sysPauseAct->setEnabled(!pbd::session_mode::active());
+	ui->toolbar_start->setEnabled(!pbd::session_mode::active());
 	m_system_state = system_state::starting; // Let's just use this state to distinguish between resumed and running
 }
 
@@ -2013,6 +1963,8 @@ void main_window::OnEmuPause()
 	const QString title = GetCurrentTitle();
 	const QString resume_tooltip = tr("Resume %0").arg(title);
 
+	ui->sysPauseAct->setEnabled(true);
+	ui->toolbar_start->setEnabled(true);
 	ui->sysPauseAct->setText(tr("&Resume"));
 	ui->sysPauseAct->setIcon(m_icon_play);
 	ui->toolbar_start->setIcon(m_icon_play);
@@ -2646,18 +2598,7 @@ void main_window::CreateConnects()
 	{
 		gui_log.notice("User triggered savestate creation from utilities.");
 
-		if (!g_cfg.savestate.suspend_emu)
-		{
-			Emu.after_kill_callback = []()
-			{
-				Emu.Restart(true, false);
-			};
-
-			// Make sure we keep the game window opened
-			Emu.SetContinuousMode(true);
-		}
-
-		Emu.Kill(false, true);
+		Emu.SaveCurrentGame();
 	});
 
 	connect(ui->actionCreate_Savestate_And_Exit, &QAction::triggered, this, []()
@@ -4019,8 +3960,10 @@ void main_window::CleanUpGameList()
 
 		for (const game_info& game : m_game_list_frame->GetGameInfo()) // Loop on detected games
 		{
-			// If Disc Game and its serial is found in game list file
-			if (game && QString::fromStdString(game->category) == cat::cat_disc_game && game->serial == serial)
+			if (!game || game->serial != serial)
+				continue;
+			const auto category = QString::fromStdString(game->category);
+			if (category == cat::cat_disc_game || category == cat::cat_hdd_game)
 			{
 				found = true;
 				break;

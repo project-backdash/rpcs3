@@ -3,9 +3,8 @@
 #include "pbd_costume_select.h"
 #include "Emu/PBD/core/customs/pbd_custom_files.h"
 
-#include <atomic>
-#include <cstdint>
-#include <mutex>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -17,7 +16,6 @@ namespace pbd::costume_panel
 	{
 		return set || practice || customize || offline;
 	}
-	std::string_view fighter_name(u32 row);
 	std::string label(const costume_select::card& card);
 	struct snapshot
 	{
@@ -28,25 +26,33 @@ namespace pbd::costume_panel
 		bool operator==(const snapshot&) const = default;
 	};
 	snapshot compose(u64 generation, u32 side, const costume_select::row& menu);
-	// Puts the names and pictures the launcher saved on the cards they belong to.
+	// Puts the names and picture paths the launcher saved on the cards they belong to.
 	void add_labels(snapshot& view, const std::vector<custom_files::label>& labels);
 	namespace detail
 	{
-		inline std::mutex mutex;
-		inline snapshot current;
-		inline std::atomic<u64> serial{0};
-		struct picture_cache
+		using cards = std::vector<costume_select::card>;
+		using reader = std::function<void(const std::filesystem::path&, cards&)>;
+
+		// Only the latest row matters. The reader owns its copy while the pad and renderer share the published row.
+		class picture_cache
 		{
-			std::filesystem::path index;
-			u64 generation = 0, revision = 0;
-			bool open = false;
-			std::vector<custom_wire::drawn> identities;
-			std::vector<std::vector<std::uint8_t>> pictures;
-			void decorate(snapshot& value, const std::filesystem::path& file);
+			struct state;
+			std::shared_ptr<state> data;
+
+		public:
+			picture_cache(const picture_cache&) = delete;
+			u64 revision() const;
+			explicit picture_cache(reader source = custom_files::read_card_pictures<cards>);
+			~picture_cache();
+			void publish(snapshot value, const std::filesystem::path& file, const cards* borrowed = nullptr);
+			snapshot load();
+			// False if the request finished without entering the reader.
+			bool wait_for_read();
+			void wait();
 		};
-		inline picture_cache local_pictures;
 	} // namespace detail
 	void publish(snapshot value);
+	void publish_row(u64 generation, u32 side, const costume_select::row& menu) noexcept;
 	snapshot load();
 	u64 revision();
 } // namespace pbd::costume_panel

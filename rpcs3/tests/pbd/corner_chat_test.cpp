@@ -1,7 +1,9 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/match/pbd_corner_chat.h"
 #include <string>
+#include <vector>
 
 using pbd::test::check;
 
@@ -54,6 +56,19 @@ PBD_TEST(PbdCornerChat, ARefusedBatchChangesNothing)
 	check(!s.apply(2, true, {{"invalid", "", std::string("\xf0\x80\x80\x80", 4)}}, 12002));
 	check(s.load(12002).generation == 1);
 	check(!s.apply(2, true, std::vector<message>(21, {"a", "", "x"}), 12002));
+}
+
+PBD_TEST(PbdCornerChat, AnUpdateWithoutMemoryIsRefused)
+{
+	using namespace pbd::corner_chat;
+	const std::vector<message> additions{{"id", "Rival", std::string(60, 'x')}};
+	bool shown;
+	{
+		pbd::test::failing_allocations fail;
+		shown = publish(1, true, additions);
+	}
+	check(!shown && publish(1, true, additions) && load().count == 1);
+	clear();
 }
 
 PBD_TEST(PbdCornerChat, ANewSessionReplacesTheLines)

@@ -42,12 +42,25 @@ namespace pbd::practice::controls
 		bool placed = false; // the click-down report had a usable contact
 		std::uint16_t held = 0;
 
+		// A press already down on reconnect has no known click-down position. Wait for release.
+		void reconnect() noexcept
+		{
+			down = true;
+			held = 0;
+			placed = false;
+		}
+
+		void release() noexcept
+		{
+			down = false;
+			held = 0;
+		}
+
 		std::uint16_t update(bool clicked, std::optional<float> x, bool enabled) noexcept
 		{
 			if (!enabled || !clicked)
 			{
-				down = false;
-				held = 0;
+				release();
 				return 0;
 			}
 			if (!down)

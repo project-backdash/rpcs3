@@ -45,8 +45,8 @@ namespace
 		return std::string{R"({"actorRecords":{"bytesHex":")"} + std::string{hex} + R"(","schema":")" + std::string{schema} +
 		       R"("}})";
 	}
-	// Every field a recorder writes at a game start: the match history and each carried field.
-	game_values every_field()
+	// A game start with match history and all the carried fields.
+	game_values carry_and_history()
 	{
 		game_values out;
 		out.history = vs_match_history{1, {1, 0}};
@@ -492,6 +492,22 @@ PBD_TEST(PbdReplayCarry, ThePreviousGamesFlowReadsBackInItsRange)
 	check(!decode_game_values(parse("{}")).value->flow, "Absent previous game flow invented");
 }
 
+PBD_TEST(PbdReplayCarry, ARecordingLeavesOutWhatItsReaderWouldRefuse)
+{
+	game_values saved;
+	saved.flow = previous_game_flow{{7, 1, 2, 0, 0}};
+	saved.camera = stage_camera{{}, 3, 0};
+	saved.descriptor_derived_flag = std::uint8_t{1};
+	const auto encoded = encode_game_values(saved);
+	check(!encoded.find("previousGameFlow") && !encoded.find("stageCamera"), "A value the reader refuses was recorded");
+	const auto read = decode_game_values(encoded);
+	check(read.value && read.value->descriptor_derived_flag, "The rest of the game start was lost");
+	saved.flow->words[2] = 0;
+	saved.camera->ko_variant = 2;
+	const auto whole = decode_game_values(encode_game_values(saved));
+	check(whole.value && whole.value->flow && whole.value->camera, "A value in range was left out");
+}
+
 // Both actors travel whole as lowercase hex, two digits a byte, and only that spelling reads back.
 PBD_TEST(PbdReplayCarry, ActorRecordsReadBackAsLowercaseHex)
 {
@@ -639,9 +655,9 @@ PBD_TEST(PbdReplayCarry, MalformedFieldsAreRefused)
 	check(decode_game_values(parse("[]")).error == decode_error::wrong_shape, "Carry shape not checked");
 }
 
-PBD_TEST(PbdReplayCarry, TheCarriedFieldsNameEveryFieldButTheHistory)
+PBD_TEST(PbdReplayCarry, AllCarriedFieldsRoundTripAlongsideMatchHistory)
 {
-	const auto whole = encode_game_values(every_field());
+	const auto whole = encode_game_values(carry_and_history());
 	check(whole.fields.size() == carried_fields.size() + 1 && whole.find("vsMatchHistory"), "Field count changed");
 	for (const auto name : carried_fields)
 		check(whole.find(name), "A carried field is not one the recorder writes");
@@ -651,7 +667,7 @@ PBD_TEST(PbdReplayCarry, TheCarriedFieldsNameEveryFieldButTheHistory)
 
 PBD_TEST(PbdReplayCarry, ACarriedFieldMayBeAbsentButNeverMalformed)
 {
-	const auto whole = encode_game_values(every_field());
+	const auto whole = encode_game_values(carry_and_history());
 	for (const auto name : carried_fields)
 	{
 		auto without = whole;
@@ -677,7 +693,7 @@ PBD_TEST(PbdReplayCarry, ACarriedFieldMayBeAbsentButNeverMalformed)
 	}
 }
 
-// Every field in the form recordings of all versions hold it. The text must read, and be written again byte for byte.
+// This stored combination of carried fields and history must round-trip byte for byte.
 PBD_TEST(PbdReplayCarry, AStoredGameStartKeepsItsBytes)
 {
 	const std::string records(2 * 0x11a0, '1'), camera(2 * 0x850, '2'), effects(2 * 0x50, '3');

@@ -8,9 +8,8 @@
 namespace pbd::practice::rolling
 {
 	// Practice has no end, so only its last Capacity frames are kept, each in the slot its number gives. A slot is tagged with
-	// the frame it holds and the branch that frame was played in. A new frame takes a slot over only when the thread that writes
-	// the log has passed the old one (written_through); a rewind, which first waits for that thread, begins a new branch, and
-	// the frames after it no longer count.
+	// the frame it holds and the branch that frame was played in. A new frame takes a slot over only when its old
+	// row is published. A rewind begins a new branch, and the frames after it no longer count.
 	template <std::uint32_t Capacity>
 	class window
 	{
@@ -34,14 +33,14 @@ namespace pbd::practice::rolling
 			const auto& tag = m_tags[slot(index)];
 			return tag.branch == m_branch && tag.index == index;
 		}
-		bool reclaimable(std::uint32_t index, std::uint32_t written_through) const noexcept
+		bool reclaimable(std::uint32_t index, std::uint32_t published) const noexcept
 		{
 			const auto& tag = m_tags[slot(index)];
-			return tag.branch != m_branch || tag.index == index || tag.index < written_through;
+			return tag.branch != m_branch || tag.index == index || tag.index < published;
 		}
-		bool claim(std::uint32_t index, std::uint32_t written_through) noexcept
+		bool claim(std::uint32_t index, std::uint32_t published) noexcept
 		{
-			if (!reclaimable(index, written_through))
+			if (!reclaimable(index, published))
 				return false;
 			m_tags[slot(index)] = {index, m_branch};
 			return true;

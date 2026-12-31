@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_steps.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 
@@ -17,7 +18,7 @@ void pbd::session_runtime::dummy_move_reader::read_moves(u32 index)
 		sample.reset();
 		if (!paired)
 			continue;
-		const u32 actor = side ? game_address::actor(1) : game_address::actor(0);
+		const u32 actor = game_address::actor(side);
 		u32 moveset = 0, table = 0, count = 0, entry = 0, other = 0;
 		if (!read_word(actor + actor_field::moveset, moveset) || !moveset || !read_word(moveset + moveset_field::moves, table) ||
 			!read_word(moveset + moveset_field::move_count, count) ||
@@ -53,17 +54,20 @@ void pbd::session_runtime::dummy_move_reader::read_moves(u32 index)
 		{
 			return value && *value != 0xffffffffu ? value : std::nullopt;
 		};
-		pbd::json::object_writer row;
-		row.string("type", "move")
-			.integer("frame", input_frame)
-			.integer("boundary", index)
-			.integer("port", side + 1)
-			.integer("move", known(seen ? std::optional<u32>(seen->first) : std::nullopt))
-			.integer("move_c4", known(seen ? std::optional<u32>(seen->second) : std::nullopt));
-		if (side != 0)
-			row.boolean("rest", dummy.rest)
-				.fields(dummy.facing_fields());
-		inputs.append(row.line());
+		inputs.write_row([&]
+			{
+				pbd::json::object_writer row;
+				row.string("type", "move")
+					.integer("frame", input_frame)
+					.integer("boundary", index)
+					.integer("port", side + 1)
+					.integer("move", known(seen ? std::optional<u32>(seen->first) : std::nullopt))
+					.integer("move_c4", known(seen ? std::optional<u32>(seen->second) : std::nullopt));
+				if (side != 0)
+					row.boolean("rest", dummy.rest)
+						.fields(dummy.facing_fields());
+				return row.line();
+			});
 	}
 }
 
@@ -86,7 +90,7 @@ void pbd::session_runtime::dummy_move_reader::learn_dummy_rest(u32 index, const 
 	const bool contact = contacts.watching && contacts.tracker.pending;
 	const bool hurt = dummy.hit || movement.pause.active || dummy.recovering || contact;
 	const bool port_watched = driver == pbd::practice::dummy_action::controller &&
-	                          ((route.controlled && !route.getup) || contacts.watching);
+	                          (route.driving == practice_route_snapshot::drive::controlled || contacts.watching);
 	const auto teach = game_driven ?
 	                       (dummy.since_hit >= movement::settle_cap_frames && !contact ? movement::teacher::game : movement::teacher::none) :
 	                   port_watched && !hurt ? movement::teacher::port :
@@ -109,7 +113,7 @@ void pbd::session_runtime::dummy_move_reader::learn_dummy_rest(u32 index, const 
 
 void pbd::session_runtime::practice_dummy::read_facing(bool paired)
 {
-	// The dummy's facing toward P1 from its yaw and both world positions; an insane float leaves it unknown.
+	// Ignore nonfinite and out-of-range positions. A bad coordinate would make the dummy turn on a bogus yaw.
 	facing.verdict = movement::facing::unknown;
 	facing.error.reset();
 	facing.error16.reset();
@@ -126,13 +130,12 @@ void pbd::session_runtime::practice_dummy::read_facing(bool paired)
 		const auto x = coordinate(game_address::actor(1) + actor_field::world_x), z = coordinate(game_address::actor(1) + actor_field::world_z);
 		const auto p1_x = coordinate(game_address::actor(0) + actor_field::world_x), p1_z = coordinate(game_address::actor(0) + actor_field::world_z);
 		u32 yaw_bits = 0;
-		be_t<s16> facing16{};
 		if (x && z && p1_x && p1_z)
 		{
 			if (read_word(game_address::actor(1) + actor_field::yaw, yaw_bits))
 				facing.error = movement::facing_error_degrees(std::bit_cast<float>(yaw_bits), *x, *z, *p1_x, *p1_z);
-			if (vm::try_access(game_address::actor(1) + actor_field::facing, &facing16, sizeof(facing16), false))
-				facing.error16 = movement::facing_error_degrees(movement::facing16_yaw(static_cast<s16>(facing16)), *x, *z, *p1_x, *p1_z);
+			if (const auto facing16 = pbd::guest_memory::read<s16>(game_address::actor(1) + actor_field::facing))
+				facing.error16 = movement::facing_error_degrees(movement::facing16_yaw(*facing16), *x, *z, *p1_x, *p1_z);
 		}
 		if (facing_caps < settle_distrust_caps)
 			facing.verdict = movement::facing_verdict(facing.error ? facing.error : facing.error16);

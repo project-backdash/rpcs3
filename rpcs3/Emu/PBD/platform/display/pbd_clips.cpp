@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -48,27 +49,32 @@ namespace pbd::clips
 		static constexpr std::size_t queued_frames = 8;
 		std::deque<utils::video_sink::encoder_frame> frames, waiting;
 		sound_queue heard;
+		std::int64_t after_frame_us = 0, requested_us = 0;
+		std::optional<std::int64_t> force_from_us;
 		options config, next;
-		bool changed = false, stopping = false, save_asked = false, toggle_asked = false;
+		bool changed = false, stopping = false, flush = true, save_asked = false, toggle_asked = false;
+		std::optional<bool> recording_asked;
 		std::atomic<bool> accepting{false};
 		std::atomic<std::uint64_t> dropped{0};
 		status state;
 		buffer recent;
 		live_recording<mp4> recording;
 		clock::time_point record_deadline{}, last_publish{};
-		std::thread worker;
+		std::promise<void> finished;
 		sound_encoder sound;
 		std::vector<u8> h264; // the parameter sets every file starts with
 		std::optional<clip_saver> saver;
 		bool clip_written = false; // the saver has a result for report_clip()
 #ifdef _WIN32
 		video_encoder video;
+		std::int64_t record_since_us = 0;
 		void pump_video()
 		{
 			video.pump([this](packet_ptr value)
 				{
-					if (h264.empty())
-						h264 = video.header();
+					if (h264.empty() || video.output_changed())
+						video_header(h264, video.header(), recent, recording, record_since_us,
+							[this](std::unique_ptr<mp4> part) { end_file(std::move(part), true); });
 					accept_packet(std::move(value));
 				});
 		}
@@ -76,10 +82,6 @@ namespace pbd::clips
 		impl(options value, std::function<void(status)> callback)
 			: publish(std::move(callback)), config(std::move(value)), next(config)
 		{
-			worker = std::thread([this]
-				{
-					run();
-				});
 		}
 		void notify()
 		{
@@ -93,6 +95,7 @@ namespace pbd::clips
 		void report_error(std::string text)
 		{
 			state.error = std::move(text);
+			state.last_error = state.error;
 			++state.errors;
 		}
 		// Finishes a recording's file, up to its last whole packet, and says what became of it. `whole`: nothing failed
@@ -103,7 +106,7 @@ namespace pbd::clips
 			state.error.clear();
 			if (written.complete)
 			{
-				state.saved = env::to_utf8(written.path);
+				state.saved = state.recorded = env::to_utf8(written.path);
 				clips_log.notice("Saved the recording as %s", state.saved);
 				if (!whole)
 					report_error("Recording stopped early. The part before that is saved.");
@@ -116,13 +119,6 @@ namespace pbd::clips
 			else
 				report_error("Couldn't save the recording. Check the Clips folder.");
 		}
-		void finish_recording()
-		{
-			if (auto file = recording.stop())
-				end_file(std::move(file), true);
-			accepting = config.background && state.available;
-			notify();
-		}
 		void accept_packet(packet_ptr value)
 		{
 			if (config.background)
@@ -133,7 +129,7 @@ namespace pbd::clips
 			};
 			const auto failed = [this](std::unique_ptr<mp4> file)
 			{
-				clips_log.warning("Recording failed: %s", pbd::current_exception_text());
+				clips_log.warning("Could not open or append to the recording.");
 				end_file(std::move(file), false);
 				accepting = config.background && state.available;
 			};
@@ -182,17 +178,13 @@ namespace pbd::clips
 			notify();
 		}
 #ifdef _WIN32
-		void start_or_stop_recording()
+		void start_recording(std::int64_t since_us)
 		{
-			if (recording.active())
-			{
-				finish_recording();
-				return;
-			}
-			recording.start();
+			record_since_us = since_us;
+			recording.start(since_us);
 			state.error.clear();
 			record_deadline = clock::now() + std::chrono::minutes(60);
-			video.force_keyframe();
+			force_from_us = since_us;
 			notify();
 		}
 		// The options that may change while the recorder runs; the sound format stays as it started.
@@ -212,20 +204,19 @@ namespace pbd::clips
 		struct work
 		{
 			std::deque<sound_block> sound;
-			bool save = false, toggle = false;
+			bool save, start, finish, exit, flush;
+			std::int64_t since_us;
 		};
-		// Waits for work; nothing once the recorder is to stop.
-		std::optional<work> next_work()
+		// Stop takes the queue under the same lock as an incoming frame. Later pictures belong only to the buffer.
+		work next_work()
 		{
 			// The encoder answers without a wake-up, so its answers are looked for while a frame or a packet waits on it.
 			const auto look_again = video.busy() || !waiting.empty() ? std::chrono::milliseconds(3) : std::chrono::milliseconds(1000);
 			std::unique_lock lock(mutex);
 			wake.wait_for(lock, look_again, [&]
 				{
-					return stopping || !frames.empty() || heard.ready() || changed || save_asked || toggle_asked || clip_written;
+					return stopping || !frames.empty() || heard.ready() || changed || save_asked || toggle_asked || recording_asked || clip_written;
 				});
-			if (stopping)
-				return std::nullopt;
 			if (std::exchange(changed, false))
 				apply_options();
 			if (std::exchange(clip_written, false))
@@ -233,21 +224,31 @@ namespace pbd::clips
 			for (auto& value : frames)
 				waiting.push_back(std::move(value));
 			frames.clear();
-			return work{heard.take(), std::exchange(save_asked, false), std::exchange(toggle_asked, false)};
+			const bool active = recording.active();
+			const bool wanted = std::exchange(recording_asked, std::nullopt).value_or(active) != std::exchange(toggle_asked, false);
+			const bool start = wanted && !active && !stopping;
+			const bool finish = active && (!wanted || stopping || clock::now() >= record_deadline);
+			accepting = !stopping && (config.background || start || (recording.active() && !finish));
+			return {heard.take(accepting), std::exchange(save_asked, false), start, finish, stopping, flush, requested_us};
 		}
 		// The encoder asks for each input; a frame waits for that request, or for a pooled frame to come back, rather than
 		// being dropped when a group of frames arrives faster.
-		void encode_frames()
+		void encode_frames(bool finishing)
 		{
-			if (!accepting)
-				waiting.clear();
-			while (waiting.size() > queued_frames)
+			while (!finishing && waiting.size() > queued_frames)
 			{
 				waiting.pop_front();
 				++dropped;
 			}
-			while (!waiting.empty() && video.submit(waiting.front()))
+			while (!waiting.empty())
 			{
+				if (force_from_us && static_cast<std::int64_t>(waiting.front().timestamp_ms) * 1000 >= *force_from_us)
+				{
+					video.force_keyframe();
+					force_from_us.reset();
+				}
+				if (!video.submit(waiting.front()))
+					break;
 				waiting.pop_front();
 				pump_video();
 			}
@@ -255,11 +256,10 @@ namespace pbd::clips
 		void encode_sound(const std::deque<sound_block>& blocks)
 		{
 			for (const auto& block : blocks)
-				if (accepting)
-					sound.encode(block, [this](packet_ptr value)
-						{
-							accept_packet(std::move(value));
-						});
+				sound.encode(block, [this](packet_ptr value)
+					{
+						accept_packet(std::move(value));
+					});
 		}
 
 		void open_encoders()
@@ -267,8 +267,13 @@ namespace pbd::clips
 			video.open(clip_frame());
 			state.encoder = "Media Foundation hardware H.264";
 			sound.open(config.channels, config.sample_rate);
-			state.available = true;
-			accepting = config.background;
+			{
+				std::lock_guard lock(mutex);
+				if (stopping)
+					return;
+				state.available = true;
+				accepting = config.background;
+			}
 			recent.seconds(config.seconds);
 			notify();
 			saver.emplace([this](const clip_saver::job& clip)
@@ -284,27 +289,73 @@ namespace pbd::clips
 					wake.notify_one();
 				});
 		}
+		void finish_recording(const work& now)
+		{
+			// Keep the normal three-millisecond encoder cadence. A stalled card must not trap the window on exit.
+			const auto limit = clock::now() + std::chrono::milliseconds(250);
+			recording.finish([&]
+				{
+					pump_video();
+					encode_frames(true);
+					if (waiting.empty())
+						video.drain();
+					if (!waiting.empty() || video.busy())
+						return false;
+					encode_sound(now.sound);
+					sound.finish([this](packet_ptr packet) { accept_packet(std::move(packet)); });
+					return true;
+				},
+				[&]
+				{
+					if (clock::now() >= limit)
+					{
+						encode_sound(now.sound);
+						return false;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(3));
+					return true;
+				},
+				[&](std::unique_ptr<mp4> file, bool complete)
+				{
+					end_file(std::move(file), complete);
+				});
+			dropped += waiting.size();
+			waiting.clear();
+			notify();
+		}
 		void record_until_stopped()
 		{
-			while (const auto now = next_work())
+			for (;;)
 			{
-				if (now->toggle)
-					start_or_stop_recording();
-				accepting = config.background || recording.active();
-				pump_video();
-				encode_frames();
-				encode_sound(now->sound);
-				if (now->save)
+				const auto now = next_work();
+				if (now.start)
+					start_recording(now.since_us);
+				if (now.exit && !now.flush)
+				{
+					if (recording.active())
+						end_file(recording.stop(), false);
+					break;
+				}
+				if (now.finish)
+					finish_recording(now);
+				else
+				{
+					pump_video();
+					if (config.background || recording.active())
+					{
+						encode_frames(false);
+						encode_sound(now.sound);
+					}
+					else
+						waiting.clear();
+				}
+				if (now.save)
 					save_recent();
-				if (recording.active() && clock::now() >= record_deadline)
-					finish_recording();
+				if (now.exit)
+					break;
 				if (state.dropped != dropped.load() && clock::now() - last_publish >= std::chrono::seconds(1))
 					notify();
 			}
-			finish_recording();
-			// The player asked for a clip just before the game closed.
-			if (save_asked)
-				save_recent();
 		}
 		// The files still open once the recorder ended or failed.
 		void finish_files()
@@ -332,7 +383,8 @@ namespace pbd::clips
 			{
 				platform.start();
 				open_encoders();
-				record_until_stopped();
+				if (state.available)
+					record_until_stopped();
 			}
 			catch (...)
 			{
@@ -350,9 +402,20 @@ namespace pbd::clips
 			notify();
 			sound.close();
 		}
+		void run_worker()
+		{
+			if (!pbd::try_optional([this]
+					{
+						run();
+					}))
+				accepting = false;
+			saver.reset();
+			finished.set_value();
+		}
 	};
 
-	recorder::recorder(options config, std::function<void(status)> publish) : m(std::make_unique<impl>(std::move(config), std::move(publish)))
+	recorder::recorder(options config, std::function<void(status)> publish)
+		: m(std::make_shared<impl>(std::move(config), std::move(publish))), worker(&impl::run_worker, m)
 	{
 		use_internal_audio = true;
 		use_internal_video = true;
@@ -379,6 +442,15 @@ namespace pbd::clips
 	{
 		std::lock_guard lock(m->mutex);
 		m->toggle_asked = !m->toggle_asked;
+		m->requested_us = m->after_frame_us;
+		m->wake.notify_one();
+	}
+	void recorder::set_recording(bool on)
+	{
+		std::lock_guard lock(m->mutex);
+		m->recording_asked = on;
+		m->toggle_asked = false;
+		m->requested_us = m->after_frame_us;
 		m->wake.notify_one();
 	}
 	// Every presented frame is wanted while the buffer or a recording runs. A frame still waiting for the encoder
@@ -398,12 +470,17 @@ namespace pbd::clips
 		}
 		// The encoder thread never encodes while holding this lock, so the frame-copy thread waits only for a queue swap.
 		std::lock_guard lock(m->mutex);
-		if (m->frames.size() >= impl::queued_frames)
+		if (!m->accepting || m->stopping)
+			return false;
+		if (m->frames.size() >= impl::queued_frames || !pbd::try_optional([&]
+			{
+				m->frames.emplace_back(timestamp_ms, pitch, width, height, pixel_format, std::move(frame));
+			}))
 		{
 			++m->dropped;
 			return false;
 		}
-		m->frames.emplace_back(timestamp_ms, pitch, width, height, pixel_format, std::move(frame));
+		m->after_frame_us = static_cast<std::int64_t>(timestamp_ms) * 1000 + 1;
 		m->wake.notify_one();
 		return true;
 	}
@@ -420,7 +497,10 @@ namespace pbd::clips
 		}
 		if (!buf || !count || count > 4096 || !channels || channels > 8)
 			return false;
-		if (!m->heard.offer({timestamp_us, count, channels, std::vector<u8>(buf, buf + count * channels * sizeof(float))}, m->mutex))
+		if (!m->heard.copy_samples(count, [&]
+			{
+				return sound_block{timestamp_us, count, channels, std::vector<u8>(buf, buf + count * channels * sizeof(float))};
+			}))
 		{
 			++m->dropped;
 			return false;
@@ -428,17 +508,30 @@ namespace pbd::clips
 		m->wake.notify_one();
 		return true;
 	}
-	void recorder::stop(bool)
+	void recorder::readback_unavailable()
 	{
-		if (!m || !m->worker.joinable())
+		std::lock_guard lock(m->mutex);
+		m->stopping = true;
+		m->accepting = false;
+		m->wake.notify_one();
+	}
+	void recorder::stop(bool flush)
+	{
+		if (!worker.joinable())
 			return;
 		{
 			std::lock_guard lock(m->mutex);
 			m->stopping = true;
+			m->flush = flush;
 			m->accepting = false;
 		}
 		m->wake.notify_one();
-		m->worker.join();
+		// The recorder owns the saver callbacks, audio track and encoder. Keep them together if storage
+		// stalls. Until the trailer and close succeed the writer has only a .part or unfinished file.
+		if (m->finished.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready)
+			worker.join();
+		else
+			worker.detach();
 	}
 	void recorder::pause(bool)
 	{

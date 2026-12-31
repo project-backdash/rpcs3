@@ -1,5 +1,7 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-27.
 #include "Emu/Audio/Cubeb/CubebBackend.h"
 
+#include "Emu/Audio/AudioOutput.h"
 #include <algorithm>
 #include <cstdarg>
 #include "util/logs.hpp"
@@ -108,7 +110,7 @@ bool CubebBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSize
 	}
 
 	Close();
-	std::lock_guard lock{m_cb_mutex};
+	std::unique_lock lock{m_cb_mutex};
 
 	const bool use_default_device = dev_id.empty() || dev_id == audio_device_enumerator::DEFAULT_DEV_ID;
 	// WASAPI can follow the Windows output without rebuilding the guest audio buffers.
@@ -190,10 +192,12 @@ bool CubebBackend::Open(std::string_view dev_id, AudioFreq freq, AudioSampleSize
 		Cubeb.notice("Default output follows Windows device changes inside WASAPI");
 	}
 
-	if (int err = cubeb_stream_start(m_stream))
+	if (!audio_output::started(cubeb_stream_start(m_stream), lock, [this](int err)
 	{
 		Cubeb.error("cubeb_stream_start() failed: %i", err);
 		Close();
+	}))
+	{
 		return false;
 	}
 

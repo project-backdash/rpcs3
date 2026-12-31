@@ -1,9 +1,26 @@
 #include "Emu/PBD/core/session/pbd_setup_capture_record.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <utility>
 
 namespace pbd::setup_capture
 {
+	boundary_result confirm(std::uint32_t cia, std::uint32_t lr) noexcept
+	{
+		if (!held_at_boundary(cia, lr))
+			return {};
+		const auto at_boundary = detail::shared.at_boundary_check.load(std::memory_order_acquire);
+		if (!at_boundary)
+			return {true, {}};
+		boundary_result result;
+		if (!try_optional([&]
+				{
+					result = at_boundary(cia, lr);
+				}))
+			return {false, std::string{}};
+		return result;
+	}
+
 	pbd::json::json_value save_record(const retry_budget& attempts, std::string_view open_hle, std::string_view status)
 	{
 		using pbd::json::json_value;

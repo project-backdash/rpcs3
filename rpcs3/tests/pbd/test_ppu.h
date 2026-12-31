@@ -15,12 +15,17 @@ namespace cpu_counter
 namespace pbd::test
 {
 	// A PPU that never starts. Its constructor asks the id manager for the thread's id, and no manager made this one.
-	inline std::unique_ptr<ppu_thread> make_ppu(const char* name)
+	inline std::unique_ptr<ppu_thread> make_ppu(const char* name, u32 id = ppu_thread::id_base)
 	{
-		const u32 previous = std::exchange(id_manager::g_id, u32{ppu_thread::id_base});
-		auto made = std::make_unique<ppu_thread>(ppu_thread_params{}, name, 100);
-		id_manager::g_id = previous;
-		return made;
+		struct restore_id
+		{
+			u32 previous;
+			~restore_id()
+			{
+				id_manager::g_id = previous;
+			}
+		} saved{std::exchange(id_manager::g_id, id)};
+		return std::make_unique<ppu_thread>(ppu_thread_params{}, name, 100);
 	}
 
 	// Makes such a PPU look like a guest thread that runs on this one: it holds its share of the memory lock and no

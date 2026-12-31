@@ -38,14 +38,21 @@ namespace rsx
 			std::array<viewer::pointer_rectangle, 12> areas{};
 			u32 area_count = 0;
 
-			void area(f32 x, f32 y, f32 w, f32 h, u32 row)
+			// A control's pointer target, where the layer that draws it is placed.
+			void area(const layer& drawn, f32 x, f32 y, f32 w, f32 h, u32 row)
 			{
+				const auto& at = drawn.placed();
+				x = at.x(x);
+				y = at.y(y);
+				w *= at.scale;
+				h *= at.scale;
 				if (area_count < areas.size())
 					areas[area_count++] = {static_cast<s32>(std::lround(x)), static_cast<s32>(std::lround(y)), static_cast<s32>(std::lround(w)), static_cast<s32>(std::lround(h)), row};
 			}
 
 			void replay_history(layer& hud) const
 			{
+				hud.fit_across(pbd::overlay_canvas::history_line);
 				// The attack buttons as the viewer's own controller shows them.
 				const auto faces = face_diamond_for(pbd::controllers::read_display());
 				for (usz side = 0; side < 2; side++)
@@ -68,9 +75,11 @@ namespace rsx
 			{
 				if (!view.frame_panel || !view.fighting || view.fast)
 					return;
+				hud.fit_across(pbd::overlay_canvas::readout_line);
+				const auto picture = pbd::display_shape::requested();
 				for (usz side = 0; side < 2; ++side)
 				{
-					const auto placed = pbd::practice::place_panels(side, view.history_shown[side], false, true, pbd::practice::replay_panels_bottom);
+					const auto placed = pbd::practice::place_panels(side, view.history_shown[side], false, true, pbd::practice::replay_bottom(picture), picture);
 					const auto lines = pbd::practice::frame_data_text(view.fighters[side]);
 					pbd_panel(hud, type.caption, *placed.frame_data, lines);
 				}
@@ -84,11 +93,12 @@ namespace rsx
 				// Take-control tag above the controlled side's history: crimson while you control it, slate while armed.
 				const bool right_side = view.port == 2;
 				const bool active = view.takeover == pbd::replay_takeover::phase::controlling;
-				const f32 anchor = right_side ? 1252.f : 34.f;
+				hud.fit_across(pbd::overlay_canvas::history_line);
+				const f32 anchor = right_side ? 1252.f : 34.f, top = pbd::practice::control_tag_top(pbd::display_shape::requested());
 				const auto text = utf8_to_u32string(badge);
-				const f32 w = pbd_ui::tag(hud, type.caption, active ? crimson : rgb(0x2A3134, .82f), active ? white : text_1, anchor, right_side, 124.f, text);
+				const f32 w = pbd_ui::tag(hud, type.caption, active ? crimson : rgb(0x2A3134, .82f), active ? white : text_1, anchor, right_side, top, text);
 				if (!active)
-					outline(hud, rgb(0xAEBDBD, .6f), right_side ? anchor - w : anchor, 124.f, w, 20.f);
+					outline(hud, rgb(0xAEBDBD, .6f), right_side ? anchor - w : anchor, top, w, 20.f);
 			}
 
 			void replay_playback(layer& hud, bool paused_mark) const
@@ -96,11 +106,13 @@ namespace rsx
 				if (view.fast)
 				{
 					// Fast-forward: a top-centre band in place of the playback controls.
+					hud.fit_across(pbd::overlay_canvas::watch_line);
 					message_band(hud, type.caption, utf8_to_u32string(viewer::status_line(view)));
 				}
 				else if (view.paused && paused_mark)
 				{
 					// Paused mark, bottom centre: two bars on a translucent square.
+					hud.fit_across(pbd::overlay_canvas::readout_line);
 					hud.rect(layer::b_under, rgb(0x0B0304, .55f), 618.f, 584.f, 44.f, 44.f);
 					hud.rect(layer::b_bars, white, 630.f, 596.f, 6.f, 20.f);
 					hud.rect(layer::b_bars, white, 644.f, 596.f, 6.f, 20.f);
@@ -129,7 +141,7 @@ namespace rsx
 				{
 					const f32 top = y + options_top + 30.f * i;
 					option_bar(menu, type.label, x + 1.f, top, w - 2.f, utf8_to_u32string(layout.rows[i].label), i == layout.focus);
-					area(x + 1.f, top, w - 2.f, 28.f, i);
+					area(menu, x + 1.f, top, w - 2.f, 28.f, i);
 				}
 			}
 
@@ -161,7 +173,7 @@ namespace rsx
 						const color4f ink = row.value_tone == viewer::tone::default_value ? aqua : text_1;
 						menu.text(type.label, ink, value_centre - text_width(type.label, value) / 2.f, baseline(type.label, top + 14.f), value);
 					}
-					area(x + 12.f, top, w - 24.f, 28.f, choice);
+					area(menu, x + 12.f, top, w - 24.f, 28.f, choice);
 				}
 			}
 
@@ -180,18 +192,18 @@ namespace rsx
 				return readout_x;
 			}
 
-			void replay_chrome(layer& chrome)
+			void replay_chrome(layer& chrome, const viewer::menu_view& layout)
 			{
 				// Control bar on the bottom scrim, the help line above it, and the replay readout (or the leave countdown) at the right.
 				bar_scrim(chrome);
-				help_line(chrome, atlas, type, viewer::help_line(view));
+				help_line(chrome, atlas, type, viewer::help_line(view, layout));
 				const f32 readout_x = replay_readout(chrome, false);
-				const auto bar = viewer::prompts(view);
+				const auto bar = viewer::prompts(view, layout);
 				prompt_bar(chrome, atlas, type.caption, control_bar::left, control_bar::centre, readout_x - 26.f,
 					std::span(bar.items).first(bar.count), [&](usz i, f32 at, f32 width)
 					{
 						if (bar.items[i].pointer != viewer::pointer_none)
-							area(at, control_bar::centre - 12.f, width, 24.f, bar.items[i].pointer);
+							area(chrome, at, control_bar::centre - 12.f, width, 24.f, bar.items[i].pointer);
 					});
 			}
 
@@ -201,8 +213,12 @@ namespace rsx
 				namespace hud_view = pbd::watch_view;
 				const bool broadcast = pbd::spectator::broadcast_active(static_cast<u64>(Emu.GetEmulationIdentifier()));
 				const auto shown = hud_view::effective(hud_view::current(), hud_view::applies(true, false, broadcast));
-				const auto parts = viewer::parts(view, shown, snap.leave_hold_ms != 0);
+				const auto layout = viewer::menu_layout(view);
+				const auto parts = viewer::parts(view, layout, shown, snap.leave_hold_ms != 0);
 				layer hud, menu, chrome;
+				hud.fit_across(pbd::overlay_canvas::head_line);
+				menu.fit_across(pbd::overlay_canvas::menu_line);
+				chrome.fit_across(pbd::overlay_canvas::foot_line);
 				if (parts.strip)
 					pbd_ui::score_strip::draw(hud, view.strip);
 				if (parts.history)
@@ -212,19 +228,18 @@ namespace rsx
 				}
 				replay_badge(hud);
 				replay_playback(hud, parts.paused);
-				const auto layout = viewer::menu_layout(view);
 				if (layout.kind != viewer::menu_view::shape::none)
-					menu.rect(layer::b_under, rgb(0x000000, .55f), 0.f, 0.f, overlay::virtual_width, overlay::virtual_height);
+					menu.shade(layer::b_under, rgb(0x000000, .55f));
 				if (layout.kind == viewer::menu_view::shape::dialog)
 					replay_dialog(menu, layout);
 				else if (layout.kind == viewer::menu_view::shape::list)
 					replay_list(menu, layout);
 				if (parts.bar)
-					replay_chrome(chrome);
+					replay_chrome(chrome, layout);
 				else
 				{
 					if (parts.help)
-						help_line(chrome, atlas, type, viewer::help_line(view));
+						help_line(chrome, atlas, type, viewer::help_line(view, layout));
 					if (parts.leave)
 						replay_readout(chrome, true);
 				}
@@ -248,7 +263,7 @@ namespace rsx
 			if (!snap.generation || snap.end_reason)
 				return compiled;
 			static const fonts type = preload_fonts();
-			replay_drawing draw{snap, view, type, atlas_ref::pick(m_output_scale, pbd_xbox_glyphs())};
+			replay_drawing draw{snap, view, type, atlas_ref::pick(m_output_scale * fitted_scale(), pbd_xbox_glyphs())};
 			draw.replay_hud(compiled);
 			return compiled;
 		}

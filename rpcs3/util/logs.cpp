@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "util/logs.hpp"
 #include "Utilities/File.h"
 #include "Emu/PBD/core/session/pbd_diagnostic_file.h"
@@ -140,7 +141,7 @@ namespace logs
 		uchar m_zout[65536]{};
 
 		// Write buffered logs immediately
-		bool flush(u64 bufv);
+		bool flush();
 
 	public:
 		file_writer(const std::string& name, u64 max_size);
@@ -472,48 +473,56 @@ void logs::message::broadcast(const char* fmt, const fmt_type_info* sup, ...) co
 	std::string& text = tls_destroyed ? local_text : tls.text;
 	std::vector<u64>& args = tls_destroyed ? local_args : tls.args;
 
-	static constexpr fmt_type_info empty_sup{};
-
-	usz args_count = 0;
-	for (auto v = sup; v && v->fmt_string; v++)
-		args_count++;
-
-	text.clear();
-	args.resize(args_count);
-
-	va_list c_args;
-	va_start(c_args, sup);
-	for (u64& arg : args)
-		arg = va_arg(c_args, u64);
-	va_end(c_args);
-	fmt::raw_append(text, fmt, sup ? sup : &empty_sup, args.data());
-	std::string prefix = g_tls_log_prefix();
-
-	// Get first (main) listener
-	listener* lis = get_logger();
-
-	if (!g_init)
+	// Every log call is made as if it cannot fail: from destructors, noexcept functions and catch handlers. A line that
+	// cannot be built or kept for lack of memory is lost.
+	try
 	{
-		std::lock_guard lock(g_mutex);
+		static constexpr fmt_type_info empty_sup{};
+
+		usz args_count = 0;
+		for (auto v = sup; v && v->fmt_string; v++)
+			args_count++;
+
+		text.clear();
+		args.resize(args_count);
+
+		va_list c_args;
+		va_start(c_args, sup);
+		for (u64& arg : args)
+			arg = va_arg(c_args, u64);
+		va_end(c_args);
+		fmt::raw_append(text, fmt, sup ? sup : &empty_sup, args.data());
+		std::string prefix = g_tls_log_prefix();
+
+		// Get first (main) listener
+		listener* lis = get_logger();
 
 		if (!g_init)
 		{
-			while (lis)
-			{
-				lis->log(stamp, *this, prefix, text);
-				lis = lis->m_next;
-			}
+			std::lock_guard lock(g_mutex);
 
-			// Store message additionally
-			get_logger()->messages.emplace_back(stored_message{*this, stamp, std::move(prefix), text});
+			if (!g_init)
+			{
+				while (lis)
+				{
+					lis->log(stamp, *this, prefix, text);
+					lis = lis->m_next;
+				}
+
+				// Store message additionally
+				get_logger()->messages.emplace_back(stored_message{*this, stamp, std::move(prefix), text});
+			}
+		}
+
+		// Send message to all listeners
+		while (lis)
+		{
+			lis->log(stamp, *this, prefix, text);
+			lis = lis->m_next;
 		}
 	}
-
-	// Send message to all listeners
-	while (lis)
+	catch (const std::exception&)
 	{
-		lis->log(stamp, *this, prefix, text);
-		lis = lis->m_next;
 	}
 
 	// Notify end operation
@@ -582,7 +591,7 @@ logs::file_writer::file_writer(const std::string& name, u64 max_size)
 				continue;
 			}
 
-			if (!flush(bufv))
+			if (!flush())
 			{
 				if (m_out == umax)
 				{
@@ -639,9 +648,13 @@ logs::file_writer::~file_writer()
 #endif
 }
 
-bool logs::file_writer::flush(u64 bufv)
+bool logs::file_writer::flush()
 {
 	std::lock_guard lock(m_m);
+	// Another flush may have advanced both cursors while this caller was queued.
+	const u64 bufv = m_buf;
+	if (bufv % s_log_size)
+		return false;
 
 	const u64 read_pos = m_out;
 	const u64 out_index = read_pos % s_log_size;
@@ -716,10 +729,11 @@ void logs::file_writer::log(const char* text, usz size)
 
 		if (!pos) [[unlikely]]
 		{
-			if (m_out >= m_max_size || (!m_fout && !m_fout2))
 			{
-				// Logging is inactive
-				return;
+				// A concurrent flush or sync can disable either output.
+				reader_lock lock(m_m);
+				if (m_out >= m_max_size || (!m_fout && !m_fout2))
+					return;
 			}
 
 			if ((bufv % s_log_size) + size >= s_log_size || bufv % s_log_size)
@@ -735,7 +749,7 @@ void logs::file_writer::log(const char* text, usz size)
 			else
 			{
 				// Queue is full, need to write out
-				flush(bufv);
+				flush();
 			}
 
 			continue;

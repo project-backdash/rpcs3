@@ -9,8 +9,7 @@ namespace pbd::replay_switches
 {
 	inline constexpr std::string_view opt_in = "PBD_TEST_REPLAY_DIAGNOSTICS";
 
-	// The replay refusal list: a replay never starts with any of these set. PBD_TEST_REPLAY_V2_DIRECT_GAME supplies the
-	// file and is not refused.
+	// PBD_TEST_REPLAY_V2_DIRECT_GAME supplies the recording itself, so it stays outside this list.
 	inline constexpr std::array<std::string_view, 11> refused{
 		"PBD_TEST_ANCHOR_PASTE",
 		"PBD_ANCHOR_DUMP",

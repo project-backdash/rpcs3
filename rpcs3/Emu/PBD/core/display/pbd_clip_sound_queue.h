@@ -1,9 +1,12 @@
 #pragma once
 
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -18,50 +21,56 @@ namespace pbd::clips
 		std::uint32_t lost = 0;          // samples of the game's sound missing right before this block
 	};
 
-	// The game's sound on its way to the encoder thread. The audio thread never waits: a block it cannot hand over because
-	// the lock is taken goes along with the next one. Blocks are dropped only when the encoder is far behind, and the next
-	// block then says how much is missing, so that it still lands where it was heard.
+	// One sound producer and one encoder. Stop closes the same cursor that publishes a block,
+	// so it can collect every accepted block without waiting for another callback.
 	class sound_queue
 	{
-		static constexpr std::size_t limit = 32;
-		std::deque<sound_block> m_held; // the audio thread's own
-		std::uint32_t m_lost = 0;       // the audio thread's own
-		std::deque<sound_block> m_ready;
+		static constexpr unsigned limit = 64;
+		static constexpr unsigned closed = 1u << 31;
+		std::array<sound_block, limit> blocks;
+		std::atomic<unsigned> head{0}, tail{0};
+		std::uint32_t lost = 0; // producer only
 
 	public:
-		// For the audio thread; `mutex` guards ready() and take(). False when the block was dropped.
-		template <class Mutex>
-		bool offer(sound_block block, Mutex& mutex)
+		template <class Copy>
+		bool copy_samples(std::uint32_t samples, Copy copy) noexcept
 		{
-			const bool room = m_held.size() < limit;
-			if (room)
-			{
-				block.lost = std::exchange(m_lost, 0);
-				m_held.push_back(std::move(block));
-			}
-			else
-				m_lost += block.samples;
-			if (const std::unique_lock lock(mutex, std::try_to_lock); lock)
-			{
-				for (; !m_held.empty() && m_ready.size() < limit; m_held.pop_front())
-					m_ready.push_back(std::move(m_held.front()));
-			}
-			return room;
+			bool accepted = false;
+			if (!try_optional([&] { accepted = offer(copy()); }))
+				lost += samples;
+			return accepted;
 		}
-		// For the audio thread, when nobody records: what it still holds belongs to the past.
+
+		bool offer(sound_block block)
+		{
+			auto end = tail.load();
+			if (end & closed)
+				return false;
+			if (((end - head.load()) & ~closed) == limit)
+			{
+				lost += block.samples;
+				return false;
+			}
+			block.lost = std::exchange(lost, 0);
+			blocks[end % limit] = std::move(block);
+			return tail.compare_exchange_strong(end, (end + 1) & ~closed);
+		}
 		void forget()
 		{
-			m_held.clear();
-			m_lost = 0;
+			lost = 0;
 		}
-		// For the encoder thread, with the lock held.
 		bool ready() const
 		{
-			return !m_ready.empty();
+			return head.load() != (tail.load() & ~closed);
 		}
-		std::deque<sound_block> take()
+		std::deque<sound_block> take(bool accepting = true)
 		{
-			return std::exchange(m_ready, {});
+			const auto end = (accepting ? tail.fetch_and(~closed) : tail.fetch_or(closed)) & ~closed;
+			std::deque<sound_block> result;
+			for (auto i = head.load(); i != end; i = (i + 1) & ~closed)
+				result.push_back(std::move(blocks[i % limit]));
+			head.store(end);
+			return result;
 		}
 	};
 } // namespace pbd::clips

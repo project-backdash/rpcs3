@@ -1,6 +1,7 @@
 #include "Emu/PBD/core/display/pbd_game_host_screen_policy.h"
 
 #include <algorithm>
+#include <bit>
 
 namespace pbd::game_host
 {
@@ -135,10 +136,11 @@ namespace pbd::game_host
 		return std::max({(colour >> 16) & 0xff, (colour >> 8) & 0xff, colour & 0xff}) >= 48;
 	}
 
-	bool screen_confirmed(const screen_sample& sample, const screen_sample* launcher)
+	// The points that show the game, in the reading that has more of them.
+	static std::uint32_t matching_points(const screen_sample& sample, const screen_sample* launcher)
 	{
 		if (!sample.framed)
-			return false;
+			return 0;
 		std::uint32_t unscaled = 0, stretched = 0;
 		for (std::uint32_t i = 0; i < screen_points; ++i)
 		{
@@ -148,7 +150,20 @@ namespace pbd::game_host
 			unscaled += counts && colour_near(sample.screen[i], colour, screen_match);
 			stretched += counts && sample.scaled && colour_near(sample.stretched[i], colour, screen_match);
 		}
-		return unscaled >= enough_to_show || stretched >= enough_to_show;
+		return std::max(unscaled, stretched);
+	}
+
+	std::string describe_sample(const screen_sample& sample, const screen_sample* launcher)
+	{
+		const auto usable = std::to_string(std::popcount(sample.usable)) + " of " + std::to_string(screen_points) + " points usable, ";
+		if (!sample.framed)
+			return usable + "no frame to compare";
+		return usable + std::to_string(matching_points(sample, launcher)) + " show the game" + (sample.scaled ? " (scaled)" : "");
+	}
+
+	bool screen_confirmed(const screen_sample& sample, const screen_sample* launcher)
+	{
+		return matching_points(sample, launcher) >= enough_to_show;
 	}
 
 	screen_verdict judge_screen(const screen_sample* launcher, const screen_sample& first, const screen_sample& latest,

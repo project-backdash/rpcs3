@@ -152,7 +152,7 @@ namespace pbd::game_host
 				PostMessageW(child, control_message, request.token, static_cast<LPARAM>(control::close));
 			return;
 		}
-		post_key(message, key, value, modifiers());
+		post_key(message, key, value, held);
 	}
 	// One key for the game as a Qt key event, from the window's messages or from the raw keyboard thread.
 	void windows_host::post_key(UINT message, WPARAM key, LPARAM value, Qt::KeyboardModifiers mods)

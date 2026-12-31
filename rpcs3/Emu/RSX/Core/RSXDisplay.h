@@ -1,12 +1,15 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
 #include <util/types.hpp>
 #include <util/logs.hpp>
+#include <atomic>
 #include <deque>
 #include <unordered_map>
 #include "Emu/PBD/core/display/pbd_black_probe.h"
 #include "Emu/PBD/core/rollback/pbd_frame_tags.h"
 
+enum class thread_state : u32;
 template <typename T>
 class named_thread;
 
@@ -73,6 +76,13 @@ namespace rsx
 	{
 		bool skip_current_frame = false;
 		s32 skip_frame_ctr = 0;
+
+		void advance(s32 draw, s32 skip, bool withheld)
+		{
+			if (++skip_frame_ctr >= draw)
+				skip_frame_ctr = -skip;
+			skip_current_frame = withheld || skip_frame_ctr < 0;
+		}
 	};
 
 	struct frame_time_t
@@ -82,6 +92,38 @@ namespace rsx
 		u64 tsc;
 	};
 
+	// The producer stores the marker before publishing the count. A CALL can put GET at zero,
+	// so even the first slot must be visible before its low word is compared.
+	inline u64 correction_marker(const auto& pacing, u32 read)
+	{
+		if (read == pacing.marker_write.load(std::memory_order_acquire))
+			return 0;
+		return pacing.markers[read % pacing.markers.size()].load(std::memory_order_acquire);
+	}
+
+	// A vblank poll owns no frame. Only the flip that passes this gate consumes the queued buffer.
+	// With a frame limit of its own (fast playback, a watch catching up) a flip already waiting for its vblank goes out too.
+	inline bool defer_flip(bool by_vblank, bool vsync, u64 current, u64& first, u64& notifications)
+	{
+		if (!by_vblank)
+		{
+			// A rate change may release several queued flips together.
+			if (!notifications)
+				notifications = 1;
+			first = umax;
+			return false;
+		}
+		if (first == umax)
+		{
+			first = current;
+			notifications = 1;
+		}
+		if (vsync && first == current)
+			return true;
+		first = umax;
+		return false;
+	}
+
 	struct display_flip_info_t
 	{
 		struct queued_buffer
@@ -89,6 +131,7 @@ namespace rsx
 			u32 buffer;
 			pbd::frame_presentation::frame_tag_queue::record pbd_token;
 			pbd::black_probe::tag pbd_probe;
+			bool skip;
 		};
 		std::deque<queued_buffer> buffer_queue;
 		pbd::frame_presentation::frame_tag_queue::record pbd_token{};
@@ -103,9 +146,9 @@ namespace rsx
 		bool in_progress;
 		frame_statistics_t stats;
 
-		inline void push(u32 _buffer, const pbd::frame_presentation::frame_tag_queue::record& token = {})
+		inline void push(queued_buffer entry)
 		{
-			buffer_queue.push_back({_buffer, token});
+			buffer_queue.push_back(entry);
 		}
 
 		inline bool pop(u32 _buffer)
@@ -129,6 +172,7 @@ namespace rsx
 					pbd_boundary = pbd_token.boundary;
 					pbd_live = pbd_token.live;
 					pbd_probe = index.pbd_probe;
+					skip_frame = index.skip;
 					return true;
 				}
 			} while (!buffer_queue.empty());

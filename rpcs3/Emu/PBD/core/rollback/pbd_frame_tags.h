@@ -86,12 +86,14 @@ namespace pbd::frame_presentation
 		std::mutex mutex;
 		std::deque<record> pending;
 		std::unordered_map<std::uint32_t, std::uint32_t> written, executed;
-		bool armed = false, aligned = false;
+		bool armed = false, aligned = false, disabled = false;
 		std::uint64_t produced = 0, consumed = 0, faults = 0, unaligned = 0, overwrites = 0;
 		static constexpr std::uint64_t max_unaligned = 8;
 		// Savestate-era commands are few (at most one flip sequence was in flight at the save).
 		// A head that keeps failing to align is a fault, not an indefinitely silent wait.
 		void note_unaligned() noexcept;
+		void disable() noexcept;
+		bool bind_generation(const record& tag, std::uint32_t address, bool jumped) noexcept;
 
 	public:
 		struct counters
@@ -100,15 +102,16 @@ namespace pbd::frame_presentation
 			bool aligned;
 		};
 		record push_record(std::uint32_t buffer, std::uint64_t context, std::uint32_t boundary = ~std::uint32_t{0}, bool live = false,
-			const record* identity = nullptr);
+			const record* identity = nullptr) noexcept;
 		void push(std::uint32_t buffer, std::uint64_t context)
 		{
 			push_record(buffer, context);
 		}
 		// Legacy pop (no command address): positional pairing only.
 		record pop_record(std::uint32_t buffer);
-		// Pop at the DRIVER_QUEUE header the RSX is executing; `chain` reports whether `to` is the record's write
-		// pointer or one segment-switch jump past it.
+
+	private:
+		// Caller holds mutex across inspection and retirement of pending records.
 		bool ambiguous_command(record& tag, std::uint32_t address, auto& chain)
 		{
 			for (std::size_t i = 1; i < pending.size(); i++)
@@ -128,12 +131,17 @@ namespace pbd::frame_presentation
 			return false;
 		}
 
+	public:
+		// Pop at the DRIVER_QUEUE header the RSX is executing; `chain` reports whether `to` is the record's write
+		// pointer or one segment-switch jump past it.
 		template <typename Chain>
 		record pop_command(std::uint32_t buffer, std::uint32_t address, Chain&& chain)
 		{
 			std::lock_guard lock(mutex);
 			record failed{buffer};
 			failed.fifo_address = address;
+			if (disabled)
+				return failed;
 			if (address == no_address)
 			{
 				// A forced frame end is never a registered command: before alignment it is a savestate-era flip, after
@@ -147,7 +155,8 @@ namespace pbd::frame_presentation
 			}
 			// Counted only for commands bound to a record, so that a command resumed
 			// from a savestate never shifts the per-address generation.
-			const std::uint32_t generation = executed[address] + 1;
+			const auto previous = executed.find(address);
+			const std::uint32_t generation = previous == executed.end() ? 1 : previous->second + 1;
 			if (pending.empty())
 			{
 				// Before the first bound command, a command resumed from a
@@ -177,19 +186,13 @@ namespace pbd::frame_presentation
 			}
 			pending.pop_front();
 			consumed++;
-			executed[address] = generation;
 			tag.fifo_address = address;
 			tag.fifo_generation = generation;
 			tag.chain_words = walked < 0 ? 0 : static_cast<std::uint32_t>(walked);
-			if (walked > 0)
-			{
-				// The registration produced its command further along the chain:
-				// count the write at the address where it actually lies.
-				if (auto found = written.find(tag.entry_current); found != written.end() && !--found->second)
-					written.erase(found);
-				written[address]++;
-			}
-			const bool generation_ok = walked < 0 || written[address] == generation;
+			if (!bind_generation(tag, address, walked > 0))
+				return failed;
+			const auto found = written.find(address);
+			const bool generation_ok = walked < 0 || (found != written.end() && found->second == generation);
 			if (walked < 0 || tag.buffer != buffer || !generation_ok)
 			{
 				faults++;

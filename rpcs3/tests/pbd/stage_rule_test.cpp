@@ -4,6 +4,8 @@
 #include "Emu/PBD/core/session/pbd_setup_digest.h"
 #include "Emu/PBD/core/match/pbd_stage_names.h"
 
+#include <string_view>
+
 using pbd::test::check;
 
 PBD_TEST(PbdStageRule, OnlyStagesTheGameHasAreLoadable)
@@ -62,9 +64,10 @@ PBD_TEST(PbdStageRule, OnlyTheStageListBitOfTheSaveIsSet)
 	{
 		++writes;
 	};
-	check(open_stages(done, read_only, write) && !writes, "a byte that has the bit is neither written nor refused");
-	check(!open_stages(good, read_only, write) && !writes, "a byte that lacks it must be writable");
-	check(open_stages(
+	check(!open_stages(done, read_only, write) && !writes, "a byte that has the bit is neither written nor refused");
+	const auto* reason = open_stages(good, read_only, write);
+	check(reason && std::string_view(reason) == "the stage list byte is not writable" && !writes);
+	check(!open_stages(
 			  good,
 			  []
 			  {
@@ -86,4 +89,12 @@ PBD_TEST(PbdStageRule, OnlyTheStageListBitOfTheSaveIsSet)
 	auto unset = good;
 	unset.pointer = 0;
 	check(!stage_list_value(unset), "an unset pointer is refused");
+	const auto refused = [&](const observation& seen, std::string_view expected)
+	{
+		const auto* detail = open_stages(seen, read_only, write);
+		check(detail && detail == expected && writes == 1);
+	};
+	refused(another, "the executable was not verified");
+	refused(moved, "the save object address differs");
+	refused(elsewhere, "the stage list pointer differs");
 }

@@ -1,4 +1,6 @@
 #include "stdafx.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+#include "Emu/PBD/emulator/match/pbd_spectator_boundary_steps.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
@@ -67,35 +69,43 @@ bool pbd::session_runtime::tick_dispatch::adapt_frame_clock()
 bool pbd::session_runtime::tick_dispatch::read_boundary_input(bool soft_mode, bool& round_reset)
 {
 	row.entry_r1 = ppu.gpr[1];
+	const u32 expected_counter = engine.start.input_counter + index + static_cast<u32>(engine.carried.consumer_offset);
 	row.before_read = read_word(counter_address, row.before_counter);
 	if (!row.before_read)
 	{
-		fail("entry_consumer_mismatch");
-		return true;
+		// Presentation and recording still need a number. It is an estimate, never evidence of a reset or a missed input.
+		row.before_counter = expected_counter;
+		row.counter_gap = engine.carried.consumer_unread = true;
+		pbd_session_log.warning("Input counter unread at boundary %u on entry.", index);
 	}
-	const u32 expected_counter = engine.start.input_counter + index + static_cast<u32>(engine.carried.consumer_offset);
-	if (row.before_counter != expected_counter)
+	else if (std::exchange(engine.carried.consumer_unread, false))
+		engine.carried.consumer_offset = pbd::session_start::counter_offset(row.before_counter, engine.start.input_counter, index);
+	else if (row.before_counter != expected_counter)
 	{
 		if (engine.round_lifecycle && row.before_counter == 0 && index > 0)
 		{
 			// The game starts its input counter again at a phase change (K.O., round end, round start). The index, which
 			// both PCs share, goes on; only the counter that is expected here changes.
-			engine.carried.consumer_offset = -static_cast<s32>(engine.start.input_counter + index);
+			engine.carried.consumer_offset = pbd::session_start::counter_offset(0, engine.start.input_counter, index);
 			round_reset = true;
 		}
 		else if (engine.session.enabled && index > 0 && !engine.rows.match_at(index))
 		{
 			// In a menu the counter also starts again at a screen change, and not always at 0.
-			engine.carried.consumer_offset += static_cast<s32>(row.before_counter) - static_cast<s32>(expected_counter);
+			engine.carried.consumer_offset = pbd::session_start::counter_offset(row.before_counter, engine.start.input_counter, index);
 			round_reset = true;
 		}
-		else if (pbd::session_start::entry_counter_recovery(match.peer.enabled, soft_mode, index > 0))
+		else if (engine.direct_match.enabled() || spectator.channel || (soft_mode && index > 0) ||
+				 (match.peer.enabled && (engine.session.enabled || index > 0)))
 		{
 			// The counter was set back or jumped between two boundaries (round end, cut-scene).
 			engine.carried.consumer_offset =
 				pbd::session_start::counter_offset(row.before_counter, engine.start.input_counter, index);
 			round_reset = true;
-			soft_fail("entry_consumer_mismatch");
+			if (!spectator.channel)
+				soft_fail("entry_consumer_mismatch");
+			else
+				pbd_session_log.warning("Spectator: input counter changed at boundary %u to %u.", index, row.before_counter);
 		}
 		else
 		{
@@ -117,7 +127,7 @@ bool pbd::session_runtime::tick_dispatch::verify_boundary_scene(bool scene_read,
 	if (engine.session.start_skip)
 	{
 		row.start_phase.scene = scene_now[0];
-		row.start_phase.verified = scene_read && read_word(game_address::pending_phase, row.start_phase.pending);
+		row.start_phase.verified = scene_read && match_view.read_pending_phase(row.start_phase.pending);
 	}
 	if (!scene_read || (!engine.session.enabled && !scene_allowed(engine.start, scene_now[0],
 													   scene_now[1], engine.round_lifecycle)))
@@ -151,14 +161,19 @@ bool pbd::session_runtime::tick_dispatch::advance_native_match()
 			finish(match_ended);
 			return true;
 		}
+		// The direct resource initializer runs guest code only on entry zero.
+		if (!index)
+			match_view = {};
 		if (!engine.direct_match.start(ppu, index))
 		{
-			finish(guard_failed);
+			end_at_guard("direct_replay_start_refused", guard_record::detail);
 			return true;
 		}
 	}
 	if (match.lobby.rematch.active() && !engine.reexecution.active())
 	{
+		// A rematch can run the game's initializer before the observers below.
+		match_view = {};
 		const auto loaded = match.lobby.rematch.advance(ppu, index);
 		if (loaded.state == pbd::rematch::progress::refused)
 		{
@@ -166,7 +181,7 @@ bool pbd::session_runtime::tick_dispatch::advance_native_match()
 				loaded.reason, static_cast<u32>(ppu.state.load()), ppu.ack_suspend ? 1u : 0u, ppu.current_function ? 1u : 0u);
 			if (match.lobby.set)
 				match.lobby.set->refuse(loaded.reason, "The next game could not load.");
-			finish(guard_failed);
+			end_at_guard("lobby_rematch_load_failed", guard_record::detail);
 			return true;
 		}
 		if (loaded.state == pbd::rematch::progress::complete)
@@ -181,22 +196,22 @@ bool pbd::session_runtime::tick_dispatch::verify_direct_replay()
 	if (engine.direct_match.enabled())
 	{
 		const auto& tick = engine.rows.tick_at(index);
-		if (!engine.direct_match.verify_sync(index, engine.session.segments.number, tick.scene[0], tick.frame_counter,
-				hash_mask(engine.rows, engine.session, index), tick.combat, tick.read,
+		if (!engine.direct_match.verify_sync(index, engine.session.segments.number, tick.scene[0], tick.frame_counter.value_or(0),
+				hash_mask(engine.rows, engine.session, index), tick.combat, tick.read && tick.frame_counter.has_value(),
 				[this]
 				{
 					row.failure = "direct_replay_peer_sync_mismatch";
-					engine.guard_failure.store(row.failure);
-					finish(guard_failed);
+					end_at_guard(row.failure);
 				}))
 		{
-			if (!engine.checkpoint.pages.empty())
-			{
-				// The game's data block at the mismatched boundary (the span PBD_SESSION_MATCH_SNAPSHOT=1 also writes), to
-				// compare with the recording's match snapshot.
-				const std::vector<std::pair<u64, u64>> data_block{{pbd::supported_game::data_block.begin, pbd::supported_game::data_block.end}};
-				write_memdump(engine.checkpoint.capture_directory / fmt::format("memdump-refused-%u", index), &data_block);
-			}
+#ifdef PBD_DIAGNOSTIC_BUILD
+			const auto& ranges = engine.diagnostic.match_snapshot_ranges;
+			if (!ranges.empty() && !engine.checkpoint.pages.empty())
+				pbd::try_optional([&]
+					{
+						write_memdump(engine.checkpoint.capture_directory / fmt::format("memdump-refused-%u", index), &ranges);
+					});
+#endif
 			fail("direct_replay_peer_sync_mismatch");
 			return true;
 		}
@@ -209,8 +224,12 @@ bool pbd::session_runtime::tick_dispatch::verify_spectator_replay()
 	if (spectator.channel && (!engine.direct_match.live_inputs() || spectator.frame))
 	{
 		const auto& tick = engine.rows.tick_at(index);
-		if (!tick.read ||
-			!spectator.channel->verify_state(index, engine.session.segments.number, tick.scene[0], tick.frame_counter, hash_mask(engine.rows, engine.session, index), tick.combat))
+		if (!tick.read || !tick.frame_counter)
+		{
+			fail("sync_frame_counter_read_failed");
+			return true;
+		}
+		if (!spectator.channel->verify_state(index, engine.session.segments.number, tick.scene[0], *tick.frame_counter, hash_mask(engine.rows, engine.session, index), tick.combat))
 		{
 			fail("spectator_peer_sync_hash_mismatch");
 			return true;
@@ -219,12 +238,10 @@ bool pbd::session_runtime::tick_dispatch::verify_spectator_replay()
 		if (const auto region = spectator.channel->take_hash_difference())
 			pbd_session_log.notice("sync_hash_differs: game %u boundary %u {\"inputOffset\":%u,\"region\":%u}",
 				spectator.channel->game(), index, spectator.channel->consumed(), *region);
-		const bool battle = pbd::supported_game::battle_scene(tick.scene[0]);
-		spectator.was_battle = spectator.was_battle || battle;
-		if (battle && !spectator.intro_seen)
+		if (pbd::supported_game::battle_scene(tick.scene[0]) && spectator.channel->awaiting_intro())
 		{
 			u32 pending = 0, stage = 0, left = 0, right = 0, rounds = 0;
-			const bool read = read_word(game_address::pending_phase, pending) && read_word(pbd::supported_game::stage_address, stage) &&
+			const bool read = match_view.read_pending_phase(pending) && read_word(pbd::supported_game::stage_address, stage) &&
 			                  read_word(game_address::selected_rows[0], left) && read_word(game_address::selected_rows[1], right) &&
 			                  read_word(game_address::rounds_to_win, rounds);
 			const auto phase = pbd::match_recording::classify(tick.scene[0], pending, false);
@@ -236,6 +253,8 @@ bool pbd::session_runtime::tick_dispatch::verify_spectator_replay()
 				pbd::spectator::native_round native_round;
 				if (spectator.channel->needs_round_state())
 				{
+					if (spectator_boundary_steps{watcher(), *spectator.channel}.wait_round())
+						return true;
 					if (!read_round_identity(native_round.ordinal, native_round.random))
 					{
 						fail("spectator_round_unreadable");
@@ -249,7 +268,6 @@ bool pbd::session_runtime::tick_dispatch::verify_spectator_replay()
 					fail("spectator_intro_unverified");
 					return true;
 				}
-				spectator.intro_seen = true;
 			}
 		}
 	}

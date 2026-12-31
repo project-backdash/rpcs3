@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-30.
 #pragma once
 
 #include "../VulkanAPI.h"
@@ -63,6 +64,12 @@ namespace vk
 		buffer(buffer&&) = delete;
 
 	private:
+		// Finish construction before any allocation so unwinding destroys the buffer.
+		explicit buffer(VkDevice dev)
+			: value(VK_NULL_HANDLE), m_device(dev)
+		{
+		}
+		bool create(bool nullable);
 		VkDevice m_device;
 	};
 }

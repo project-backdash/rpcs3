@@ -2,7 +2,6 @@
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
 #include "pbd_dummy_move_runtime.h"
-#include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
 #include "Emu/PBD/core/practice/pbd_practice_frame_calculator.h"
 
 using namespace pbd::session_runtime;
@@ -12,11 +11,8 @@ std::optional<replay_control_result> pbd::session_runtime::practice_control_step
 	const auto load = pbd::practice::commands::observe_load(practice.native.load, index);
 	if (load == pbd::practice::stage::progress::waiting)
 	{
-		if (practice.lessons.controls_dummy())
-			practice.lessons.finish("not_ready");
 		practice.dummy.mask_ui = true;
 		pbd::practice::input_claim().store(true, std::memory_order_release);
-		trace_pad(pbd_local_pad_word(), 0, 0);
 		practice.dummy.pad = practice.dummy.pad_prev = 0;
 		pbd::practice::publish({});
 		return replay_control_result::go;
@@ -28,6 +24,7 @@ std::optional<replay_control_result> pbd::session_runtime::practice_control_step
 	if (load == pbd::practice::stage::progress::invalid || load == pbd::practice::stage::progress::timed_out)
 	{
 		pbd_session_log.error("Practice stage load did not reach the requested fight.");
+		report_fault("stage_load_failed");
 		close_practice_game();
 		return replay_control_result::stopped;
 	}
@@ -56,7 +53,7 @@ void pbd::session_runtime::practice_control_steps::update_dummy_moves()
 	dummy_move::boundary_state now;
 	now.live = practice.dummy.enabled && practice.view.fight_live && !run.online && native.practice;
 	// They play only in Offense, and SELECT+Circle turns them off.
-	now.react_allowed = dummy_free && !practice.lessons.controls_dummy() &&
+	now.react_allowed = dummy_free &&
 	                    practice.training_mode == pbd::practice::training_mode::offense && !practice.offense_off;
 	now.paused = practice.native.paused || practice.menu.open || run.overlay.claim ||
 	             practice.restart.reset_request.has_value() || !practice.native.pause_valid;
@@ -73,7 +70,6 @@ void pbd::session_runtime::practice_control_steps::update_dummy_moves()
 				return {};
 			return std::vector<u16>(frames.begin(), frames.end());
 		});
-	follow_chosen_moves(moves.link.reactions.enabled());
 	if (options().move_reactions_on() && practice.dummy.state == dummy_state::playing)
 		practice.dummy.stop_playback(index, "move_reactions", practice.chosen);
 	// Slots with moves read their next move from the dummy's list once it is loaded (again).
@@ -89,20 +85,4 @@ void pbd::session_runtime::practice_control_steps::update_dummy_moves()
 					.integer("value", event.value)
 					.line());
 		});
-}
-
-// Moves set or cleared from the launcher's move picker change Offense's Action After a Hit or Block: the row is Moves
-// exactly while moves are set.
-void pbd::session_runtime::practice_control_steps::follow_chosen_moves(bool moves_set)
-{
-	using pbd::practice::after_contact;
-	if (moves_set == (practice.offense.reaction.kind == after_contact::moves))
-		return;
-	practice.offense.reaction.kind = moves_set ? after_contact::moves : after_contact::none;
-	practice.offense_off = false;
-	practice.contact.reset();
-	options().movement_refresh();
-	practice.dummy.log(practice_row("dummy_offense_moves", index)
-			.boolean("set", moves_set)
-			.line());
 }

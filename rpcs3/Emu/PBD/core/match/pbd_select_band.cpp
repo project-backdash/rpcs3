@@ -1,5 +1,6 @@
 #include "Emu/PBD/core/match/pbd_select_band.h"
 #include "Emu/PBD/core/match/pbd_drawn_value.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 namespace pbd::select_band
 {
@@ -86,6 +87,12 @@ namespace pbd::select_band
 		out.frames = countdown.frames;
 		out.total = countdown.total;
 		return out;
+	}
+
+	bool publish_view(u64 generation, const pbd::select_timer::band& countdown, const pbd::select_timer::view& now, u32 local_role,
+		std::string_view opponent) noexcept
+	{
+		return pbd::try_optional([&] { publish(generation, compose(countdown, now, local_role, opponent)); });
 	}
 
 	void publish(u64 generation, snapshot value)

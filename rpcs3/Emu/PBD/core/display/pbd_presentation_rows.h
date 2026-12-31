@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/util/pbd_json.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -13,6 +14,34 @@
 namespace pbd::presentation
 {
 	inline constexpr std::string_view file_name = "game-presentation.jsonl";
+
+	// The environment and the path itself can need storage before the first row.
+	template <class Folder>
+	std::filesystem::path journal_file(Folder folder) noexcept
+	{
+		std::filesystem::path file;
+		try_optional([&]
+		{
+			const auto root = folder();
+			if (!root.empty())
+				file = root / file_name;
+		});
+		return file;
+	}
+
+	// Called with the queue locked. A refused launch drops only the pending rows.
+	template <class Start>
+	void start_writer(bool& writing, std::string& queued, Start start)
+	{
+		if (writing)
+			return;
+		writing = true;
+		if (!try_optional(start))
+		{
+			queued.clear();
+			writing = false;
+		}
+	}
 
 	// Drawn in the launcher's window (hosted) or in the game window, through a DXGI flip-model swap chain or Vulkan's own,
 	// with the VkPresentModeKHR in use (0 immediate, 1 mailbox, 2 FIFO, 3 FIFO relaxed).

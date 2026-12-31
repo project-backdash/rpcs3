@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Emu/PBD/core/session/pbd_diagnostic_file.h"
+#include "Emu/PBD/emulator/session/pbd_optional_worker.h"
 #include "util/types.hpp"
 
 #include <atomic>
@@ -19,7 +21,22 @@ namespace pbd::session_runtime
 		~checkpoint_pages();
 
 		// `addresses` in order, each once.
-		void start(std::vector<u32> addresses, u32 helpers);
+		template <typename Launch = pbd::diagnostics::launch_worker>
+		void start(std::vector<u32> addresses, u32 helpers, Launch launch = {})
+		{
+			m_addresses = std::move(addresses);
+			pbd::start_optional_worker([&]
+				{
+					m_threads.reserve(helpers);
+					for (u32 k = 1; k <= helpers; ++k)
+						m_threads.push_back(launch([this, k]
+							{
+								help(k);
+							}));
+				});
+			// Helpers first read their share after copy publishes the first generation.
+			share_out(shares());
+		}
 
 		const std::vector<u32>& addresses() const noexcept
 		{
@@ -53,7 +70,7 @@ namespace pbd::session_runtime
 
 		void share_out(u32 count);
 		static bool copy_share(const std::vector<run>& runs, u8* out) noexcept;
-		void help(const std::vector<run>& runs) noexcept;
+		void help(u32 share) noexcept;
 
 		std::vector<u32> m_addresses;
 		std::vector<std::vector<run>> m_shares = std::vector<std::vector<run>>(1); // The first is the caller's.

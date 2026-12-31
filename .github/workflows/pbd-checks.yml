@@ -41,6 +41,19 @@ jobs:
       - name: Text encoded twice
         run: python tools/pbd_check_text.py
 
+      - name: Dated notices in the upstream files the fork changed
+        run: |
+          python -m unittest discover -s tools -p "test_pbd_check_notices.py"
+          python tools/pbd_check_notices.py
+
+      - name: Notices cover this pull request
+        if: github.event_name == 'pull_request'
+        run: python tools/pbd_check_notices.py --changed ${{ github.event.pull_request.base.sha }}
+
+      - name: Notices cover this push
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        run: python tools/pbd_check_notices.py --changed ${{ github.event.before }}
+
   core:
     name: Core include and name checks
     runs-on: ubuntu-24.04
@@ -72,6 +85,11 @@ jobs:
       - name: New integration lines in this push
         if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
         run: python tools/pbd_check_core.py --changed ${{ github.event.before }}
+
+      - name: Emulator assets match their inventory
+        run: |
+          python -B tools/pbd_check_assets.py
+          python -B -m unittest discover -s tools -p "test_pbd_check_assets.py"
 
       - name: SOURCE.md lists the changed upstream files
         run: |
@@ -186,15 +204,42 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
           pwsh -NoProfile -File tools\test_qt_window_shell.ps1
 
-      # The Linux diagnostic job does not see the code inside #ifdef _WIN32. This step is the last one because its objects
-      # replace the player's. The project of the Vulkan renderer brings the emulator core with it.
-      - name: Compile the diagnostic code
+      # The Linux diagnostic job does not see the code inside #ifdef _WIN32. Build the test target through the
+      # solution so its libraries all use the same definitions. These objects replace the player's, so do this last.
+      - name: Build the Windows diagnostic tests
         run: |
           $artifacts = (Get-Content -Raw tools\pbd\dependencies.lock.json | ConvertFrom-Json).artifacts
           $env:VULKAN_SDK = Join-Path $PWD ($artifacts | Where-Object name -eq 'vulkansdk').destination
+          $env:QTDIR = Join-Path $PWD ($artifacts | Where-Object name -eq 'qtbase').destination
           $studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          & "$studio\MSBuild\Current\Bin\amd64\MSBuild.exe" rpcs3\VKGSRender.vcxproj /nologo /v:minimal "/p:SolutionDir=$PWD\" /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PbdDiagnosticBuild=true
+          & "$studio\MSBuild\Current\Bin\amd64\MSBuild.exe" rpcs3.sln /t:rpcs3_test /nologo /v:minimal /m:4 /p:CL_MPCount=4 /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:PbdDiagnosticBuild=true
           exit $LASTEXITCODE
+
+      - name: Run the Windows diagnostic tests
+        run: |
+          $env:PATH = (Join-Path $PWD 'bin') + ';' + $env:PATH
+          $report = Join-Path $env:RUNNER_TEMP 'diagnostic.xml'
+          $required = @(
+            'PbdDiagnosticFile.RealDiagnosticFaultStopsAfterTheSelectedBytes'
+            'PbdHookConfigurationDeathTest.MalformedSettingsUseControlledLaunchRefusal'
+            'PbdSessionMeasurementDeathTest.ScopesNeedNoHeapAndWrongCountersStopSampling'
+            'PbdPresentPacing.ASharedQueueAndTraceSurviveExclusiveRefusal'
+            'PbdPresentPacing.AStalledTraceLeavesPresentationAndRetirementFree'
+            'PbdFightTiming.TheFirstFlipAfterABindReadsItsSwitchesWithoutAllocating'
+            'PbdReplaySession.ScriptedStickClicksAreWholeActionNames'
+            'PbdSessionRecords.AFinitePeerTapeIncludesItsLastLockstepMenuInput'
+            'PbdSessionRecords.TheSavedFighterProbeRequiresAPlatformSave'
+            'PbdSetNotices.DelayStaysVisibleWithConnectionDetailsOffExceptDuringCaptures'
+            'PbdSpectatorChannel.LaterGameStartPlaysOnThroughLocalHashDifferences'
+            'PbdWatchSession.AnUnavailableExecutionTraceAllowsAdmissionWithoutReplacingAnExistingFile'
+          )
+          .\build\lib\Release-x64\rpcs3_test.exe "--gtest_filter=$($required -join ':')" "--gtest_output=xml:$report"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $result = [xml](Get-Content -LiteralPath $report -Raw)
+          $ran = $result.SelectNodes("//testcase[@status='run']") | ForEach-Object { "$($_.classname).$($_.name)" }
+          foreach ($case in $required) {
+            if ($case -notin $ran) { throw "Missing Windows diagnostic test $case" }
+          }
 
   native:
     name: Linux ${{ matrix.flavour }}

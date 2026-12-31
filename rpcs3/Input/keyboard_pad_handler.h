@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-27.
 #pragma once
 
 #include "util/types.hpp"
@@ -5,6 +6,7 @@
 
 #include <QWindow>
 #include <QKeyEvent>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -111,6 +113,10 @@ private:
 	bool m_mouse_wheel_used = false;
 	bool get_mouse_lock_state() const;
 	void release_all_keys();
+	void key_locked(u32 code, bool pressed, u16 value = 255);
+
+	// The window thread delivers events and the pad thread expires simulated mouse presses.
+	std::mutex m_input_mutex;
 
 	std::vector<Pad> m_pads_internal; // Accumulates input until the next poll. Only used for user input!
 

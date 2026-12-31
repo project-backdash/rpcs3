@@ -1,6 +1,7 @@
 #include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/match/pbd_set_notices.h"
+#include "failing_allocations.h"
 #include "Emu/PBD/core/match/pbd_set_notices_layout.h"
 #include "Emu/PBD/core/peer/pbd_set_delay.h"
 #include "Emu/PBD/core/display/pbd_game_overlay.h"
@@ -12,7 +13,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <latch>
+#include <chrono>
 #include <optional>
+#include <thread>
 #include <set>
 #include <string>
 #include <utility>
@@ -36,6 +40,18 @@ PBD_TEST(PbdSetNotices, MatchConnectionKeepsDelayAndRollbackOnGoodAndPoorConnect
 	pbd::test::check(pbd::live_stats::net_text(stats).find("-- ms") != std::string::npos);
 	pbd::test::check(pbd::live_stats::net_text(stats).find("Rollback 0f") != std::string::npos);
 	pbd::test::check(!pbd::live_stats::decide({"0"}).show());
+}
+
+PBD_TEST(PbdLiveStats, SaturatedTimingsCannotShowFourBarsOrZeroMilliseconds)
+{
+	pbd::live_stats::snapshot stats;
+	stats.rtt_samples = 1;
+	stats.rtt_avg_us = UINT32_MAX;
+	pbd::test::check(pbd::live_stats::net_bars(stats) == 1);
+	pbd::test::check(pbd::live_stats::net_text(stats).starts_with("4294967 ms"));
+	stats.rtt_avg_us = 40'500;
+	stats.rtt_jitter_us = UINT32_MAX;
+	pbd::test::check(pbd::live_stats::net_bars(stats) == 1 && pbd::live_stats::net_text(stats).starts_with("41 ms"));
 }
 
 PBD_TEST(PbdSetNotices, FightPaceNeedsTwoSecondsAndMeasuresCompletedFrames)
@@ -89,6 +105,68 @@ PBD_TEST(PbdSetNotices, FightPaceDoesNotCarryLoadingOrOldTimelineTime)
 	pbd::live_stats::fight_pace pace;
 	pbd::test::check(!pace.observe(0xffffffffu, 0, true) && !pace.observe(0, 2'000'000, true), "frame wrap starts a new window");
 	pbd::test::check(pace.observe(1, ~std::uint64_t{0}, true), "a long monotonic interval cannot overflow the rate comparison");
+}
+
+PBD_TEST(PbdLiveStats, OnlyABoundaryThatNeverArrivesCountsAsLost)
+{
+	namespace stats = pbd::live_stats;
+	const auto loss = [](bool swapped, bool dropped)
+	{
+		stats::block block;
+		stats::publisher publisher(block);
+		publisher.configure({stats::mode_session});
+		for (std::uint32_t at = 0; at < 700; at += 10)
+			for (std::uint32_t step : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u})
+			{
+				if (swapped && (step == 4 || step == 5))
+					step = 9 - step;
+				if (!dropped || step != 7)
+					publisher.remote_boundary(at + step);
+			}
+		return stats::load(block).loss_permille;
+	};
+	pbd::test::check(loss(false, false) == 0 && loss(true, false) == 0, "a late datagram is not a lost one");
+	pbd::test::check(loss(false, true) >= 80 && loss(false, true) <= 110, "one in ten lost");
+	pbd::test::check(loss(true, true) == loss(false, true));
+}
+
+PBD_TEST(PbdLiveStats, AnAgreedJumpDoesNotHideLossBesideItOrCountUnsentPackets)
+{
+	namespace stats = pbd::live_stats;
+	for (const bool dropped : {false, true})
+	{
+		stats::block block;
+		stats::publisher publisher(block);
+		publisher.configure({stats::mode_session});
+		for (unsigned n = 0; n < 372; ++n)
+			if ((n < 100 || n >= 108) && (!dropped || n != 108))
+				publisher.remote_boundary(n, 100, 108);
+		pbd::test::check(stats::load(block).loss_permille == (dropped ? 3u : 0u));
+	}
+}
+
+PBD_TEST(PbdLiveStats, TheFirstLossReadingCountsOnlyWhatCouldArrive)
+{
+	namespace stats = pbd::live_stats;
+	stats::block block;
+	stats::publisher publisher(block);
+	publisher.configure({stats::mode_session});
+	for (unsigned n = 0; n < 364; ++n)
+		if (n != 10 && n != 20 && n != 30)
+			publisher.remote_boundary(n);
+	pbd::test::check(stats::load(block).loss_permille == 10);
+}
+
+PBD_TEST(PbdLiveStats, TheRouteFollowsTheLink)
+{
+	namespace stats = pbd::live_stats;
+	stats::block block;
+	stats::publisher publisher(block);
+	publisher.configure({stats::mode_session, 2, false});
+	publisher.relayed(true);
+	pbd::test::check(stats::load(block).relayed == 1);
+	publisher.relayed(false);
+	pbd::test::check(stats::load(block).relayed == 0);
 }
 
 PBD_TEST(PbdSetNotices, SlowFightWarnsDespiteGoodPingAndResetsWithThePublisher)
@@ -453,6 +531,32 @@ PBD_TEST(PbdSetNotices, HandOffFadesToBlack)
 	notices::hand_off(0, 0);
 }
 
+PBD_TEST(PbdSetNotices, StableCaptionsAreBorrowedUntilTheDisplayChanges)
+{
+	auto view = ranked_view();
+	view.now = screen::fight;
+	std::string caption(64, 'A');
+	view.characters[1] = caption;
+	check(view.characters[1].data() == caption.data());
+	check(notices::publish_view(17, view));
+	const auto before = notices::revision();
+	check(!notices::publish_view(17, view) && notices::revision() == before);
+	caption[0] = 'B';
+	check(notices::load().sides[1].character[0] == 'A');
+	check(notices::publish_view(17, view) && notices::revision() == before + 1);
+	check(notices::load().sides[1].character == caption);
+	view.now = screen::knockout;
+	bool copied;
+	{
+		pbd::test::failing_allocations fail;
+		copied = notices::publish_view(17, view);
+		(void)notices::plates(17);
+	}
+	check(!copied && notices::load().now == screen::fight);
+	check(notices::publish_view(17, view));
+	notices::publish(17, {});
+}
+
 // The snapshot is published for the overlays; the revision moves only when a drawn value changes.
 PBD_TEST(PbdSetNotices, PublishesOnlyChanges)
 {
@@ -492,7 +596,7 @@ PBD_TEST(PbdSetNotices, EveryNoticePictureHasItsOwnName)
 	std::set<std::string> names;
 	for (const auto& entry : art::entries())
 		check(!entry.name.empty() && names.insert(entry.name).second, "every picture has its own name");
-	check(names.size() == art::picture_count && art::picture_count == 24);
+	check(names.size() == art::picture_count && art::picture_count == 25);
 	check(art::entries()[*art::lamps(5, 3, true)].name == "lamps-5-3-flash.png" && art::entries()[*art::lamps(4, 0, false)].name == "lamps-4-0.png");
 	check(art::entries()[*art::lamps(5, 5, false)].name == "lamps-5-5.png" && art::entries()[*art::lamps(4, 4, true)].name == "lamps-4-4-flash.png");
 	check(!art::lamps(3, 1, false) && !art::lamps(6, 1, false) && !art::lamps(5, 6, false) && !art::lamps(5, 0, true) && !art::lamps(10, 2, false));
@@ -530,6 +634,12 @@ PBD_TEST(PbdSetNotices, OnlyThisRecipesPicturesAreRead)
 	write("version.txt", std::string(art::recipe_version) + "\r\n");
 	const auto read = art::read_folder(directory);
 	check(read.recipe && read.found == 3);
+	const auto font = static_cast<std::uint32_t>(art::picture::match_font);
+	check(!read.pictures[font]);
+	write("match-font3-v1.png", png_header(1024, 256, 2));
+	check(!art::read_picture(directory, font));
+	write("match-font3-v1.png", png_header(1024, 255, 6));
+	check(!art::read_picture(directory, font));
 	check(read.pictures[static_cast<std::uint32_t>(art::picture::placement_stone)] && read.pictures[static_cast<std::uint32_t>(art::picture::select_flames)]);
 	check(read.pictures[*art::lamps(5, 2, false)] && !read.pictures[*art::lamps(5, 3, true)] && !read.pictures[*art::lamps(4, 1, false)]);
 	check(
@@ -540,17 +650,165 @@ PBD_TEST(PbdSetNotices, OnlyThisRecipesPicturesAreRead)
 	// A later look takes only what the first read missed: the pill the launcher finished meanwhile, and nothing already held.
 	auto held = art::read_folder(directory);
 	write("placement-match.png", png_header(1000, 400, 6));
-	const auto later = art::read_folder(directory);
 	const auto stone = held.pictures[static_cast<std::uint32_t>(art::picture::placement_stone)];
-	check(later.found == 4 && art::take_missing(held, later) && held.found == 4 && held.recipe);
+	held = art::read_folder(directory, held);
+	check(held.found == 4 && held.recipe);
 	check(held.pictures[static_cast<std::uint32_t>(art::picture::placement_match)] &&
 		  held.pictures[static_cast<std::uint32_t>(art::picture::placement_stone)] == stone);
-	check(!art::take_missing(held, later) && !art::take_missing(held, art::folder{}) && held.found == 4);
-	// A link in the folder reads as missing, even to a good picture (skipped where this PC cannot make links).
+	check(art::read_folder(directory, held).found == 4 && art::read_folder({}, held).found == 4);
+	write("match-font3-v1.png", png_header(1024, 256, 6));
+	check(art::read_folder(directory, held).pictures[font] != nullptr);
+}
+
+PBD_TEST(PbdSetNotices, ALinkToValidLampArtIsRefused)
+{
+	namespace art = pbd::notice_art;
+	const pbd::test::temporary_directory scratch;
+	const auto& directory = scratch.path;
+	const auto target = directory / "lamps-5-2.png";
+	std::ofstream(target, std::ios::binary) << png_header(696, 320, 6);
+	check(art::read_picture(directory, *art::lamps(5, 2, false)));
+	const auto link = directory / "lamps-5-0.png";
 	std::error_code ec;
-	std::filesystem::create_symlink(directory / "placement-stone.png", directory / "lamps-5-0.png", ec);
-	if (!ec)
-		check(!art::read_picture(directory, *art::lamps(5, 0, false)));
+	std::filesystem::create_symlink(target, link, ec);
+	if (ec)
+	{
+		// Windows lets only some accounts make links, and its GoogleTest is too old to mark a test as skipped.
+#ifdef GTEST_SKIP
+		GTEST_SKIP() << ec.message();
+#else
+		testing::Test::RecordProperty("not_run", "this account cannot make links");
+		return;
+#endif
+	}
+	check(std::filesystem::is_symlink(link) && std::filesystem::equivalent(target, link));
+	check(!art::read_picture(directory, *art::lamps(5, 0, false)));
+}
+
+static void write_recipe(const std::filesystem::path& folder)
+{
+	std::ofstream recipe(folder / "version.txt");
+	recipe << pbd::notice_art::recipe_version;
+	recipe.close();
+	check(recipe && pbd::notice_art::read_folder(folder).recipe);
+}
+
+PBD_TEST(PbdSetNotices, TheFirstPicturesAreVisibleDuringTheLastRead)
+{
+	namespace art = pbd::notice_art;
+	const pbd::test::temporary_directory scratch;
+	write_recipe(scratch.path);
+	art::bytes first, last;
+	art::cache cache;
+	// A standby launch without picture sources must leave the real session free to start its reader.
+	cache.start({}, {});
+	const auto wait = cache.idle_wait();
+	cache.start(scratch.path, {}, [&](art::u32 id) -> art::bytes
+		{
+			if (id == art::picture_count - 1)
+			{
+				first = cache.get(0);
+				last = cache.get(id);
+			}
+			return std::make_shared<const std::vector<std::uint8_t>>(1, static_cast<std::uint8_t>(id));
+		});
+	wait();
+	check(first && cache.get(0) == first && !last && cache.get(art::picture_count - 1));
+	check(cache.revision() == art::picture_count, "each arriving picture asks for a new drawing");
+	check(!cache.retry({}), "no badge folder was requested");
+}
+
+static void retry_missing_picture(bool remove_recipe)
+{
+	namespace art = pbd::notice_art;
+	const pbd::test::temporary_directory scratch;
+	write_recipe(scratch.path);
+	const auto missing = art::picture_count - 1;
+	std::array<unsigned, art::picture_count> opens{};
+	const auto owner = std::this_thread::get_id();
+	std::latch requested{1}, settled{1}, release{1};
+	bool entered = false;
+	auto cache = std::make_unique<art::cache>();
+	const auto wait = cache->idle_wait();
+	cache->start(scratch.path, {}, [&](art::u32 id) -> art::bytes
+		{
+			++opens[id];
+			if (id == missing)
+			{
+				if (opens[id] == 1)
+					return {};
+				entered = true;
+				settled.count_down();
+				release.wait();
+				return {};
+			}
+			return std::make_shared<const std::vector<std::uint8_t>>(1, std::this_thread::get_id() != owner);
+		});
+	wait();
+	const auto held = cache->get(0);
+	check(held && held->front() && !cache->get(missing));
+	const auto now = std::chrono::steady_clock::time_point{};
+	if (remove_recipe)
+		check(std::filesystem::remove(scratch.path / "version.txt"));
+	// A retry can finish without calling the reader if the recipe disappears.
+	std::jthread completed([&]
+		{
+			requested.wait();
+			wait();
+			if (!entered)
+				settled.count_down();
+		});
+	cache->retry(now);
+	requested.count_down();
+	settled.wait();
+	cache->retry(now);
+	const auto visible = cache->get(0);
+	cache.reset();
+	release.count_down();
+	completed.join();
+	check(entered == !remove_recipe);
+	check(visible == held && opens[missing] == (remove_recipe ? 1u : 2u));
+	for (art::u32 id = 0; id < missing; ++id)
+		check(opens[id] == 1);
+}
+
+PBD_TEST(PbdSetNotices, ABlockedMissingLampNeverHoldsTheMenuOrShutdown)
+{
+	retry_missing_picture(false);
+}
+
+PBD_TEST(PbdSetNotices, LosingTheRecipeCompletesThePassWithoutARead)
+{
+	retry_missing_picture(true);
+}
+
+// The indicators' letters are the one picture still missing, and every rank badge is there.
+PBD_TEST(PbdSetNotices, LettersThatCouldNotBeReadAreLookedForAgain)
+{
+	namespace art = pbd::notice_art;
+	const pbd::test::temporary_directory scratch;
+	write_recipe(scratch.path);
+	for (std::uint32_t rank = 0; rank <= pbd::game_profile::top_rank; ++rank)
+		std::ofstream(scratch.path / ("rank_" + std::string(rank < 10 ? "0" : "") + std::to_string(rank) + ".png"), std::ios::binary)
+			<< "\x89PNG\r\n\x1a\nbadge";
+	const auto letters = static_cast<std::uint32_t>(art::picture::match_font);
+	unsigned opens = 0;
+	art::cache cache;
+	const auto wait = cache.idle_wait();
+	cache.start(scratch.path, scratch.path, [&](art::u32 id) -> art::bytes
+		{
+			if (id == letters && !opens++)
+				return {};
+			return std::make_shared<const std::vector<std::uint8_t>>(1, std::uint8_t{1});
+		});
+	wait();
+	// A missing badge would request a retry on its own and hide a failure to retry the letters.
+	for (std::uint32_t rank = 0; rank <= pbd::game_profile::top_rank; ++rank)
+		check(cache.rank_badge(rank) != nullptr);
+	check(!cache.get(letters) && opens == 1);
+	check(cache.retry(std::chrono::steady_clock::time_point{}));
+	wait();
+	check(cache.get(letters) && opens == 2);
 }
 
 PBD_TEST(PbdSetNotices, CapableLobbyCardsShowRankedPlatesWithoutStakes)
@@ -667,12 +925,12 @@ PBD_TEST(PbdSetNotices, CurrentReadsOnlyTheDelayBits)
 }
 
 // A held game plays one set after another. A menu request the last set ended before taking must not change the next set's
-// delay at its first boundary: an in-game change never carries to the next set.
+// delay at its first boundary. Only a choice already accepted by the game carries over.
 PBD_TEST(PbdSetNotices, ANewSetDropsAMenuRequestTheLastSetNeverTook)
 {
 	pbd::set_delay::publish({2, 2, 1, true, false, true, 0});
 	pbd::set_delay::request(3);
-	pbd::set_delay::reset();
+	pbd::set_delay::reset(true);
 	pbd::test::check(!pbd::set_delay::request_waiting() && !pbd::set_delay::take_request(), "the waiting request is gone");
 	const auto board = pbd::set_delay::load();
 	pbd::test::check(!board.available && !board.seat && !board.current, "and the board shows no delay");
@@ -724,4 +982,30 @@ PBD_TEST(PbdSetNotices, CompactConnectionShowsTheLocalDelayThroughTheFight)
 	pbd::test::check(!connection_shown(false, screen::fight, true, false));
 	pbd::test::check(connection_shown(false, screen::fight, true, true));
 	pbd::test::check(connection_shown(false, screen::other, false, false));
+}
+
+PBD_TEST(PbdSetNotices, OnlyVisiblePlacementsNeedGuestSamples)
+{
+	auto set = ranked_view();
+	unsigned plates = 0, changes = 0;
+	auto sample = [&]
+	{
+		notices::sample_placements(set, [&] { ++plates; }, [&](auto side)
+			{
+				++changes;
+				return side == 0;
+			});
+	};
+	set.now = screen::character_intro;
+	sample();
+	set.mode = set_mode::quick;
+	set.now = screen::fight;
+	sample();
+	check(!plates && !changes);
+	set.mode = set_mode::ranked;
+	sample();
+	check(plates == 1 && !changes);
+	set.now = screen::knockout;
+	sample();
+	check(plates == 2 && changes == 1 && set.promoted[0]);
 }

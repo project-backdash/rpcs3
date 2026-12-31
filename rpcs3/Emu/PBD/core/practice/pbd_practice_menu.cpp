@@ -16,8 +16,10 @@ namespace pbd::practice::menu
 
 	std::string shortened(std::string text, std::size_t limit)
 	{
-		if (text.size() <= limit || limit < 4)
+		if (text.size() <= limit)
 			return text;
+		if (limit < 4)
+			return std::string(limit, '.');
 		std::size_t cut = limit - 3;
 		while (cut && (static_cast<unsigned char>(text[cut]) & 0xc0) == 0x80)
 			--cut;
@@ -61,7 +63,7 @@ namespace pbd::practice::menu
 	{
 		choice_list out;
 		append(out, "Don't Switch Position", "You and the dummy start where the Restart Position puts each of you.", true);
-		append(out, "Switch Position", "You start where the dummy would and the dummy where you would, at every Restart Position.");
+		append(out, "Switch Position", "You and the dummy trade places, except at a remembered position.");
 		out.current = switched ? 1 : 0;
 		return out;
 	}
@@ -78,14 +80,14 @@ namespace pbd::practice::menu
 		return out;
 	}
 
-	// Movement and technique offer Wavedash alike: greyed out for a dummy that cannot do it.
+	// Movement and technique both disable Wavedash for an unsupported dummy.
 	static void append_wavedash(choice_list& out, std::optional<std::uint32_t> dummy_row)
 	{
 		namespace movement = pbd::practice::movement;
 		const bool able = !dummy_row || movement::wavedash_character(*dummy_row);
 		append(out, movement::preset_name(movement::preset::wavedash),
-			able ? "The dummy wavedashes toward you at the Wavedash Speed." : "Only Kazuya, Heihachi and Devil Jin can wavedash.",
-			false, able ? "" : "Mishima only");
+			able ? "The dummy wavedashes toward you at the Wavedash Speed." : "This preset supports Kazuya, Heihachi and Devil Jin.",
+			false, able ? "" : "Unavailable");
 		out.options.back().enabled = able;
 	}
 

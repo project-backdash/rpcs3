@@ -33,11 +33,12 @@ namespace pbd::session_runtime
 		const u32& next_index = owner.engine.next_index;
 		// The record writer's progress, which bounds the rows that may be claimed again.
 		const std::atomic<u32>& written_through = owner.engine.written_through;
-		const bool traced = !!owner.engine.trace;
-		std::array<char, pbd::peer_auth::maximum_bytes> buffer{};
+		const bool traced = owner.engine.detached_trace();
+		rx_packet packet{};
 		enum class message_action
 		{
 			keep,
+			by_path,
 			ignore,
 			stop
 		};
@@ -46,25 +47,25 @@ namespace pbd::session_runtime
 		// by a long pause or by a PC that floods the link, is worked off by the next polls, not within one frame.
 		static constexpr u32 datagrams_per_poll = 256;
 
-		void run()
+		void run(usz limit = datagrams_per_poll)
 		{
-			for (u32 count = 0; count < datagrams_per_poll; ++count)
+			for (usz count = 0; count < limit; ++count)
 			{
-				pbd::peer_endpoint::endpoint from{};
-				u64 arrival_us = 0, auth_epoch = 0;
-				const int got = take(from, arrival_us, auth_epoch);
+				const int got = take();
 				if (got == retired_key)
 					continue;
 				if (got == queue_empty)
 					break;
 				// Only this thread changes the target (endpoint learning below), so one read serves both source checks.
 				const auto target = peer.link.target.load();
+				const auto& from = packet.source;
+				const auto arrival_us = packet.arrival_us;
 				pbd::peer_message::input_message m;
 				const u32 first = boundary >= max_updates ? boundary - (max_updates - 1) : 0u;
-				const auto status = pbd::peer_message::read_session_input(std::span(reinterpret_cast<const u8*>(buffer.data()), static_cast<usz>(got)),
+				const auto status = pbd::peer_message::read_session_input(std::span(reinterpret_cast<const u8*>(packet.bytes.data()), static_cast<usz>(got)),
 					peer.role, peer.session,
 					{first, rows.extent(), boundary, peer_state::confirmation_state::pending_hash_window, session.segments.number}, m);
-				const auto action = classify_message(from, target, arrival_us, status);
+				const auto action = classify_message(target, status);
 				if (action == message_action::ignore)
 					continue;
 				if (action == message_action::stop)
@@ -72,20 +73,20 @@ namespace pbd::session_runtime
 				if (!check_message_digests(m))
 					break;
 				keep_message_segments(m);
-				if (adopt_endpoint(from, target, arrival_us))
+				if (adopt_endpoint(from, target, arrival_us, action))
 				{
 					// A valid message from the (possibly just learned) target pins it; later sources are dropped above.
 					peer.link.target_confirmed.store(true, std::memory_order_relaxed);
 					peer.link.target_heard_us = arrival_us;
 				}
-				observe_round_trip(m, arrival_us, auth_epoch, from);
+				peer.delay.samples.observe_capacity(m.sync.send_us, m.sync.delay_announce);
+				observe_round_trip(m, arrival_us, packet.auth_epoch, from, packet.backlog);
 				keep_reported_delay(m);
 				if (!adopt_announced_delay(m))
 					break;
-				keep_reported_advantage(m);
 				store_inputs(m);
-				observe_peer_boundary(m);
-				confirm_state(m);
+				observe_peer_boundary(m, arrival_us);
+				confirm_state(m, arrival_us);
 				if (peer.fault)
 					break;
 			}
@@ -108,20 +109,19 @@ namespace pbd::session_runtime
 			return nullptr;
 		}
 
-		message_action classify_message(
-			const pbd::peer_endpoint::endpoint& from, const pbd::peer_endpoint::endpoint& target, u64 arrival_us, pbd::peer_message::input_check status)
+		message_action classify_message(const pbd::peer_endpoint::endpoint& target, pbd::peer_message::input_check status)
 		{
 			using pbd::peer_message::input_check;
+			const auto& from = packet.source;
 			const bool tagged = status == input_check::valid;
-			// A datagram from anywhere but the current target is dropped before use, unless its address is accepted.
-			if (from != target && !(tagged && peer.link.accepts(from, target, peer.link.auth.epoch(), peer.link.target_heard_us, arrival_us)))
+			// A queued probe cannot turn into an independent address change when its proposal disappears.
+			u64 proposal = 0;
+			const bool by_path = tagged && peer.link.recovery.allows(from, packet.auth_epoch, packet.arrival_us, &proposal);
+			const bool replaced = proposal && packet.proposal && proposal != packet.proposal;
+			if (from != target && (!tagged || replaced ||
+									  (!by_path && (packet.proposal || !peer.link.may_learn(from, target, peer.link.target_heard_us, packet.arrival_us)))))
 			{
-				// Without learning a message of THIS session from another source is still a named fault, not a silent stall.
-				if (tagged && !peer.link.learn_endpoint)
-				{
-					peer.fault = "peer_unexpected_source";
-					return message_action::stop;
-				}
+				// A probe can still be in flight when its candidate is cancelled. Never use a rejected source.
 				// Visible without the peer_end record (a stopped session never writes it): first drop and every 512th.
 				if (peer.link.dropped_foreign++ % 512 == 0)
 				{
@@ -139,7 +139,7 @@ namespace pbd::session_runtime
 				peer.fault = fault;
 				return message_action::stop;
 			}
-			return message_action::keep;
+			return by_path ? message_action::by_path : message_action::keep;
 		}
 
 		bool check_message_digests(const pbd::peer_message::input_message& m)
@@ -148,11 +148,13 @@ namespace pbd::session_runtime
 			// The other PC's setup digest, once, for the reports.
 			if (m.digests.state_segment == 1 && !std::exchange(digests.peer_setup_recorded, true))
 			{
-				const auto text = pbd::json::object_writer{}
-				                      .string("type", "peer_setup_digest")
-				                      .integer("digest", m.digests.state)
-				                      .line();
-				peer.file.write(text.data(), text.size());
+				peer.file.write_line([&]
+					{
+						return pbd::json::object_writer{}
+					        .string("type", "peer_setup_digest")
+					        .integer("digest", m.digests.state)
+					        .line();
+					});
 			}
 			digests.receive(m.digests);
 			if (const char* guard = digests.mismatch())
@@ -169,19 +171,25 @@ namespace pbd::session_runtime
 		void keep_message_segments(const pbd::peer_message::input_message& m)
 		{
 			// The other peer's exit gate (ready index by gated segment; recorded-through index by its current segment).
-			if (const u32 gate_seg = m.gate.segment, gate_ready = m.gate.ready; gate_seg && gate_ready)
-				session.gate.peer_ready.keep({.number = gate_seg, .value = gate_ready});
-			if (const u32 sender_seg = m.segment.number; sender_seg)
+			// A delayed packet still carries usable inputs, but an old segment must not evict this barrier or
+			// its readiness from the same ring slot. The previous segment's start is still needed for alignment.
+			const u32 current = session.segments.number;
+			if (const u32 gate_seg = m.gate.segment, gate_ready = m.gate.ready; gate_seg && gate_ready && gate_seg >= current)
+				pbd::exit_gate_rule::keep_ready(session.gate.peer_ready, gate_seg, gate_ready);
+			if (const u32 sender_seg = m.segment.number; sender_seg && sender_seg >= current)
 			{
 				auto& through = session.gate.peer_through.slot(sender_seg);
 				if (through.number != sender_seg)
 					through = {.number = sender_seg, .value = m.gate.through};
 				else
 					through.value = std::max(through.value, m.gate.through);
+				// A battle gate that names the sender's own segment: it holds the rounds' result screens too.
+				if (m.gate.segment == sender_seg && pbd::supported_game::battle_scene(m.segment.scene))
+					session.gate.round.peer_holds(sender_seg);
 			}
 			// The other peer's session segment and the one before it (first index, scene, counter, rank stakes, PLAYER DATA numbers),
 			// kept by segment number.
-			if (const u32 segment = m.segment.number; segment)
+			if (const u32 segment = m.segment.number; segment && (!current || segment >= current - 1))
 			{
 				auto& peer_segments = session.segments.peer;
 				peer_segments.keep({.number = segment,
@@ -190,7 +198,8 @@ namespace pbd::session_runtime
 					.counter = m.segment.counter,
 					.rank_stakes = m.segment.rank_stakes,
 					.records = m.segment.records,
-					.look_slot = m.segment.look_slot});
+					.look_slot = m.segment.look_slot,
+					.delay_offer = pbd::set_delay::offer_of(m.sync.delay_announce)});
 				if (segment > 1)
 					peer_segments.keep({.number = segment - 1,
 						.index = m.segment.prev_first_index,
@@ -198,18 +207,19 @@ namespace pbd::session_runtime
 						.counter = m.segment.prev_counter,
 						.rank_stakes = m.segment.prev_rank_stakes,
 						.records = m.segment.prev_records,
-						.look_slot = m.segment.prev_look_slot});
+						.look_slot = m.segment.prev_look_slot,
+						.delay_offer = pbd::set_delay::offer_of(m.sync.delay_announce, true)});
 				session.segments.peer_newest = std::max(session.segments.peer_newest, segment);
 			}
 		}
 
 		// The address of a message that classify_message kept. True when it is the send target, or has just become it.
-		bool adopt_endpoint(const pbd::peer_endpoint::endpoint& from, const pbd::peer_endpoint::endpoint& target, u64 arrival_us)
+		bool adopt_endpoint(const pbd::peer_endpoint::endpoint& from, const pbd::peer_endpoint::endpoint& target, u64 arrival_us, message_action action)
 		{
 			// A staged route may deliver this same game's input, but only a separate current-context commit changes the target.
-			if (peer.link.recovery.allows(from, peer.link.auth.epoch(), arrival_us))
+			if (action == message_action::by_path)
 			{
-				peer.link.recovery.prove(from, peer.link.auth.epoch(), arrival_us);
+				peer.link.recovery.prove(from, packet.auth_epoch, arrival_us);
 				return from == target;
 			}
 			// A valid message from another address:port is the same peer behind NAT or a VPN; follow it.
@@ -218,39 +228,46 @@ namespace pbd::session_runtime
 				peer.link.learn(from, arrival_us);
 				// The address field holds the endpoint's private label, never the address; scope still says whether the new path is
 				// on this PC, a private network or the internet.
-				const auto text = pbd::json::object_writer{}
-				                      .string("type", "peer_endpoint")
-				                      .integer("boundary", boundary)
-				                      .string("address", pbd::peer_endpoint::private_label(from))
-				                      .integer("port", pbd::peer_endpoint::host_port(from))
-				                      .string("scope", pbd::peer_endpoint::scope(from))
-				                      .line();
-				peer.file.write(text.data(), text.size());
+				peer.file.write_line([&]
+					{
+						return pbd::json::object_writer{}
+					        .string("type", "peer_endpoint")
+					        .integer("boundary", boundary)
+					        .string("address", pbd::peer_endpoint::private_label(from))
+					        .integer("port", pbd::peer_endpoint::host_port(from))
+					        .string("scope", pbd::peer_endpoint::scope(from))
+					        .line();
+					});
 			}
 			return true;
 		}
 
 		// Round trip through the actual path. The peer echoes this peer's newest timestamp and how long it held it.
-		void observe_round_trip(const pbd::peer_message::input_message& m, u64 arrival_us, u64 auth_epoch, const pbd::peer_endpoint::endpoint& from)
+		void observe_round_trip(const pbd::peer_message::input_message& m, u64 arrival_us, u64 auth_epoch, const pbd::peer_endpoint::endpoint& from, bool backlog)
 		{
-			// The arrival stamp, not the time of this poll, so round trips and echo ages are those of the path.
-			peer.link.last_recv_send_us = m.sync.send_us;
-			peer.link.last_recv_at_us = arrival_us;
-			const u64 echo_us = m.sync.echo_us, echo_age_us = m.sync.echo_held_us;
+			// A slower path can deliver older inputs that still matter. Only the newest sender
+			// stamp supplies the advantage and the echo, paired with that packet's own arrival.
+			if (!peer.link.last_recv_at_us || m.sync.send_us > peer.link.last_recv_send_us)
+			{
+				peer.link.last_recv_send_us = m.sync.send_us;
+				peer.link.last_recv_at_us = arrival_us;
+				peer.link.last_recv_backlog = backlog;
+				keep_reported_advantage(m);
+			}
+			const u64 echo_us = m.sync.echo_us;
 			// Echoes held a second or more and round trips of two seconds or more are not path measurements and are
 			// left out.
-			constexpr u64 max_echo_held_us = 1'000'000, max_round_trip_us = 2'000'000;
-			if (!echo_us || echo_age_us >= max_echo_held_us || arrival_us < echo_us + echo_age_us)
+			const auto sample = pbd::peer_message::path_rtt(m.sync, arrival_us, backlog);
+			if (!sample)
 				return;
-			const u64 rtt = arrival_us - echo_us - echo_age_us;
-			if (rtt >= max_round_trip_us)
-				return;
+			const u64 rtt = *sample;
 			peer.rtt.last_us = rtt;
 			peer.rtt.min_us = std::min(peer.rtt.min_us, rtt);
 			peer.rtt.max_us = std::max(peer.rtt.max_us, rtt);
 			peer.rtt.sum_us += rtt;
 			peer.rtt.count++;
-			peer.rtt.ring[peer.rtt.ring_count++ % peer.rtt.ring.size()] = static_cast<u32>(rtt);
+			peer.rtt.ring[peer.rtt.ring_count++ % peer.rtt.ring.size()] = *sample;
+			peer.delay.samples.observe(arrival_us, echo_us, *sample, session.in_match, peer.delay.opponent_delay.has_value());
 			if (stats)
 				stats->rtt(rtt);
 			if (boundary < peer.rtt.logged + 60)
@@ -262,17 +279,20 @@ namespace pbd::session_runtime
 			if (auth_epoch && wall_us > 0 && poll_us >= arrival_us && poll_us - arrival_us < static_cast<u64>(wall_us))
 				peer.link.recovery.sample_rtt(from, auth_epoch, echo_us, arrival_us,
 					(static_cast<u64>(wall_us) - (poll_us - arrival_us)) / 1000, rtt);
-			const auto text = pbd::transport_rows::round_trip(boundary, rtt);
-			peer.file.write(text.data(), text.size());
+			peer.file.write_line([&]
+				{
+					return pbd::transport_rows::round_trip(boundary, rtt);
+				});
 		}
 
 		// The input delay and the deepest rollback the sender reports for its own seat, from its newest message.
 		void keep_reported_delay(const pbd::peer_message::input_message& m)
 		{
 			const u32 reported = pbd::set_delay::current(m.sync.delay_announce);
-			if (!reported || m.sync.send_us <= peer.delay.remote_reported_us)
+			if (!reported || m.sync.send_us <= peer.delay.remote_reported_us || m.sync.boundary < peer.delay.reports_from)
 				return;
 			peer.delay.remote_reported_us = m.sync.send_us;
+			peer.delay.remote_reported_at = m.sync.boundary;
 			peer.delay.remote_reported = reported;
 			peer.delay.remote_rollback = pbd::set_delay::rollback(m.sync.delay_announce);
 			if (stats)
@@ -280,7 +300,16 @@ namespace pbd::session_runtime
 				stats->peer_delay(reported);
 				stats->peer_rollback(peer.delay.remote_rollback);
 			}
-			check_reported_delay(reported);
+			// A PC can already be playing the next interval while this one is still missing its carrier
+			// input or barrier. Check the newest such report at the decision, even on an abstention.
+			const auto& round = peer.delay.round;
+			const auto& segments = session.segments;
+			if (round.carrier && !round.applied && m.sync.boundary > round.carrier)
+				return;
+			if (segments.scene == supported_game::scene::pre_battle_load && boundary < segments.index &&
+				segments.peer.known(segments.number) && m.sync.boundary >= std::max(segments.index, segments.peer.slot(segments.number).index))
+				return;
+			owner.check_reported_delay(boundary);
 		}
 
 		// Role 1 starts at the delay role 0 announces (delay + 1). With per-seat delay each seat opens at its own delay, and
@@ -288,7 +317,7 @@ namespace pbd::session_runtime
 		bool adopt_announced_delay(const pbd::peer_message::input_message& m)
 		{
 			const u32 announce = pbd::set_delay::opening(m.sync.delay_announce);
-			if (peer.role != 1 || peer.delay.per_seat || !peer.delay.automatic || !announce || peer.delay.announce)
+			if (peer.role != 1 || peer.delay.opponent_delay || peer.delay.opening == delay_opening::configured || !announce || peer.delay.announce)
 				return true;
 			// Role 1 takes no delay above what it would choose itself: its cap for an automatic delay, or its configured
 			// delay if higher.
@@ -308,26 +337,9 @@ namespace pbd::session_runtime
 		void keep_reported_advantage(const pbd::peer_message::input_message& m)
 		{
 			constexpr s32 max_advantage_milli = 32'000;
-			peer.sync.remote_adv_milli = std::clamp<s32>(m.sync.advantage_milli, -max_advantage_milli, max_advantage_milli);
-			peer.sync.remote_adv_valid = m.sync.advantage_valid == 1;
-		}
-
-		// A locked set: once this seat's delay is in effect, the other seat must report the same agreed delay. Counted only; a
-		// first mismatch is logged.
-		void check_reported_delay(u32 reported)
-		{
-			if (!peer.delay.locked || (peer.delay.automatic && !peer.delay.applied) || reported == peer.delay.input_delay + 1)
-				return;
-			if (!peer.delay.mismatch++)
-			{
-				const auto text = pbd::json::object_writer{}
-				                      .string("type", "peer_delay_mismatch")
-				                      .integer("boundary", boundary)
-				                      .integer("agreed", peer.delay.input_delay)
-				                      .integer("reported", reported - 1)
-				                      .line();
-				peer.file.write(text.data(), text.size());
-			}
+			peer.sync.remote_adv_milli.reset();
+			if (m.sync.advantage_valid == 1)
+				peer.sync.remote_adv_milli = std::clamp<s32>(m.sync.advantage_milli, -max_advantage_milli, max_advantage_milli);
 		}
 
 		void store_inputs(const pbd::peer_message::input_message& m)
@@ -357,6 +369,8 @@ namespace pbd::session_runtime
 						peer.confirmation.remote_newest = static_cast<s32>(t);
 					rows.peer_remote_value.claim(t) = value;
 					rows.peer_remote_arrival.claim(t) = static_cast<s32>(boundary);
+					if (m.segment.number == session.segments.number && pbd::supported_game::battle_scene(m.segment.scene))
+						peer.delay.round.receive(t, m.sync.delay_announce);
 					peer.link.received++;
 				}
 				else if (rows.peer_remote_value[t] != value)
@@ -368,33 +382,37 @@ namespace pbd::session_runtime
 
 		// The sender's boundary, for the frame-advantage estimate. A PC sends a boundary's input before it runs it, so one past
 		// the inputs that have arrived is no measure of its game.
-		void observe_peer_boundary(const pbd::peer_message::input_message& m)
+		void observe_peer_boundary(const pbd::peer_message::input_message& m, u64 arrival_us)
 		{
 			auto& sync = peer.sync;
 			sync.inputs_end = std::max(sync.inputs_end, peer.confirmation.scan_from);
 			while (rows.peer_remote_arrival[sync.inputs_end] >= 0)
 				sync.inputs_end++;
 			const u32 remote_boundary = m.sync.boundary;
+			if (stats && remote_boundary < rows.extent())
+			{
+				const auto& segments = session.segments;
+				const bool current = m.segment.number && m.segment.number == segments.number;
+				stats->remote_boundary(remote_boundary, m.segment.first_index, current ? segments.index : 0);
+			}
 			if (remote_boundary > sync.inputs_end)
 				return;
-			if (stats)
-				stats->remote_boundary(remote_boundary); // datagram loss for the net overlay
 			// The FIRST datagram of a boundary is sent at its start; later ones (hold resends, the pass after a
 			// correction) carry the same boundary at a later time and must not move the stamp.
 			if (remote_boundary > sync.remote_boundary || !sync.remote_boundary_us)
 			{
 				sync.remote_boundary = remote_boundary;
-				sync.remote_boundary_us = peer.link.last_recv_at_us;
+				sync.remote_boundary_us = arrival_us;
 			}
 		}
 
-		void confirm_state(const pbd::peer_message::input_message& m)
+		void confirm_state(const pbd::peer_message::input_message& m, u64 arrival_us)
 		{
 			const s32 confirmed = m.confirmed;
 			if (confirmed > peer.confirmation.remote_confirmed || !peer.confirmation.remote_confirmed_us)
 			{
 				peer.confirmation.remote_confirmed = std::max(peer.confirmation.remote_confirmed, confirmed);
-				peer.confirmation.remote_confirmed_us = peer.link.last_recv_at_us;
+				peer.confirmation.remote_confirmed_us = arrival_us;
 			}
 			if (!peer.fault && confirmed >= 0 && owner.states().awaits(confirmed))
 			{
@@ -417,23 +435,25 @@ namespace pbd::session_runtime
 		static constexpr int queue_empty = 0, retired_key = -2;
 
 		// One datagram with its arrival time, from the receive thread's queue. Returns its size.
-		int take(pbd::peer_endpoint::endpoint& source, u64& arrival_us, u64& auth_epoch)
+		int take()
 		{
 			std::lock_guard lock(peer.rx.mutex);
 			if (peer.rx.queue.empty())
 				return queue_empty;
-			const auto& packet = peer.rx.queue.front();
-			if (!peer.link.auth.current(packet.auth_epoch))
+			const auto& front = peer.rx.queue.front();
+			if (!peer.link.auth.current(front.auth_epoch))
 			{
 				peer.link.recovery.rejected(pbd::peer_diagnostics::rejection::epoch);
 				peer.rx.queue.pop_front();
 				return retired_key;
 			}
-			const int n = packet.size;
-			std::memcpy(buffer.data(), packet.bytes.data(), packet.size);
-			source = packet.source;
-			arrival_us = packet.arrival_us;
-			auth_epoch = packet.auth_epoch;
+			const int n = front.size;
+			std::memcpy(packet.bytes.data(), front.bytes.data(), front.size);
+			packet.source = front.source;
+			packet.backlog = front.backlog;
+			packet.arrival_us = front.arrival_us;
+			packet.auth_epoch = front.auth_epoch;
+			packet.proposal = front.proposal;
 			peer.rx.queue.pop_front();
 			return n;
 		}
@@ -444,7 +464,28 @@ namespace pbd::session_runtime
 void pbd::session_runtime::peer_session::poll([[maybe_unused]] u32 boundary)
 {
 #if defined(_WIN32) || defined(__linux__)
-	follow_path_commands(match.peer, match.lobby.channel.get());
+	follow_path_commands(match.peer, match.lobby.channel.get(), engine.shown_stats());
 	peer_poll_steps{*this, boundary}.run();
+#endif
+}
+
+void pbd::session_runtime::peer_session::poll_before_timeout([[maybe_unused]] u32 boundary, [[maybe_unused]] u32 gate_segment)
+{
+#if defined(_WIN32) || defined(__linux__)
+	// A long pause can leave more than one poll queued. Only the game thread removes packets.
+	// Take a fixed budget so new arrivals cannot prolong the hold, and drop the mutex before parsing.
+	follow_path_commands(match.peer, match.lobby.channel.get(), engine.shown_stats());
+	usz remaining = 0;
+	{
+		std::lock_guard lock(match.peer.rx.mutex);
+		remaining = match.peer.rx.queue.size();
+	}
+	peer_poll_steps steps{*this, boundary};
+	while (remaining && !match.peer.fault && (!gate_segment || !engine.session.gate.peer_ready_at(gate_segment)))
+	{
+		const usz count = std::min<usz>(remaining, steps.datagrams_per_poll);
+		steps.run(count);
+		remaining -= count;
+	}
 #endif
 }

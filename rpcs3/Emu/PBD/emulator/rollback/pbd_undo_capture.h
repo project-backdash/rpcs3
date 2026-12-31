@@ -1,17 +1,18 @@
 #pragma once
 
 #include "Emu/PBD/emulator/rollback/pbd_rollback_engine.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_playback.h"
 
 namespace pbd::session_runtime
 {
-	// A word the session writes in the middle of a tick. vm::try_access goes past the page protection, so the page is saved
-	// first, as the write fault of a guest store saves it. A bare vm::try_access is for writes that a rewind need not undo.
+	// A word the session writes in the middle of a tick. pbd::guest_memory::access goes past the page protection, so the page is saved
+	// first, as the write fault of a guest store saves it. A bare pbd::guest_memory::access is for writes that a rewind need not undo.
 	inline bool write_with_undo(ppu_thread& ppu, u32 address, u32 value) noexcept
 	{
 		be_t<u32> word = value;
 		pbd_tick_undo_store(ppu, address, sizeof(word));
-		return vm::try_access(address, &word, sizeof(word), true);
+		return pbd::guest_memory::access(address, &word, sizeof(word), true);
 	}
 
 	// Who keeps the page that a tick writes for the first time: the tick's entry in the ring, the takeover's anchor or the
@@ -57,7 +58,7 @@ namespace pbd::session_runtime
 
 		bool capture_takeover_page(bool owner, u32 page) noexcept
 		{
-			return owner && playback.replay.takeover_fast && playback.takeover.keyframe.valid &&
+			return owner && playback.replay.takeover_fast && playback.takeover.keyframe.checkpoint.valid &&
 			       playback.takeover.keyframe.journal.capture(page, vm::g_sudo_addr + page);
 		}
 

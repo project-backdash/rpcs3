@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 
 #include "Emu/System.h"
@@ -746,9 +747,8 @@ namespace rsx
 	{
 		// PBD: the frames a rollback re-executes are skipped (see pbd_replay_pacing.h). Standing at the PUT position the session
 		// published at the restore means everything submitted before it has been consumed: the frames from here are those.
-		if (!m_pbd_withhold_left && m_pbd_marker_read != pbd_pacing.marker_write.load(std::memory_order_relaxed)) [[unlikely]]
+		if (const u64 marker = m_pbd_withhold_left ? 0 : correction_marker(pbd_pacing, m_pbd_marker_read); marker >> 32) [[unlikely]]
 		{
-			const u64 marker = pbd_pacing.markers[m_pbd_marker_read % pbd_pacing.markers.size()].load(std::memory_order_acquire);
 			if (fifo_ctrl->get_pos() == static_cast<u32>(marker))
 			{
 				// Record only: renderer lag at this restore = pre-restore frames ended since it (marker_age).

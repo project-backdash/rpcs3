@@ -6,6 +6,8 @@
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 
 #include <array>
+#include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -40,12 +42,14 @@ namespace pbd::costume_select
 		u16 confirm = 0;
 		std::optional<u32> slot;
 		std::string display_name;
-		std::vector<std::uint8_t> picture;
+		std::shared_ptr<const std::filesystem::path> picture_path;
+		std::shared_ptr<const std::vector<std::uint8_t>> picture;
 		bool operator==(const card&) const = default;
 	};
 
 	// Defaults come from the verified stock list, including every third, fourth and fifth costume. Custom slots follow
-	// in slot order; malformed looks and looks for another fighter are omitted before any confirm can be produced.
+	// in slot order, at most two tens (custom_wire::choices); malformed looks and looks for another fighter are omitted before
+	// any confirm can be produced.
 	std::vector<card> cards(const hidden_selection::tables& tables, u32 fighter,
 		std::span<const std::optional<custom_look::look>> customs = {});
 
@@ -72,6 +76,8 @@ namespace pbd::costume_select
 		bool m_open = false, m_release = false;
 
 		result choose();
+		bool selecting(const hidden_selection::observation& seen, u16 raw);
+		result pick(const hidden_selection::observation& seen, u16 raw, bool expired);
 
 	public:
 		bool open() const noexcept
@@ -85,6 +91,28 @@ namespace pbd::costume_select
 		const std::vector<card>& choices() const noexcept
 		{
 			return m_cards;
+		}
+
+		// Leaving the grid must still release the panel and track held buttons. Only an active pick needs the tables.
+		template <typename Read, typename Slots>
+		result sample(const hidden_selection::observation& seen, u16 raw, bool expired, Read read, Slots slots)
+		{
+			if (!selecting(seen, raw))
+				return result{};
+			// An open row already owns the verified cards. A held confirmation needs no new list either.
+			const bool same = m_fighter == seen.base_character;
+			const bool held = expired ? same && m_committed.has_value() : m_release;
+			// A neutral closed row only displays its last hint. Still pass releases through pick(),
+			// and verify the list afresh before a button or the deadline can act on it.
+			const bool hint = !raw && !expired && !m_cards.empty();
+			if (!held && !(same && (m_open || hint)))
+			{
+				const auto tables = read();
+				if (!tables)
+					return result{u16{0}, {}, false};
+				m_cards = cards(*tables, seen.base_character, slots());
+			}
+			return pick(seen, raw, expired);
 		}
 
 		result step(const hidden_selection::tables& tables, const hidden_selection::observation& seen, u16 raw,

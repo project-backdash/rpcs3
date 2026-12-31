@@ -4,9 +4,10 @@
 
 namespace pbd::session_wait
 {
-	leave_read read_leave(std::chrono::milliseconds waited, leave_kind kind, std::uint16_t pad, leave_read previous) noexcept
+	leave_read read_leave(std::chrono::milliseconds waited, leave_kind kind, std::uint16_t pad, leave_read previous,
+		std::chrono::seconds after) noexcept
 	{
-		if (kind == leave_kind::none || waited < leave_after)
+		if (kind == leave_kind::none || waited < after)
 			return {};
 		leave_read out = previous;
 		out.offered = true;
@@ -40,25 +41,25 @@ namespace pbd::session_wait
 			while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xc0) == 0x80);
 			return at;
 		};
-		std::string kept;
-		for (std::size_t at = 0, end = 0; at < raw.size(); at = end)
+		const auto first = raw.find_first_not_of(' ');
+		if (first == std::string_view::npos)
+			return {};
+		raw = raw.substr(first, raw.find_last_not_of(' ') - first + 1);
+		constexpr std::string_view dots = "...";
+		std::size_t count = 0, cut = 0;
+		for (std::size_t at = 0, end = 0; at < raw.size(); at = end, ++count)
 		{
+			if (count == name_limit - dots.size())
+				cut = at;
 			end = next(raw, at);
 			// UTF-8 sorts as its code points do: U+0000-001F, U+007F-009F and the line and paragraph separators.
 			const auto character = raw.substr(at, end - at);
 			if (character < " " || (character >= "\x7f" && character <= "\xc2\x9f") || character == "\xe2\x80\xa8" || character == "\xe2\x80\xa9")
-				continue;
-			kept += character;
+				return {};
 		}
-		const auto first = kept.find_first_not_of(' ');
-		if (first == std::string::npos)
-			return {};
-		kept = kept.substr(first, kept.find_last_not_of(' ') - first + 1);
-		std::size_t end = 0;
-		for (std::size_t characters = 0; characters < name_limit && end < kept.size(); ++characters)
-			end = next(kept, end);
-		kept.resize(end);
-		return kept;
+		if (count > name_limit)
+			return std::string(raw.substr(0, cut)).append(dots);
+		return std::string(raw);
 	}
 
 	std::string elapsed(std::uint32_t waited_seconds)
@@ -71,12 +72,20 @@ namespace pbd::session_wait
 	{
 		if (reconnecting)
 			return "RECONNECTING";
-		std::string shown;
-		for (const char c : name)
-			if (c >= 0x20 && c <= 0x7e)
-				shown += c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
-		const auto first = shown.find_first_not_of(' ');
-		return "WAITING FOR " + (first == std::string::npos ? std::string("YOUR OPPONENT") : shown.substr(first));
+		constexpr auto unnamed = "WAITING FOR YOUR OPPONENT";
+		// A lobby name comes directly from the set. Only the launcher's fallback has been cleaned already.
+		const auto display = clean_name(name);
+		if (display.empty())
+			return unnamed;
+		std::string shown = "WAITING FOR ";
+		for (const char c : display)
+		{
+			// The display face only has printable ASCII. Never spell a different name with the remaining bytes.
+			if (c < 0x20 || c > 0x7e)
+				return unnamed;
+			shown += c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+		}
+		return shown;
 	}
 
 	const std::string& peer_name()

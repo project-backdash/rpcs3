@@ -7,9 +7,15 @@
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <optional>
 #include <string>
 #include <string_view>
+
+namespace pbd::practice_store
+{
+	class writer;
+}
 
 namespace pbd::practice::start
 {
@@ -48,6 +54,7 @@ namespace pbd::practice::start
 		std::uint32_t mode = 0, scene = 0, pending = 0, stage = 0, counter = 0;
 		std::array<std::uint32_t, 2> rows{};
 		bool models_ready = false;
+		bool scene_read = true;
 	};
 	enum class progress
 	{
@@ -72,16 +79,19 @@ namespace pbd::practice::start
 		// Inspect once on the eligible boundary. Keep the request pending until the reply is on disk.
 		void inspect(std::chrono::steady_clock::time_point now);
 		void refuse(std::chrono::steady_clock::time_point now, const char* reason);
-		void publish_result(std::uint32_t mode);
+		void publish_result(std::chrono::steady_clock::time_point now, practice_store::writer* files = nullptr);
 
 		std::filesystem::path root;
 		std::uint64_t generation = 0;
 		std::optional<request> wanted;
 		watch loaded;
+		std::optional<std::chrono::steady_clock::time_point> first_look;
 		bool inspected = false, prepared = false, load_requested = false, looks_written = false, ready = false, published = false, released = false;
 		std::string refusal;
 		std::uint64_t portrait_ticket = 0;
 		std::uint32_t portrait_frames = 0;
-		std::chrono::steady_clock::time_point deadline{}, failed_at{};
+		std::uint32_t result_mode = 0;
+		std::future<bool> reply;
+		std::chrono::steady_clock::time_point deadline{}, failed_at{}, next_publish{};
 	};
 } // namespace pbd::practice::start

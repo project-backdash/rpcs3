@@ -18,6 +18,7 @@ namespace pbd::fight_timing
 	struct gaps
 	{
 		std::uint32_t unproved = 0, hidden = 0, out_of_order = 0;
+		bool incomplete = false; // a lost label or insufficient space for frames or clocks
 	};
 
 	bool requested() noexcept;
@@ -36,8 +37,8 @@ namespace pbd::fight_timing
 		{
 			std::uint64_t span = 0, at = 0, deadline = 0, ordinal = 0;
 		};
-		// A span is one fight phase and a game's result closes its spans, so a set keeps far fewer open; more would
-		// only grow the list as spans open, never as frames arrive.
+		// A span is one fight phase and a game's result closes its spans, so a set keeps far fewer open; exhaustion
+		// costs the game its timing, never an allocation on delivery.
 		static constexpr std::size_t reserved_spans = 64;
 		std::mutex m_mutex;
 		std::vector<frame> m_frames;
@@ -47,6 +48,7 @@ namespace pbd::fight_timing
 		std::uint32_t m_current_boundary = ~std::uint32_t{0};
 		bool m_fighting = false, m_overflow = false;
 
+		void prepare() noexcept;
 		// The frame of a boundary, or the place that keeps boundary order when it has none.
 		std::vector<frame>::iterator frame_at(std::uint32_t boundary)
 		{
@@ -65,6 +67,8 @@ namespace pbd::fight_timing
 
 		void forward(std::uint64_t epoch, std::uint32_t boundary, bool fighting);
 		void produced(std::uint64_t epoch, std::uint32_t boundary);
+		// A rendered fight frame whose label was lost: its delivery can never be seen, so the game has no timing.
+		void unlabelled(std::uint64_t epoch, std::uint32_t boundary);
 		void delivered(std::uint64_t epoch, std::uint32_t boundary, std::uint64_t now_ns, bool live, bool proved, bool visible);
 		std::optional<result> take(std::uint64_t epoch, std::uint32_t first, std::uint32_t end);
 		/** The gaps counted up to the last take(): what kept a game without timing. */

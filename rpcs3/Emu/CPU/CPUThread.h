@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
 #include "../Utilities/Thread.h"
@@ -34,6 +35,8 @@ enum class cpu_flag : u32
 	dbg_pause, // Thread paused
 	dbg_step, // Thread forced to pause after one step (one instruction, etc)
 
+	save_pause, // SPU held for a save, independent of a user pause
+
 	__bitset_enum_max
 };
 
@@ -46,7 +49,7 @@ constexpr bool is_stopped(bs_t<cpu_flag> state)
 // Test paused state
 constexpr bool is_paused(bs_t<cpu_flag> state)
 {
-	return !!(state & (cpu_flag::suspend + cpu_flag::dbg_global_pause + cpu_flag::dbg_pause)) && !is_stopped(state);
+	return !!(state & (cpu_flag::suspend + cpu_flag::dbg_global_pause + cpu_flag::dbg_pause + cpu_flag::save_pause)) && !is_stopped(state);
 }
 
 class cpu_thread
@@ -221,6 +224,31 @@ public:
 
 		// Next object in the linked list
 		suspend_work* next;
+
+		template <typename Wait>
+		bool publish(atomic_t<suspend_work*>& head, bool has_cpu, Wait wait) noexcept
+		{
+			for (;;)
+			{
+				next = head.load();
+				if (!next && cancel_if_not_suspended) [[unlikely]]
+				{
+					return false;
+				}
+
+				// Only a CPU can wait behind another owner. The owner may not have locked yet.
+				if (!has_cpu && next)
+				{
+					wait();
+					continue;
+				}
+
+				if (head.compare_and_swap_test(next, this))
+				{
+					return true;
+				}
+			}
+		}
 
 		// Internal method
 		bool push(cpu_thread* _this) noexcept;

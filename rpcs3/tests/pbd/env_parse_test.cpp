@@ -77,6 +77,7 @@ PBD_TEST(PbdEnvParse, SessionNumbersConsumeTheWholeField)
 	std::uint32_t value = 17;
 	check(pbd::env::parse_u32(L"0xFFFFFFFF", value) && value == 0xffffffffu);
 	check(pbd::env::parse_u32(L"0044", value) && value == 44);
+	check(!pbd::env::parse_u32("?", value, 17) && value == 44);
 	for (const auto text : {L"junk", L"12junk", L"-1", L"+2", L" 2", L"4294967296", L"0x100000000", L"0x"})
 	{
 		value = 17;

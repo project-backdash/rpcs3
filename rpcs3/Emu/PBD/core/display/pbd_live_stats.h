@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -142,6 +143,7 @@ namespace pbd::live_stats
 	class leave_hold
 	{
 		std::optional<std::chrono::steady_clock::time_point> m_from;
+		std::size_t m_device = 0;
 
 	public:
 		struct reading
@@ -151,6 +153,8 @@ namespace pbd::live_stats
 			bool done = false;
 		};
 		reading read(std::uint16_t pad, std::chrono::steady_clock::time_point now) noexcept;
+		// Several devices read at once: one of them has to hold both buttons the whole time.
+		reading read(std::span<const std::uint16_t> pads, std::chrono::steady_clock::time_point now) noexcept;
 	};
 
 	std::string delay_text(const snapshot& s);

@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -43,21 +44,27 @@ namespace
 	// An attack button (right punch), outside the direction bits.
 	constexpr std::uint16_t two = 0x0010;
 
-	// P1's screen words for `relative` on `side`, read back as the latch reads them (oriented with P1's side), then followed
-	// by `rest` neutral frames; every run that ends along the way, or with `singles` every single backdash cancel instead.
-	std::vector<streaks::streak> feed(const words& relative, movement::screen_side side, std::uint32_t rest = 200, bool singles = false)
+	// Feed physical pad words, converting once as the input latch does.
+	std::vector<streaks::streak> feed_screen(words all, movement::screen_side side, std::uint32_t rest = 200, bool singles = false)
 	{
 		streaks::tracker tracker;
 		std::vector<streaks::streak> out;
-		words all = relative;
 		all.insert(all.end(), rest, n);
-		for (const auto word : all)
+		for (const auto screen : all)
 		{
-			const auto screen = movement::oriented(word, side);
 			if (const auto ended = tracker.frame(movement::oriented(screen, side)); ended && (ended->what == streaks::kind::single_cancel) == singles)
 				out.push_back(*ended);
 		}
 		return out;
+	}
+	// Assemble the other relative test patterns from the pad's physical left and right bits.
+	std::vector<streaks::streak> feed(words input, movement::screen_side side, std::uint32_t rest = 200, bool singles = false)
+	{
+		if (side == movement::screen_side::right)
+			for (auto& word : input)
+				if ((word & 0xa000) == 0x2000 || (word & 0xa000) == 0x8000)
+					word ^= 0xa000;
+		return feed_screen(std::move(input), side, rest, singles);
 	}
 	std::vector<streaks::streak> singles(const words& relative, movement::screen_side side)
 	{
@@ -70,9 +77,11 @@ PBD_TEST(PbdPracticeStreak, CrouchDashesCountAsOneWavedashWithItsPace)
 {
 	for (const auto side : {movement::screen_side::left, movement::screen_side::right})
 	{
-		// The player's relaxed capture, 31 passes of f 5, n 3, d 4, d/f 3, f 2, n 6 (23 frames): 2.61 a second.
-		const words relaxed = expand({{f, 5}, {n, 3}, {d, 4}, {df, 3}, {f, 2}, {n, 6}});
-		const auto seen = feed(repeat(relaxed, 31), side);
+		// Repeat one 23-frame cadence 31 times, with physical Right on the left and Left on the right.
+		const words physical = side == movement::screen_side::left ?
+		                           expand({{0x2000, 5}, {0, 3}, {0x4000, 4}, {0x6000, 3}, {0x2000, 2}, {0, 6}}) :
+		                           expand({{0x8000, 5}, {0, 3}, {0x4000, 4}, {0xc000, 3}, {0x8000, 2}, {0, 6}});
+		const auto seen = feed_screen(repeat(physical, 31), side);
 		check(seen.size() == 1 && seen[0].what == streaks::kind::wavedash && seen[0].count == 31, "31 crouch dashes are one streak of 31");
 		check(streaks::text(seen[0]) == "WAVEDASH x31 - 2.61/s", "with its pace in crouch dashes a second");
 		// Every Practice speed reads back as itself, from the dummy's own tapes; 8 a second (a lightdash) too.
@@ -91,6 +100,7 @@ PBD_TEST(PbdPracticeStreak, CrouchDashesCountAsOneWavedashWithItsPace)
 		// A crouch dash attack (f, n, d, d/f+2): three in a row are no wavedash, and one ends a run as its last move.
 		const words dash_attack = expand({{f, 2}, {n, 1}, {d, 1}, {static_cast<std::uint16_t>(df | two), 1}, {n, 20}});
 		check(feed(repeat(dash_attack, 3), side).empty(), "crouch dash attacks are no wavedash");
+		const words relaxed = expand({{f, 5}, {n, 3}, {d, 4}, {df, 3}, {f, 2}, {n, 6}});
 		words into_attack = repeat(relaxed, 3);
 		into_attack.insert(into_attack.end(), dash_attack.begin(), dash_attack.end());
 		const auto ended = feed(into_attack, side);
@@ -193,6 +203,19 @@ PBD_TEST(PbdPracticeStreak, OneBackdashCancelIsShownRightAway)
 	check(streaks::grade_of(1) == grade::perfect && streaks::grade_of(2) == grade::great && streaks::grade_of(3) == grade::good &&
 			  streaks::grade_of(4) == grade::fair && streaks::grade_of(5) == grade::slow && streaks::grade_of(16) == grade::slow,
 		"one grade a frame: Perfect, Great, Good, Fair, then Slow");
+}
+
+PBD_TEST(PbdPracticeStreak, ForwardOrUpEndsTheBackdashBeforeItsCancel)
+{
+	for (const auto side : {movement::screen_side::left, movement::screen_side::right})
+		for (const auto away : {f, u})
+		{
+			const auto stream = expand({{b, 1}, {n, 1}, {b, 1}, {away, 12}, {db, 1}, {b, 1}});
+			check(singles(stream, side).empty(), "a d/b after forward or up cancels nothing");
+			check(feed(repeat(stream, 3), side).empty(), "nor does it make a run");
+			const auto broken = feed(repeat(expand({{b, 1}, {n, 1}, {b, 1}, {db, 1}, {away, 1}}), 3), side);
+			check(broken.size() == 1 && broken[0].cancels == 0, "a cancel followed by forward or up links to no backdash");
+		}
 }
 
 PBD_TEST(PbdPracticeStreak, NoOtherMovementIsAStreak)

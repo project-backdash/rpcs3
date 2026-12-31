@@ -7,7 +7,8 @@
 #include <algorithm>
 #include <cstdint>
 
-// Where the in-game Settings menu's rows are on the 1280 x 720 canvas, for the drawing and the pointer.
+// Where the in-game Settings menu's rows are on the 1280 x 720 canvas, for the drawing and the pointer. All but an online set's
+// own rows are placed with the menu (pbd::overlay_canvas::menu_line).
 namespace pbd::settings_menu
 {
 	// The list column of the Practice menu's panel, with Close set apart from the settings.
@@ -24,14 +25,14 @@ namespace pbd::settings_menu
 		}
 	};
 
-	inline float row_top(std::uint32_t i) noexcept
+	inline float row_top(std::uint32_t i, std::uint32_t count = std::uint32_t{practice_rows.size()}) noexcept
 	{
-		return list_top + row_pitch * static_cast<float>(i) + (i >= static_cast<std::uint32_t>(row::close) ? close_gap : 0.f);
+		return list_top + row_pitch * static_cast<float>(i) + (i + 1 == count ? close_gap : 0.f);
 	}
 
-	inline rect row_rect(std::uint32_t i) noexcept
+	inline rect row_rect(std::uint32_t i, std::uint32_t count = std::uint32_t{practice_rows.size()}) noexcept
 	{
-		return {list_left, row_top(i), list_width, row_height};
+		return {list_left, row_top(i, count), list_width, row_height};
 	}
 
 	// The Controls page layout: the controller header, fifteen action rows and two command rows, fitting without
@@ -67,7 +68,19 @@ namespace pbd::settings_menu
 	inline rect online_entry_rect(std::uint32_t i, std::uint32_t side) noexcept
 	{
 		namespace at = pbd::set_notices::layout;
-		return {side ? 1280.f - at::menu_x - at::row_w : at::menu_x, at::between_rows_top + at::row_h * static_cast<float>(i), at::row_w, at::row_h};
+		return {at::picture().from_side(side != 0, at::menu_x, at::row_w), at::between_rows_top + at::row_h * static_cast<float>(i), at::row_w, at::row_h};
+	}
+
+	inline float delay_centre(float plate_x, std::uint32_t side) noexcept
+	{
+		return side ? plate_x + 64.f : plate_x + pbd::set_notices::layout::row_w - 64.f;
+	}
+
+	// Leave the number and the label outside the targets, even on the mirrored plate.
+	inline rect delay_arrow_rect(const rect& plate, std::uint32_t side, bool forward) noexcept
+	{
+		const float x = delay_centre(plate.x, side);
+		return {x + (forward ? 13.f : -47.f), plate.y, 34.f, plate.h};
 	}
 
 	// The focused Volume row's < and > around its number.
@@ -81,7 +94,9 @@ namespace pbd::settings_menu
 	inline float stack_top(const model& m, row r, std::uint32_t count)
 	{
 		const auto current = chosen_index(m, m.current, r);
-		float top = row_top(static_cast<std::uint32_t>(r));
+		const auto rows = settings_rows(m);
+		const auto position = static_cast<std::uint32_t>(std::find(rows.begin(), rows.end(), r) - rows.begin());
+		float top = row_top(position, static_cast<std::uint32_t>(rows.size()));
 		if (r == row::online_strip)
 		{
 			const auto entries = shown_entries(m);

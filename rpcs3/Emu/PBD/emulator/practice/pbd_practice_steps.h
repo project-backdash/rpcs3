@@ -141,7 +141,6 @@ namespace pbd::session_runtime
 		bool& offense_off;
 		const practice_menu_state& menu;
 		practice_view& view;
-		pbd::practice::lesson::channel& lessons;
 
 		u32 route_dummy(u32 index);
 		std::optional<u32> release_dummy_route(u32 index, u32 singleton, u32 page, std::array<be_t<u32>, 2>& actions, bool controlled);
@@ -184,7 +183,6 @@ namespace pbd::session_runtime
 		const practice_completed_words& completed;
 		const u64& input_frame;
 		practice_state::movement_state& movement; // the moves logged last
-		pbd::practice::lesson::channel& lessons;
 
 		void capture_inputs();
 		void capture_mark(const char* kind, u32 index);
@@ -231,7 +229,7 @@ namespace pbd::session_runtime
 		{
 			return {.state = practice, .game = practice.native, .dummy = practice.dummy, .reactions = practice.reactions,
 				.offense = practice.offense, .training_mode = practice.training_mode, .offense_off = practice.offense_off,
-				.menu = practice.menu, .view = practice.view, .lessons = practice.lessons};
+				.menu = practice.menu, .view = practice.view};
 		}
 		dummy_move_reader move_reader()
 		{
@@ -241,7 +239,7 @@ namespace pbd::session_runtime
 		}
 		practice_capture capture()
 		{
-			return {practice.inputs, practice.completed, practice.input_frame, practice.movement, practice.lessons};
+			return {practice.inputs, practice.completed, practice.input_frame, practice.movement};
 		}
 		practice_side_log side_log()
 		{

@@ -44,6 +44,12 @@ namespace pbd::replay_start
 
 	// The JSON of a game_start.capsule. The caller authenticates its transport identity.
 	pbd::json::result<pbd::json::json_value> parse_capsule(std::string_view text);
-	// This reader checks exactly the same start values the fresh-game player uses, without needing a completed game.
-	pbd::json::result<capsule_start> read_capsule_start(const pbd::json::json_value& cap, std::uint32_t seed) noexcept;
+	enum class source
+	{
+		external,
+		saved_game
+	};
+	// Both sources require the same native start. Only saved games use the optional placement overlay.
+	pbd::json::result<capsule_start> read_capsule_start(const pbd::json::json_value& cap, std::uint32_t seed,
+		source from = source::external) noexcept;
 } // namespace pbd::replay_start

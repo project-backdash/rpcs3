@@ -1,4 +1,5 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- Modified by Project Backdash, 2026-12-10 to 2026-12-30. -->
 <Project DefaultTargets="Build" ToolsVersion="14.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -86,7 +87,9 @@
     </ClCompile>
     <ClCompile Include="Emu\RSX\VK\VKFormats.cpp" />
     <ClCompile Include="Emu\RSX\VK\VKFragmentProgram.cpp" />
-    <ClCompile Include="Emu\RSX\VK\VKFramebuffer.cpp" />
+    <ClCompile Include="Emu\RSX\VK\VKFramebuffer.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\VK\VKGSRender.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -102,7 +105,9 @@
     <ClCompile Include="Emu\RSX\VK\VKQueryPool.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
-    <ClCompile Include="Emu\RSX\VK\VKRenderPass.cpp" />
+    <ClCompile Include="Emu\RSX\VK\VKRenderPass.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\VK\VKRenderTargets.cpp" />
     <ClCompile Include="Emu\RSX\VK\VKResolveHelper.cpp" />
     <ClCompile Include="Emu\RSX\VK\VKResourceManager.cpp">
@@ -114,21 +119,31 @@
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="Emu\RSX\VK\vkutils\barriers.cpp" />
-    <ClCompile Include="Emu\RSX\VK\vkutils\buffer_object.cpp" />
+    <ClCompile Include="Emu\RSX\VK\vkutils\buffer_object.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\VK\vkutils\chip_class.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\commands.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\data_heap.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\debug_print.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\ex.cpp" />
-    <ClCompile Include="Emu\RSX\VK\vkutils\image.cpp" />
+    <ClCompile Include="Emu\RSX\VK\vkutils\image.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\VK\vkutils\image_helpers.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\instance.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\scratch.cpp" />
-    <ClCompile Include="Emu\RSX\VK\vkutils\swapchain.cpp" />
+    <ClCompile Include="Emu\RSX\VK\vkutils\swapchain.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\VK\vkutils\sync.cpp" />
-    <ClCompile Include="Emu\RSX\VK\vkutils\memory.cpp" />
+    <ClCompile Include="Emu\RSX\VK\vkutils\memory.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\VK\vkutils\descriptors.cpp" />
-    <ClCompile Include="Emu\RSX\VK\vkutils\device.cpp" />
+    <ClCompile Include="Emu\RSX\VK\vkutils\device.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\VK\vkutils\sampler.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\shared.cpp" />
     <ClCompile Include="Emu\RSX\VK\vkutils\unique_resource.cpp" />

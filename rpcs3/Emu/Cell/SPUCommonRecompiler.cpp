@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "SPURecompiler.h"
 
@@ -870,8 +871,8 @@ void spu_cache::initialize(bool build_existing_cache)
 
 	if (!cache)
 	{
+		// The interpreter below is needed with or without a cache file
 		spu_log.error("Failed to initialize SPU cache at: %s", loc);
-		return;
 	}
 
 	// Read cache
@@ -897,7 +898,7 @@ void spu_cache::initialize(bool build_existing_cache)
 		total_precompile += sec.funcs.size();
 	}
 
-	const bool spu_precompilation_enabled = func_list.empty() && g_cfg.core.spu_cache && g_cfg.core.llvm_precompilation;
+	const bool spu_precompilation_enabled = cache && func_list.empty() && g_cfg.core.spu_cache && g_cfg.core.llvm_precompilation;
 
 	if (spu_precompilation_enabled)
 	{
@@ -976,8 +977,8 @@ void spu_cache::initialize(bool build_existing_cache)
 		// inconsistent on AArch64.
 		jit_write_guard jit_guard;
 #endif
-		// Set low priority
-		thread_ctrl::scoped_priority low_prio(-1);
+		// PBD: at the game's own priority, because the game waits for every worker. On a busy PC a low one got no time for up to a
+		// minute.
 
 		// Initialize compiler instances for parallel compilation
 		std::unique_ptr<spu_recompiler_base> compiler;
@@ -1076,7 +1077,7 @@ void spu_cache::initialize(bool build_existing_cache)
 			}
 
 			// Clear fake LS
-			std::memset(ls.data() + start / 4, 0, 4 * (size0 - 1));
+			std::memset(ls.data() + start / 4, 0, 4 * size0);
 
 			result++;
 
@@ -8503,7 +8504,10 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			const auto ra = get_reg(op.ra);
 			const auto [af, av, at, ao, az, apc, ainst] = ra;
 
-			inherit_const_value(op.rt, ra, ra, av == op.si10 + 0u, pos);
+			// A true comparison contributes all ones to later address arithmetic.
+			constexpr auto mask = [](u32 value, s32 immediate) -> u32 { return value == static_cast<u32>(immediate) ? ~0u : 0u; };
+			static_assert(((mask(0, 0) + 0x110u) & ~15u) == 0x100u && mask(0, -1) == 0 && mask(~0u, -1) == ~0u);
+			inherit_const_value(op.rt, ra, ra, mask(av, op.si10), pos);
 
 			if (rchcnt_loop->active)
 			{
@@ -9121,7 +9125,7 @@ struct spu_llvm_worker
 			}
 
 			// Clear fake LS
-			std::memset(ls.data() + start / 4, 0, 4 * (size0 - 1));
+			std::memset(ls.data() + start / 4, 0, 4 * size0);
 		}
 
 		if (set_relax_flag)

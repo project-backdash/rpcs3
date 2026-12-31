@@ -173,7 +173,7 @@ namespace pbd::replay_start
 		return entry;
 	}
 
-	pbd::json::result<capsule_start> read_capsule_start(const pbd::json::json_value& cap, std::uint32_t seed) noexcept
+	pbd::json::result<capsule_start> read_capsule_start(const pbd::json::json_value& cap, std::uint32_t seed, source from) noexcept
 	{
 		try
 		{
@@ -184,7 +184,8 @@ namespace pbd::replay_start
 			if (const char* refusal = read_players(cap, out))
 				return {{}, refusal};
 			out.placements = replay_notices::read(cap.find("placements"));
-			if (cap.find("placements") && !out.placements)
+			// Discard an invalid display-only notice in a saved replay. Never pass partial counts to the overlay.
+			if (from == source::external && cap.find("placements") && !out.placements)
 				return {{}, "capsule_start_placements"};
 			if (const char* refusal = read_throw_break(cap, out))
 				return {{}, refusal};

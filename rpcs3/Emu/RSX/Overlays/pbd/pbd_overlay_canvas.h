@@ -7,6 +7,7 @@
 
 #include "Emu/RSX/Overlays/overlay_controls.h"
 #include "pbd_glyph_atlas.h"
+#include "Emu/PBD/core/display/pbd_overlay_fit.h"
 #include "Emu/PBD/core/input/pbd_controller_display.h"
 
 #include <array>
@@ -19,6 +20,12 @@
 
 namespace rsx::overlays::pbd_ui
 {
+	// A decoded picture that can be drawn, else null.
+	inline const image_info* drawable(const std::unique_ptr<image_info>& image)
+	{
+		return image && image->w > 0 && image->h > 0 && image->get_data() ? image.get() : nullptr;
+	}
+
 	inline color4f rgb(u32 value, f32 alpha = 1.f)
 	{
 		return {((value >> 16) & 0xff) / 255.f, ((value >> 8) & 0xff) / 255.f, (value & 0xff) / 255.f, alpha};
@@ -162,6 +169,12 @@ namespace rsx::overlays::pbd_ui
 		static atlas_ref pick(f32 output_scale, bool xbox);
 	};
 
+	// The size of a layout that spans the canvas, as a part of its size at 16:9: what its glyphs' output scale is multiplied by.
+	inline f32 fitted_scale()
+	{
+		return pbd::overlay_canvas::across(pbd::display_shape::requested(), 0.f).scale;
+	}
+
 	int find_sprite(std::string_view name);
 
 	// Token names follow the PlayStation pad ("cross", "l1", "select", "dpad:udlr"); the Xbox family swaps the plates, and with
@@ -189,6 +202,18 @@ namespace rsx::overlays::pbd_ui
 			bucket_count
 		};
 
+		// What is drawn next is laid out for the whole 1280 x 720 canvas: a 4:3 picture shows it at 3/4 of its size, holding the
+		// canvas line `line` in place (pbd_overlay_fit.h). Until then, and after natural(), it is drawn where it says.
+		void fit_across(f32 line);
+		void natural();
+		const pbd::overlay_canvas::fit& placed() const
+		{
+			return m_fit;
+		}
+
+		// One colour over the whole picture, wherever the rest of the layer is placed.
+		void shade(bucket b, color4f c);
+
 		void rect(bucket b, color4f c, f32 x, f32 y, f32 w, f32 h);
 
 		void image(bucket b, const image_info_base* img, color4f tint, f32 x0, f32 y0, f32 x1, f32 y1,
@@ -206,20 +231,26 @@ namespace rsx::overlays::pbd_ui
 		// A sprite at its own size scaled to height h (0 keeps the atlas size). Returns the drawn width.
 		f32 sprite(const atlas_ref& atlas, int id, f32 x, f32 y, f32 h = 0.f, color4f tint = white);
 
+		// Draw without measuring the advance a second time.
+		void draw_text(font* f, color4f c, f32 x, f32 base, std::u32string_view s, f32 scale = 1.f, f32 slant = 0.f);
 		// Text on a baseline; returns the advance.
 		f32 text(font* f, color4f c, f32 x, f32 base, std::u32string_view s, f32 scale = 1.f, f32 slant = 0.f);
 
-		// Text as text() draws it, cut to the canvas rows y0..y1: each glyph quad is clipped at the band's edges with its texture
+		// Laid-out text, optionally cut to the canvas rows y0..y1: each glyph quad is clipped at the band's edges with its texture
 		// rows and its slanted sides interpolated, so a word can be drawn in horizontal bands of different colours (the notices'
 		// chrome headlines).
-		void text_band(font* f, color4f c, f32 x, f32 base, std::u32string_view s, f32 scale, f32 slant, f32 y0, f32 y1);
+		void text_quads(font* f, color4f c, f32 x, f32 base, std::span<const vertex> verts, f32 scale, f32 slant, f32 y0 = 0, f32 y1 = 0);
 
+		// Moves the drawing onto the part of the canvas the picture shows, whose left edge is an overlay's x 0.
 		void flush(compiled_resource& out);
 
 	private:
+		pbd::overlay_canvas::fit m_fit{};
 		std::array<std::vector<compiled_resource::command>, bucket_count> m_buckets{};
 
 		compiled_resource::command& find(bucket b, u8 texture, const void* external, font* f, color4f c);
+		// Places the vertices from `first` on.
+		void place(compiled_resource::command& cmd, usz first) const;
 
 		static void push(compiled_resource::command& cmd, f32 x0, f32 y0, f32 x1, f32 y1, f32 u0, f32 v0, f32 u1, f32 v1);
 	};

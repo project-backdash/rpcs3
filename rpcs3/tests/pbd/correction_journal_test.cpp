@@ -1,13 +1,18 @@
 #include "pbd_test.h"
+#include "release_on_exit.h"
+#include "pbd_test_directory.h"
 #include "Emu/PBD/core/rollback/pbd_correction_journal.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <semaphore>
 #include <stdexcept>
@@ -26,10 +31,20 @@ namespace
 	struct disk
 	{
 		std::mutex mutex;
+		std::condition_variable written;
 		std::string text;
 		std::atomic<bool> stall{false}, throws{false}, cancelled{false};
 		std::atomic<int> short_writes{0};
 		std::counting_semaphore<64> entered{0}, release{0}, closed{0};
+
+		bool wait_for_bytes(std::size_t count)
+		{
+			std::unique_lock lock(mutex);
+			return written.wait_for(lock, 5s, [&]
+				{
+					return text.size() >= count;
+				});
+		}
 
 		std::string contents()
 		{
@@ -40,7 +55,13 @@ namespace
 
 	struct file
 	{
+		std::shared_ptr<disk> owned;
 		disk* target = nullptr;
+		bool open(std::shared_ptr<disk> value)
+		{
+			owned = std::move(value);
+			return open(owned.get());
+		}
 		~file()
 		{
 			if (target)
@@ -70,6 +91,7 @@ namespace
 			}
 			std::lock_guard lock(target->mutex);
 			target->text.append(static_cast<const char*>(bytes), written);
+			target->written.notify_one();
 			return written;
 		}
 	};
@@ -127,6 +149,39 @@ namespace
 		return journal.write(type, row.data(), row.size());
 	}
 } // namespace
+
+PBD_TEST(PbdCorrectionJournal, AWorkerThatCannotStartDisablesTheQueue)
+{
+	disk output;
+	pbd::correction_journal::sink<file, 4096> journal;
+	check(journal.open(&output));
+	check(!journal.start({}, [](auto) -> std::thread
+		{
+			throw std::runtime_error("no worker");
+		}));
+	check(!journal && !put(journal, kind::fault, arm) && !journal.finish());
+}
+
+PBD_TEST(PbdCorrectionJournal, FormattingBelongsToTheOpenJournal)
+{
+	disk output;
+	pbd::correction_journal::sink<file, 4096> journal;
+	unsigned formatted = 0;
+	const auto format = [&]() -> std::string
+	{
+		if (!formatted++)
+			throw std::bad_alloc{};
+		return "next\n";
+	};
+	check(!journal.write_line(kind::predicted_update, format) && !formatted);
+	check(journal.open(&output) && journal.start());
+	check(!journal.write_line(kind::corrected_update, format));
+	check(journal.write_line(kind::predicted_update, format) && formatted == 2);
+	check(journal.finish());
+	journal.close();
+	check(output.contents().starts_with("next\n") && field(output.contents(), "dropped_corrected_update") == 1);
+	check(!journal.write_line(kind::corrected_update, format) && formatted == 2);
+}
 
 PBD_TEST(PbdCorrectionJournal, AcceptedRowsAreByteIdenticalAndTheSummaryComesLast)
 {
@@ -325,13 +380,20 @@ PBD_TEST(PbdCorrectionJournal, SummaryRowStatesEveryTotal)
 
 PBD_TEST(PbdCorrectionJournal, OwnerNeverWaitsForAStalledDiskAndDropsWholeRowsWithCountsWhenFull)
 {
-	disk output;
+	// A slow close can detach the worker, so its file shares ownership of this disk.
+	const auto storage = std::make_shared<disk>();
+	auto& output = *storage;
 	// Policy, three predicted rows and a corrected one leave less room than the short correction_end needs.
 	constexpr std::size_t capacity = 960;
 	pbd::correction_journal::sink<file, capacity> journal;
-	check(journal.open(&output));
+	check(journal.open(storage));
+	pbd::test::release_on_exit unblock([&]
+		{
+			output.stall = false;
+			output.release.release();
+		});
 	output.stall = true;
-	journal.start();
+	check(journal.start());
 	check(put(journal, kind::undo_policy, policy));
 	check(output.entered.try_acquire_for(2s), "the worker never reached the disk");
 	// The worker is now held inside its write. The owner keeps producing, beyond the queue's capacity.
@@ -358,8 +420,7 @@ PBD_TEST(PbdCorrectionJournal, OwnerNeverWaitsForAStalledDiskAndDropsWholeRowsWi
 			return result;
 		});
 	const bool finished_while_stalled = producer.wait_for(5s) == std::future_status::ready;
-	output.stall = false;
-	output.release.release();
+	unblock.finish();
 	check(finished_while_stalled, "the owner waited for the disk");
 	const auto rows = producer.get();
 	journal.close();
@@ -405,23 +466,54 @@ PBD_TEST(PbdCorrectionJournal, WorkerDrainsInOrderAcrossManyWraps)
 	check(journal.open(&output));
 	journal.start();
 	std::string expected;
-	std::uint64_t dropped = 0;
+	// Sixteen rows and the previous batch's last entry fit together. Wait for the bytes so a slow
+	// worker cannot turn this into another queue overflow test.
 	for (unsigned i = 0; i < 2000; ++i)
 	{
 		const auto row = predicted(i);
-		if (put(journal, kind::predicted_update, row))
-			expected += row;
-		else
-			dropped++;
+		check(put(journal, kind::predicted_update, row), "a batch that fits lost a row");
+		expected += row;
 		if (i % 16 == 15)
-			std::this_thread::sleep_for(2ms);
+			check(output.wait_for_bytes(expected.size()), "the worker stopped draining the queue");
 	}
 	journal.close();
-	check(expected.size() > 4 * 4000, "too few rows were accepted to wrap the queue");
 	const auto text = output.contents();
 	check(text.starts_with(expected));
 	const auto tail = lines(text.substr(expected.size()));
-	check(tail.size() == 1 && summary(tail[0]) && field(tail[0], "rows_dropped") == dropped && field(tail[0], "bytes_written") == expected.size());
+	check(tail.size() == 1 && summary(tail[0]) && field(tail[0], "rows_dropped") == 0 && field(tail[0], "bytes_written") == expected.size());
+}
+
+namespace
+{
+	struct enqueue_clock
+	{
+		static inline std::function<void()> before_elapsed;
+		static inline unsigned reads = 0;
+		static auto now()
+		{
+			if (++reads == 2)
+				before_elapsed();
+			return std::chrono::nanoseconds(reads * 77);
+		}
+	};
+}
+
+PBD_TEST(PbdCorrectionJournal, TheLastOfferIncludesItsEnqueueTime)
+{
+	disk output;
+	pbd::correction_journal::sink<file, 4096, enqueue_clock> journal;
+	check(journal.open(&output));
+	journal.start();
+	check(journal.finish(2s));
+	bool finished = false;
+	enqueue_clock::reads = 0;
+	enqueue_clock::before_elapsed = [&] { finished = journal.finish(2s); };
+	const bool accepted = put(journal, kind::host_timing, timing);
+	enqueue_clock::before_elapsed = {};
+	check(accepted && finished && journal.finish(2s));
+	journal.close();
+	const auto all = lines(output.contents());
+	check(!all.empty() && summary(all.back()) && field(all.back(), "owner_enqueue_max_ns") == 77);
 }
 
 PBD_TEST(PbdCorrectionJournal, SessionEndGetsTheSummaryAndALateRowGetsAFreshOne)
@@ -445,11 +537,17 @@ PBD_TEST(PbdCorrectionJournal, SessionEndGetsTheSummaryAndALateRowGetsAFreshOne)
 
 PBD_TEST(PbdCorrectionJournal, ShutdownIsBoundedWhileTheDiskStaysStalled)
 {
-	static disk output; // Outlives the test: the worker left in the stalled write still owns its file.
-	pbd::correction_journal::sink<file, 4096> journal;
-	check(journal.open(&output));
-	output.stall = true;
+	const auto storage = std::make_shared<disk>();
+	auto& output = *storage;
 	std::atomic<int> cancels{0};
+	pbd::correction_journal::sink<file, 4096> journal;
+	check(journal.open(storage));
+	pbd::test::release_on_exit unblock([&]
+		{
+			output.stall = false;
+			output.release.release();
+		});
+	output.stall = true;
 	journal.start([&](std::thread&)
 		{
 			cancels++;
@@ -457,24 +555,24 @@ PBD_TEST(PbdCorrectionJournal, ShutdownIsBoundedWhileTheDiskStaysStalled)
 	check(put(journal, kind::predicted_update, predicted(1)));
 	check(output.entered.try_acquire_for(2s));
 	check(put(journal, kind::predicted_update, predicted(2)), "the queue refused a row while the disk was stalled");
-	auto begin = std::chrono::steady_clock::now();
-	const bool summarized = journal.finish(50ms);
-	const auto finish_wait = std::chrono::steady_clock::now() - begin;
-	begin = std::chrono::steady_clock::now();
-	journal.close();
-	const auto close_wait = std::chrono::steady_clock::now() - begin;
+	// Teardown must return before the disk recovers. Release the worker even if teardown regresses and waits for it.
+	auto shutdown = std::async(std::launch::async, [&]
+		{
+			const bool summarized = journal.finish(0ms);
+			journal.close();
+			return summarized;
+		});
+	const bool returned = shutdown.wait_for(5s) == std::future_status::ready;
 	const bool left_behind = !output.closed.try_acquire();
-	output.stall = false;
-	output.release.release();
+	unblock.finish();
 	const bool worker_ended = output.closed.try_acquire_for(5s);
-	check(!summarized && finish_wait < 1s, "the session end waited on the stalled disk");
-	check(close_wait >= 150ms && close_wait < 2s, "teardown was not bounded");
+	check(returned && !shutdown.get(), "teardown waited for the disk or claimed a summary it could not write");
 	check(cancels == 2 && left_behind, "the stalled write was not cancelled before the writer was left behind");
 	check(worker_ended, "the writer left behind never ended after the disk recovered");
 	check(output.contents().find("correction_journal_end") == std::string::npos, "a cancelled journal claimed to be complete");
 }
 
-PBD_TEST(PbdCorrectionJournal, CancelledWriteEndsTheWorkerAndTeardownJoinsIt)
+PBD_TEST(PbdCorrectionJournal, CancelledWriteClosesTheFileWithoutPublishingRows)
 {
 	disk output;
 	pbd::correction_journal::sink<file, 4096> journal;
@@ -488,11 +586,25 @@ PBD_TEST(PbdCorrectionJournal, CancelledWriteEndsTheWorkerAndTeardownJoinsIt)
 		});
 	check(put(journal, kind::predicted_update, predicted(1)));
 	check(output.entered.try_acquire_for(2s));
-	const auto begin = std::chrono::steady_clock::now();
 	journal.close();
-	check(std::chrono::steady_clock::now() - begin < 2s);
-	check(output.closed.try_acquire_for(1s), "teardown did not join the cancelled writer");
+	check(output.cancelled && output.closed.try_acquire_for(5s), "the cancelled writer never closed its file");
 	check(output.contents().empty());
+}
+
+PBD_TEST(PbdCorrectionJournal, AShortSummaryDoesNotAcknowledgeTheEnd)
+{
+	disk output;
+	pbd::correction_journal::sink<file, 4096> journal;
+	check(journal.open(&output) && journal.start());
+	const auto row = predicted(1);
+	check(put(journal, kind::predicted_update, row) && output.wait_for_bytes(row.size()));
+	output.short_writes = 1;
+	check(!journal.finish(2s) && output.short_writes == 0);
+	const auto partial = output.contents();
+	check(partial.starts_with(row) && partial.size() > row.size() && !partial.ends_with("}\n"));
+	check(!journal.finish(2s), "a second caller sees the same failed summary");
+	journal.close();
+	check(output.contents() == partial, "no repeated write without new offers");
 }
 
 PBD_TEST(PbdCorrectionJournal, FailedWriteDropsLaterRowsAndTheSummaryStartsItsOwnLine)
@@ -505,14 +617,24 @@ PBD_TEST(PbdCorrectionJournal, FailedWriteDropsLaterRowsAndTheSummaryStartsItsOw
 	check(put(journal, kind::predicted_update, predicted(1)));
 	// The worker has met the short write once the summary is out; later rows are dropped, not queued behind it.
 	check(journal.finish(2s));
-	check(!put(journal, kind::corrected_update, corrected(2)) && !put(journal, kind::correction_end, window_end));
+	check(!put(journal, kind::corrected_update, corrected(2)));
+	check(journal.finish(2s), "publish the intermediate summary before the next drop");
+	check(!put(journal, kind::correction_end, window_end));
 	journal.close();
 	const auto all = lines(output.contents());
-	check(all.size() == 3 && all[0] + "\n" != predicted(1) && summary(all[1]) && summary(all[2]) && output.contents().ends_with("}\n"));
-	check(field(all[1], "rows_dropped") == 0 && field(all[2], "rows_written") == 0 && field(all[2], "rows_unwritten") == 1 &&
-		  field(all[2], "rows_dropped") == 2);
-	check(field(all[2], "dropped_corrected_update") == 1 && field(all[2], "dropped_correction_end") == 1);
-	check(all[2].find("\"write_failed\":true}") != std::string::npos);
+	check(all.size() >= 4 && all[0] + "\n" != predicted(1) && output.contents().ends_with("}\n"));
+	std::uint64_t dropped = 0;
+	for (std::size_t i = 1; i < all.size(); ++i)
+	{
+		const auto& row = all[i];
+		check(summary(row) && field(row, "rows_written") == 0 && field(row, "rows_unwritten") == 1);
+		check(row.find("\"write_failed\":true}") != std::string::npos);
+		const auto current = field(row, "rows_dropped");
+		check(current >= dropped && current <= 2);
+		dropped = current;
+	}
+	check(field(all[1], "rows_dropped") == 0 && field(all[2], "rows_dropped") == 1 && dropped == 2);
+	check(field(all.back(), "dropped_corrected_update") == 1 && field(all.back(), "dropped_correction_end") == 1);
 
 	disk throwing;
 	throwing.throws = true;
@@ -526,17 +648,9 @@ PBD_TEST(PbdCorrectionJournal, FailedWriteDropsLaterRowsAndTheSummaryStartsItsOw
 
 PBD_TEST(PbdCorrectionJournal, RealFileIsCreatedExclusivelyAndKeepsEveryByte)
 {
-	struct temporary_file
-	{
-		std::filesystem::path path;
-		~temporary_file()
-		{
-			std::error_code ignored;
-			std::filesystem::remove(path, ignored);
-		}
-	} temporary{std::filesystem::temp_directory_path() / std::filesystem::path(u8"pbd-tick-correction-é-")};
-	temporary.path += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".jsonl";
-	const auto name = pbd::env::to_utf8(temporary.path);
+	const pbd::test::temporary_directory directory;
+	const auto path = directory.path / std::filesystem::path(u8"pbd-tick-correction-é.jsonl");
+	const auto name = pbd::env::to_utf8(path);
 	const std::string rows = predicted(1) + restore + corrected(1) + window_end;
 	{
 		pbd::correction_journal::sink<> journal;
@@ -545,12 +659,12 @@ PBD_TEST(PbdCorrectionJournal, RealFileIsCreatedExclusivelyAndKeepsEveryByte)
 		check(put(journal, kind::predicted_update, predicted(1)) && put(journal, kind::correction, restore) &&
 			  put(journal, kind::corrected_update, corrected(1)) && put(journal, kind::correction_end, window_end));
 		// The launcher's live connection report reads the file while the game writes it.
-		check(std::ifstream(temporary.path, std::ios::binary).is_open(), "the journal cannot be read while it is written");
+		check(std::ifstream(path, std::ios::binary).is_open(), "the journal cannot be read while it is written");
 		journal.close();
 		pbd::correction_journal::sink<> duplicate;
 		check(!duplicate.open(name), "an existing journal was truncated");
 	}
-	std::ifstream input(temporary.path, std::ios::binary);
+	std::ifstream input(path, std::ios::binary);
 	const std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 	check(text.starts_with(rows), "the real file lost or changed queued bytes");
 	const auto tail = lines(text.substr(rows.size()));

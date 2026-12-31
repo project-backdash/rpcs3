@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Emu/PBD/core/rollback/pbd_undo_restore.h"
+
 // Replays: recording a match, the replay controls and viewer, takeover and rewind.
 
 #include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
@@ -86,12 +88,14 @@ namespace pbd::session_runtime
 			u32 rate = 240; // in Hz; the game computes the same frames at any vblank rate
 			// The moment it runs to, counted from the match's first battle-scene boundary; match 0 = none.
 			u32 to_match = 0, to_frame = 0;
+			u32 to_round = 0; // R1 runs to the first fight of this round instead of a frame, within the same match.
 			bool active = false;
 		} fast;
 	};
 	// Replay takeover: Take Control, its anchor, prompts and restores.
 	struct takeover_state
 	{
+		pbd::undo_restore::writer_pause rewind_pause;
 		std::atomic<u32> rewind_request{0}, rewind_ack{0};
 		u32 rewind_to = 0, rewind_from = 0, rewind_pass = 0, rewind_pages = 0;
 		u64 rewind_ns = 0;
@@ -99,8 +103,6 @@ namespace pbd::session_runtime
 		pbd::replay_takeover::phase phase = pbd::replay_takeover::phase::watching;
 		u32 port = 0, start = 0, start_frame = 0, match = 0, deadline = 0;
 		u32 frames = 600, choice = 0; // choice: the time-up prompt's focused row
-		u32 next_round = 0;           // R1: the fast forward runs until this round is being fought (0 = none)
-		u32 next_match = 0;           // Never carry an unavailable next round into another match.
 		takeover_host_slot dispatch_slot{};
 		takeover_host_slot capture_host{};
 		takeover_anchor keyframe{};
@@ -111,6 +113,8 @@ namespace pbd::session_runtime
 		pbd::replay_takeover::refusal refusal{};
 		// Take Control asked for outside a fight (L3 / R3 during an intro): it starts at the round's first fight boundary.
 		bool auto_start = false;
+		u16 recorded_word = 0; // The recording still owns this tick until the return point exists.
+		u16 first_word = 0; // Retry replays the taken fighter's opening input on its hidden tick.
 		// The one-boundary rollback bridge a long rewind re-enters its anchor through.
 		struct bridge_state
 		{
@@ -150,6 +154,13 @@ namespace pbd::session_runtime
 		// A seek in progress: the fast forward runs to this frame of this match, then the replay pauses there if it was paused.
 		bool seeking = false, pause_after = false;
 		u32 seek_match = 0, seek_frame = 0;
+		void seek(u32 match, u32 frame, bool pause) noexcept
+		{
+			seeking = true;
+			seek_match = match;
+			seek_frame = frame;
+			pause_after = pause;
+		}
 		// The in-game Settings menu (Esc) paused the replay; closing it resumes.
 		bool settings_paused = false;
 		u32 captures = 0, evictions = 0;

@@ -12,19 +12,12 @@
 namespace pbd::session_runtime
 {
 	// One boundary's view of the watch (boundary::watcher). Its references expire with the boundary call.
-	struct spectator_session
+	struct spectator_session : session_step
 	{
-		rollback_engine& engine;
-		peer_match& match;
 		replay_playback& playback;
 		practice_state& practice;
 		spectator_state& spectator;
 		ppu_thread& ppu;
-
-		void finish(u32 reason) noexcept
-		{
-			session_runtime::finish(engine, match, reason);
-		}
 
 		profile_steps profiles() noexcept
 		{
@@ -34,7 +27,7 @@ namespace pbd::session_runtime
 		// Both return true when the watch ended at this boundary. hold_standby is a held game's first boundary, which waits for
 		// the launcher's word on what the game shall show.
 		bool hold_standby();
-		bool run_boundary();
+		bool run_boundary(const match_pass& view);
 		void watch_live_set();
 		bool start_clean();
 		void pace(bool fast, bool covered);

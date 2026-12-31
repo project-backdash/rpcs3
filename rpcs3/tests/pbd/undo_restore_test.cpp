@@ -1,10 +1,15 @@
 #include "pbd_test.h"
 
 #include "Emu/PBD/core/rollback/pbd_undo_restore.h"
+#include "Emu/PBD/core/rollback/pbd_apply_checkpoint.h"
 #include "Emu/PBD/core/rollback/pbd_checkpoint_write_plan.h"
+#include "Emu/PBD/core/rollback/pbd_rewind_ranges.h"
 #include "Emu/PBD/core/replay/pbd_page_journal.h"
 #include "Emu/PBD/core/replay/pbd_replay_capture.h"
 
+#include <thread>
+#include <atomic>
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -14,6 +19,58 @@
 
 using pbd::test::check;
 using pbd::undo_restore::plan;
+
+PBD_TEST(PbdUndoRestore, UndoNeedsOneIndependentlyProtectedPagePerJournalEntry)
+{
+	using pbd::undo_restore::supports_page_protection;
+	check(supports_page_protection(4096));
+	for (const long bytes : {-1L, 0L, 2048L, 4095L, 4097L, 16384L, 65536L})
+		check(!supports_page_protection(bytes));
+}
+
+PBD_TEST(PbdUndoRestore, WriterPausesOnlyAfterDrainingTheRequestedRows)
+{
+	pbd::undo_restore::writer_pause pause;
+	pause.request(5);
+	pause.pause_if_drained(4);
+	check(!pause.ready());
+	pause.release();
+	pause.pause_if_drained(5);
+	pause.request(0);
+	std::atomic<bool> rewound = false;
+	bool observed = false;
+	std::thread worker([&]
+		{
+			pause.pause_if_drained(0);
+			observed = rewound.load(std::memory_order_relaxed);
+		});
+	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (!pause.ready() && std::chrono::steady_clock::now() < until)
+		std::this_thread::yield();
+	const bool parked = pause.ready();
+	rewound.store(true, std::memory_order_relaxed);
+	pause.release();
+	worker.join();
+	check(parked && observed);
+}
+
+PBD_TEST(PbdUndoRestore, DisposableRewindAcknowledgesBeforeAnyDiskWrite)
+{
+	for (const bool disposable : {false, true})
+	{
+		bool acknowledged = false;
+		const bool written = pbd::undo_restore::publish_rewind(disposable, [&]
+			{
+				acknowledged = true;
+			},
+			[&]
+			{
+				check(acknowledged == disposable);
+				return false;
+			});
+		check(!written && acknowledged == disposable);
+	}
+}
 
 namespace
 {
@@ -375,7 +432,7 @@ PBD_TEST(PbdCheckpointMemory, StaticAndUndoWritesPreserveExcludedLiveBytes)
 	const auto write = [&](std::uint32_t address, std::span<const std::uint8_t> bytes)
 	{
 		check(address >= 0x1000 && address + bytes.size() <= 0x3000);
-		std::copy(bytes.begin(), bytes.end(), memory.begin() + address - 0x1000);
+		std::copy(bytes.begin(), bytes.end(), memory.begin() + (address - 0x1000));
 		return true;
 	};
 	const auto excluded = [](std::uint32_t address)
@@ -474,4 +531,88 @@ PBD_TEST(PbdUndoRestore, ReturningToASealedJournalKeepsTheFirstCopy)
 	check(journal.pages.size() == 2 && journal.pages[0] == 4096 && journal.pages[1] == 0);
 	check(journal.bytes[4095] == 13 && journal.bytes.back() == 29);
 	check(journal.storage_bytes() == reserved && !journal.overflow);
+}
+
+namespace
+{
+	struct restore_host
+	{
+		std::string calls;
+		char failure;
+		bool step(char name)
+		{
+			calls += name;
+			return name != failure;
+		}
+		bool lock_sound()
+		{
+			return step('L');
+		}
+		bool sound_history_ok()
+		{
+			return step('H');
+		}
+		void unlock_sound()
+		{
+			step('U');
+		}
+		void rewind(auto write)
+		{
+			step('[');
+			write();
+			step(']');
+		}
+		bool count_picture()
+		{
+			return step('+');
+		}
+		void cancel_picture()
+		{
+			step('-');
+		}
+		bool undo()
+		{
+			return step('J');
+		}
+		bool write_pages()
+		{
+			return step('W');
+		}
+		bool read_pages()
+		{
+			return step('R');
+		}
+		void write_owner()
+		{
+			step('O');
+		}
+	};
+} // namespace
+
+PBD_TEST(PbdUndoRestore, CheckpointFailureKeepsTheSameWriteAndReleaseOrder)
+{
+	using namespace pbd::checkpoint;
+	const auto run = [](char failure, options policy, std::string_view expected, bool success)
+	{
+		restore_host host{{}, failure};
+		result out;
+		check(apply(host, policy, out) == success);
+		pbd::test::check_bytes(host.calls, expected);
+		check(out.voice_refused == (failure == 'L'));
+		check(out.voice_history_refused == (failure == 'H'));
+		check(out.started == (expected.find('J') != expected.npos));
+		check(out.undo_ok == (expected.find('W') != expected.npos));
+		check(out.write_ok == (expected.find('O') != expected.npos));
+		check(out.restore_counted == (expected.find('+') != expected.npos && failure != '+'));
+	};
+	constexpr options strict{true, true, true};
+	run('L', strict, "L", false);
+	run('H', strict, "LHU", false);
+	run('J', strict, "LH[+J]-U", false);
+	run('W', strict, "LH[+JW]-U", false);
+	run('+', strict, "LH[+JW]ROU", true);
+	run('R', strict, "LH[+JW]ROU", false);
+	run('R', {true, false, false}, "LH[JW]ROU", true);
+	run(' ', {}, "LH[JW]OU", true);
+	run(' ', strict, "LH[+JW]ROU", true);
 }

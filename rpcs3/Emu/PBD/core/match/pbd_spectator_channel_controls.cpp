@@ -35,14 +35,26 @@ namespace pbd::spectator
 		}
 	} // namespace
 
-	bool local_channel::poll_control(const pbd::rematch::options* actual_options, std::chrono::steady_clock::time_point now)
+	bool local_channel::poll_control(const read_options& actual_options, std::chrono::steady_clock::time_point now)
 	{
 		if (!healthy())
 			return false;
-		const auto text = m_controls.next(now);
+		if (!m_reports.poll())
+			return refuse("report_publish_failed");
+		if (m_pending_start)
+		{
+			if (game_active())
+				return true;
+			if (!apply_control(*m_pending_start, actual_options, now))
+				return false;
+			m_pending_start.reset();
+			m_controls.take();
+			return true;
+		}
+		const auto text = m_controls.next();
 		if (!text.value)
-			return text.error == "unavailable" || refuse("control_read_failed");
-		const auto parsed = pbd::json::json_parser(*text.value).parse();
+			return text.error == "unavailable" || refuse("control_invalid");
+		auto parsed = pbd::json::json_parser(*text.value).parse();
 		if (!parsed.value)
 			return refuse("control_invalid");
 		const auto& root = *parsed.value;
@@ -51,13 +63,20 @@ namespace pbd::spectator
 			!is(root.find("bindingDigest"), hex(m_identity.binding)) || !pbd::json::number(root.find("serial"), 1, maximum_serial, serial) ||
 			serial != m_controls.taken() + 1)
 			return refuse("control_binding_mismatch");
+		// The source can start another game while the watch is still playing the tail it announced.
+		// Keep this serial pending until finish_game has read the exit and can check the successor.
+		if (m_end && game_active() && is(root.find("type"), "begin_game"))
+		{
+			m_pending_start = std::move(parsed.value);
+			return true;
+		}
 		if (!apply_control(root, actual_options, now))
 			return false;
 		m_controls.take();
 		return true;
 	}
 
-	bool local_channel::apply_control(const value& root, const pbd::rematch::options* actual_options,
+	bool local_channel::apply_control(const value& root, const read_options& actual_options,
 		std::chrono::steady_clock::time_point now)
 	{
 		const auto* type = root.find("type");
@@ -114,6 +133,11 @@ namespace pbd::spectator
 			!number32(root.find("roundsPerGame"), pbd::set_length::rounds_per_game, pbd::set_length::rounds_per_game, rounds))
 			return "game_control_unverified";
 		out.number = expected_number;
+		if (const auto* base = root.find("segmentBase"))
+			if (!number32(base, 0, pbd::lobby_set::max_segment_base, out.segment_base))
+				return "game_control_unverified";
+		if (out.capsule && out.segment_base != m_identity.segment_base)
+			return "spectator_capsule_identity_mismatch";
 
 		if (const auto* item = root.find("nativeRound"))
 		{
@@ -144,20 +168,21 @@ namespace pbd::spectator
 		return nullptr;
 	}
 
-	bool local_channel::accept_rematch(const value& root, u32 game, bool round_required, const pbd::rematch::options* actual)
+	bool local_channel::accept_rematch(const value& root, u32 game, bool round_required, const read_options& actual)
 	{
 		const auto* item = root.find("load");
 		if (!item)
-			return !m_rematch_epoch || refuse("rematch_load_missing");
+			return (!m_rematch_epoch && game != m_game) || refuse("rematch_load_missing");
 		const auto load = pbd::rematch::read_load(item);
-		if (!actual)
+		pbd::rematch::options options;
+		if (!actual || !actual(options))
 			return refuse("rematch_options_unverified");
 		const bool unscored = m_phase == game_phase::unscored;
 		if (!load || !round_required || (m_phase != game_phase::ended && m_phase != game_phase::drawn && !unscored) || !m_applied_picks || !m_end ||
 			*m_end != m_consumed || m_rematch)
 			return refuse("rematch_tail_unverified");
 		const pbd::rematch::sealed_state previous{m_game, m_consumed, m_rematch_epoch,
-			{{m_applied_picks->left, m_applied_picks->right}, m_applied_picks->stage}, *actual};
+			{{m_applied_picks->left, m_applied_picks->right}, m_applied_picks->stage}, options};
 		// Without a score, a load of the same game number is the replay of a draw.
 		const bool replayed = drawn() || (unscored && load->next_game == m_game);
 		if (load->next_game != game || pbd::rematch::validate(*load, previous, replayed) != pbd::rematch::error::none)
@@ -173,16 +198,16 @@ namespace pbd::spectator
 		const auto* screens = root.find("rankScreens");
 		m_rank_screens = screens ? pbd::rank_stakes::read_values(screens) : std::nullopt;
 		const auto* profiles = root.find("rankProfiles");
-		m_has_rank_profiles = profiles && profiles->kind == json_kind::object;
-		m_rank_profiles = {};
-		if (!m_has_rank_profiles)
+		m_rank_profiles.reset();
+		if (!profiles || profiles->kind != json_kind::object)
 			return;
+		auto& players = m_rank_profiles.emplace();
 		const std::array sides{profiles->find("left"), profiles->find("right")};
 		for (std::size_t side = 0; side < sides.size(); ++side)
 		{
 			if (!sides[side])
 				continue;
-			auto& player = m_rank_profiles[side];
+			auto& player = players[side];
 			if (const auto* ranks = sides[side]->find("ranks"))
 				player.ranks = pbd::set_channel::read_rank_table(ranks).value_or(std::vector<pbd::set_channel::rank_group>{});
 			else
@@ -205,7 +230,7 @@ namespace pbd::spectator
 		m_alive_at.reset();
 	}
 
-	bool local_channel::begin_game(const value& root, const pbd::rematch::options* actual_options)
+	bool local_channel::begin_game(const value& root, const read_options& actual_options)
 	{
 		game_start start;
 		if (const char* fault = read_game_start(root, start))
@@ -233,8 +258,6 @@ namespace pbd::spectator
 		if (!m_identity.in_game && (!start.reported || *start.reported != fixed_picks()))
 			return refuse("game_control_unverified");
 
-		// A repick plays its select from the recorded input like any in-game selection, so the watcher shows it.
-		m_direct_load = start.capsule || (m_load && !m_load->repick) || (start.first && m_identity.direct_start);
 		m_round_check = start.check;
 		m_expected_round = start.round;
 		m_reported_picks = start.reported;
@@ -244,8 +267,10 @@ namespace pbd::spectator
 		m_game = start.number;
 		++m_games_begun;
 		m_origin = start.origin;
+		m_segment_base = start.segment_base;
 		m_receipt = m_consumed = m_checked = start.capsule ? m_identity.watch_first_frame : 0;
 		m_end.reset();
+		m_next_game_packet = false;
 		m_posted_pad.reset();
 		m_phase = game_phase::opening;
 		clear_game_presentation(start.number);
@@ -279,7 +304,7 @@ namespace pbd::spectator
 	{
 		u32 final = 0;
 		if (!game_active() || !names_game(root, m_game) || !number32(root.find("finalFrame"), m_receipt, maximum_frames, final) ||
-			(m_end && *m_end != final))
+			(m_end && *m_end != final) || (m_next_game_packet && final != m_receipt))
 			return refuse("end_watermark_mismatch");
 		m_end = final;
 		return true;
@@ -326,8 +351,8 @@ namespace pbd::spectator
 			leave_out("set score");
 		m_presentation.hidden = hidden->truth;
 		m_presentation.catch_up = catch_up->truth;
-		m_presentation.broadcast = broadcast;
-		m_presentation.analyze = analyze;
+		m_presentation.mode = broadcast ? view_mode::broadcast : analyze ? view_mode::analyze :
+		                                                                   view_mode::watch;
 		draw();
 		if (broadcast)
 			pbd::corner_chat::clear();
@@ -346,7 +371,7 @@ namespace pbd::spectator
 		}
 		if (left_out)
 			leave_out("chat line");
-		if (!pbd::corner_chat::publish(m_native_generation, visible->truth && !m_presentation.broadcast && !m_presentation.hidden, *messages))
+		if (!pbd::corner_chat::publish(m_native_generation, visible->truth && m_presentation.mode != view_mode::broadcast && !m_presentation.hidden, *messages))
 			leave_out("chat update");
 		return true;
 	}
@@ -365,7 +390,7 @@ namespace pbd::spectator
 			m_alive_at = now;
 			m_presentation.waiting_title = between ? "BETWEEN GAMES" : "NEXT GAME";
 			m_presentation.waiting_text = between ? "Game " + std::to_string(game) + " starts when both players are ready." :
-			                                        "The players are choosing their fighters for game " + std::to_string(game) + ".";
+			                                        "Game " + std::to_string(game) + " is loading.";
 			draw();
 		}
 		return true;
@@ -388,6 +413,8 @@ namespace pbd::spectator
 			m_preview_since = 0;
 		if (replaced(m_ui ? m_ui->notice : std::nullopt, next.value->notice))
 			m_notice_since = 0;
+		// An answer belongs only to the revision and turn that received the press.
+		m_retry.clear();
 		m_ui = std::move(*next.value);
 		draw_ui();
 		return true;

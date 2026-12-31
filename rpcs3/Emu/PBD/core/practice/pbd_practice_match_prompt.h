@@ -13,8 +13,16 @@ namespace pbd::practice::match_prompt
 			return panel.row_count == 2 && panel.timer.total_ms == 15000;
 		if (panel.kind != pbd::game_overlay::panel_kind::challenger)
 			return false;
+		// A question gives one to thirty seconds: a found match or a turn in a room its fixed time, a challenge what it has left.
 		return (panel.row_count == 0 && panel.timer.total_ms == 1000) ||
-		       (panel.row_count == 2 && (panel.timer.total_ms == 15000 || panel.timer.total_ms == 20000 || panel.timer.total_ms == 24000));
+		       (panel.row_count == 2 && panel.timer.total_ms >= 1000 && panel.timer.total_ms <= 30000);
+	}
+
+	// Retire a press aimed at the last panel even if the pad was released before that panel expired.
+	inline void release_pad(bool held_practice, const game_overlay::claim_read& claim, auto drain)
+	{
+		if (held_practice && !claim.claimed)
+			drain();
 	}
 
 	inline bool expired(const pbd::game_overlay::snapshot& panel, std::uint64_t now_ms) noexcept

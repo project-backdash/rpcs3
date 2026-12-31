@@ -27,8 +27,18 @@ namespace rsx
 		void pbd_game_menu_overlay::refresh_now()
 		{
 			m_snapshot = pbd::game_overlay::load();
-			const auto practice = pbd::practice::load();
-			const auto draw = pbd::game_overlay::choose_draw(m_snapshot, practice.active && practice.native_menu, practice.menu_generation);
+			const auto choose = [&](const pbd::practice::menu_state& menu)
+			{
+				return pbd::game_overlay::choose_draw(m_snapshot, menu.open, menu.generation);
+			};
+			auto draw = choose(pbd::practice::open_menu());
+			pbd::practice::snapshot practice;
+			if (draw == pbd::game_overlay::menu_draw::practice)
+			{
+				// The menu may have closed since.
+				practice = pbd::practice::load();
+				draw = choose({practice.active && practice.native_menu, practice.menu_generation});
+			}
 			const bool native = draw == pbd::game_overlay::menu_draw::practice;
 			const bool shown = draw != pbd::game_overlay::menu_draw::hidden && !Emu.IsStopped();
 			visible = shown;
@@ -73,7 +83,7 @@ namespace rsx
 			pbd_ui::assets::get();
 			static const pbd_ui::fonts type = pbd_ui::preload_fonts();
 			const auto device = pbd::controllers::read_display();
-			auto atlas = pbd_ui::atlas_ref::pick(m_output_scale, pbd_xbox_glyphs(device));
+			auto atlas = pbd_ui::atlas_ref::pick(m_output_scale * pbd_ui::fitted_scale(), pbd_xbox_glyphs(device));
 			atlas.shown = &device;
 			pbd_ui::draw_practice_menu(m_native_compiled, m_snapshot, practice, type, atlas);
 		}

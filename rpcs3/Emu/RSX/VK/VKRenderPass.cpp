@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-30.
 #include "stdafx.h"
 
 #include "Utilities/mutex.h"
@@ -401,10 +402,15 @@ namespace vk
 		rp_info.dependencyCount = subpass_dependencies.size();
 		rp_info.pDependencies = subpass_dependencies.data();
 
-		VkRenderPass result;
-		CHECK_RESULT(vkCreateRenderPass(dev, &rp_info, NULL, &result));
-
-		g_renderpass_cache[renderpass_key] = result;
+		// Allocate the cache entry first. An optional pass refused by the driver must be retryable.
+		auto& result = g_renderpass_cache[renderpass_key];
+		const auto status = vkCreateRenderPass(dev, &rp_info, nullptr, &result);
+		if (status != VK_SUCCESS)
+		{
+			g_renderpass_cache.erase(renderpass_key);
+			die_with_error(status);
+			return VK_NULL_HANDLE;
+		}
 		return result;
 	}
 

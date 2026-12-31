@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "pbd_overlay_drawing.h"
+#include "Emu/PBD/platform/display/pbd_controller_glyphs.h"
 #include "Emu/RSX/Overlays/overlays.h"
 #include "Emu/PBD/core/practice/pbd_practice_menu_model.h"
 
@@ -93,19 +94,21 @@ namespace rsx::overlays::pbd_ui
 			const bool held = text.starts_with("held:");
 			if (held)
 				text.remove_prefix(5);
-			const auto device = m_atlas.shown ? *m_atlas.shown : pbd::controllers::read_display();
-			bool first = true;
-			for (const std::string_view name : pbd::controllers::prompt_tokens(text, device))
+			pbd::controllers::with_display(m_atlas.shown, [&](const auto& device)
 			{
-				if (!first)
+				bool first = true;
+				for (const std::string_view name : pbd::controllers::prompt_tokens(text, device))
 				{
-					m_x += 3.f;
-					sprite(slash());
-					m_x += 3.f;
+					if (!first)
+					{
+						m_x += 3.f;
+						sprite(slash());
+						m_x += 3.f;
+					}
+					first = false;
+					button(name, device, held);
 				}
-				first = false;
-				button(name, device, held);
-			}
+			});
 		}
 		// Between two tokens: '+' for a chord, '/' for a pair.
 		void joint(char sign)
@@ -304,8 +307,10 @@ namespace rsx::overlays::pbd_ui
 
 	void menu_background(layer& out)
 	{
-		out.rect(layer::b_under, rgb(0x000000, .55f), 0.f, 0.f, overlay::virtual_width, overlay::virtual_height);
+		out.shade(layer::b_under, rgb(0x000000, .55f));
+		out.fit_across(pbd::overlay_canvas::foot_line);
 		bar_scrim(out);
+		out.fit_across(pbd::overlay_canvas::menu_line);
 	}
 
 	void menu_panel(layer& out, const fonts& type, std::u32string_view title)

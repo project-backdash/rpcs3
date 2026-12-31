@@ -41,7 +41,7 @@ namespace pbd::replay_carry
 		for (u32 axis = 0; axis < bits.size(); ++axis)
 		{
 			be_t<u32> word = bits[axis];
-			if (!vm::try_access(address + 4 * axis, &word, sizeof(word), write))
+			if (!pbd::guest_memory::access(address + 4 * axis, &word, sizeof(word), write))
 				return false;
 			if (!write)
 				bits[axis] = word;
@@ -65,9 +65,9 @@ namespace pbd::replay_carry
 					return false;
 				be_t<u32> completed{};
 				std::array<be_t<u16>, 2> wins{};
-				if (!vm::try_access(mem::completed_games, &completed, sizeof(completed), false) ||
-					!vm::try_access(mem::left_wins, &wins[0], sizeof(wins[0]), false) ||
-					!vm::try_access(mem::right_wins, &wins[1], sizeof(wins[1]), false))
+				if (!pbd::guest_memory::access(mem::completed_games, &completed, sizeof(completed), false) ||
+					!pbd::guest_memory::access(mem::left_wins, &wins[0], sizeof(wins[0]), false) ||
+					!pbd::guest_memory::access(mem::right_wins, &wins[1], sizeof(wins[1]), false))
 					return false;
 				out = {u32{completed}, {u16{wins[0]}, u16{wins[1]}}};
 				return true;
@@ -83,7 +83,7 @@ namespace pbd::replay_carry
 				for (std::size_t i = 0; i < sample.words.size(); ++i)
 				{
 					be_t<u32> value{};
-					if (!vm::try_access(mem::previous_game_flow[i], &value, sizeof(value), false))
+					if (!pbd::guest_memory::access(mem::previous_game_flow[i], &value, sizeof(value), false))
 						return false;
 					sample.words[i] = value;
 				}
@@ -125,7 +125,7 @@ namespace pbd::replay_carry
 				for (auto& value : values_of(ports[side]))
 				{
 					be_t<std::remove_reference_t<decltype(value)>> bits = value;
-					if (!vm::try_access(address, &bits, sizeof(bits), write))
+					if (!pbd::guest_memory::access(address, &bits, sizeof(bits), write))
 						return false;
 					value = bits;
 					address += u32{sizeof(bits)};
@@ -236,7 +236,7 @@ namespace pbd::replay_carry
 					word(mem::descriptor_flag_toc_slot) != mem::descriptor_flag ||
 					!body_matches(mem::descriptor_flag_derive))
 					return false;
-				return vm::try_access(mem::descriptor_flag, &out, sizeof(out), false);
+				return pbd::guest_memory::access(mem::descriptor_flag, &out, sizeof(out), false);
 			});
 	}
 	bool apply_descriptor_derived_flag(ppu_thread& ppu, u64 generation, u8 saved) noexcept
@@ -246,7 +246,7 @@ namespace pbd::replay_carry
 				u8 before = 0, observed = 0;
 				return at_game_start(ppu, generation) &&
 			           read_descriptor_derived_flag(ppu, generation, before) &&
-			           vm::try_access(mem::descriptor_flag, &saved, sizeof(saved), true) &&
+			           pbd::guest_memory::access(mem::descriptor_flag, &saved, sizeof(saved), true) &&
 			           read_descriptor_derived_flag(ppu, generation, observed) && observed == saved;
 			});
 	}
@@ -265,10 +265,10 @@ namespace pbd::replay_carry
 				if (!descriptor || descriptor > 0xffffffdfu)
 					return false;
 				u8 value = 0, before = 0, observed = 0;
-				if (!vm::try_access(descriptor + mem::descriptor_flag_offset, &value, 1, false) ||
-					!vm::try_access(mem::descriptor_flag, &before, 1, false) ||
-					!vm::try_access(mem::descriptor_flag, &value, 1, true) ||
-					!vm::try_access(mem::descriptor_flag, &observed, 1, false) || observed != value)
+				if (!pbd::guest_memory::access(descriptor + mem::descriptor_flag_offset, &value, 1, false) ||
+					!pbd::guest_memory::access(mem::descriptor_flag, &before, 1, false) ||
+					!pbd::guest_memory::access(mem::descriptor_flag, &value, 1, true) ||
+					!pbd::guest_memory::access(mem::descriptor_flag, &observed, 1, false) || observed != value)
 					return false;
 				out = {descriptor, before, value};
 				return true;
@@ -279,10 +279,10 @@ namespace pbd::replay_carry
 		be_t<u32> completed = saved.completed_games;
 		std::array<be_t<u16>, 2> wins{saved.wins[0], saved.wins[1]};
 		be_t<u16> drawn = saved.drawn_games();
-		return vm::try_access(mem::completed_games, &completed, sizeof(completed), true) &&
-		       vm::try_access(mem::left_wins, &wins[0], sizeof(wins[0]), true) &&
-		       vm::try_access(mem::right_wins, &wins[1], sizeof(wins[1]), true) &&
-		       vm::try_access(mem::drawn_games, &drawn, sizeof(drawn), true);
+		return pbd::guest_memory::access(mem::completed_games, &completed, sizeof(completed), true) &&
+		       pbd::guest_memory::access(mem::left_wins, &wins[0], sizeof(wins[0]), true) &&
+		       pbd::guest_memory::access(mem::right_wins, &wins[1], sizeof(wins[1]), true) &&
+		       pbd::guest_memory::access(mem::drawn_games, &drawn, sizeof(drawn), true);
 	}
 	bool apply_vs_match_history(ppu_thread& ppu, u64 generation, const vs_match_history& saved) noexcept
 	{
@@ -307,7 +307,7 @@ namespace pbd::replay_carry
 				for (std::size_t i = 0; i < saved.flow->words.size(); ++i)
 				{
 					be_t<u32> value = saved.flow->words[i];
-					if (!vm::try_access(mem::previous_game_flow[i], &value, sizeof(value), true))
+					if (!pbd::guest_memory::access(mem::previous_game_flow[i], &value, sizeof(value), true))
 						return false;
 				}
 				previous_game_flow observed;
@@ -321,9 +321,9 @@ namespace pbd::replay_carry
 				stage_camera sample;
 				be_t<u32> ko{}, fade{};
 				if (!vs_history_context(ppu, generation) ||
-					!vm::try_access(mem::camera_block, sample.bytes.data(), mem::camera_block_bytes, false) ||
-					!vm::try_access(mem::ko_camera_variant, &ko, sizeof(ko), false) ||
-					!vm::try_access(mem::stage_fade_word, &fade, sizeof(fade), false))
+					!pbd::guest_memory::access(mem::camera_block, sample.bytes.data(), mem::camera_block_bytes, false) ||
+					!pbd::guest_memory::access(mem::ko_camera_variant, &ko, sizeof(ko), false) ||
+					!pbd::guest_memory::access(mem::stage_fade_word, &fade, sizeof(fade), false))
 					return false;
 				sample.ko_variant = ko;
 				sample.fade_word = fade;
@@ -339,9 +339,9 @@ namespace pbd::replay_carry
 					return false;
 				auto image = saved.bytes;
 				be_t<u32> ko = saved.ko_variant, fade = saved.fade_word;
-				if (!vm::try_access(mem::camera_block, image.data(), mem::camera_block_bytes, true) ||
-					!vm::try_access(mem::ko_camera_variant, &ko, sizeof(ko), true) ||
-					!vm::try_access(mem::stage_fade_word, &fade, sizeof(fade), true))
+				if (!pbd::guest_memory::access(mem::camera_block, image.data(), mem::camera_block_bytes, true) ||
+					!pbd::guest_memory::access(mem::ko_camera_variant, &ko, sizeof(ko), true) ||
+					!pbd::guest_memory::access(mem::stage_fade_word, &fade, sizeof(fade), true))
 					return false;
 				stage_camera observed;
 				return read_stage_camera(ppu, generation, observed) && observed == saved;
@@ -383,7 +383,7 @@ namespace pbd::replay_carry
 			           restore_projection(saved, guest_memory::read_word, [](std::uint32_t address, std::uint32_t bits)
 						   {
 							   be_t<u32> value = bits;
-							   return vm::try_access(address, &value, sizeof(value), true);
+							   return pbd::guest_memory::access(address, &value, sizeof(value), true);
 						   });
 			});
 	}
@@ -441,7 +441,7 @@ namespace pbd::replay_carry
 			return restore_background(saved, guest_memory::read_word, [](std::uint32_t address, std::uint32_t word)
 				{
 					be_t<u32> value = word;
-					return vm::try_access(address, &value, sizeof(value), true);
+					return pbd::guest_memory::access(address, &value, sizeof(value), true);
 				});
 		}
 		catch (...)
@@ -456,7 +456,7 @@ namespace pbd::replay_carry
 			{
 				effect_controller sample;
 				if (!vs_history_context(ppu, generation) ||
-					!vm::try_access(mem::effect_controller, sample.bytes.data(), mem::effect_controller_bytes, false))
+					!pbd::guest_memory::access(mem::effect_controller, sample.bytes.data(), mem::effect_controller_bytes, false))
 					return false;
 				out = sample;
 				return true;
@@ -469,7 +469,7 @@ namespace pbd::replay_carry
 				if (!owner_ready(ppu, generation) || !vs_history_context(ppu, generation))
 					return false;
 				auto image = saved.bytes;
-				if (!vm::try_access(mem::effect_controller, image.data(), mem::effect_controller_bytes, true))
+				if (!pbd::guest_memory::access(mem::effect_controller, image.data(), mem::effect_controller_bytes, true))
 					return false;
 				effect_controller observed;
 				return read_effect_controller(ppu, generation, observed) && observed == saved;
@@ -481,7 +481,7 @@ namespace pbd::replay_carry
 			{
 				actor_records sample;
 				if (!actor_context(ppu, generation, {}) ||
-					!vm::try_access(mem::actors, sample.bytes.data(), mem::actor_records_bytes, false))
+					!pbd::guest_memory::access(mem::actors, sample.bytes.data(), mem::actor_records_bytes, false))
 					return false;
 				out = sample;
 				return true;
@@ -497,7 +497,7 @@ namespace pbd::replay_carry
 			const u32 base = placement_of(held, side).bank;
 			std::array<be_t<u32>, 2 * moveset_field::clip_pair_count> pairs{};
 			if (word(base + moveset_field::version) == moveset_field::version_value && word(base + moveset_field::magic) == moveset_field::magic_value &&
-				vm::try_access(base + moveset_field::clip_pairs, pairs.data(), sizeof(pairs), false))
+				pbd::guest_memory::access(base + moveset_field::clip_pairs, pairs.data(), sizeof(pairs), false))
 			{
 				std::copy(pairs.begin(), pairs.end(), out.clip_pairs.begin());
 				out.image_end = image_end(out.clip_pairs);
@@ -562,7 +562,7 @@ namespace pbd::replay_carry
 				log_refusal(saved, held, loaded, write);
 				return write.refusal;
 			}
-			if (!vm::try_access(mem::actors, write.image.bytes.data(), mem::actor_records_bytes, true) ||
+			if (!pbd::guest_memory::access(mem::actors, write.image.bytes.data(), mem::actor_records_bytes, true) ||
 				!read_actor_records(ppu, generation, held) || held != write.image)
 				return records_refusal::readback;
 			changed = write.changed;

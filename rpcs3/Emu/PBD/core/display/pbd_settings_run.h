@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Emu/PBD/core/display/pbd_held_presentation.h"
+
 #include "Emu/PBD/core/peer/pbd_set_delay.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
 
@@ -33,7 +35,7 @@ namespace pbd::settings_menu
 	inline bool offered()
 	{
 		namespace mode = pbd::session_mode;
-		return available() && (!mode::match_standby() || pbd::set_delay::load().available);
+		return available() && (!mode::match_standby() || held_presentation::output().watching() || pbd::set_delay::load().available);
 	}
 
 	run_kind this_run();

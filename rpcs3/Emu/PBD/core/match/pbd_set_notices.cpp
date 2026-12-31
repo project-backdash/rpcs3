@@ -1,5 +1,6 @@
 #include "Emu/PBD/core/match/pbd_set_notices.h"
 #include "Emu/PBD/core/match/pbd_drawn_value.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 #include <algorithm>
 #include <atomic>
@@ -21,28 +22,67 @@ namespace pbd::set_notices
 		return {plate::kind::rank, pbd::game_profile::rank_byte(rank), 0, 0};
 	}
 
-	snapshot compose(const set_view& set)
+	// Compare and copy the same drawn fields, including captions that can change within a scene.
+	template <typename Snapshot, typename Field>
+	static void visit_view(Snapshot& out, const set_view& set, Field field)
 	{
-		snapshot out;
-		out.active = true;
-		out.mode = set.mode;
+		field(out.active, true);
+		field(out.mode, set.mode);
 		// A lobby room whose players' ranks are known shows them the way a Quick Match does.
 		const auto plate_mode = set.mode == set_mode::lobby && set.rank_profiles ? set_mode::quick : set.mode;
 		for (u32 player = 0; player < 2; ++player)
-			out.sides[player] = {set.names[player], set.characters[player], plate_for(plate_mode, set.placements[player], set.ranks[player])};
-		out.local = std::min<u32>(set.local, 1);
-		out.game_number = set.game_number;
-		out.first_to = set.first_to;
-		out.games = set.games;
-		out.replay = set.replay;
-		out.stakes = set.mode == set_mode::ranked ? set.stakes : std::nullopt;
-		out.game_stakes = set.game_stakes;
-		out.plate_drawn = set.plate_drawn;
-		out.promoted = set.promoted;
-		out.now = set.now;
-		out.first_intro = set.first_intro;
-		out.intro_side = std::min(set.intro_side, no_side);
+		{
+			field(out.sides[player].name, set.names[player]);
+			field(out.sides[player].character, set.characters[player]);
+			field(out.sides[player].shown, plate_for(plate_mode, set.placements[player], set.ranks[player]));
+		}
+		field(out.local, std::min<u32>(set.local, 1));
+		field(out.game_number, set.game_number);
+		field(out.first_to, set.first_to);
+		field(out.games, set.games);
+		field(out.replay, set.replay);
+		field(out.stakes, set.mode == set_mode::ranked ? set.stakes : std::nullopt);
+		field(out.game_stakes, set.game_stakes);
+		field(out.plate_drawn, set.plate_drawn);
+		field(out.promoted, set.promoted);
+		field(out.now, set.now);
+		field(out.first_intro, set.first_intro);
+		field(out.intro_side, std::min(set.intro_side, no_side));
+	}
+
+	snapshot compose(const set_view& set)
+	{
+		snapshot out;
+		visit_view(out, set, [](auto& target, const auto& value)
+			{
+				target = value;
+			});
 		return out;
+	}
+
+	bool publish_view(u64 generation, const set_view& set)
+	{
+		if (published.read([&](const snapshot& current)
+				{
+					bool same = current.generation == generation;
+					visit_view(current, set, [&](const auto& target, const auto& value)
+						{
+							same = same && target == value;
+						});
+					return same;
+				}))
+			return false;
+		return pbd::try_optional([&] { publish(generation, compose(set)); });
+	}
+
+	std::array<plate, 2> plates(u64 generation)
+	{
+		return published.read([&](const snapshot& current) -> std::array<plate, 2>
+			{
+				if (current.active && current.generation == generation)
+					return {current.sides[0].shown, current.sides[1].shown};
+				return {};
+			});
 	}
 
 	bool intro_pill(const snapshot& set) noexcept

@@ -13,7 +13,9 @@ namespace pbd::game_host
 		const auto word = [&](std::string_view name, std::string_view otherwise)
 		{
 			const auto* field = parsed.value->find(name);
-			return field && field->kind == json::json_kind::string ? std::string_view(field->text) : otherwise;
+			if (!field)
+				return otherwise;
+			return field->kind == json::json_kind::string ? std::string_view(field->text) : std::string_view{};
 		};
 		const auto flag = [&](std::string_view name)
 		{

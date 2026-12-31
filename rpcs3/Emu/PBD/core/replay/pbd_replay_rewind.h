@@ -5,9 +5,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <span>
 #include <unordered_set>
+#include <vector>
 
 namespace pbd::replay_rewind
 {
@@ -16,7 +18,7 @@ namespace pbd::replay_rewind
 	using u64 = std::uint64_t;
 	using s32 = std::int32_t;
 
-	// One checkpoint per second of fight; each round's first fight boundary is always kept (pinned).
+	// One checkpoint per second of fight. Round starts are evicted last when space runs out.
 	inline constexpr u32 spacing = 60;
 	// Rewind and fast forward move five seconds per press; a held press repeats.
 	inline constexpr u32 step_frames = 300;
@@ -38,6 +40,7 @@ namespace pbd::replay_rewind
 		u32 index = 0, match = 0, frame = 0, round = 0;
 		bool pinned = false;
 		u64 bytes = 0;
+		bool packing = false;
 	};
 
 	// Only the first preimage of each page is used by a restore. A later journal containing no new pages stays compressed.
@@ -46,6 +49,23 @@ namespace pbd::replay_rewind
 		std::unordered_set<u32> seen;
 		bool include(std::span<const u32> pages);
 	};
+
+	// Build the complete plan before any restore. Neither a prefix of the checkpoints nor a prefix of the
+	// journals is safe to use when allocation fails.
+	template <typename Item, typename Collect>
+	std::vector<Item> plan_list(Collect collect)
+	{
+		try
+		{
+			std::vector<Item> list;
+			collect(list);
+			return list;
+		}
+		catch (const std::bad_alloc&)
+		{
+			return {};
+		}
+	}
 
 	// Whether boundary `index` takes a checkpoint: only on fight boundaries while the recording plays both sides, since
 	// between rounds the render thread drives shared state.
@@ -61,9 +81,15 @@ namespace pbd::replay_rewind
 		return round_start || index - newest_index >= spacing;
 	}
 
-	// The checkpoint a seek to `frame` of `match` restores: the newest one at or before that frame; for a frame before the
-	// first checkpoint of the match, the first one (the earliest moment that can still be shown).
-	std::optional<std::size_t> restore_choice(std::span<const point> points, u32 match, u32 frame, bool exact = false) noexcept;
+	// The restore bridge executes the checkpoint's input once before the viewer can pause.
+	constexpr u32 last_checkpoint_frame(u32 frame) noexcept
+	{
+		return frame ? frame - 1 : 0;
+	}
+
+	// Prefer a checkpoint before the requested frame, including a round's first fight frame. A coarse seek
+	// can fall back to the pin for that round or the first moment still held.
+	std::optional<std::size_t> restore_choice(std::span<const point> points, u32 match, u32 frame, bool exact = false, u32 round = 0) noexcept;
 
 	// The pinned checkpoint at the start of `round` of `match`, if it is still held.
 	std::optional<std::size_t> round_choice(std::span<const point> points, u32 match, u32 round) noexcept;

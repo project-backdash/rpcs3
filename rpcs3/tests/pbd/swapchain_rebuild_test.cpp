@@ -1,13 +1,18 @@
 #include "pbd_test.h"
 
 #include "Emu/PBD/core/display/pbd_swapchain_rebuild.h"
+#include "Emu/RSX/VK/pbd_surface.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
+using pbd::swapchain_rebuild::outcome;
+using pbd::swapchain_rebuild::acquisition;
+using pbd::swapchain_rebuild::acquire_for_flip;
 using pbd::test::check;
 
 namespace
@@ -16,7 +21,10 @@ namespace
 	{
 		success,
 		suboptimal,
-		out_of_date
+		out_of_date,
+		surface_lost,
+		timeout,
+		not_ready
 	};
 
 	// The renderer's use of the rule (VKPresent.cpp). Each flip rebuilds first when a rebuild is flagged, or when the window's
@@ -55,27 +63,37 @@ namespace
 			++made;
 		}
 
-		void flip(result acquire, result present)
+		std::string_view flip(result acquire, result present, bool source = true)
 		{
 			if (polls_size && (window_width != width || window_height != height))
 				unavailable = true;
 			if (unavailable || should_rebuild)
 				rebuild();
 
-			if (acquire == result::out_of_date)
-			{
-				// Rebuilt at once, and the next acquire succeeds.
-				unavailable = true;
-				rebuild();
-			}
-			else if (acquire == result::suboptimal)
-				suboptimal();
+			const auto picture = acquire_for_flip(false, false, [] { return 0ull; },
+				[&](std::uint64_t)
+				{
+					if (acquire == result::out_of_date)
+						return acquisition::lost;
+					if (acquire == result::suboptimal)
+						suboptimal();
+					return acquisition::ready;
+				}, [] {},
+				[&]
+				{
+					unavailable = true;
+					rebuild();
+					acquire = result::success;
+					return acquisition::ready;
+				});
+			check(picture == acquisition::ready);
 
 			if (present == result::suboptimal)
 				suboptimal();
-			else if (present == result::out_of_date)
+			else if (present == result::out_of_date || present == result::surface_lost)
 				unavailable = true;
 			rebuilds.presented(present == result::success);
+			return pbd::swapchain_rebuild::present_disposition(present == result::success || present == result::suboptimal, source);
 		}
 
 		void flips(int count, result acquire, result present)
@@ -152,36 +170,18 @@ namespace
 		}
 	};
 
-	// flip()'s retries for a new swapchain (VKPresent.cpp). Attempt n succeeds when `answers[n]` is true and is refused
-	// otherwise, also once the answers run out; the emulator stops after `stop_after` refusals.
-	struct retries
-	{
-		std::vector<bool> answers;
-		int stop_after = -1;
-		std::size_t attempts = 0;
-		int refusals = 0, waits = 0;
-
-		bool run()
-		{
-			const auto attempt = [this]()
-			{
-				const bool made = attempts < answers.size() && answers[attempts];
-				++attempts;
-				refusals += made ? 0 : 1;
-				return made;
-			};
-			const auto stopped = [this]()
-			{
-				return refusals == stop_after;
-			};
-			const auto wait = [this]()
-			{
-				++waits;
-			};
-			return pbd::swapchain_rebuild::rebuild_with_retries(10, attempt, stopped, wait);
-		}
-	};
 } // namespace
+
+PBD_TEST(PbdSwapchainRebuild, ASourceImageCannotTurnARejectedPresentIntoAnAcceptedOne)
+{
+	renderer r;
+	check(r.flip(result::success, result::out_of_date) == "present_queue_rejected" && r.unavailable);
+	check(r.flip(result::success, result::surface_lost) == "present_queue_rejected" && r.unavailable);
+	check(r.flip(result::success, result::out_of_date, false) == "present_queue_rejected_no_source_image");
+	check(r.flip(result::success, result::success, false) == "present_queue_accepted_no_source_image");
+	check(r.flip(result::success, result::suboptimal) == "present_queue_accepted" && !r.unavailable);
+	check(r.flip(result::success, result::success) == "present_queue_accepted");
+}
 
 PBD_TEST(PbdSwapchainRebuild, SameWindowSuboptimalRebuildsTwiceThenKeepsTheSwapchain)
 {
@@ -294,6 +294,34 @@ PBD_TEST(PbdSwapchainRebuild, ADriverThatIsNeverPolledStillRebuildsForAChangedWi
 	check(quiet.made == 0);
 }
 
+PBD_TEST(PbdSwapchainRebuild, OnlyAnAcquiredImageReachesFrameCleanup)
+{
+	constexpr auto empty = UINT32_MAX;
+	for (const auto failure : {result::out_of_date, result::surface_lost, result::timeout, result::not_ready})
+	{
+		auto image = empty;
+		const auto acquire = [&](result status)
+		{
+			return pbd::swapchain_rebuild::acquire_image(image, result::success, result::suboptimal,
+				[&](std::uint32_t* index)
+				{
+					*index = 0;
+					return status;
+				});
+		};
+		check(acquire(failure) == failure);
+		check(image == empty, "the rebuild drain must skip this frame without a swap command buffer");
+		if (failure == result::out_of_date || failure == result::surface_lost)
+		{
+			driver d;
+			check(d.make(d.existing(), false));
+		}
+		check(acquire(result::suboptimal) == result::suboptimal && image == 0);
+		image = empty;
+		check(acquire(result::success) == result::success && image == 0);
+	}
+}
+
 PBD_TEST(PbdSwapchainRebuild, OutOfDateAndUnavailableAreNeverHeldBack)
 {
 	renderer r;
@@ -324,6 +352,41 @@ PBD_TEST(PbdSwapchainRebuild, OutOfDateAndUnavailableAreNeverHeldBack)
 	check(rule.same_window_rebuilds() == 0 && rule.suboptimal());
 	rule.rebuilding(true, false);
 	check(rule.same_window_rebuilds() == 0, "a suboptimal rebuild for a changed window does not count");
+}
+
+PBD_TEST(PbdSwapchainRebuild, AReplacementThatAlsoLosesItsSurfaceYieldsToTheNextFlip)
+{
+	bool stopped = false;
+	int made = 0, acquired = 0;
+	const auto flip = [&](bool stop_on_create)
+	{
+		const auto create = [&]
+		{
+			++made;
+			stopped = stop_on_create;
+			return outcome::ready;
+		};
+		const auto stopping = [&]
+		{
+			return stopped;
+		};
+		const auto picture = acquire_for_flip(false, false, [] { return 0ull; },
+			[&](std::uint64_t)
+			{
+				++acquired;
+				check(acquired < 6, "a flip must yield even when every replacement succeeds");
+				return acquisition::lost;
+			}, [] {},
+			[&]
+			{
+				return pbd::swapchain_rebuild::rebuild_for_flip(create, stopping, [] {}) ? acquisition::ready : acquisition::stopped;
+			});
+		check(picture == (stop_on_create ? acquisition::stopped : acquisition::unavailable));
+	};
+	flip(false);
+	check(made == 1 && acquired == 2, "the second loss stays pending");
+	flip(true);
+	check(made == 2 && acquired == 3, "no acquire after shutdown during a successful replacement");
 }
 
 PBD_TEST(PbdSwapchainRebuild, StatusLinesAreTheFirstEightThenEveryHundredth)
@@ -400,35 +463,315 @@ PBD_TEST(PbdSwapchainCreate, AFailureLeavesNoSwapchainAndTheNextAttemptStartsFro
 	check(plain.alive.empty() && !plain.broke_a_rule);
 }
 
-PBD_TEST(PbdSwapchainRetries, ADriverThatRefusesForAMomentGetsItsSwapchainOnALaterAttempt)
+PBD_TEST(PbdSwapchainCreate, SurfaceLossDuringEitherModeQueryReturnsToRecreation)
 {
-	retries r;
-	r.answers = {false, false, true};
-	check(r.run(), "made on the third attempt");
-	check(r.attempts == 3 && r.waits == 2);
-
-	retries first;
-	first.answers = {true};
-	check(first.run(), "a swapchain made, or frame contexts kept, at once");
-	check(first.attempts == 1 && first.waits == 0);
+	for (unsigned lost_at : {0u, 1u, 2u})
+	{
+		auto last = result::success;
+		std::vector<result> checked;
+		for (unsigned query = 0; query < 2; ++query)
+		{
+			const auto status = query == lost_at ? result::surface_lost : result::success;
+			if (pbd::swapchain_rebuild::surface_lost(status, result::surface_lost, last, [&](auto value)
+					{
+						checked.push_back(value);
+					}))
+				break;
+		}
+		check(checked == std::vector<result>(lost_at, result::success));
+		check(last == (lost_at == 2 ? result::success : result::surface_lost));
+	}
 }
 
-PBD_TEST(PbdSwapchainRetries, ADriverThatKeepsRefusingIsAskedTenTimesThenTheRendererGivesUp)
+PBD_TEST(PbdSwapchainRetries, ACompositorCanWithholdEveryImageAndThenRecover)
 {
-	retries r;
-	check(!r.run());
-	check(r.attempts == 10 && r.refusals == 10, "bounded, never asked an eleventh time");
+	using namespace pbd::swapchain_rebuild;
+	for (unsigned frame = 0; frame <= 100; ++frame)
+	{
+		std::uint32_t image = ~0u;
+		unsigned calls = 0;
+		std::uint64_t now = 5'000;
+		const auto wait = image_wait_us(frame != 0);
+		const auto acquire = [&](std::uint32_t* out)
+		{
+			++calls;
+			now += 1'000;
+			*out = 1;
+			return frame == 100 ? result::success : frame % 2 ? result::not_ready :
+			                                                    result::timeout;
+		};
+		const auto picture = acquire_for_flip(false, frame != 0, [&] { return now; },
+			[&](std::uint64_t timeout)
+			{
+				check(timeout == (calls ? 0 : wait));
+				return acquire_image(image, result::success, result::suboptimal, acquire) == result::success ? acquisition::ready : acquisition::busy;
+			}, [&] { check(image == ~0u); }, [] { return acquisition::unavailable; });
+		check(picture == (frame == 100 ? acquisition::ready : acquisition::expired));
+		check(frame == 100 ? calls == 1 && image == 1 : calls == wait / 1'000 && image == ~0u);
+	}
+}
+
+PBD_TEST(PbdSwapchainRetries, AnImageThatIsFreeAMomentLaterIsStillShown)
+{
+	using namespace pbd::swapchain_rebuild;
+	// Two images and no blocking wait: both are often in use when a flip asks.
+	std::uint32_t image = ~0u;
+	std::uint64_t now = 5'000;
+	const auto acquire = [&](std::uint32_t* out)
+	{
+		*out = 1;
+		return (now += 1'000) >= 20'000 ? result::success : result::not_ready;
+	};
+	const auto picture = acquire_for_flip(true, false, [&] { return now; },
+		[&](std::uint64_t timeout)
+		{
+			check(!timeout);
+			return acquire_image(image, result::success, result::suboptimal, acquire) == result::success ? acquisition::ready : acquisition::busy;
+		}, [] {}, [] { return acquisition::unavailable; });
+	check(picture == acquisition::ready && image == 1);
+	// A blocking wait can use up the time by itself. Completed presents are still released once.
+	flip blocked(400'000);
+	check(blocked.remaining(455'000, image_wait_us(false)) == 45'000);
+	check(blocked.poll_again(500'000, image_wait_us(false)));
+	check(!blocked.poll_again(500'001, image_wait_us(false)));
+	check(!blocked.remaining(500'001, image_wait_us(false)));
+}
+
+PBD_TEST(PbdSwapchainRetries, AReplacementSpendsTheSameImageBudget)
+{
+	std::uint64_t now = 0;
+	std::vector<std::uint64_t> waits;
+	unsigned polls = 0;
+	const auto picture = acquire_for_flip(false, true, [&] { return now; },
+		[&](std::uint64_t timeout)
+		{
+			waits.push_back(timeout);
+			now += timeout;
+			return waits.size() == 1u ? acquisition::lost : acquisition::busy;
+		}, [&] { ++polls; }, [] { return acquisition::ready; });
+	check(picture == acquisition::expired && polls == 1u);
+	check(waits == std::vector<std::uint64_t>{2'000, 0, 0});
+}
+
+PBD_TEST(PbdSwapchainRetries, TenRefusalsStillLeaveAFrameForSubmission)
+{
+	using namespace pbd::swapchain_rebuild;
+	unsigned tries = 0, restores = 0;
+	bool stopped = false, frame = true, visible = false;
+	const auto run = [&]
+	{
+		return rebuild_for_flip([&]
+			{
+				frame = visible = ++tries > 10;
+				return visible ? outcome::ready : outcome::refused;
+			},
+			[&]
+			{
+				return stopped;
+			},
+			[&]
+			{
+				++restores;
+				frame = true;
+			});
+	};
+	for (unsigned i = 1; i <= 10; ++i)
+		check(run() && frame && !visible && tries == i && restores == i);
+	check(run() && frame && visible && tries == 11 && restores == 10);
+	stopped = true;
+	check(!run() && tries == 11 && restores == 10);
+}
+
+PBD_TEST(PbdSwapchainRetries, AnOversizedWindowKeepsAFrameAndCanPresentWhenItFits)
+{
+	using namespace pbd::swapchain_rebuild;
+	for (const bool retained : {true, false})
+	{
+		unsigned polls = 0, waits = 0, creates = 0;
+		bool frame = retained;
+		const auto attempt = [&]
+		{
+			const auto width = ++polls <= 10 ? 1921u : 1920u;
+			const bool pending = extent_pending(width, 1080, 1920, 1080, ~0u, ~0u);
+			return rebuild_for_extent(pending, frame, [&]
+				{
+					if (pending)
+						return without_picture(frame, [&]
+							{
+								frame = true;
+							});
+					++creates;
+					frame = true;
+					return outcome::ready;
+				});
+		};
+		do
+		{
+			check(rebuild_for_flip(attempt, []
+				{
+					return false;
+				},
+				[&]
+				{
+					++waits;
+				}));
+			check(frame);
+		} while (!creates && polls <= 10);
+		check(polls == 11 && creates == 1 && !waits, "a window that cannot be shown to was waited for");
+	}
+	check(extent_pending(640, 481, 640, 480, 640, 480));
+	check(extent_pending(640, 480, 640, 480, 0, 0));
+	check(rebuild_for_extent(false, true, []
+			  {
+				  return outcome::refused;
+			  }) == outcome::refused);
+}
+
+PBD_TEST(PbdSwapchainRetries, AWindowMinimizedAfterARefusalEndsTheWaitWithAFrame)
+{
+	using namespace pbd::swapchain_rebuild;
+	bool frame = false;
+	unsigned made = 0, attempts = 0;
+	const auto restore = [&]
+	{
+		++made;
+		frame = true;
+	};
+	// The driver refuses once, which leaves no frame; the window is minimized before the next try.
+	const auto attempt = [&]
+	{
+		return ++attempts == 1 ? outcome::refused : without_picture(frame, restore);
+	};
+	const auto stopped = [] { return false; };
+	check(rebuild_for_flip(attempt, stopped, restore) && frame && made == 1 && attempts == 1);
+	check(rebuild_for_flip(attempt, stopped, restore) && frame && made == 1 && attempts == 2);
+	check(without_picture(frame, restore) == outcome::ready && made == 1, "a retained frame is not made again");
 }
 
 PBD_TEST(PbdSwapchainRetries, AStoppingEmulatorEndsTheAttempts)
 {
-	retries r;
-	r.stop_after = 2;
-	check(!r.run());
-	check(r.attempts == 2 && r.waits == 1, "no attempt and no wait after the stop");
+	unsigned calls = 0;
+	const auto attempt = [&] { ++calls; return outcome::refused; };
+	const auto restore = [] { check(false); };
+	check(!pbd::swapchain_rebuild::rebuild_for_flip(attempt, [] { return true; }, restore) && !calls);
+	check(!pbd::swapchain_rebuild::rebuild_for_flip(attempt, [&] { return calls != 0; }, restore) && calls == 1);
+}
 
-	retries made;
-	made.answers = {false, true};
-	made.stop_after = 5;
-	check(made.run() && made.attempts == 2, "a stop that comes later does not matter");
+PBD_TEST(PbdSwapchainCreate, OnlyACompleteImageListCanBePresented)
+{
+	for (unsigned fault = 0; fault <= 5; ++fault)
+	{
+		const auto images = pbd::swapchain_rebuild::images<unsigned>([&](std::uint32_t* count, unsigned* out)
+			{
+				if (!out)
+				{
+					*count = fault == 2 ? 0 : 2;
+					return fault != 1;
+				}
+				if (fault == 3)
+					return false;
+				out[0] = 1;
+				out[1] = fault == 4 ? 0 : 2;
+				if (fault == 5)
+					--*count;
+				return true;
+			});
+		check(fault ? images.empty() : images == std::vector<unsigned>{1, 2});
+	}
+}
+
+// One thread draws a frame, asks for an image and then draws the next frame. The game waits for that thread, so its draw time and
+// the wait for an image must fit in one vblank together, or a hidden window slows the match on both PCs.
+PBD_TEST(PbdSwapchainRetries, AHiddenWindowLeavesTimeToDrawTheFrame)
+{
+	using namespace pbd::swapchain_rebuild;
+	constexpr std::uint64_t vblank_us = 16'683;
+	for (const std::uint64_t draw_us : {2'000u, 5'000u, 10'000u})
+	{
+		std::uint64_t now = 1'000'000;
+		constexpr unsigned frames = 60;
+		for (unsigned frame = 0; frame < frames; ++frame)
+		{
+			const std::uint64_t vblank = now + vblank_us;
+			now += draw_us;
+			// The driver spends its entire allowance on the first call. Later calls only poll.
+			const auto picture = acquire_for_flip(false, true, [&] { return now; },
+				[&](std::uint64_t timeout)
+				{
+					now += timeout ? timeout : 1;
+					return acquisition::busy;
+				}, [] {}, [] { return acquisition::unavailable; });
+			check(picture == acquisition::expired);
+			check(now <= vblank, "the frame ended after its vblank: the game runs slower while its window is hidden");
+			now = vblank;
+		}
+	}
+}
+
+PBD_TEST(PbdSwapchainRebuild, FixedImagesSetTheDrawAreaInBothResizeDirections)
+{
+	struct size
+	{
+		unsigned width, height;
+	};
+	struct chain
+	{
+		size client, image;
+		size get_image_extent() const { return image; }
+	};
+	const size small{1280, 720}, large{1920, 1080};
+	for (auto swapchain : {chain{small, large}, chain{large, small}})
+	{
+		const auto drawn = pbd::surface::render_size<size>(swapchain);
+		check(drawn.width == swapchain.image.width && drawn.height == swapchain.image.height);
+		check(swapchain.client.width != drawn.width && swapchain.client.height != drawn.height);
+	}
+}
+
+PBD_TEST(PbdSwapchainRebuild, EachSurfaceGetsAPairItOffers)
+{
+	enum colour_format
+	{
+		any,
+		bgra,
+		rgba,
+		half
+	};
+	enum colour_space
+	{
+		srgb,
+		hdr
+	};
+	struct pair
+	{
+		colour_format format;
+		colour_space colorSpace;
+		bool operator==(const pair&) const = default;
+	};
+	const auto choose = [](std::vector<pair> offer)
+	{
+		return pbd::surface::choose_format(offer, pair{bgra, srgb}, any);
+	};
+	check(choose({{any, hdr}}) == pair{bgra, hdr}, "the format is left to the renderer");
+	check(choose({{half, hdr}, {bgra, hdr}, {bgra, srgb}}) == pair{bgra, srgb}, "not the first entry's colour space");
+	check(choose({{half, srgb}, {bgra, hdr}}) == pair{bgra, hdr}, "a pair the surface never offered is not made up");
+	// The surface that replaces a lost one no longer has the preferred format.
+	check(choose({{rgba, srgb}, {half, hdr}}) == pair{rgba, srgb});
+}
+
+PBD_TEST(PbdSwapchainRebuild, AShorterListDoesNotOfferImmediate)
+{
+	for (const bool complete : {false, true})
+	{
+		const auto modes = pbd::surface::offered<unsigned>([&](std::uint32_t* count, unsigned* values)
+			{
+				*count = values ? 2 : 3;
+				if (!values)
+					return true;
+				values[0] = 2;
+				values[1] = 1;
+				return complete;
+			});
+		check(complete ? modes == std::vector<unsigned>{2, 1} : modes.empty());
+	}
 }

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "Emu/PBD/core/display/pbd_overlay_fit.h"
 #include "Emu/PBD/core/practice/pbd_practice_menu_model.h"
+#include "Emu/PBD/core/practice/pbd_practice_indicators.h"
 
 namespace pbd::practice
 {
@@ -38,7 +40,8 @@ namespace pbd::practice
 		std::uint64_t mouse_emulation = 0;
 		std::uint64_t mouse_revision = 0;
 		bool mouse_pages = false;
-		std::string section = "Restart Settings";
+		// The open menu supplies its category. Clearing the display at session end needs no title.
+		std::string section;
 		std::array<history, 2> inputs{};
 		std::array<feedback, 2> fighters{};
 		// Toast title and optional detail separated by a tab; both may carry {glyph} tokens.
@@ -67,6 +70,7 @@ namespace pbd::practice
 		dummy_state dummy = dummy_state::idle;
 		std::uint32_t dummy_frames = 0;
 		std::string dummy_slot;
+		punish::indicators indicators;
 	};
 
 	// The Display Settings displays the fight shows: each row's own choice, all off while Training Overlay is Hide. The
@@ -88,6 +92,14 @@ namespace pbd::practice
 	shared_state& state();
 	void publish(const snapshot& value);
 	snapshot load();
+
+	// Whether Practice's own menu is open, without copying the fight's whole view.
+	struct menu_state
+	{
+		bool open = false;
+		std::uint64_t generation = 0;
+	};
+	menu_state open_menu();
 	bool requested() noexcept;
 
 	// Sample the mapped game masks once per advancing boundary, after Practice has consumed its own chords. Repeated callbacks and
@@ -131,6 +143,19 @@ namespace pbd::practice
 	inline constexpr float panel_width = 224.f, panel_pitch = 21.f, panel_inset = 4.f, panel_gap = 6.f, panels_bottom = 606.f;
 	// Replays also draw the game's WINS streak below y 550 on both sides.
 	inline constexpr float replay_panels_bottom = 534.f;
+	// A 4:3 picture is narrower than both panels beside the history, and its fighters stand where the second would. There Frame
+	// Data stands under Attack Info at the picture's edge, below the history, with closer rows that keep the pair under the
+	// game's combo counter. These places are the layout's, before the readouts are fitted to the picture (pbd_overlay_fit.h).
+	inline constexpr float stacked_x = 34.f, stacked_pitch = 19.f, stacked_gap = 2.f;
+	constexpr float replay_bottom(display_shape::shape picture) noexcept
+	{
+		return overlay_canvas::across(picture, overlay_canvas::readout_line).layout_y(replay_panels_bottom);
+	}
+	// The top of the tag naming the player this one controls: over the command history, which stands lower at 4:3.
+	constexpr float control_tag_top(display_shape::shape picture) noexcept
+	{
+		return picture == display_shape::shape::standard ? 136.f : 124.f;
+	}
 	// The command history column on the left (P1's side); the right side mirrors it.
 	inline constexpr panel_rect history_column{34.f, 150.f, 120.f, 360.f};
 	inline constexpr panel_rect mirrored(const panel_rect& rect) noexcept
@@ -141,7 +166,8 @@ namespace pbd::practice
 	{
 		std::optional<panel_rect> attack_info, frame_data;
 	};
-	panel_layout place_panels(std::size_t side, bool history_shown, bool attack_info, bool frame_data, float bottom = panels_bottom) noexcept;
+	panel_layout place_panels(std::size_t side, bool history_shown, bool attack_info, bool frame_data, float bottom = panels_bottom,
+		display_shape::shape picture = display_shape::shape::wide) noexcept;
 	panel_rect panel_line_rect(const panel_rect& panel, std::size_t line, std::size_t lines) noexcept;
 
 	// The latest move's startup and frame advantage on block, hit or whiff; contacts without a plain advantage show

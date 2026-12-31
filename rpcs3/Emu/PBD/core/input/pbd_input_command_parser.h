@@ -11,7 +11,8 @@ namespace pbd
 
 		const std::string& m_run_id;
 		u32 m_seq;
-		command& cmd;
+		command& output;
+		command cmd;
 		std::string& error;
 		bool have_run = false, have_seq = false;
 
@@ -21,8 +22,8 @@ namespace pbd
 		bool field(const std::vector<std::string>& w, usz i);
 
 	public:
-		input_command_parser(const std::string& run_id, u32 seq, command& output, std::string& reason)
-			: m_run_id(run_id), m_seq(seq), cmd(output), error(reason)
+		input_command_parser(const std::string& run_id, u32 seq, command& destination, std::string& reason)
+			: m_run_id(run_id), m_seq(seq), output(destination), error(reason)
 		{
 		}
 

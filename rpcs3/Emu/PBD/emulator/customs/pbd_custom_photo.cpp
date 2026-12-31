@@ -2,7 +2,8 @@
 #include "pbd_custom_photo.h"
 #include "Emu/PBD/core/customs/pbd_picture_facing.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
-#include "Emu/PBD/core/util/pbd_env.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+#include "Emu/PBD/core/util/pbd_file_host.h"
 #include "png.h"
 
 #include <algorithm>
@@ -12,10 +13,7 @@
 #include "stb_image_write.h"
 #include <condition_variable>
 #include <deque>
-#include <fstream>
 #include <thread>
-
-LOG_CHANNEL(pbd_photo_log, "PBD Costume Picture");
 
 namespace pbd::custom_photo
 {
@@ -105,9 +103,13 @@ namespace pbd::custom_photo
 		frame value{ticket, generation, flip, width, height};
 		const u64 bytes = u64{width} * height * 4;
 		value.valid = fence_ok && width && height && width <= 4096 && height <= 4096 && pixels.size() == bytes;
-		if (value.valid)
+		// The picture on screen matters more than the portrait: without room for the copy the portrait is taken again later.
+		value.valid = value.valid && pbd::try_optional([&]
 		{
 			value.rgba.assign(pixels.begin(), pixels.end());
+		});
+		if (value.valid)
+		{
 			for (std::size_t at = 0; at < value.rgba.size(); at += 4)
 			{
 				if (bgra)
@@ -166,35 +168,24 @@ namespace pbd::custom_photo
 		return {};
 	}
 
-	namespace
+	bool save_picture(const std::filesystem::path& target, std::span<const u8> bytes)
 	{
-		struct job
-		{
-			frame value;
-			u32 side;
-			std::vector<std::filesystem::path> targets;
-		};
+		if (bytes.empty() || bytes.size() > 1024 * 1024)
+			return false;
+		const std::string_view data(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+		return file_host::publish_serial(target, data) == file_host::serial_publication::published;
+	}
 
+	namespace detail
+	{
 		// Writes the picture beside its place and moves it there whole. A picture that is there already stays.
-		void write_picture(const std::vector<u8>& jpeg, const std::filesystem::path& target, const frame& source)
+		void write_picture(const std::vector<u8>& jpeg, const std::filesystem::path& target)
 		{
 			std::error_code error;
 			std::filesystem::create_directories(target.parent_path(), error);
-			auto temporary = target;
-			temporary += "." + std::to_string(source.generation) + ".tmp";
-			std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-			file.write(reinterpret_cast<const char*>(jpeg.data()), jpeg.size());
-			file.close();
-			if (file && !std::filesystem::exists(target, error))
-			{
-				std::filesystem::rename(temporary, target, error);
-				if (!error)
-				{
-					published_pictures.fetch_add(1, std::memory_order_release);
-					pbd_photo_log.notice("Costume picture saved: %s (%u bytes, flip %u).", pbd::env::to_utf8(target), jpeg.size(), source.flip);
-				}
-			}
-			std::filesystem::remove(temporary, error);
+			if (error || !save_picture(target, jpeg))
+				return;
+			published_pictures.fetch_add(1, std::memory_order_release);
 		}
 
 		void save(const job& picture)
@@ -204,81 +195,90 @@ namespace pbd::custom_photo
 				return;
 			for (const auto& target : picture.targets)
 			{
-				try
-				{
-					write_picture(jpeg, target, picture.value);
-				}
-				catch (...)
-				{
-					// One target that cannot be written or named in the log does not cost the others their picture.
-					pbd_photo_log.error("A costume picture was not saved.");
-				}
+				// A target that cannot be written does not cost the others their picture.
+				try_optional([&]
+					{
+						write_picture(jpeg, target);
+					});
 			}
 		}
 
 		// Saves pictures one after another on a thread of its own, so the game never waits for the encoder or the disk.
-		class writer
+		struct writer::state
 		{
-			std::mutex m_mutex;
-			std::condition_variable m_ready;
-			std::deque<job> m_queue;
-			bool m_stopping = false;
-			std::thread m_thread{&writer::run, this};
+			std::mutex mutex;
+			std::condition_variable ready;
+			std::deque<job> queue;
+			bool stopping = false, done = false;
 
-			void run()
+			void run(const std::function<void(const job&)>& publish)
 			{
+				std::unique_lock lock(mutex);
 				for (;;)
 				{
-					job next;
-					{
-						std::unique_lock lock(m_mutex);
-						m_ready.wait(lock, [this]
-							{
-								return m_stopping || !m_queue.empty();
-							});
-						if (m_queue.empty())
-							return;
-						next = std::move(m_queue.front());
-						m_queue.pop_front();
-					}
-					try
-					{
-						save(next);
-					}
-					catch (...)
-					{
-						pbd_photo_log.error("A costume picture could not be encoded.");
-					}
+					ready.wait(lock, [&]
+						{
+							return stopping || !queue.empty();
+						});
+					if (queue.empty())
+						break;
+					auto next = std::move(queue.front());
+					queue.pop_front();
+					lock.unlock();
+					try_optional([&]
+						{
+							publish(next);
+						});
+					lock.lock();
 				}
-			}
-
-		public:
-			~writer()
-			{
-				{
-					std::lock_guard lock(m_mutex);
-					m_stopping = true;
-				}
-				m_ready.notify_one();
-				m_thread.join();
-			}
-			// False when two pictures wait already.
-			bool add(job picture)
-			{
-				std::lock_guard lock(m_mutex);
-				if (m_queue.size() >= 2)
-					return false;
-				m_queue.push_back(std::move(picture));
-				m_ready.notify_one();
-				return true;
+				done = true;
+				ready.notify_one();
 			}
 		};
-	} // namespace
+
+		writer::writer(std::function<void(const job&)> publish, std::chrono::milliseconds grace) : data(std::make_shared<state>()), drain(grace)
+		{
+			std::thread(&state::run, data, std::move(publish)).detach();
+		}
+
+		writer::~writer()
+		{
+			// Let ordinary saves finish. A blocked save owns its frame and paths and never calls the logger at exit.
+			std::unique_lock lock(data->mutex);
+			data->stopping = true;
+			data->ready.notify_one();
+			if (!data->ready.wait_for(lock, drain, [&]
+					{
+						return data->done;
+					}))
+				data->queue.clear();
+		}
+
+		// False when two pictures wait already.
+		bool writer::add(job picture)
+		{
+			std::lock_guard lock(data->mutex);
+			if (data->queue.size() >= 2)
+				return false;
+			data->queue.push_back(std::move(picture));
+			data->ready.notify_one();
+			return true;
+		}
+	} // namespace detail
 
 	bool save_async(frame value, u32 side, std::vector<std::filesystem::path> targets)
 	{
-		static writer worker;
-		return value.valid && !targets.empty() && worker.add({std::move(value), side, std::move(targets)});
+		if (!value.valid || targets.empty())
+			return false;
+		try
+		{
+			static detail::writer worker(detail::save);
+			return worker.add({std::move(value), side, std::move(targets)});
+		}
+		catch (...)
+		{
+			return false;
+		}
 	}
 
 	std::vector<u8> encode_png(const frame& value)

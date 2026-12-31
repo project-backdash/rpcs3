@@ -18,10 +18,14 @@ namespace pbd::controllers
 		// Offline Player 2 uses its seated controller, joined with Start and withheld until release.
 		// Uses the device reports collected by the preceding poll().
 		state poll_second(bool focused);
-		std::string snapshot() const;
+		// Valid until the next poll.
+		const std::string& snapshot() const;
 		bool local_lock() const;
+		// The player's last controller is a pad that this PC does not see, and it sees no other pad.
+		bool controller_asleep() const;
 		// The HUD button combines the pads' digital Up before movement filtering and the selected keyboard's Up.
 		std::uint16_t dpad() const;
+		void publish_buttons();
 	};
 
 	// A hidden, parent-bound stream of normalized and raw SDL samples for the launcher (pbd_controller_stream.cpp).

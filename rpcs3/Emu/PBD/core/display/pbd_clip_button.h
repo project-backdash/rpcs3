@@ -17,8 +17,7 @@ namespace pbd::clips
 		save,
 		record
 	};
-	// Presses of the controller's clip button (pad_button), which the game never reads: a tap saves once, on release; a
-	// one-second hold starts or stops recording and saves nothing.
+	// A tap saves once, on release. A one-second hold starts or stops recording and saves nothing.
 	struct gesture
 	{
 		bool armed = false, down = false, held = false;
@@ -26,8 +25,7 @@ namespace pbd::clips
 		action update(bool pressed, std::uint64_t now_ms);
 	};
 
-	// The controller's clip button, from the launcher's Clips setting. It is never a button the game reads, so a press
-	// only saves a clip; a pad without one still saves with the clip keys.
+	// A raw choice can share a gameplay action. Select, Start and the touchpad keep their system jobs.
 	enum class pad_source
 	{
 		capture,
@@ -62,6 +60,9 @@ namespace pbd::clips
 	// A MISC1 button the player taught a game job (Select on the Share button) does that job and saves nothing.
 	bool misc1_free(const controllers::layout& taught, const std::optional<controllers::binding>& misc1_input);
 	bool pressed(const pad_button& choice, const pad_report& pad);
+
+	// Outside Versus, Home opens Settings unless an available recorder owns that button.
+	bool home_opens_menu(const pad_button& choice, const controllers::layout& defaults, const controllers::layout& taught, bool versus, bool available);
 
 	// The buttons a controller has for clips, as SDL reports the device.
 	struct pad_buttons

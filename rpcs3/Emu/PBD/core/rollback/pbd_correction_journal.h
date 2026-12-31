@@ -3,6 +3,8 @@
 #include "Emu/PBD/core/rollback/pbd_correction_records.h"
 #include "Emu/PBD/core/session/pbd_diagnostic_file.h"
 
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -73,7 +75,7 @@ namespace pbd::correction_journal
 
 	// One producer at a time: the setup thread before play, then the owner thread, then teardown after the owner has
 	// joined. finish() may run beside the producer; close() runs only after the last row.
-	template <typename File = os_file, std::size_t Capacity = default_capacity>
+	template <typename File = os_file, std::size_t Capacity = default_capacity, typename EnqueueClock = std::chrono::steady_clock>
 	class sink
 	{
 		static_assert(Capacity > 0);
@@ -99,7 +101,7 @@ namespace pbd::correction_journal
 			// Under mutex.
 			std::mutex mutex;
 			std::condition_variable wake, changed;
-			bool woken = false, exited = false, summarized = false;
+			bool woken = false, exited = false, summary_attempted = false, summary_written = false;
 			std::uint64_t summary_offered = 0;
 		};
 		std::shared_ptr<shared> state;
@@ -196,10 +198,10 @@ namespace pbd::correction_journal
 			}
 		}
 
-		static void write_summary(shared& s) noexcept
+		static bool write_summary(shared& s) noexcept
 		{
 			if (s.aborting.load(std::memory_order_acquire))
-				return;
+				return false;
 			totals t;
 			t.rows_written = s.rows_written;
 			t.bytes_written = s.bytes_written;
@@ -219,8 +221,10 @@ namespace pbd::correction_journal
 			row[0] = '\n';
 			const std::size_t length = 1 + format_summary_row(t, std::span(row).template subspan<1>());
 			const std::size_t from = s.line_open ? 0 : 1;
-			if (put(s, row.data() + from, length - from) != length - from)
-				s.failed.store(true, std::memory_order_relaxed);
+			if (put(s, row.data() + from, length - from) == length - from)
+				return true;
+			s.failed.store(true, std::memory_order_relaxed);
+			return false;
 		}
 
 		// Drains every few milliseconds. Once the end is asked for, each drain that leaves rows offered since the last
@@ -233,16 +237,16 @@ namespace pbd::correction_journal
 				const bool end = stop || s->end.load(std::memory_order_acquire);
 				const auto offered = s->offered.load(std::memory_order_acquire);
 				drain(*s);
-				const bool summarize = end && (!s->summarized || offered != s->summary_offered);
-				if (summarize)
-					write_summary(*s);
+				const bool summarize = end && (!s->summary_attempted || offered != s->summary_offered);
+				const bool complete = summarize && write_summary(*s);
 				if (summarize || stop)
 				{
 					{
 						std::lock_guard lock(s->mutex);
 						if (summarize)
 						{
-							s->summarized = true;
+							s->summary_attempted = true;
+							s->summary_written = complete;
 							s->summary_offered = offered;
 						}
 						s->exited = stop;
@@ -276,7 +280,7 @@ namespace pbd::correction_journal
 			if (!accepting.load(std::memory_order_relaxed))
 				return false;
 			shared& s = *state;
-			const auto begin = clock::now();
+			const auto begin = EnqueueClock::now();
 			std::size_t size = 0;
 			for (auto part : parts)
 				size += part.size();
@@ -309,9 +313,9 @@ namespace pbd::correction_journal
 				add(s.dropped_by_kind[static_cast<std::size_t>(type)], rows);
 				add(s.bytes_dropped, size);
 			}
-			s.offered.store(s.offered.load(std::memory_order_relaxed) + 1, std::memory_order_release);
-			const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - begin);
+			const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(EnqueueClock::now() - begin);
 			raise(s.enqueue_max_ns, static_cast<std::uint64_t>(elapsed.count()));
+			s.offered.store(s.offered.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 			return accepted;
 		}
 
@@ -338,20 +342,49 @@ namespace pbd::correction_journal
 		}
 
 		// cancel_write unblocks a write stalled in the OS (CancelSynchronousIo on Windows) when teardown has waited for it.
-		void start(std::function<void(std::thread&)> cancel_write = {})
+		template <typename Launch = pbd::diagnostics::launch_worker>
+		bool start(std::function<void(std::thread&)> cancel_write = {}, Launch launch = {}) noexcept
+		try
 		{
-			if (!state || worker.joinable())
-				return;
+			if (!*this)
+				return false;
+			if (worker.joinable())
+				return true;
 			cancel = std::move(cancel_write);
-			worker = std::thread([s = state]
+			worker = launch([s = state]
 				{
 					run(s);
 				});
+			return true;
+		}
+		catch (...)
+		{
+			close();
+			return false;
 		}
 
 		explicit operator bool() const noexcept
 		{
 			return accepting.load(std::memory_order_acquire);
+		}
+
+		// A measured row can borrow the owner's scratch string until enqueue copies it. If there are no
+		// bytes to copy, count the lost row without inventing its size.
+		bool write_line(kind type, auto&& format) noexcept
+		{
+			if (!*this)
+				return false;
+			bool accepted = false;
+			if (state->failed.load(std::memory_order_relaxed) || !pbd::try_optional([&]
+																	 {
+																		 const auto& text = format();
+																		 accepted = write(type, text.data(), text.size());
+																	 }))
+			{
+				add(state->dropped_by_kind[static_cast<std::size_t>(type)], 1);
+				state->offered.store(state->offered.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+			}
+			return accepted;
 		}
 
 		bool write(kind type, const void* data, std::size_t size) noexcept
@@ -393,9 +426,10 @@ namespace pbd::correction_journal
 			wake_worker();
 			std::unique_lock lock(state->mutex);
 			return state->changed.wait_for(lock, limit, [&]
-				{
-					return state->exited || (state->summarized && state->summary_offered >= target);
-				});
+					   {
+						   return state->exited || (state->summary_attempted && state->summary_offered >= target);
+					   }) &&
+			       state->summary_written && state->summary_offered >= target;
 		}
 
 		// After the last producer: drains, writes the summary and closes the file, waiting a bounded time for a stalled disk.

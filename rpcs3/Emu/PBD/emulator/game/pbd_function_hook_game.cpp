@@ -1,5 +1,6 @@
 #include "stdafx.h"
-#include "pbd_function_hook_experiments.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
+#include "Emu/PBD/emulator/diagnostics/pbd_function_hook_experiments.h"
 #include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/PBD/emulator/game/pbd_supported_executable.h"
 #include "Emu/PBD/emulator/replay/pbd_direct_match.h"
@@ -29,7 +30,7 @@ namespace pbd::fn_hook
 	{
 		auto& c = random_runtime();
 		const bool other_seed = c.match_seed_set && c.match_seed_base != seed;
-		if (!seed || other_seed || !before_first_match(c) || !stage_controllers.empty())
+		if (!seed || other_seed || !before_first_match(c) || !stage_controllers.empty() || running.controllers_incomplete)
 			return false;
 		c.match_seed_base = seed;
 		c.match_seed_set = true;
@@ -52,6 +53,7 @@ namespace pbd::fn_hook
 				static_cast<voice_leases&>(voice) = voice_leases{};
 			}
 			running = game_state{};
+			recorded.probe.allow_next_report();
 		}
 		catch (...)
 		{
@@ -76,7 +78,7 @@ namespace pbd::fn_hook
 	{
 		using namespace pbd::supported_game;
 		be_t<u32> scene_id{}, pending{};
-		return vm::try_access(scene_address, &scene_id, 4, false) && vm::try_access(subscene_address, &pending, 4, false) &&
+		return pbd::guest_memory::access(scene_address, &scene_id, 4, false) && pbd::guest_memory::access(subscene_address, &pending, 4, false) &&
 		       scene_id == scene::character_select && pending == scene::nothing_pending;
 	}
 

@@ -1,5 +1,6 @@
 #include "pbd_test.h"
 
+#include "Emu/PBD/core/match/pbd_character_rule.h"
 #include "Emu/PBD/core/match/pbd_rematch.h"
 #include "Emu/PBD/emulator/match/pbd_rematch_native.h"
 #include "Emu/PBD/emulator/match/pbd_character_rule_native.h"
@@ -7,6 +8,52 @@
 using pbd::test::check;
 
 using namespace pbd::rematch;
+
+PBD_TEST(PbdRematch, ALoadingScreenCanRunForTheWholePeerWait)
+{
+	// The gate can hold the screen while both games keep running neutral ticks at 60 Hz.
+	for (const u32 first : {0u, 5700u})
+	{
+		for (const bool repick : {false, true})
+		{
+			const u32 select = repick ? 99 * 60 : 0;
+			const auto ready = first + select + 120 * 60;
+			load_gates gates;
+			const auto within = [&](u32 at)
+			{
+				return within_load_limit(first, at, repick, gates.observe(at, pbd::supported_game::scene::pre_vs_load, !repick));
+			};
+			check(within(first + select));
+			check(within(ready), "the load ran out of boundaries before the peer wait ended");
+			check(within(ready + 8), "the gate still has to run its lag");
+			const auto last = ready + 4096 + (repick ? 2048 : 0);
+			check(within(last));
+			check(!within(last + 1), "a load that never reaches battle is still bounded");
+			check(within_load_limit(first, last + 1, repick, gates.observe(last + 1, pbd::supported_game::scene::round_load, !repick), true),
+				"the last tick reached battle and its picks still need checking");
+		}
+		check(!within_load_limit(first, first + 4097, false, 0), "the stock request has not begun");
+	}
+	check(!within_load_limit(5700, 5699, false, 0));
+	check(!within_load_limit(5700, 5699, false, 0, true));
+	check(!within_load_limit(~u32{0} - 100, 100, true, 0));
+}
+
+PBD_TEST(PbdRematch, BothLoadsAroundTheVSScreenCanWaitInOneGame)
+{
+	constexpr u32 first = 5700, wait = 120 * 60;
+	load_gates gates;
+	using namespace pbd::supported_game::scene;
+	check(gates.observe(first, mode_init, true) == 0);
+	check(gates.observe(first + 90, pre_vs_load, true) == 90);
+	check(gates.observe(first + 90 + wait, pre_battle_load, true) == 90 + wait);
+	const auto ready = first + 90 + 2 * wait;
+	const auto loading = gates.observe(ready, round_load, true);
+	check(within_load_limit(first, ready, false, loading), "a second slow screen exhausted the first screen's allowance");
+	check(!within_load_limit(first, ready + 4097, false, gates.observe(ready + 4097, round_load, true)));
+	gates = {};
+	check(gates.observe(first, mode_init, false) == 0 && gates.observe(first + wait, character_select, false) == 0);
+}
 
 PBD_TEST(PbdRematch, TheNextSetsLoadFollowsTheSealedGame)
 {
@@ -214,7 +261,17 @@ PBD_TEST(PbdRematch, ADrawIsReplayedOnItsOwnStageInTheNextEpoch)
 
 PBD_TEST(PbdRematch, ASetWhoseEpochsRanOutIsRefused)
 {
+	// Force the serial limit directly. Wrapping it could treat an old rematch as the next game.
 	auto exhausted = previous;
 	exhausted.epoch = max_serial;
 	check(validate(same, exhausted, false) == error::invalid_state);
+}
+
+PBD_TEST(PbdRematch, OnlyARepickCanKeepTheListedBossStage)
+{
+	const selection played{{81, 32}, 0x25};
+	check(loaded_selection(played, 1, {{81, 12}, 0x23}));
+	check(!loaded_selection(played, 1, {{81, 12}, 17}));
+	check(!loaded_selection(played, 1, {{32, 12}, 0x23}));
+	check(!loaded_selection(played, {}, {{81, 32}, 0x23}));
 }

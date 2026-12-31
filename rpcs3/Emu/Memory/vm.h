@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
 #include "vm_read_once.h"
@@ -156,6 +157,7 @@ namespace vm
 
 		// Common mapped region for special cases
 		std::shared_ptr<utils::shm> m_common;
+		void map_common();
 
 		atomic_t<u64> m_id = 0;
 
@@ -293,9 +295,9 @@ namespace vm
 	bool try_access(u32 addr, void* ptr, u32 size, bool is_write);
 	// PBD: a read that never waits, for reports about a game that hangs: the thread that hangs may hold the memory lock.
 	read_result try_read_nonblocking(u32 addr, void* ptr, u32 size);
-	// PBD: try_access for a READ whose destination is written with non-temporal stores (size a multiple of 64,
-	// destination 16-byte aligned; anything else falls back to the ordinary copy). For large copies into memory that is not
-	// read again soon (the rollback checkpoint ring): no read-for-ownership of the destination, no cache eviction by it.
+	// PBD: the checkpoint ring is seldom read back. On x64, use non-temporal stores to avoid pulling those
+	// destinations into cache. Other hosts, sizes that are not multiples of 64 and destinations without
+	// 16-byte alignment take the ordinary copy path under the same memory lock.
 	bool try_read_stream(u32 addr, void* ptr, u32 size);
 
 	inline namespace ps3_

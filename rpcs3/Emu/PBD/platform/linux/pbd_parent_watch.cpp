@@ -3,6 +3,8 @@
 #include "Emu/PBD/platform/pbd_window_contract.h"
 
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -21,19 +23,19 @@ namespace pbd
 		stop.value = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 		if (stop.value < 0)
 			return false;
-		thread = std::jthread([this]
+		thread = std::jthread([this](std::stop_token closing)
 			{
-				for (;;)
+				bool reported = false;
+				const auto failed = [&](int error, bool transient)
 				{
-					if (parent.ended())
-						::_exit(2);
-					pollfd waits[]{{parent.value, POLLIN, 0}, {stop.value, POLLIN, 0}};
-					const int result = ::poll(waits, 2, -1);
-					if (result > 0 && waits[1].revents)
-						return;
-					if (result < 0 && errno != EINTR)
-						::_exit(2);
-				}
+					if (!reported || !transient)
+						std::fprintf(stderr, "game_parent_wait_failed %d\n", error);
+					reported = true;
+					if (transient)
+						std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				};
+				if (wait_for_parent_exit(parent.value, stop.value, ::poll, failed, closing))
+					::_exit(2);
 			});
 		return true;
 	}
@@ -42,6 +44,7 @@ namespace pbd
 	{
 		if (thread.joinable())
 		{
+			thread.request_stop();
 			while (::eventfd_write(stop.value, 1) < 0 && errno == EINTR)
 			{
 			}

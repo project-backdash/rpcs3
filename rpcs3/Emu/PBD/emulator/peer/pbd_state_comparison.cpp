@@ -34,6 +34,7 @@ void pbd::session_runtime::state_comparison::record(u32 boundary, s32 confirmed,
 			if (deferred)
 				confirmation.pending_hash_tick[static_cast<u32>(confirmed) % confirmation.pending_hash_tick.size()] = 0;
 			confirmation.compared_tick[compared.tick % confirmation.compared_tick.size()] = compared.tick + 1;
+			confirmation.differences.checked(compared.tick);
 			auto& counts = confirmation.segment_states;
 			counts.compared += compared.mask ? 1 : 0;
 			if (confirmed > confirmation.hash_checked)
@@ -57,8 +58,10 @@ void pbd::session_runtime::state_comparison::record(u32 boundary, s32 confirmed,
 					confirmation.differences.differ(compared);
 				return;
 			}
-			if (const auto text = hash_row(compared, confirmation.hash_deferred))
-				peer.file.write(text->data(), text->size());
+			peer.file.write_line([&]
+				{
+					return hash_row(compared, confirmation.hash_deferred);
+				});
 		});
 }
 
@@ -77,17 +80,25 @@ bool pbd::session_runtime::state_comparison::decide()
 {
 	using namespace pbd::confirmed_hash;
 	auto& confirmation = peer.confirmation;
+	std::array<std::optional<u32>, 3> candidates{};
 	const std::optional<comparison> current = confirmation.differences.lasting([this](const comparison& overtaken)
 		{
 			log_passed(overtaken);
-		});
+		}, &candidates);
+	for (u32 region = 0; region < candidates.size(); ++region)
+		if (candidates[region])
+			session.combat_history.preserve(region, *candidates[region]);
 	if (!current)
 		return true;
 	// The launcher takes an unequal hash row for the end of the set, so only this difference writes one.
-	if (const auto text = hash_row(*current, confirmation.hash_deferred))
-		peer.file.write(text->data(), text->size());
-	const auto mismatch_record = mismatch_row(peer.session, peer.role, *current, utils::get_cpu_brand());
-	peer.file.write(mismatch_record.data(), mismatch_record.size());
+	peer.file.write_line([&]
+		{
+			return hash_row(*current, confirmation.hash_deferred);
+		});
+	peer.file.write_line([&]
+		{
+			return mismatch_row(peer.session, peer.role, *current, utils::get_cpu_brand());
+		});
 	if (!peer.fault)
 		peer.fault = "peer_confirmed_state_mismatch";
 	write_mismatch_bundle(session.combat_history, capture_directory, static_cast<s32>(current->tick));
@@ -104,8 +115,10 @@ void pbd::session_runtime::state_comparison::let_pass()
 
 void pbd::session_runtime::state_comparison::log_passed(const pbd::confirmed_hash::comparison& compared)
 {
-	const auto text = pbd::confirmed_hash::passing_difference_row(compared);
-	peer.file.write(text.data(), text.size());
+	peer.file.write_line([&]
+		{
+			return pbd::confirmed_hash::passing_difference_row(compared);
+		});
 }
 
 void pbd::session_runtime::state_comparison::stop_waiting()

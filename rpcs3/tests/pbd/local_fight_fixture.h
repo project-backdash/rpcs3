@@ -19,18 +19,19 @@ namespace pbd::test
 	// The process passes for the supported game while this lives.
 	struct supported_game_identity
 	{
+		const pbd::executables::profile* previous = supported_title::loaded();
 		std::string title = Emu.GetTitleID(), hash = Emu.GetExecutableHash();
 
 		supported_game_identity()
 		{
 			const_cast<std::string&>(Emu.GetTitleID()) = supported_game::title_id;
-			supported_title::note_boot(Emu.GetTitleID());
+			supported_title::note_boot(&pbd::executables::retail);
 			Emu.SetExecutableHash(supported_game::executable_hash);
 		}
 		~supported_game_identity()
 		{
 			const_cast<std::string&>(Emu.GetTitleID()) = title;
-			supported_title::note_boot(title);
+			supported_title::note_boot(previous);
 			Emu.SetExecutableHash(hash);
 		}
 	};

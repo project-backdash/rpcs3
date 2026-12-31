@@ -11,6 +11,8 @@
 
 namespace pbd::session_runtime
 {
+	using agreement_clock = session_clock::time_point (*)();
+
 	// Where both PCs start a segment, and this PC's wait for the other one.
 	struct segment_start
 	{
@@ -20,19 +22,13 @@ namespace pbd::session_runtime
 
 	// One fresh boundary's view of the agreement (boundary::segments). Its references expire with the boundary call. A step
 	// that returns true has ended the session, and nothing more may run for this boundary.
-	struct segment_agreement
+	struct segment_agreement : session_step
 	{
-		rollback_engine& engine;
-		peer_match& match;
 		const std::map<u32, u32>& replay_counters; // the frame counter that each segment of a replayed session started with
 		match_replay_state& recording;
 		const std::unique_ptr<pbd::spectator::local_channel>& watched;
 		ppu_thread& ppu;
 
-		void finish(u32 reason) noexcept
-		{
-			session_runtime::finish(engine, match, reason);
-		}
 		lobby_session lobby() noexcept
 		{
 			return {engine, match, watched, ppu};
@@ -58,14 +54,15 @@ namespace pbd::session_runtime
 		bool start_sync();
 		bool seed_start();
 		bool exchange_start_digest();
-		bool record_start_digest(std::string& listing);
-		bool wait_start_digest(u32 announce);
+		bool record_start_digest();
+		bool wait_start_digest(u32 announce, session_clock::time_point from = session_clock::now());
 
 		// The barrier (pbd_segment_barrier.cpp): both PCs start segment n at the same boundary.
-		bool barrier();
+		bool barrier(const match_pass& view);
 		bool replay_segment_change(const std::array<u32, 2>& now_scene);
 		bool peer_segment_change(const std::array<u32, 2>& now_scene);
-		u32 prepare_peer_segment(u32 k, const std::array<u32, 2>& now_scene, u32& counter_now);
+		// A failed local read leaves the previous announcement intact until the barrier can prepare the next one.
+		bool prepare_peer_segment(u32 k, u32 scene);
 		// The boundary at which both PCs can start segment n, or nothing yet. A segment that can never start sets
 		// match.peer.fault.
 		std::optional<u32> peer_segment_ready(u32 n, u32 k);
@@ -73,17 +70,20 @@ namespace pbd::session_runtime
 		// a boundary does. The other PC resends 16 ticks after the last confirmed one, so a longer gap closes only if that moves.
 		void report_arrived_rows(u32 end, u32 k);
 		// Waits for that; nothing when the session has ended instead.
-		std::optional<segment_start> wait_peer_segment(u32 n, u32 k);
-		bool sync_segment_state(u32 n, u32 k, u32 counter_now, const std::array<u32, 2>& now_scene);
+		std::optional<segment_start> wait_peer_segment(u32 n, u32 k, session_clock::time_point from = session_clock::now(),
+			std::optional<u32> pending_scene = {}, agreement_clock now = session_clock::now);
+		bool sync_segment_state(u32 n, u32 k, const std::array<u32, 2>& now_scene);
 		// Sets the generator state from the session seed when a seeded session enters a menu scene, and the
 		// random-panel characters when it enters character select. False when a write failed.
 		bool reseed_menu_scene(u32 segment_n, u32 scene);
+		bool seed_generator(u32 seed, bool required);
 		bool sync_random_panel(u32 segment_n);
 		bool take_segment_digest(u32 segment_n);
 
 		// The exit gate (pbd_exit_gate.cpp), decided at the boundary of the tick whose screen handler runs next.
 		bool exit_gate(u32 index);
-		bool wait_exit_gate(u32 s, u32 b, u32 lag);
+		void repeat_exit_gate(u32 index);
+		bool wait_exit_gate(u32 s, u32 b, u32 lag, session_clock::time_point from = session_clock::now());
 		bool exit_gate_decided(u32 s, u32 b, u32 lag);
 		bool exit_gate_hold_expired(u32 s, u32 b);
 	};

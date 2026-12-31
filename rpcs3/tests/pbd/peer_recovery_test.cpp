@@ -4,15 +4,20 @@
 #include "Emu/PBD/core/match/pbd_lobby_set_model.h"
 #include "Emu/PBD/core/peer/pbd_peer_auth_state.h"
 #include "Emu/PBD/core/peer/pbd_peer_message.h"
+#include "Emu/PBD/core/peer/pbd_peer_inputs.h"
 #include "Emu/PBD/core/peer/pbd_peer_recovery.h"
 #include "Emu/PBD/core/session/pbd_session_wait.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -22,10 +27,185 @@ namespace
 {
 	namespace auth = pbd::peer_auth;
 	namespace message = pbd::peer_message;
-	using pbd::test::public_key;
+	using pbd::test::shared_test_key;
 	using bytes = std::vector<std::uint8_t>;
 	constexpr std::uint32_t session = 0x1a2b3c4d;
 } // namespace
+
+PBD_TEST(PbdPeerRecovery, BindKeepsLoopbackLocalAndRetriesOnlyAPinnedSource)
+{
+	using namespace pbd::peer_endpoint;
+	using address = std::array<std::uint8_t, 16>;
+	address global{0x20, 1}, other{0x20, 2}, loop6{};
+	loop6.back() = 1;
+	const endpoint loop4{family::v4, {127, 0, 0, 1}, 10};
+	const endpoint remote{family::v6, other, 10};
+	std::vector<endpoint> attempts;
+	std::optional<address> chosen = global;
+	bool v6 = true;
+	unsigned succeed = 1, reports = 0;
+	const auto run = [&](endpoint target, std::uint16_t port = 11)
+	{
+		attempts.clear();
+		const auto error = bind_socket(target, port, [&]
+			{
+				return v6;
+			},
+			[&]
+			{
+				return chosen;
+			},
+			[&](endpoint local)
+			{
+				attempts.push_back(local);
+				return attempts.size() == succeed;
+			},
+			[&](endpoint local, bool pinned)
+			{
+				++reports;
+				check(local == attempts.back() && pinned == (local.address == global));
+			});
+		if (!error)
+			check(!attempts.empty(), "the socket must be bound before setup can succeed");
+		return std::string_view(error ? error : "");
+	};
+	check(run(loop4).empty() && attempts.front().address == loop4.address);
+	check(run({family::v6, loop6, 10}).empty() && attempts.front().address == loop6);
+	check(run({family::v4, {192, 168, 1, 7}, 10}).empty() && attempts.front().address == address{});
+	// The launcher gave both games the same local endpoint.
+	check(run(loop4, 10) == "peer_self_endpoint" && attempts.empty());
+	check(run({family::v6, loop6, 10}, 10) == "peer_self_endpoint" && !reports);
+	check(run(remote).empty() && attempts.front() == endpoint{family::v6, global, 11} && reports == 1u);
+	succeed = 2;
+	check(run(remote).empty() && attempts.size() == 2u && attempts.back() == endpoint{family::v6, {}, 11} && reports == 2u);
+	// A busy local port cannot be worked around by exposing a loopback session on all interfaces.
+	check(run({family::v6, loop6, 10}) == "peer_bind_failed" && attempts.size() == 1u);
+	chosen = other;
+	succeed = 1;
+	check(run(remote, 10) == "peer_self_endpoint" && reports == 2u);
+	chosen.reset();
+	check(run(remote).empty() && attempts.front().address == address{} && reports == 3u);
+	succeed = 2;
+	check(run(remote) == "peer_bind_failed" && attempts.size() == 1u && attempts.front().address == address{});
+	v6 = false;
+	check(run(remote) == "peer_v6only_failed" && attempts.empty() && reports == 3u);
+}
+
+PBD_TEST(PbdPeerRecovery, ALongLoadNeedsBothTheOpeningDelayAndSpaceToPublish)
+{
+	// During a neutral load physical buttons are irrelevant. The delay announcement and the
+	// oldest missing confirmation can arrive in separate batches, including the final poll.
+	namespace inputs = pbd::peer_inputs;
+	for (const bool recovered : {false, true})
+	{
+		unsigned polls = 0, holds = 0, checks = 0;
+		const auto poll = [&]() -> std::optional<inputs::sample>
+		{
+			check(++polls <= 3u);
+			return inputs::sample{polls == 3u && recovered ? 20u : 19u, true, false, false, polls == 1u};
+		};
+		const auto full = [&](std::uint32_t confirmed)
+		{
+			++checks;
+			return confirmed < 20u;
+		};
+		const auto hold = [&](bool at_limit)
+		{
+			check(!at_limit);
+			return ++holds == 3u;
+		};
+		check(inputs::wait(20, true, 0, poll, []
+				  {
+					  check(false, "a neutral tick waited for buttons");
+					  return false;
+				  },
+				  full, hold) == recovered);
+		check(polls == 3u && checks == 2u && holds == (recovered ? 2u : 3u));
+	}
+}
+
+PBD_TEST(PbdPeerRecovery, ASceneGapTakesOneQuietIntervalAndSixResendWindows)
+{
+	// After a long load one PC is 50 ticks ahead. Its current packets keep coming, but none
+	// contains the 88 inputs the other PC still needs before the VS screen can start.
+	namespace inputs = pbd::peer_inputs;
+	constexpr std::uint32_t here = 88, there = here + 50;
+	std::array<bool, there + 1> arrived{};
+	pbd::peer_recovery::input_windows windows;
+	constexpr std::uint64_t start = 1'000'000;
+	std::uint64_t now = start, progress = start;
+	std::uint32_t confirmed = 0, resends = 0;
+	const char* fault = nullptr;
+	for (unsigned packet = 0; packet < 50; ++packet)
+	{
+		now += 11'000;
+		const auto [first, last] = windows.choose(there, there, static_cast<std::int32_t>(confirmed) - 1, progress, now);
+		check(last <= there);
+		for (auto tick = first; tick <= last; ++tick)
+			arrived[tick] = true;
+		const auto usable = [&](std::uint32_t tick)
+		{
+			return arrived[tick];
+		};
+		const auto end = inputs::first_unconfirmed(confirmed, here, usable, false, [](std::uint32_t)
+			{
+				return pbd::throw_break::lookahead_use{};
+			},
+			usable);
+		if (end != confirmed)
+		{
+			++resends;
+			progress = now;
+			confirmed = end;
+		}
+		const auto aligned = inputs::barrier(here, there, confirmed, here, fault);
+		check(!fault && aligned.has_value() == (confirmed == here));
+		if (aligned)
+		{
+			check(*aligned == there && resends == 6u);
+			// The first interval over 250 ms, then five more turns alternating with current inputs.
+			check(now - start == 363'000u);
+			return;
+		}
+	}
+	check(false, "missing input was never resent");
+}
+
+PBD_TEST(PbdPeerRecovery, ALongerSelectLeadSendsEveryFixedWordBeforeTheReceiverNeedsIt)
+{
+	for (const std::uint32_t lead : {25u, 30u, 36u})
+	{
+		pbd::peer_recovery::input_windows windows;
+		std::array<std::uint64_t, 160> first_send{};
+		for (std::uint32_t tick = 99; tick <= 106; ++tick)
+		{
+			const auto now = std::uint64_t{tick} * 16'667;
+			const auto fixed = tick + (tick == 99 ? 6u : lead);
+			const auto [first, last] = windows.choose(tick, fixed, 90, now - 1, now);
+			check(last <= fixed && last - first + 1 == message::max_inputs);
+			for (auto word = first; word <= last; ++word)
+				if (!first_send[word])
+					first_send[word] = now;
+			if (tick >= 102)
+				for (auto word = 99u; word <= fixed; ++word)
+					check(first_send[word] && first_send[word] <= std::uint64_t{word} * 16'667);
+		}
+		check(first_send[106] == 100 * 16'667 && first_send[121] == first_send[106]);
+	}
+}
+
+PBD_TEST(PbdPeerRecovery, AnOldResendCannotSkipTheFirstNewWordOfALongerLead)
+{
+	pbd::peer_recovery::input_windows windows;
+	constexpr std::uint64_t now = 1'000'000;
+	check(windows.choose(99, 99, 60, now, now).second == 99);
+	// The first tick of a longer lead falls on the old window's turn. The next boundary has advanced by one.
+	check(windows.choose(100, 125, 60, now, now + 250'001).first == 61);
+	const auto current = windows.choose(101, 126, 60, now, now + 266'668);
+	check(current.first == 100 && current.second == 115);
+	// Both peers close the intervening ticks when they agree to start the next scene at 200.
+	check(windows.choose(200, 225, 199, now, now + 283'335, 200).first == 200);
+}
 
 PBD_TEST(PbdPeerRecovery, DiagnosticsDateOnlyUnambiguousRoundTripsOnTheActiveAuthenticatedPath)
 {
@@ -91,19 +271,19 @@ PBD_TEST(PbdPeerRecovery, AnOpponentNotYetHeardUnderTheKeyIsStillLoadingNotALost
 		check(!link.expired(ready + elapsed));
 	}
 	check(link.get().last_valid_us == 0, "a retired key's input counted as the new key's first contact");
-	check(link.timeout(ready, ready + 90000000, 180000000, 0) == wait_result::pending, "the start wait was cut at 90 s");
-	check(link.timeout(ready, ready + 180000000, 180000000, 0) == wait_result::pending);
-	check(link.timeout(ready, ready + 180000001, 180000000, 0) == wait_result::deadline,
+	check(link.timeout(ready, ready + 90000000, session_start, 0) == wait_result::pending, "the start wait was cut at 90 s");
+	check(link.timeout(ready, ready + 180000000, session_start, 0) == wait_result::pending);
+	check(link.timeout(ready, ready + 180000001, session_start, 0) == wait_result::deadline,
 		"an opponent that never arrives must end the start with its own timeout, not as an exhausted recovery");
 	// The opponent arrives after 125 s. Its first input neither exhausts the start wait nor arms anything by itself.
 	constexpr std::uint64_t heard = ready + 125000000;
 	link.received(7, heard);
 	link.poll(heard);
-	check(!link.get().recovering && link.timeout(ready, heard, 180000000, 0) == wait_result::pending,
+	check(!link.get().recovering && link.timeout(ready, heard, session_start, 0) == wait_result::pending,
 		"the first contact after a slow load ended the start wait");
 	// First contact starts the absolute lease; 500 ms of silence requests recovery.
-	check(link.timeout(ready, heard + 89999999, 180000000, 0) == wait_result::pending);
-	check(link.timeout(ready, heard + 90000000, 180000000, 0) == wait_result::recovery_exhausted);
+	check(link.timeout(ready, heard + 89999999, session_start, 0) == wait_result::pending);
+	check(link.timeout(ready, heard + 90000000, session_start, 0) == wait_result::recovery_exhausted);
 	link.poll(heard + 499999);
 	check(!link.get().recovering);
 	link.poll(heard + 500000);
@@ -202,7 +382,7 @@ PBD_TEST(PbdPeerRecovery, OutagesRetainTheSameContextAndPauseBothWaitBudgets)
 		check(!link.get().recovering && link.get().identity.epoch == 7 && link.get().identity.peer_session == 42);
 		check(link.wait_elapsed(1000, resumed, credit) == 500000);
 		check(link.wait_elapsed(1000, resumed, credit) < 60000000);
-		check(link.timeout(1000, resumed, 60000000, credit) == wait_result::pending);
+		check(link.timeout(1000, resumed, input_hold, credit) == wait_result::pending);
 	}
 }
 
@@ -275,7 +455,8 @@ PBD_TEST(PbdPeerRecovery, ReconfiguringTheSameContextPreservesLossDetection)
 	state link;
 	link.configure(identity, direct, 1000, 47001);
 	link.received(7, 1000);
-	link.configure(identity, direct, 2000, 47002);
+	link.configure(identity, direct, 2000, 47002, 48002);
+	check(link.get().relay_local_port == 48002);
 	link.poll(501000);
 	check(link.get().recovering && link.get().request_id == 1 && link.get().local_port == 47002,
 		"an unchanged context refresh must not forget established traffic or restart its loss timer");
@@ -298,7 +479,7 @@ PBD_TEST(PbdPeerRecovery, PathDocumentsAreBoundedAndDoNotCarryKeys)
 	link.received(7, 1000);
 	link.poll(501000);
 	check(link.expired(90501000));
-	check(link.timeout(1000, 90501000, 60000000, 0) == wait_result::recovery_exhausted);
+	check(link.timeout(1000, 90501000, input_hold, 0) == wait_result::recovery_exhausted);
 	const auto document = pbd::json::json_parser(status_json(link.get(), 501000)).parse();
 	check(document.value && document.value->find("recovering")->truth && document.value->find("keyEpoch")->text == "7");
 }
@@ -355,7 +536,7 @@ PBD_TEST(PbdPeerRecovery, RealAuthenticatedInputsResumeAfterSixtySecondsAndProve
 	const pbd::peer_endpoint::endpoint direct{pbd::peer_endpoint::family::v4, {10, 0, 0, 2}, 0x1234};
 	const pbd::peer_endpoint::endpoint relay{pbd::peer_endpoint::family::v4, {127, 0, 0, 1}, 0x2345};
 	auth::state sender, receiver;
-	check(sender.install(public_key(), 0) && receiver.install(public_key(), 1));
+	check(sender.install(shared_test_key(), 0) && receiver.install(shared_test_key(), 1));
 	const context identity{"session", "set", session, receiver.epoch()};
 	state link;
 	link.configure(identity, direct, 1000, 47002);
@@ -407,18 +588,87 @@ PBD_TEST(PbdPeerRecovery, RealAuthenticatedInputsResumeAfterSixtySecondsAndProve
 	check(link.get().verified_proposal == 1 && link.get().active == direct);
 	check(link.apply({identity, 2, operation::commit, 1}, {}, {}, 60005000));
 	check(link.get().active == relay && link.get().identity == identity && receiver.epoch() == identity.epoch);
-	check(link.timeout(1000, 60005000, 60000000, credit) == wait_result::pending);
+	check(link.timeout(1000, 60005000, input_hold, credit) == wait_result::pending);
 	auto corrupt = packet();
 	corrupt.back() ^= 1;
 	check(!receiver.receive(corrupt));
+}
+
+PBD_TEST(PbdPeerRecovery, EachSceneBarrierHasTwoMinutesFromItsOwnEntry)
+{
+	using namespace pbd::peer_recovery;
+	constexpr std::uint64_t start = 2'000'000;
+	constexpr std::uint64_t budget = 120'000'000;
+	state links[2];
+	for (auto& link : links)
+	{
+		link.configure({"session", "set", session, 7}, {}, 1000);
+		link.sent(7, 1000);
+		link.received(7, 1000, 1000);
+	}
+	// One PC waits while the other loads for 110 s. Both still exchange valid inputs, even if neither
+	// can advance any further. The second PC can itself have to wait for missing words at the barrier.
+	constexpr auto late = start + 110'000'000;
+	for (auto now = start; now <= late + budget; now += 250'000)
+	{
+		for (unsigned side = 0; side < 2; ++side)
+		{
+			auto& link = links[side];
+			link.received(7, now, now);
+			link.poll(now);
+			check(!link.traffic().recovering);
+			const auto from = side ? late : start;
+			if (now < from)
+				continue;
+			const auto result = link.timeout(from, now, scene_barrier, 0);
+			if (now - from < budget)
+				check(result == wait_result::pending, "a slow load was counted as a lost connection");
+			else
+				check(result == wait_result::deadline, "keepalives renewed the barrier");
+		}
+	}
+}
+
+PBD_TEST(PbdPeerRecovery, APeerNeverHeardKeepsEachWaitLimit)
+{
+	using namespace pbd::peer_recovery;
+	constexpr std::uint64_t start = 1000;
+	state link;
+	link.configure({"session", "set", session, 7}, {}, start);
+	link.sent(7, start);
+	check(link.timeout(start, start + 60'000'000, exit_gate, 0) == wait_result::pending);
+	check(link.timeout(start, start + 60'000'001, exit_gate, 0) == wait_result::deadline);
+	check(link.timeout(start, start + 60'000'001, exit_gate, 0, true) == wait_result::deadline,
+		"the receiver's last watch cannot prove contact under a fresh recovery key");
+	check(link.timeout(start, start + 120'000'000, scene_barrier, 0) == wait_result::pending);
+	check(link.timeout(start, start + 120'000'001, scene_barrier, 0) == wait_result::deadline);
+	check(link.timeout(start, start + 300'000'000, opening_input, 0) == wait_result::pending);
+	check(link.timeout(start, start + 300'000'001, opening_input, 0) == wait_result::deadline);
+}
+
+PBD_TEST(PbdPeerRecovery, LateContactAndRecoveredTimeDoNotMoveTheSceneDeadline)
+{
+	using namespace pbd::peer_recovery;
+	constexpr std::uint64_t start = 1000, budget = 120'000'000;
+	state link;
+	link.configure({"session", "set", session, 7}, {}, start);
+	link.sent(7, start);
+	constexpr auto heard = start + 80'000'000;
+	link.received(7, heard, start);
+	link.poll(heard + 500'000);
+	check(link.traffic().recovering);
+	link.received(7, heard + 20'000'000, heard);
+	check(!link.traffic().recovering && link.paused(heard + 20'000'000) > 0);
+	check(link.timeout(start, start + budget - 1, scene_barrier, 0) == wait_result::pending);
+	check(link.timeout(start, start + budget, scene_barrier, 0) == wait_result::deadline);
 }
 
 PBD_TEST(PbdPeerRecovery, BothSidesKeepInputAndExitWaitsThroughAOneWaySixtySecondOutage)
 {
 	using namespace pbd::peer_recovery;
 	state legacy;
-	check(legacy.timeout(1000, 60001000, 60000000, 0) == wait_result::pending);
-	check(legacy.timeout(1000, 60002000, 60000000, 0) == wait_result::deadline);
+	check(legacy.timeout(1000, 60001000, input_hold, 0) == wait_result::pending);
+	check(legacy.timeout(1000, 60002000, input_hold, 0) == wait_result::deadline);
 	for (unsigned lost_sender = 0; lost_sender < 2; ++lost_sender)
 	{
 		auth::state peers[2];
@@ -426,7 +676,7 @@ PBD_TEST(PbdPeerRecovery, BothSidesKeepInputAndExitWaitsThroughAOneWaySixtySecon
 		std::uint64_t credit[2]{};
 		for (unsigned side = 0; side < 2; ++side)
 		{
-			check(peers[side].install(public_key(), side));
+			check(peers[side].install(shared_test_key(), side));
 			links[side].configure({"session", "set", session, peers[side].epoch()},
 				{pbd::peer_endpoint::family::v4, {10, 0, 0, static_cast<std::uint8_t>(2 - side)}, 0x1234}, 1000);
 			links[side].received(peers[side].epoch(), 1000);
@@ -470,9 +720,10 @@ PBD_TEST(PbdPeerRecovery, BothSidesKeepInputAndExitWaitsThroughAOneWaySixtySecon
 			for (unsigned side = 0; side < 2; ++side)
 			{
 				links[side].poll(now);
-				// These are the production input-hold/exit-gate60s and segment120s timeout calls.
-				check(links[side].timeout(1000, now, 60000000, credit[side]) == wait_result::pending);
-				check(links[side].timeout(1000, now, 120000000, credit[side]) == wait_result::pending);
+				// The input hold and both loading waits must survive this outage on either PC.
+				check(links[side].timeout(1000, now, input_hold, credit[side]) == wait_result::pending);
+				check(links[side].timeout(1000, now, exit_gate, credit[side]) == wait_result::pending);
+				check(links[side].timeout(1000, now, scene_barrier, credit[side]) == wait_result::pending);
 				const auto pad = (now - 1000) % 500000 ? pbd::session_wait::leave_button : std::uint16_t{0};
 				auto& read = leave_reads[side];
 				read = pbd::session_wait::read_leave(std::chrono::milliseconds((now - 1000) / 1000),
@@ -486,8 +737,9 @@ PBD_TEST(PbdPeerRecovery, BothSidesKeepInputAndExitWaitsThroughAOneWaySixtySecon
 			check(!links[side].traffic().recovering);
 			credit[side] = links[side].paused(resumed);
 		}
-		// A fresh blocked wait gets its own lease. Frozen authenticated keepalives cannot extend it indefinitely.
-		for (std::uint64_t elapsed = 0; elapsed <= 90000000; elapsed += 250000)
+		// A fresh input hold gets its own lease. At a scene barrier the silent direction instead has
+		// 90 s from the start of recovery, and the PC still hearing frozen inputs has 120 s in all.
+		for (std::uint64_t elapsed = 0; elapsed <= 120000000; elapsed += 250000)
 		{
 			const auto now = resumed + elapsed;
 			for (unsigned side = 0; side < 2; ++side)
@@ -496,8 +748,13 @@ PBD_TEST(PbdPeerRecovery, BothSidesKeepInputAndExitWaitsThroughAOneWaySixtySecon
 			{
 				links[side].poll(now);
 				const auto expected = elapsed < 90000000 ? wait_result::pending : wait_result::recovery_exhausted;
-				check(links[side].timeout(resumed, now, 60000000, credit[side]) == expected);
-				check(links[side].timeout(resumed, now, 120000000, credit[side]) == expected);
+				check(links[side].timeout(resumed, now, input_hold, credit[side]) == expected);
+				const auto barrier = links[side].timeout(resumed, now, scene_barrier, credit[side]);
+				check(links[side].timeout(resumed, now, exit_gate, credit[side]) == barrier);
+				if (side != lost_sender && elapsed >= 90500000)
+					check(barrier == wait_result::recovery_exhausted);
+				else
+					check(barrier == (elapsed < 120000000 ? wait_result::pending : wait_result::deadline));
 			}
 		}
 	}
@@ -510,7 +767,7 @@ PBD_TEST(PbdPeerRecovery, ASecondHandoverProofSurvives250MillisecondsAlongsideFa
 	const pbd::peer_endpoint::endpoint active{pbd::peer_endpoint::family::v4, {127, 0, 0, 1}, 0x2345};
 	const pbd::peer_endpoint::endpoint candidate{pbd::peer_endpoint::family::v4, {127, 0, 0, 1}, 0x3456};
 	auth::state sender, receiver;
-	check(sender.install(public_key(), 0) && receiver.install(public_key(), 1));
+	check(sender.install(shared_test_key(), 0) && receiver.install(shared_test_key(), 1));
 	const context identity{"session", "set", session, receiver.epoch()};
 	state link;
 	link.configure(identity, direct, 1000);
@@ -555,14 +812,14 @@ PBD_TEST(PbdPeerRecovery, ASecondHandoverProofSurvives250MillisecondsAlongsideFa
 	};
 	std::vector<delayed> pending;
 	unsigned candidate_packets = 0, previous_packets = 0;
-	bool turn = false;
+	input_windows windows;
 	for (unsigned step = 0; step < 125; ++step)
 	{
 		const auto now = 1000 + std::uint64_t{step} * 10000;
 		if (step < 100)
 		{
 			accept(packet(), active, now); // The active path stays fast during make-before-break.
-			const auto target = resend_target(link.probe(identity.epoch), link.previous(identity.epoch, now), turn);
+			const auto target = windows.resend_target(link.probe(identity.epoch), link.previous(identity.epoch, now));
 			check(target);
 			pending.push_back({step + 25, *target, packet()}); // 100Hz held retransmits, 250ms extra latency.
 			candidate_packets += *target == candidate;
@@ -578,6 +835,39 @@ PBD_TEST(PbdPeerRecovery, ASecondHandoverProofSurvives250MillisecondsAlongsideFa
 	check(link.get().verified_proposal == 3 && link.get().active == active);
 	check(link.apply({identity, 4, operation::commit, 3}, {}, {}, 1251000));
 	check(link.get().active == candidate && receiver.epoch() == identity.epoch);
+}
+
+PBD_TEST(PbdPeerRecovery, BothWindowsReachEveryRouteDuringAStalledConfirmation)
+{
+	using namespace pbd::peer_recovery;
+	const endpoint previous{pbd::peer_endpoint::family::v4, {10, 0, 0, 2}, 1001};
+	const endpoint candidate{pbd::peer_endpoint::family::v4, {127, 0, 0, 1}, 1002};
+	constexpr std::uint64_t progress = 1000;
+	for (const bool warm : {false, true})
+	{
+		input_windows windows;
+		if (warm)
+		{
+			windows.choose(17048, 17049, 16909, progress, progress + 250'000);
+			check(windows.resend_target(candidate, previous) == candidate);
+		}
+		std::array<unsigned, 3> older{}, current{};
+		for (unsigned step = 0; step < 4; ++step)
+		{
+			const auto now = progress + 250'001 + step * 10'000;
+			const auto [first, last] = windows.choose(17048, 17049, 16909, progress, now);
+			check(last == first + message::max_inputs - 1 && (first == 16910 || last == 17049));
+			auto& paths = first == 16910 ? older : current;
+			++paths[0];
+			const auto extra = windows.resend_target(candidate, previous);
+			check(extra == candidate || extra == previous);
+			++paths[extra == candidate ? 1 : 2];
+		}
+		check(older == current && older == std::array<unsigned, 3>{2, 1, 1});
+		check(windows.resend_target({}, previous) == previous);
+		check(windows.resend_target(candidate, {}) == candidate);
+		check(!windows.resend_target({}, {}));
+	}
 }
 
 PBD_TEST(PbdPeerRecovery, ThreeHoursOfAuthenticatedTrafficSurvivesAsymmetricLossAndJitter)
@@ -596,7 +886,7 @@ PBD_TEST(PbdPeerRecovery, ThreeHoursOfAuthenticatedTrafficSurvivesAsymmetricLoss
 		std::uint64_t accepted[2]{};
 		for (unsigned side = 0; side < 2; ++side)
 		{
-			check(peers[side].install(public_key(), side));
+			check(peers[side].install(shared_test_key(), side));
 			links[side].configure({"session", "set", session, peers[side].epoch()},
 				{pbd::peer_endpoint::family::v4, {10, 0, 0, static_cast<std::uint8_t>(2 - side)}, 0x1234}, 1000);
 		}
@@ -689,14 +979,14 @@ PBD_TEST(PbdPeerRecovery, FirstInputLossRecoversBothDirectionsAndFreshContinuati
 			std::array<std::uint64_t, 2> newest{};
 			for (unsigned side = 0; side < 2; ++side)
 			{
-				check(peers[side].install(public_key(), side));
+				check(peers[side].install(shared_test_key(), side));
 				links[side].configure({"session", "old-set", session, peers[side].epoch()}, direct, 1000);
 				if (continuation)
 				{
 					links[side].sent(peers[side].epoch(), 900);
 					links[side].received(peers[side].epoch(), 1000, 900);
 					newest[side] = 950;
-					auto next_key = public_key();
+					auto next_key = shared_test_key();
 					next_key[0] ^= 1;
 					check(peers[side].install(next_key, side));
 				}
@@ -751,7 +1041,7 @@ PBD_TEST(PbdPeerRecovery, FirstInputLossRecoversBothDirectionsAndFreshContinuati
 				for (auto& link : links)
 				{
 					link.poll(activated + elapsed);
-					check(link.timeout(activated, activated + elapsed, 180000000, 0) == wait_result::pending);
+					check(link.timeout(activated, activated + elapsed, session_start, 0) == wait_result::pending);
 				}
 			}
 			if (delivery)
@@ -789,4 +1079,62 @@ PBD_TEST(PbdPeerRecovery, FirstInputLossRecoversBothDirectionsAndFreshContinuati
 				check(document(links[side], restored + 5).find("peerHeard")->truth);
 			}
 		}
+}
+
+// A loading screen runs without the other PC's words, so ten lost seconds leave a gap of 600 ticks. Both PCs then stand at the
+// next barrier until it is closed, sending every 10 ms.
+PBD_TEST(PbdPeerRecovery, EveryReportOfAGapLeftByALoadBringsItsNextWindow)
+{
+	constexpr std::uint32_t confirmed_before = 1000, gap = 600, last = confirmed_before + gap;
+	constexpr std::uint64_t one_way_us = 25'000, step_us = 10'000;
+	pbd::peer_recovery::input_windows windows;
+	std::uint64_t now = 1'000'000;
+	// Sent while nothing arrives: one boundary each 16.7 ms.
+	const auto progress_before = now;
+	for (std::uint32_t tick = confirmed_before + 1; tick <= last; ++tick, now += 16'667)
+		windows.choose(tick, tick, confirmed_before, progress_before, now);
+
+	const auto back = now;
+	std::vector<bool> arrived(last + 1);
+	std::deque<std::pair<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>>> words;
+	std::deque<std::pair<std::uint64_t, std::uint32_t>> reports;
+	std::uint32_t receiver_has = confirmed_before, reported = confirmed_before;
+	auto progress = progress_before;
+	while (receiver_has < last && now - back < 60'000'000)
+	{
+		while (!words.empty() && words.front().first <= now)
+		{
+			for (auto tick = words.front().second.first; tick <= std::min(last, words.front().second.second); ++tick)
+				arrived[tick] = true;
+			words.pop_front();
+		}
+		while (receiver_has < last && arrived[receiver_has + 1])
+			++receiver_has;
+		reports.emplace_back(now + one_way_us, receiver_has);
+		while (!reports.empty() && reports.front().first <= now)
+		{
+			if (reports.front().second > reported)
+			{
+				reported = reports.front().second;
+				progress = now;
+			}
+			reports.pop_front();
+		}
+		words.emplace_back(now + one_way_us, windows.choose(last, last, static_cast<std::int32_t>(reported), progress, now));
+		now += step_us;
+	}
+	const auto waited_ms = (now - back) / 1000;
+	check(receiver_has == last && waited_ms < 5000, "the connection was back, and the players went on waiting for 250 ms per window");
+}
+
+// A lead longer than a datagram on a slow link is no gap: without a stall no older window is sent.
+PBD_TEST(PbdPeerRecovery, AClosedGapEndsItsResends)
+{
+	pbd::peer_recovery::input_windows windows;
+	check(windows.choose(200, 200, 100, 1'000, 300'000).first == 101);
+	std::uint64_t now = 300'000;
+	unsigned older = 0;
+	for (std::uint32_t tick = 201; tick < 400; ++tick, now += 16'667)
+		older += windows.choose(tick, tick, static_cast<std::int32_t>(tick) - 30, now, now).second != tick;
+	check(older < 10, "resends went on after the gap was closed");
 }

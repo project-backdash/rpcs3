@@ -10,7 +10,7 @@ namespace pbd::game_overlay
 	countdown_view countdown_at(const countdown& value, std::uint64_t now_ms) noexcept
 	{
 		const std::uint64_t remaining = value.deadline_ms > now_ms ? value.deadline_ms - now_ms : 0;
-		const std::uint64_t seconds = std::min<std::uint64_t>(99, (remaining + 999) / 1000);
+		const std::uint64_t seconds = std::min<std::uint64_t>(99, remaining / 1000 + (remaining % 1000 != 0));
 		const float share = value.total_ms ? std::clamp(static_cast<float>(remaining) / static_cast<float>(value.total_ms), 0.f, 1.f) : 0.f;
 		return {static_cast<std::uint32_t>(seconds), share};
 	}
@@ -39,8 +39,11 @@ namespace pbd::game_overlay
 		return card;
 	}
 
-	claim_read read_claim(bool ignore_until_release, std::uint16_t pad, bool visible, bool selector_owns) noexcept
+	claim_read read_claim(bool ignore_until_release, std::uint16_t pad, bool visible, bool selector_owns, bool settings_owns) noexcept
 	{
+		// A visible panel waits for a fresh edge after Settings. A hidden panel must not acquire its own
+		// whole-controller hold from Settings, which already filters the closing buttons.
+		ignore_until_release |= settings_owns && visible;
 		const bool held = ignore_until_release && pad != 0;
 		const bool panel = visible && !selector_owns;
 		return {held, !selector_owns && (visible || held), panel && !ignore_until_release};
@@ -71,8 +74,7 @@ namespace pbd::game_overlay
 	input_result accept_local_sample(std::uint16_t sample, std::uint16_t physical, bool claimed, bool holding, bool selector_owns,
 		std::uint16_t buttons, bool menu) noexcept
 	{
-		if (menu)
-			buttons = static_cast<std::uint16_t>(buttons | physical);
+		// Only the panel accumulates holds here. Settings knows which buttons were down at close.
 		return accept_local_sample(sample, physical, claimed || menu, holding, selector_owns, buttons);
 	}
 

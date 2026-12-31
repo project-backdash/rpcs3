@@ -277,7 +277,7 @@ namespace pbd::session_runtime
 		void change_protection(u32 first, u32 last, utils::protection protection, bool arm) noexcept;
 
 		void mark_never_armed() noexcept;
-		std::vector<u32> armable_pages() const;
+		void armable_pages(std::vector<u32>& pages) const noexcept;
 		bool may_arm(u32 page) const noexcept;
 		bool foreign_stack(u64 address) const noexcept;
 

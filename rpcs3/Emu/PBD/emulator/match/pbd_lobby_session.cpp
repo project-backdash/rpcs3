@@ -20,17 +20,28 @@ void pbd::session_runtime::lobby_session::fail(const char* fault)
 {
 	const auto channel = match.lobby.channel ? match.lobby.channel->error() : std::string();
 	pbd_session_log.error("Guard '%s' failed at boundary %u%s%s.", fault, engine.next_index, channel.empty() ? "" : "; set channel: ", channel);
-	finish(guard_failed);
+	end_at_guard(fault, guard_record::detail);
+}
+
+bool pbd::session_runtime::lobby_session::output_ended_session()
+{
+	if (match.lobby.channel && match.lobby.channel->retrying() && !std::exchange(match.lobby.output_failure_logged, true))
+		pbd_session_log.warning("Lobby event output is blocked. The writer will retry in order.");
+	if (!match.lobby.channel || !match.lobby.channel->output_failed())
+		return false;
+	if (match.lobby.set && match.lobby.set->active())
+	{
+		if (!std::exchange(match.lobby.output_failure_logged, true))
+			pbd_session_log.error("Lobby event output failed (%s). The game continues without a reportable result.", match.lobby.channel->error());
+		return false;
+	}
+	finish(output_failed);
+	return true;
 }
 
 bool pbd::session_runtime::lobby_session::poll_command()
 {
-	if (match.lobby.channel && match.lobby.channel->output_failed())
-	{
-		finish(output_failed);
-		return false;
-	}
-	if (!match.lobby.set || !match.lobby.set->healthy())
+	if (output_ended_session() || !match.lobby.set || !match.lobby.set->can_continue())
 		return false;
 	if (match.lobby.set->complete())
 	{
@@ -38,7 +49,7 @@ bool pbd::session_runtime::lobby_session::poll_command()
 		// menu retransmits alive until show_post_set acknowledges the service's agreement of both results.
 		const auto sealed = match.lobby.set->sealed_game();
 		if (sealed && sealed->terminal)
-			match.peer.link.terminal_idle.store(true, std::memory_order_release);
+			match.peer.link.terminal_epoch.store(match.peer.link.auth.epoch(), std::memory_order_release);
 	}
 	if (match.lobby.pending_command)
 		return false;
@@ -54,7 +65,7 @@ bool pbd::session_runtime::lobby_session::poll_command()
 		{
 			pbd_session_log.error("Lobby command failed: %s", parsed.error);
 			match.lobby.set->refuse("invalid_command", "The lobby command could not be verified.");
-			finish(guard_failed);
+			end_at_guard("invalid_command", guard_record::detail);
 		}
 		return false;
 	}
@@ -66,10 +77,11 @@ bool pbd::session_runtime::lobby_session::poll_command()
 	if (command.kind == command_kind::continue_game || next_set)
 	{
 		// It follows a result this game has not reached yet, so it waits in its place until then.
-		if (!match.lobby.set->sealed_game())
+		const auto sealed = match.lobby.set->sealed_game();
+		if (!sealed)
 			return false;
 		log_ignored_fields(command);
-		return lobby_command_steps{*this, command, next_set}.run();
+		return lobby_command_steps{*this, command, next_set, *sealed}.run();
 	}
 	if (command.kind == command_kind::stream_status && command.unusable.empty())
 	{
@@ -119,7 +131,10 @@ void pbd::session_runtime::lobby_session::menu_command(const pbd::set_channel::c
 	}
 	if (!match.lobby.channel->acknowledge(command))
 	{
-		fail("menu_command_not_acknowledged");
+		if (command.kind == command_kind::end_set)
+			pbd_session_log.error("Lobby ending applied but its acknowledgement failed (%s).", match.lobby.channel->error());
+		else
+			fail("menu_command_not_acknowledged");
 		return;
 	}
 	if (!match.lobby.set)
@@ -138,12 +153,9 @@ bool pbd::session_runtime::lobby_session::wait_end()
 {
 	if (!engine.active.load())
 		return true;
-	if (match.lobby.channel && match.lobby.channel->output_failed())
-	{
-		finish(output_failed);
+	if (output_ended_session())
 		return true;
-	}
-	if (!match.lobby.channel || !match.lobby.set || !match.lobby.set->healthy())
+	if (!match.lobby.channel || !match.lobby.set || !match.lobby.set->can_continue())
 		return false;
 	const auto now = session_clock::now();
 	if (now < match.lobby.next_poll)
@@ -172,7 +184,7 @@ bool pbd::session_runtime::lobby_session::wait_end()
 				return;
 			pbd_session_log.error("Lobby command failed while waiting: %s", error);
 			match.lobby.set->refuse("invalid_command", "The lobby command could not be verified.");
-			finish(guard_failed);
+			end_at_guard("invalid_command", guard_record::detail);
 		});
 	return ended && !played_on;
 }
@@ -247,8 +259,7 @@ void pbd::session_runtime::lobby_session::display_command(const pbd::set_channel
 	match.lobby.vs_characters = command.characters;
 	match.lobby.vs_cards_on = command.visible;
 	// A set's start in a game held ready since before the launcher finished the notices' pictures.
-	if (const auto art = pbd::notice_art::retry(std::chrono::steady_clock::now()))
-		pbd_session_log.notice("Notice pictures: %u of %u read on a later look.", art->found, pbd::notice_art::picture_count);
+	pbd::notice_art::retry(std::chrono::steady_clock::now());
 	if (!command.visible)
 		pbd::vs_cards::hide(engine.generation);
 	match.lobby.channel->try_acknowledge(command);
@@ -264,41 +275,33 @@ void pbd::session_runtime::lobby_session::publish_vs_cards(u32 scene)
 	if (!vs && !match.lobby.vs_cards_shown)
 		return;
 	match.lobby.vs_cards_shown = vs;
+	if (!vs)
+		return pbd::vs_cards::hide(engine.generation);
 	const auto& identity = match.lobby.channel->identity();
-	const auto notices = pbd::set_notices::load();
 	pbd::vs_cards::set_view set;
 	set.names = {identity.left.name, identity.right.name};
-	set.characters = match.lobby.vs_characters;
-	if (notices.active && notices.generation == engine.generation)
-		set.plates = {notices.sides[0].shown, notices.sides[1].shown};
+	set.characters = {match.lobby.vs_characters[0], match.lobby.vs_characters[1]};
+	set.plates = pbd::set_notices::plates(engine.generation);
 	set.local = identity.local_side == pbd::set_channel::side::left ? 0u : 1u;
 	set.game_number = identity.game_number;
 	set.first_to = identity.first_to_games;
 	set.games = pbd::rank_stakes::score{identity.games.left, identity.games.right};
 	if (match.lobby.vs_mode == pbd::set_channel::card_mode::ranked)
 		set.stakes = match.lobby.rank_stakes;
-	pbd::vs_cards::publish(engine.generation, pbd::vs_cards::compose(set, scene));
+	pbd::vs_cards::publish_view(engine.generation, set, scene);
 }
 
 // Publish notices from fresh live-boundary observations without changing guest memory.
 // See docs/design/lobby-presentation.md.
-void pbd::session_runtime::lobby_session::publish_set_notices(u32 scene)
+void pbd::session_runtime::lobby_session::publish_set_notices(u32 scene, const match_pass& view)
 {
 	if (!match.lobby.channel)
 		return;
 	pbd::set_notices::set_view set;
-	u32 pending = ~0u;
 	const bool fight = pbd::supported_game::battle_scene(scene);
-	if (!fight || !read_word(game_address::pending_phase, pending))
-		pending = ~0u;
+	const u32 pending = fight ? view.pending_phase().value_or(~0u) : ~0u;
 	set.now = pbd::set_notices::screen_of(scene, pending);
 	set.intro_side = pbd::set_notices::intro_side_of(scene, pending);
-	if (set.now == pbd::set_notices::screen::knockout)
-		for (u32 side = 0; side < 2; ++side)
-		{
-			u32 change = 0;
-			set.promoted[side] = read_word(pbd::game_profile::change_address(side), change) && change == pbd::game_profile::change_promoted;
-		}
 	if (set.now == pbd::set_notices::screen::vs && !match.lobby.vs_seen)
 	{
 		match.lobby.vs_seen = true;
@@ -312,7 +315,7 @@ void pbd::session_runtime::lobby_session::publish_set_notices(u32 scene)
 	                                                      pbd::set_notices::set_mode::lobby;
 	const auto& identity = match.lobby.channel->identity();
 	set.names = {identity.left.name, identity.right.name};
-	set.characters = match.lobby.vs_characters;
+	set.characters = {match.lobby.vs_characters[0], match.lobby.vs_characters[1]};
 	set.ranks = profiles().with_kept_promotions({identity.left.rank, identity.right.rank});
 	set.rank_profiles = identity.rank_profiles;
 	set.placements = match.lobby.placements;
@@ -325,11 +328,18 @@ void pbd::session_runtime::lobby_session::publish_set_notices(u32 scene)
 	if (pbd::rank_screens::enabled())
 		set.game_stakes = pbd::rank_screens::armed().stake;
 	set.first_intro = !match.lobby.fight_seen;
-	u32 mode = 0, players = 0, humans = 0;
-	if (fight && read_word(pbd::supported_game::game_mode_address, mode) && read_word(game_address::player_count, players) &&
-		read_word(game_address::human_mask, humans))
-		set.plate_drawn = {pbd::game_profile::plate_drawn(mode, players, humans, 0), pbd::game_profile::plate_drawn(mode, players, humans, 1)};
-	pbd::set_notices::publish(engine.generation, pbd::set_notices::compose(set));
+	pbd::set_notices::sample_placements(set, [&]
+		{
+			u32 mode = 0, players = 0, humans = 0;
+			if (read_word(pbd::supported_game::game_mode_address, mode) && read_word(game_address::player_count, players) &&
+				read_word(game_address::human_mask, humans))
+				set.plate_drawn = {pbd::game_profile::plate_drawn(mode, players, humans, 0), pbd::game_profile::plate_drawn(mode, players, humans, 1)};
+		}, [&](u32 side)
+		{
+			u32 change = 0;
+			return read_word(pbd::game_profile::change_address(side), change) && change == pbd::game_profile::change_promoted;
+		});
+	pbd::set_notices::publish_view(engine.generation, set);
 }
 
 // The launcher's panel for the overlay: behind the loading cover while the lobby's hidden selection or direct load runs, up to
@@ -393,20 +403,21 @@ void pbd::session_runtime::lobby_session::selection_audio()
 
 // What the in-game select's countdowns read at a local sample: the flow scene and BOTH select records (the same view on both
 // PCs at the same menu boundary). Read-only; a battle scene needs no record.
-pbd::select_timer::view pbd::session_runtime::lobby_session::select_view()
+pbd::select_timer::view pbd::session_runtime::lobby_session::select_view(pbd::hidden_selection::selection_pass& selection)
 {
 	pbd::select_timer::view out;
-	u32 scene = 0;
-	if (!read_word(pbd::supported_game::scene_address, scene))
+	const auto& segment = engine.session.segments;
+	if (!segment.last_scene_valid)
 		return out;
+	const auto scene = segment.last_scene[0];
 	out.scene = scene;
 	if (pbd::supported_game::battle_scene(scene))
 	{
 		out.verified = true;
 		return out;
 	}
-	const auto left = pbd::hidden_selection::read_native_observation(0), right = pbd::hidden_selection::read_native_observation(1);
-	if (!left || !right || !left->verified || !right->verified || left->scene != scene || right->scene != scene)
+	const auto left = selection.get(0), right = selection.get(1);
+	if (!left || !right || left->scene != scene || right->scene != scene)
 		return out;
 	out.vs_mode = left->mode == pbd::supported_game::versus_mode && left->subscene == pbd::supported_game::scene::nothing_pending &&
 	              left->grid_mode == pbd::game_address::fighter_grid;
@@ -433,7 +444,7 @@ bool pbd::session_runtime::lobby_session::start_set()
 		if (match.peer.link.auth.can_learn() && match.peer.link.auth_set_id != match.lobby.channel->identity().set_id)
 		{
 			match.lobby.set->refuse("peer_auth_set_mismatch", "The private authentication belongs to another set.");
-			finish(guard_failed);
+			end_at_guard("peer_auth_set_mismatch", guard_record::detail);
 			engine.release_callback();
 			return true;
 		}
@@ -453,7 +464,7 @@ bool pbd::session_runtime::lobby_session::start_set()
 			if (!accepted)
 			{
 				match.lobby.set->refuse("direct_start_unverified", "The agreed lobby fighters or rules are unavailable in this game.");
-				finish(guard_failed);
+				end_at_guard("direct_start_unverified", guard_record::detail);
 				engine.release_callback();
 				return true;
 			}
@@ -462,7 +473,7 @@ bool pbd::session_runtime::lobby_session::start_set()
 		// select, and the game's applied picks are read at the first round intro.
 		if (!match.lobby.set->begin(engine.next_index, counter, std::move(clean)))
 		{
-			finish(guard_failed);
+			end_at_guard("lobby_set_start_refused", guard_record::detail);
 			engine.release_callback();
 			return true;
 		}
@@ -472,7 +483,7 @@ bool pbd::session_runtime::lobby_session::start_set()
 				 !match.lobby.select_timer->begin(manifest.selection.character_seconds, manifest.selection.stage_seconds, match.peer.role))
 		{
 			match.lobby.set->refuse("selection_timer_unavailable", "The in-game selection countdowns could not be armed.");
-			finish(guard_failed);
+			end_at_guard("selection_timer_unavailable", guard_record::detail);
 			engine.release_callback();
 			return true;
 		}

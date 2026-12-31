@@ -6,21 +6,21 @@
 
 namespace pbd::throw_break
 {
-	void session_state::configure_peer(setting value, setting tech, bool fixed_ahead, std::optional<u32> fixed_delay) noexcept
+	void session_state::configure_peer(setting value, bool fixed_ahead, std::optional<u32> fixed_delay) noexcept
 	{
 		on = value == setting::on;
 		peer = true;
-		tech_rolls = tech == setting::on;
+		tech_rolls = false;
 		ahead_known = fixed_ahead;
 		if (fixed_delay)
 			apply_delay(*fixed_delay);
 	}
 
-	void session_state::configure_practice(setting value, setting tech) noexcept
+	void session_state::configure_practice(setting value) noexcept
 	{
 		on = value == setting::on;
 		peer = false;
-		tech_rolls = tech == setting::on;
+		tech_rolls = false;
 	}
 
 	void session_state::configure_playback(bool recorded) noexcept
@@ -60,7 +60,7 @@ namespace pbd::throw_break
 	{
 		if (!on || !peer || !applied || !(peer_lookahead[0] | peer_lookahead[1]))
 			return {};
-		return {peer_lookahead, tech_rolls};
+		return {peer_lookahead};
 	}
 
 	const char* session_state::match_changed(bool started) noexcept
@@ -77,8 +77,6 @@ namespace pbd::throw_break
 		fnv1a32 with_rule(digest);
 		for (const u32 byte : {0x54u, 0x42u, rule_version, peer_lookahead[0], peer_lookahead[1]})
 			with_rule.add_byte(static_cast<std::uint8_t>(byte));
-		if (tech_rolls)
-			with_rule.add_byte(0x55);
 		return with_rule.value();
 	}
 } // namespace pbd::throw_break

@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "Emu/PBD/platform/display/pbd_presentation_journal.h"
 
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 #include "Emu/PBD/core/display/pbd_presentation_rows.h"
@@ -113,4 +114,47 @@ PBD_TEST(PbdPresentationRows, TheRunFolderNeedsBothPathsAbsolute)
 	check(run_folder("pages.bin", output).empty(), "a relative page set is refused by the session as well");
 	check(run_folder({}, output).empty(), "without a page set the session writes no run files");
 	check(run_folder(pages, {}).empty(), "without a run folder nothing is written");
+}
+
+PBD_TEST(PbdPresentation, RefusedWriterDoesNotStrandTheQueue)
+{
+	std::string pending = "row";
+	bool writing = false;
+	pbd::presentation::start_writer(writing, pending, [] { throw 1; });
+	check(!writing && pending.empty());
+	pending = "next";
+	pbd::presentation::start_writer(writing, pending, [] {});
+	pbd::presentation::start_writer(writing, pending, [] { throw 1; });
+	check(writing && pending == "next");
+}
+
+PBD_TEST(PbdPresentation, RefusedFolderLeavesTheJournalDisabled)
+{
+	using namespace pbd::presentation;
+	check(journal_file([]() -> std::filesystem::path { throw 1; }).empty());
+	check(journal_file([] { return std::filesystem::path{}; }).empty());
+	const auto root = std::filesystem::absolute("run");
+	check(journal_file([&] { return root; }) == root / file_name);
+}
+
+PBD_TEST(PbdPresentation, IdenticalReportsRetryAfterARefusedWriter)
+{
+	using namespace pbd::presentation;
+	for (const bool keyboard : {false, true})
+	{
+		rows state;
+		std::string queued;
+		bool writing = false;
+		const auto change = [keyboard](rows& r)
+		{
+			return keyboard ? r.keyboard(true) : r.swapchain(false, 2);
+		};
+		record_change(state, queued, writing, change, [] { throw 1; });
+		check(!writing && queued.empty());
+		record_change(state, queued, writing, change, [] {});
+		check(writing && !queued.empty());
+		const auto first = queued;
+		record_change(state, queued, writing, change, [] {});
+		check(queued == first);
+	}
 }

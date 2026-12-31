@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/display/pbd_settings_layout.h"
 #include "Emu/PBD/core/input/pbd_button_layout.h"
 #include "Emu/PBD/core/input/pbd_controller_display.h"
+#include "Emu/PBD/core/match/pbd_set_notices.h"
 
 #include <algorithm>
 #include <mutex>
@@ -14,11 +15,12 @@ namespace pbd::settings_menu
 
 	namespace
 	{
-		constexpr std::array<std::string_view, entry_count> entry_labels{"Input Delay", "Return to Game", "Settings", "Controls", "Start recording",
+		constexpr std::array<std::string_view, entry_count> entry_labels{"Input Delay", "Return to Game", "Controls", "Settings", "Start recording",
 			"Challenge list", "Return to Launcher", "Exit Game"};
 
 		constexpr std::array<std::string_view, row_count> labels{
-			"Volume", "Resolution", "Window", "VSync", "Audio Output", "Display", "Controller / Button assignments", "Close Settings"};
+			"Volume", "Resolution", "Window", "VSync", "Audio Output", "Display", "Controller / Button assignments", "Close Settings",
+			"Combo Counter", "Punish", "Counter Hit"};
 
 		constexpr std::array<std::string_view, row_count> helps{
 			"The game's volume. You hear a change at once, and it is kept for your next session.",
@@ -99,7 +101,7 @@ namespace pbd::settings_menu
 		case entry::controls: return std::string(helps[static_cast<std::uint32_t>(row::controls)]);
 		case entry::online_strip: return "Always show the challenge list, fade it after a rest, or hide it, including challenges.";
 		case entry::resume: return "Close the menu and carry on.";
-		case entry::settings: return "Volume, resolution, window, VSync, audio output and display.";
+		case entry::settings: return run == run_kind::online_set ? "" : "Volume, resolution, window, VSync, audio output and display.";
 		case entry::record:
 			return recording ? "Stop and save the recording to your Clips folder." : "Record until you stop it, up to 60 minutes. Saved to your Clips folder.";
 		case entry::launcher: return leave + " and go back to the launcher's main menu.";
@@ -257,16 +259,20 @@ namespace pbd::settings_menu
 		// The settings page.
 		view rows_view(const model& m, const controller& c, view out)
 		{
-			out.focus = std::min(c.focus, row_count - 1);
-			for (std::uint32_t i = 0; i < row_count; ++i)
+			const auto rows = settings_rows(m);
+			out.online = m.online;
+			out.row_count = static_cast<std::uint32_t>(rows.size());
+			out.focus = std::min(c.focus, out.row_count - 1);
+			for (std::uint32_t i = 0; i < out.row_count; ++i)
 			{
-				const auto r = static_cast<row>(i);
-				out.rows[i] = {std::string(labels[i]), value_text(m, r), when(r), pending(m, r)};
+				const auto r = rows[i];
+				out.rows[i] = {std::string(labels[static_cast<std::size_t>(r)]), value_text(m, r), indicator_row(r) ? timing::none : when(r), pending(m, r)};
 			}
 			if (c.has_top)
-				out.rows[static_cast<std::uint32_t>(row::close)].label = std::string(back_label);
-			const row r = c.focused();
-			out.help = c.has_top && r == row::close ? std::string(back_help) : std::string(helps[out.focus]);
+				out.rows[out.row_count - 1].label = std::string(back_label);
+			const row r = c.focused(m);
+			if (!m.online)
+				out.help = c.has_top && r == row::close ? std::string(back_help) : std::string(row_help(r));
 			if (c.dropdown)
 			{
 				show_list(out, m, c, r);
@@ -275,9 +281,11 @@ namespace pbd::settings_menu
 			const char* leave = c.has_top ? "Back" : "Close";
 			if (r == row::close)
 				out.prompts.push_back({"{cross}", leave});
+			else if (r == row::controls)
+				out.prompts.push_back({"{cross}", "Open"});
 			else if (r != row::volume)
 				out.prompts.push_back({"{cross}", "Choose"});
-			if (r != row::close)
+			if (r != row::close && r != row::controls)
 				out.prompts.push_back({"{dpad:lr}", "Change"});
 			out.prompts.push_back({"{circle}", leave});
 			out.prompts.push_back({"{dpad:ud}", "Move"});
@@ -287,6 +295,17 @@ namespace pbd::settings_menu
 		std::mutex shown_mutex;
 		view shown_view;
 	} // namespace
+
+	connection_line connection(const view& menu, const live_stats::snapshot& stats)
+	{
+		if (!stats.generation || stats.mode != live_stats::mode_session)
+			return {};
+		if (menu.top && menu.online)
+			return {live_stats::delay_text(stats), live_stats::net_bars(stats)};
+		if (menu.controls)
+			return {set_notices::connection_words(stats.input_delay, stats.depth_recent, stats.relayed != 0)};
+		return {};
+	}
 
 	view make_view(const model& m, const controller& c, run_kind run)
 	{

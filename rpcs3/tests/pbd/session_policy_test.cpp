@@ -1,10 +1,12 @@
 #include "pbd_test.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/session/pbd_environment_names.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/session/pbd_diagnostic_harness.h"
 
 #include "Emu/PBD/core/session/pbd_session_policy.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -14,6 +16,10 @@ using pbd::test::check;
 
 namespace
 {
+	template <typename Launch>
+	concept has_implicit_sites = requires(Launch launch) { pbd::session_policy::replay_presentation_of(launch); };
+	static_assert(!has_implicit_sites<pbd::session_policy::description>);
+
 	using fields = std::map<std::string, std::string>;
 
 	pbd::session_policy::description launch(const fields& values)
@@ -36,7 +42,7 @@ PBD_TEST(PbdSessionPolicy, OnlyTheDirectPolicySkipsReplayDrawsAndWithholdsExactl
 			 fields{{"PBD_SESSION_POLICY", "direct-v1"}, {"PBD_PREPARE_FOR", "lobby"}},
 			 fields{{"PBD_SESSION_POLICY", "direct-v1"}, {"PBD_SET_CHANNEL", "set"}, {"PBD_SESSION_STAGE_SYNC", "0"}, {"PBD_SESSION_EXIT_GATE", "0"}}})
 	{
-		const auto replay = replay_presentation_of(launch(direct));
+		const auto replay = replay_presentation_of(launch(direct), pbd::supported_game::session_sites);
 		check(std::vector<std::uint32_t>(replay.skips.begin(), replay.skips.end()) == std::vector<std::uint32_t>{0x158d6c, 0x260d44, 0x2649a8, 0x268778});
 		check(replay.player_draw_gate && replay.stage_camera_gate && replay.withhold_exact);
 	}
@@ -44,14 +50,14 @@ PBD_TEST(PbdSessionPolicy, OnlyTheDirectPolicySkipsReplayDrawsAndWithholdsExactl
 	for (const fields& other : {fields{}, fields{{"PBD_SET_CHANNEL", "set"}}, fields{{"PBD_SESSION_POLICY", "direct-v2"}},
 			 fields{{"PBD_SESSION_POLICY", "Direct-v1"}}})
 	{
-		const auto replay = replay_presentation_of(launch(other));
+		const auto replay = replay_presentation_of(launch(other), pbd::supported_game::session_sites);
 		check(replay.skips.empty() && !replay.player_draw_gate && !replay.stage_camera_gate && !replay.withhold_exact);
 	}
 }
 
 PBD_TEST(PbdSessionPolicy, AFightSkipAppliesOnlyWhileARoundIsBeingFought)
 {
-	using pbd::session_policy::fight_tick;
+	using pbd::supported_game::fight_tick;
 	for (const std::uint32_t scene : {16u, 17u})
 	{
 		check(fight_tick(scene, 5, 5), "the fight's update ran and runs next");
@@ -64,17 +70,28 @@ PBD_TEST(PbdSessionPolicy, AFightSkipAppliesOnlyWhileARoundIsBeingFought)
 		check(!fight_tick(scene, 5, 5), "a scene that is not a battle");
 }
 
+PBD_TEST(PbdSessionPolicy, ThePolicyAppliesToTheExecutableItIsGiven)
+{
+	pbd::executables::session_sites other{};
+	other.replay_draws.fill(0x1000);
+	other.fight_draws.fill(0x2000);
+	const auto replay = pbd::session_policy::replay_presentation_of(launch({{"PBD_SESSION_POLICY", "direct-v1"}}), other);
+	check(replay.skips.front() == 0x1000 && replay.fight_skips.back() == 0x2000);
+}
+
 PBD_TEST(PbdSessionPolicy, FightSkipsAreEmittedWithTheReplaySkipsAndOnlyForTheDirectPolicy)
 {
 	using namespace pbd::session_policy;
-	const auto direct = replay_presentation_of(launch({{"PBD_SESSION_POLICY", "direct-v1"}}));
+	const auto direct = replay_presentation_of(launch({{"PBD_SESSION_POLICY", "direct-v1"}}), pbd::supported_game::session_sites);
 	check(std::vector<std::uint32_t>(direct.fight_skips.begin(), direct.fight_skips.end()) ==
-		  std::vector<std::uint32_t>(replay_fight_skips.begin(), replay_fight_skips.end()));
+		  std::vector<std::uint32_t>{0x95d94, 0xc24c8, 0x1118e0, 0x158cbc, 0x1ec6fc, 0x1eed14, 0x26097c, 0x260b70, 0x262ccc, 0x2898c4});
 	// A fight skip is never also an unconditional replay skip: the gate would not be asked for it.
-	for (const std::uint32_t entry : replay_fight_skips)
-		for (const std::uint32_t always : replay_draw_skips)
-			check(entry != always, "an entry is in one list");
-	check(replay_presentation_of(launch({})).fight_skips.empty());
+	for (const std::uint32_t entry : direct.fight_skips)
+		check(std::ranges::find(direct.skips, entry) == direct.skips.end(), "an entry is in one list");
+	// The gates judge only a draw the list leaves out.
+	for (const std::uint32_t gated : {pbd::supported_game::session_sites.player_draw, pbd::supported_game::session_sites.stage_camera_draw})
+		check(std::ranges::find(direct.skips, gated) != direct.skips.end());
+	check(replay_presentation_of(launch({}), pbd::supported_game::session_sites).fight_skips.empty());
 }
 
 PBD_TEST(PbdSessionPolicy, AdmissionOwnsEnvironmentAndPreservesModeValidation)

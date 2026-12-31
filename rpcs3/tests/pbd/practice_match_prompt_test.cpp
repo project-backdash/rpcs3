@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "Emu/PBD/core/input/pbd_input_taps.h"
 
 #include "Emu/PBD/core/display/pbd_game_overlay_model.h"
 #include "Emu/PBD/core/practice/pbd_practice_match_prompt.h"
@@ -63,4 +64,22 @@ PBD_TEST(PbdPracticeMatchPrompt, AButtonHeldWhenTheCardOpensDoesNotAnswerIt)
 	check(answer.navigate && answer.claimed, "the next press answers");
 	const auto closing = pbd::game_overlay::read_claim(true, 0x0040, false, false);
 	check(closing.claimed && !closing.navigate, "a press that closed the card stays out of the fight until its release");
+}
+
+PBD_TEST(PbdPracticeMatchPrompt, AReleasedAnswerOnExpiryDoesNotReachPractice)
+{
+	using namespace pbd::input_taps;
+	tap_buffer pad;
+	const auto drain = [&] { pad.read(reader::practice, 16000000); };
+	pad.sample(0, 15970000);
+	pad.sample(0x40, 15980000);
+	pad.sample(0, 15990000);
+	check(pad.peek(reader::practice, 16000000) == 0x40);
+	const auto closed = pbd::game_overlay::read_claim(true, 0, false, false);
+	pbd::practice::match_prompt::release_pad(true, closed, drain);
+	check(!pad.read(reader::practice, 16000000));
+	pad.sample(0x40, 16010000);
+	pad.sample(0, 16020000);
+	pbd::practice::match_prompt::release_pad(false, closed, drain);
+	check(pad.read(reader::practice, 16020000) == 0x40);
 }

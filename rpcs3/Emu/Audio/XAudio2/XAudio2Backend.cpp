@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #ifndef _WIN32
 #error "XAudio2 can only be built on Windows."
 #endif
@@ -104,10 +105,19 @@ void XAudio2Backend::CloseUnlocked()
 		m_master_voice = nullptr;
 	}
 
-
+	if (m_submissions.refused)
+		XAudio.warning("Voice rejected %u audio buffers", m_submissions.refused);
+	m_submissions = {};
 	m_playing = false;
 	m_last_sample.fill(0);
 
+}
+
+void XAudio2Backend::SetWriteCallback(std::function<u32(u32, void*)> cb)
+{
+	// Filling this buffer is separate from the voice accepting it.
+	std::lock_guard lock(m_cb_mutex);
+	m_write_callback = std::move(cb);
 }
 
 void XAudio2Backend::Close()
@@ -258,21 +268,21 @@ void XAudio2Backend::OnVoiceProcessingPassStart(UINT32 BytesRequired) noexcept
 		u32 written = std::min(m_write_callback(BytesRequired, m_data_buf.data()), BytesRequired);
 		written -= written % sample_size;
 
-		if (written >= sample_size)
-		{
-			memcpy(m_last_sample.data(), m_data_buf.data() + written - sample_size, sample_size);
-		}
-
+		const auto* last = written ? m_data_buf.data() + written - sample_size : m_last_sample.data();
 		for (u32 i = written; i < BytesRequired; i += sample_size)
 		{
-			memcpy(m_data_buf.data() + i, m_last_sample.data(), sample_size);
+			memcpy(m_data_buf.data() + i, last, sample_size);
 		}
 
 		XAUDIO2_BUFFER buffer{};
 		buffer.AudioBytes = BytesRequired;
 		buffer.pAudioData = static_cast<const BYTE*>(m_data_buf.data());
-		// Avoid logging in callback and assume that this always succeeds, all errors are caught by error callback anyway
-		m_source_voice->SubmitSourceBuffer(&buffer);
+		const bool accepted = SUCCEEDED(m_source_voice->SubmitSourceBuffer(&buffer));
+		if (m_submissions.needs_reset(accepted))
+			m_reset_req = true;
+		if (accepted && written)
+			memcpy(m_last_sample.data(), last, sample_size);
+		audio_output::acknowledge(pbd::held_presentation::output(), accepted, buffer.pAudioData, written, get_convert_to_s16());
 	}
 }
 

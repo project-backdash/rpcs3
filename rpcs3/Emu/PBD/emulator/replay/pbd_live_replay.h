@@ -59,7 +59,7 @@ namespace pbd
 		void abandon_game(const char* reason) noexcept;
 		// Ends recording for the rest of the session.
 		void close_incomplete(const char* reason) noexcept;
-		void drain() const noexcept;
+		void drain(const char* reason) noexcept;
 		static bool function_event(ppu_thread&, u32 address) noexcept;
 	};
 } // namespace pbd

@@ -29,10 +29,6 @@ namespace pbd::session_runtime
 	struct diagnostic_hooks;
 } // namespace pbd::session_runtime
 
-namespace pbd::practice
-{
-	struct lesson_game;
-}
 enum class thread_state : u32;
 namespace pbd::spectator
 {
@@ -68,7 +64,7 @@ namespace pbd
 		// the end of the tick. pcs holds them in callback slot order.
 		static constexpr u32 boundary_pc = pbd::supported_game::boundary_pc, input_load_pc = pbd::supported_game::input_load,
 							 input_return_pc = pbd::supported_game::input_return, tick_complete_pc = pbd::supported_game::tick_complete;
-		static constexpr std::array<u32, 4> pcs{boundary_pc, input_load_pc, input_return_pc, tick_complete_pc};
+		static constexpr auto pcs = pbd::executables::retail.sites.input_sites();
 		// The translator reads its own module. Live callbacks read the same span from guest memory.
 		template <typename Read>
 		static bool slot_word_matches(int slot, Read read) noexcept
@@ -88,13 +84,6 @@ namespace pbd
 			return watches[static_cast<usz>(slot)].matches(words);
 		}
 		static constexpr u32 max_updates = 65536; // Physical history capacity; continuous sessions retain absolute tick identities.
-		static constexpr int slot_for(u32 address) noexcept
-		{
-			for (u32 index = 0; index < pcs.size(); index++)
-				if (pcs[index] == address)
-					return index;
-			return -1;
-		}
 
 		rollback_session() noexcept;
 		~rollback_session();
@@ -118,8 +107,6 @@ namespace pbd
 		// The throw break rule's probes: the input step's word load and its latch entry, and the cancel
 		// scan's entry and exit.
 		void throw_break_probe(ppu_thread& ppu, u32 pc) noexcept;
-		// A replay or a watched game runs the rule as its recording or stream names it; the refusal, or null.
-		const char* configure_throw_break_playback() noexcept;
 		// The throw break setting for the live recording at a game or round start, or nothing while the delay is
 		// unapplied or a moved press is tracked.
 		std::optional<pbd::throw_break::lookahead_setting> throw_break_round_start(bool round) noexcept;
@@ -172,7 +159,8 @@ namespace pbd
 		void initialize_pacing();
 		void start_session_workers(const std::array<ppu_intrp_func_t, 4>& originals);
 		void abort_setup();
-		void finish_lobby_leave();
+		bool m_channels_finished = false;
+		void finish_channels();
 		void finish_hud();
 		void write_audio_health();
 		void write_dummy_health();

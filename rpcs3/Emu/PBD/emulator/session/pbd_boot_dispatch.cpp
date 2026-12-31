@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "pbd_boot_request_state.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
@@ -29,10 +30,22 @@ namespace pbd::boot_request::detail
 		return task ? task_of(task + title_task::child) : 0;
 	}
 
-	direct_boot& state()
+	std::shared_ptr<direct_boot> boot_instances::get(u64 current)
 	{
-		static direct_boot instance;
+		if (!instance || generation != current)
+		{
+			instance = std::make_shared<direct_boot>();
+			generation = current;
+		}
 		return instance;
+	}
+
+	std::shared_ptr<direct_boot> state()
+	{
+		static std::mutex mutex;
+		static boot_instances boots;
+		std::lock_guard lock(mutex);
+		return boots.get(static_cast<u64>(Emu.GetEmulationIdentifier()));
 	}
 
 	namespace
@@ -110,7 +123,7 @@ namespace pbd::boot_request::detail
 			const auto write_record = [&]
 			{
 				std::array<be_t<u32>, 2> payload{be_t<u32>{mode_item(s.target)}, be_t<u32>{first_pad}};
-				return vm::try_access(record, payload.data(), sizeof(payload), true);
+				return pbd::guest_memory::access(record, payload.data(), sizeof(payload), true);
 			};
 			if (const refusal failed = call_title(ppu, s, mode_request_routine, {record}, write_record))
 				return failed;
@@ -170,9 +183,12 @@ namespace pbd::boot_request::detail
 			if (teardown)
 				return child ? stop_movie(ppu, s, child) : "movie_not_found";
 			// The movie that was told to stop, not another one, has ended.
-			if (s.media_retire && (!child || child != s.teardown_child ||
-									  word(child + title_task::generation) != s.teardown_handle_generation || !s.movie_retired()))
-				return "movie_retirement_or_owner_handle_not_preserved";
+			if (s.media_retire)
+			{
+				std::lock_guard lock(s.mutex);
+				if (!child || child != s.teardown_child || word(child + title_task::generation) != s.teardown_handle_generation || !s.movie_retired())
+					return "movie_retirement_or_owner_handle_not_preserved";
+			}
 			return request_mode(ppu, s, game_address::option_items);
 		}
 	} // namespace

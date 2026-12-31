@@ -19,6 +19,8 @@ namespace pbd::session_wait
 	inline constexpr std::chrono::milliseconds show_after{500};
 	inline constexpr std::uint32_t leave_after_seconds = 30;
 	inline constexpr std::chrono::seconds leave_after{leave_after_seconds};
+	// In a fight, while the other PC still answers: its game stands still, and nothing there is loading or reconnecting.
+	inline constexpr std::chrono::seconds fight_leave_after{10};
 	inline constexpr std::chrono::milliseconds leave_hold{2000};
 	inline constexpr std::size_t name_limit = 32;
 	inline constexpr std::uint16_t leave_button = pad_bits::circle;
@@ -44,6 +46,8 @@ namespace pbd::session_wait
 		// showing is raised, so the modal's first frame already has them.
 		std::atomic<std::uint32_t> seconds{0};
 		std::atomic<leave_kind> leave{leave_kind::none};
+		// The wait after which Leave opens.
+		std::atomic<std::uint32_t> opens_after{leave_after_seconds};
 		std::atomic<std::uint32_t> leave_held_ms{0};
 	};
 	namespace detail
@@ -71,14 +75,18 @@ namespace pbd::session_wait
 	{
 		return detail::shared.leave;
 	}
+	inline std::atomic<std::uint32_t>& opens_after() noexcept
+	{
+		return detail::shared.opens_after;
+	}
 	inline std::atomic<std::uint32_t>& leave_held_ms() noexcept
 	{
 		return detail::shared.leave_held_ms;
 	}
 
-	inline bool leave_open(std::uint32_t waited_seconds, leave_kind kind) noexcept
+	inline bool leave_open(std::uint32_t waited_seconds, leave_kind kind, std::uint32_t after = leave_after_seconds) noexcept
 	{
-		return kind != leave_kind::none && waited_seconds >= leave_after_seconds;
+		return kind != leave_kind::none && waited_seconds >= after;
 	}
 
 	// A hold starts only after Circle is released on or after the offer. Every release cancels the partial hold.
@@ -89,13 +97,16 @@ namespace pbd::session_wait
 		std::uint32_t held_ms = 0;
 	};
 
-	leave_read read_leave(std::chrono::milliseconds waited, leave_kind kind, std::uint16_t pad, leave_read previous) noexcept;
+	leave_read read_leave(std::chrono::milliseconds waited, leave_kind kind, std::uint16_t pad, leave_read previous,
+		std::chrono::seconds after = leave_after) noexcept;
 
 	// How long this game has been held for the other PC's inputs without playing on. One input lets one frame run and the
-	// next hold begin, so holds count together until `frames` boundaries pass with less than `playing` of holding.
+	// next hold begin, so holds count together until `frames` boundaries pass with less than `playing` of holding, or without
+	// a wait at all.
 	class input_stall
 	{
-		std::uint32_t m_from = 0; // the boundary the present run of frames began at
+		std::uint32_t m_from = 0;   // the boundary the present run of frames began at
+		std::uint32_t m_latest = 0; // the latest boundary that waited
 		std::chrono::nanoseconds m_held{}, m_before{};
 
 	public:
@@ -103,15 +114,17 @@ namespace pbd::session_wait
 		static constexpr std::chrono::seconds playing{1}, show_after{5};
 		// A frame held shorter than this shows no panel, so a game that is only slow keeps its picture.
 		static constexpr std::chrono::milliseconds show_frame{100};
-		// A Leave held across the frames that single inputs let through.
+		// A Leave held across consecutive waits that actually sampled the button.
 		leave_read leave;
 
 		// The time held before the wait at `boundary` begins.
 		std::chrono::nanoseconds enter(std::uint32_t boundary) noexcept
 		{
-			if (boundary - m_from >= frames)
+			const bool played_on = boundary - m_latest >= frames;
+			m_latest = boundary;
+			if (played_on || boundary - m_from >= frames)
 			{
-				if (m_held - m_before < playing)
+				if (played_on || m_held - m_before < playing)
 				{
 					m_held = {};
 					leave = {};
@@ -121,9 +134,11 @@ namespace pbd::session_wait
 			}
 			return m_held;
 		}
-		void add(std::chrono::nanoseconds held) noexcept
+		void add(std::chrono::nanoseconds held, leave_read observed = {}) noexcept
 		{
 			m_held += held;
+			// A hidden frame can contain a release. Only the stall clock spans an unobserved frame.
+			leave = observed;
 		}
 		static constexpr bool shows(std::chrono::nanoseconds frame, std::chrono::nanoseconds total) noexcept
 		{
@@ -131,15 +146,15 @@ namespace pbd::session_wait
 		}
 	};
 
-	// The name as shown: control characters and surrounding spaces removed, at most name_limit characters. Text that is not
-	// valid UTF-8 gives an empty name, which shows the generic line.
+	// Trim surrounding spaces and mark a cut at name_limit with dots. Invalid UTF-8 or a control character
+	// gives an empty name, which shows the generic line.
 	std::string clean_name(std::string_view raw);
 
 	// "0:12", "1:05", "12:00".
 	std::string elapsed(std::uint32_t waited_seconds);
 
 	// The wait's headline in the display face: WAITING FOR KOI (the name's printable ASCII upper case, which the face draws),
-	// WAITING FOR YOUR OPPONENT without one, or RECONNECTING.
+	// WAITING FOR YOUR OPPONENT without a fully drawable name, or RECONNECTING.
 	std::string title(std::string_view name, bool reconnecting = recovering().load(std::memory_order_acquire));
 
 	// The controller notice: the headline, and the line under it (the standby holds the match's start for the controller).

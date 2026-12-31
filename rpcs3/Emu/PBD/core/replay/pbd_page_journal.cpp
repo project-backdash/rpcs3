@@ -36,7 +36,8 @@ namespace pbd::replay_checkpoint
 
 	void page_journal::fold(const page_journal& newer)
 	{
-		if (overflow || newer.overflow)
+		if (overflow || newer.overflow || bytes.size() != pages.size() * page_size ||
+			newer.bytes.size() != newer.pages.size() * page_size)
 		{
 			overflow = true;
 			return;
@@ -49,7 +50,15 @@ namespace pbd::replay_checkpoint
 				continue;
 			const auto* data = newer.bytes.data() + i * page_size;
 			bytes.insert(bytes.end(), data, data + page_size);
-			pages.push_back(page);
+			try
+			{
+				pages.push_back(page);
+			}
+			catch (...)
+			{
+				bytes.resize(bytes.size() - page_size);
+				throw;
+			}
 			(*present)[page / page_size] = true;
 		}
 		seal();

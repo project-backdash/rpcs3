@@ -109,6 +109,7 @@ namespace pbd::practice::move_list_view
 			chosen.insert(at, id);
 		else
 			return false;
+		changed = true;
 		return true;
 	}
 

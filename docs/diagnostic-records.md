@@ -14,15 +14,15 @@ The files that tell the launcher how a session ended are in [the session contrac
 | `update-inputs.jsonl`, `tick-boundary.jsonl` | Every confirmed step: inputs, counters, checks | Folder of `PBD_UPDATE_TRACE` |
 | `peer-transport.jsonl` | Events of the connection | same |
 | `tick-correction.jsonl` | Corrections | same |
-| `match-summaries.jsonl` | One row for every game | same |
+| `match-summaries.jsonl` | Game summaries, best effort | same |
 | `session-health.jsonl`, `session-health.snapshot` | How the session is doing now | same |
 | `session-input-policy.json` | Totals of the input filters, written at the end | same |
-| `mismatch-<tick>.bin` | Both states around the first difference between the two games | same |
+| `mismatch-<tick>.bin` | Local fight state around a terminal mismatch. Compare the files from both PCs | same |
 | `freeze-probe.txt` | What the emulator was doing when the game stood still | same |
-| `atrac-failure.jsonl` | Up to four sound packets that the ATRAC decoder rejected, see below | same |
-| `practice-inputs.jsonl`, `practice-dummy.jsonl`, `practice-rewind.jsonl` | Inputs, recordings and restarts in Practice | same |
+| `atrac-failure.jsonl` | Up to four ATRAC decoder errors, see below | same |
 | `replay-control.jsonl` | Pause, speed, rewind and takeover in a replay | same |
-| `game-presentation.jsonl` | How frames and keys reached the game, see [game-hosting.md](design/game-hosting.md#how-frames-and-keys-travel) | `PBD_TICK_PROBE_OUTPUT`, only in Practice |
+| `practice-inputs.jsonl`, `practice-dummy.jsonl`, `practice-rewind.jsonl` | Inputs, recordings and restarts in Practice | `PBD_TICK_PROBE_OUTPUT` |
+| `game-presentation.jsonl` | How frames and keys reached the game, see [game-hosting.md](design/game-hosting.md#frame-and-input-delivery) | `PBD_TICK_PROBE_OUTPUT`, only in Practice |
 | `stall-metrics.csv` | Times of long operations | Folder of `PBD_ORDINARY_OUTPUT` |
 
 `PBD_MEASUREMENT=0`, which the launcher sets for every game a player starts, leaves out what only test runs read: `stall-metrics.csv`, the frame
@@ -31,8 +31,8 @@ times that `PBD_ORDINARY_OUTPUT` asks for outside a session, the rows for each p
 
 ## Size limits
 
-One run may write 128 MiB in all, split into five shares (`core/session/pbd_diagnostic_budget.h`). A text file that reaches its limit keeps its start
-and goes on in two files, `.tail.0` and `.tail.1`, which are overwritten in turn. So the first and the newest rows are always there.
+Writers using `core/session/pbd_diagnostic_budget.h` share 128 MiB per player run. Match summaries are separate.
+Rotating text logs keep the start and alternate between `.tail.0` and `.tail.1`. Failed writes can leave gaps.
 
 Four records have a reserve of their own, so other files cannot use up their space: `session-health.snapshot`, `peer-transport.jsonl`, one
 `mismatch-<tick>.bin` and `freeze-probe.txt`.
@@ -54,7 +54,7 @@ incomplete. These kinds of rows need an explanation:
 | `peer_end` | A test run with a set number of steps has played the last one. A player's session never writes it. | `states_compared`, `states_missing`: of the whole session, see below |
 | `start_skip` | A confirmed step in which a player holds Start | See below |
 
-Each datagram carries the checksums of the sender's newest confirmed step. A step is compared when such a report names it. It is missing
+An input datagram can carry the checksums of the sender's newest confirmed step. A step is compared when such a report names it. It is missing
 when a later step was compared, or the scene ended, without one. Lost datagrams and steps confirmed several at a time leave missing steps,
 so some are normal. A fight with no compared step shows that the two games were never checked against each other. Menu steps count as
 neither, because their checksums differ between two installs.
@@ -91,7 +91,7 @@ break at its end is not complete.
 whether a thread waits for it. A lock with neither owner nor waiter could not be read.
 
 `fault_remaps` in a `correction` row counts the changes of the memory map since the start. `remapped_in_window` says whether one of them fell into
-the steps that this correction takes back; [rollback-memory.md](design/rollback-memory.md#when-the-memory-map-changes) says what that means.
+the steps that this correction takes back; [rollback-memory.md](design/rollback-memory.md#memory-map-changes) says what that means.
 
 ### Pages with two writers
 
@@ -117,12 +117,15 @@ fight. The main thread stands still there for `PBD_TICK_HOLD_MS`. The pages are 
 
 Times are counted there, not measured, because reading the clock costs too much. Instead a `host_timing` row follows every 600 live steps and the
 end of the session. It holds the steps and the time of that stretch, the speed, the median and the 95th percentile of a step (in halves of a
-millisecond), and how much the counters of corrections, write faults and page protection grew.
+millisecond), and how much the counters of corrections, write faults and page protection grew. The last bin reports 100 ms and also
+includes every longer step.
 
 ## One row for every game
 
-`match-summaries.jsonl` gets a row when a fight between two computers ends, also when the session ends before the game does (`completed` false).
-Each row is written in one piece and forced to the disk. The file grows with every session that uses the folder.
+When a fight between two computers ends, the game queues a row for `match-summaries.jsonl`. An unfinished game
+has `completed` false. The file grows with every session that uses the folder. A full queue or a write failure can leave a gap.
+The writer makes up to three attempts if no bytes were written. After a complete write it retries only the flush.
+A short write can leave a partial line. The next row starts on a new line.
 
 | Field | Meaning |
 | --- | --- |
@@ -152,9 +155,11 @@ pages that are protected; pages of the [saved list](design/rollback-memory.md) a
 
 ## Rejected sound packets
 
-A row of `atrac-failure.jsonl`, or the same row after `PBD ATRAC failure` in the log, holds one packet and the decoder's error.
+`atrac-failure.jsonl` normally records the error, lengths and decoder context (schema 3). The log gives the error and length.
+Only a diagnostic build with `PBD_SESSION_DUMP_MATCH=1` can also keep a rejected packet in the file (schema 2).
+Keep these diagnostic files local. For a row containing a complete packet, the offline check works as follows.
 `tools/atrac_failure_packet.py` writes the packet to a file, and `tools/atrac_au_replay.cpp`, compiled as its first lines say, decodes it
-with FFmpeg alone. That tells a broken packet from a broken state of the emulator's decoder.
+with FFmpeg alone. Compare the result with the failure in the running decoder.
 
 ## Health
 
@@ -168,15 +173,15 @@ checksum, so a reader can tell a half-written page. `session-health.jsonl` has t
 | `loading` | Not in a fight |
 | `paused` | Paused |
 
-## When the game stands still
+## Freeze reports
 
 `freeze-probe.txt` gets a report when no step has begun for more than four seconds. Pauses, a held game and an open menu do not count. The report
 has the last step, the state of the renderer, of every PPU thread and of the game's geometry and draw queues. The PPU threads and the renderer are asked and
 get 10 ms to answer. The rest is read from outside, without waiting for a lock. So a value may be old, may not match the next one, or may be
 marked as unavailable.
 
-The report ends nothing. Another rule does: a game that stands still for ten seconds in a fight while packets of the other player still arrive
-ends the session with `game_stall_timeout`. While shaders are being built, it waits up to 60 seconds.
+The report ends nothing. Another rule does: a game that stands still for 60 seconds in a fight while packets of the other player still arrive
+ends the session with `game_stall_timeout`. The other player can leave after ten.
 
 ## Times of long operations
 

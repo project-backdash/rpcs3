@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "pbd_practice_paint.h"
+#include "Emu/PBD/emulator/game/pbd_indicator_memory.h"
+#include "Emu/PBD/core/practice/pbd_practice_presentation.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_native.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
@@ -68,6 +70,24 @@ namespace pbd::practice::paint
 	} // namespace
 	bool suppress_paint(ppu_thread& ppu, u32 address) noexcept
 	{
+		// Only in live Practice, and only at the stock text formatter. Leave the timers, running combo
+		// and other Attack Data calls intact. This skippable site already serves the Practice pause menu.
+		if (address == menu_text_draw && punish::stock_indicator(ppu.lr) && requested() &&
+			punish::replacing.load(std::memory_order_acquire) && punish::font_ready.load(std::memory_order_acquire) &&
+			ppu.id == supported_game::main_ppu_id && ppu.gpr[2] == supported_game::toc && supported_executable::running() &&
+			indicator_memory::owns_memory(ppu))
+		{
+			indicator_memory::reader read;
+			const u32 mode = read.word(supported_game::game_mode_address), scene = read.word(supported_game::scene_address);
+			if (!practice_fight(mode, scene, read.word(game_address::pending_phase)) ||
+				read.word(game_address::mode_object_pointer) != replay_memory::left_wins)
+				return false;
+			return code_digest::matches(menu_text_code, [&](u32 at, u32& value)
+				{
+					value = read.word(at);
+					return read.valid;
+				});
+		}
 		if (address == pause_draw && ppu.id == supported_game::main_ppu_id && supported_executable::running() &&
 			word(static_cast<u32>(ppu.gpr[3]) + 0x5c) == 6 && pbd::guest_code::matches(pause_entry_code))
 		{

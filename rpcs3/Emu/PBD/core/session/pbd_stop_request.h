@@ -32,12 +32,12 @@ namespace pbd::stop_request
 	// The STOP file a session's reader polls, taken over from the boot watch; empty when there is none for it to read.
 	std::filesystem::path session_path();
 
-	// The STOP file as a session's readers see it. The record writer asks the disk, which may be slow to answer; the game's
+	// The STOP file as a session's readers see it. The watch asks the disk, which may be slow to answer; the game's
 	// main thread reads only the flag.
 	class session_file
 	{
 	public:
-		// Once, by the thread that takes STOP over. The record writer may run already, so the path is complete before it looks.
+		// Once, by the thread that takes STOP over. The watch may run already, so the path is complete before it looks.
 		void name(std::filesystem::path path);
 		bool named() const noexcept
 		{
@@ -53,6 +53,20 @@ namespace pbd::stop_request
 	private:
 		std::filesystem::path m_path;
 		std::atomic<bool> m_named{false}, m_written{false};
+	};
+
+	// While the session watch is unavailable the shell timer can still update the session's flag.
+	// The session alone acts on it. Destroy this registration before releasing the file.
+	class session_poll
+	{
+	public:
+		explicit session_poll(session_file& file);
+		~session_poll();
+		session_poll(const session_poll&) = delete;
+		session_poll& operator=(const session_poll&) = delete;
+
+	private:
+		session_file& m_file;
 	};
 
 	enum class watch_action

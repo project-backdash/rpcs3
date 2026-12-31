@@ -14,6 +14,7 @@
 
 #include "pbd_controller_backend.h"
 
+#include <algorithm>
 #include <atomic>
 
 extern atomic_t<bool> g_game_window_focused;
@@ -50,8 +51,9 @@ namespace pbd::pads
 	void spectator_watch::publish(u16 word, u16 dpad)
 	{
 		const bool watching = pbd::spectator::active(static_cast<u64>(Emu.GetEmulationIdentifier()));
-		g_pbd_spectator_word.store(watching ? word : 0, std::memory_order_release);
-		g_pbd_spectator_dpad.store(watching ? dpad : 0, std::memory_order_release);
+		const auto filtered = m_watch.focus.sample(watching && g_game_window_focused, word, dpad);
+		g_pbd_spectator_word.store(filtered.first, std::memory_order_release);
+		g_pbd_spectator_dpad.store(filtered.second, std::memory_order_release);
 	}
 
 	void spectator_watch::prepare_handlers()
@@ -135,6 +137,10 @@ namespace pbd::pads
 						family.devices.push_back(entry.name);
 					}
 				}
+				std::erase_if(family.held, [&](const auto& pad)
+				{
+					return std::find(family.devices.begin(), family.devices.end(), pad.first) == family.devices.end();
+				});
 			}
 		}
 	}
@@ -170,14 +176,8 @@ namespace pbd::pads
 					},
 					nullptr, PadHandlerBase::gui_call_type::normal, {});
 
-				auto& last = family.held[name];
-
-				if (status == PadHandlerBase::connection::no_data)
-				{
-					shown = last;
-				}
-
-				last = shown;
+				shown = family.held[name].sample(status != PadHandlerBase::connection::disconnected,
+					status == PadHandlerBase::connection::connected, shown);
 				word |= shown.first;
 				dpad |= shown.second;
 			}
@@ -190,7 +190,7 @@ namespace pbd::pads
 		auto& watch = m_watch;
 		if (!pbd::spectator::active(static_cast<u64>(Emu.GetEmulationIdentifier())))
 		{
-			watch.focused = false;
+			watch.focus.focused = false;
 			g_pbd_spectator_word.store(0, std::memory_order_release);
 			g_pbd_spectator_dpad.store(0, std::memory_order_release);
 			return;
@@ -209,12 +209,15 @@ namespace pbd::pads
 		// to close a panel) must never also stop the watch.
 		if (!g_game_window_focused)
 		{
-			watch.focused = false;
+			watch.focus.focused = false;
 			g_pbd_spectator_word.store(0, std::memory_order_release);
 			g_pbd_spectator_dpad.store(0, std::memory_order_release);
 			return;
 		}
 
+		if (!watch.focus.focused)
+			for (auto& family : watch.families)
+				family.held.clear();
 		prepare_handlers();
 		// Each handler processes new devices and events before its listed pads are read.
 		for (auto& family : watch.families)
@@ -230,16 +233,6 @@ namespace pbd::pads
 
 		// A button already held when the game window takes the focus (the press in the launcher that brought it forward) is no
 		// press on the watcher's screen: it stays out until it is released.
-		if (!watch.focused)
-		{
-			watch.focused = true;
-			watch.withheld = word;
-			watch.dpad_withheld = dpad;
-		}
-
-		watch.withheld &= word;
-		watch.dpad_withheld &= dpad;
-		g_pbd_spectator_word.store(static_cast<u16>(word & ~watch.withheld), std::memory_order_release);
-		g_pbd_spectator_dpad.store(static_cast<u16>(dpad & ~watch.dpad_withheld), std::memory_order_release);
+		publish(word, dpad);
 	}
 } // namespace pbd::pads

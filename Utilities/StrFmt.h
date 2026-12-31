@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-27.
 #pragma once // No BOM and only basic ASCII in this header, or a neko will die
 
 #include "util/types.hpp"
@@ -359,8 +360,8 @@ namespace fmt
 	template <typename... Args>
 	constexpr const fmt_type_info type_info_v[sizeof...(Args) + 1]{fmt_type_info::make<fmt_unveil_t<Args>>()...};
 
-	// Internal formatting function
-	void raw_append(std::string& out, const char*, const fmt_type_info*, const u64*) noexcept;
+	// Internal formatting function. It grows `out`, so it can throw: a caller's catch must be able to see that.
+	void raw_append(std::string& out, const char*, const fmt_type_info*, const u64*);
 
 	// Formatting function
 	template <typename CharT, usz N, typename... Args>

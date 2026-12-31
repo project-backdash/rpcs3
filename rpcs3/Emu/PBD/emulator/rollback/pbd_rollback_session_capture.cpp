@@ -75,7 +75,9 @@ bool pbd_tick_write_fault(u32 addr) noexcept
 
 void pbd_tick_pages_remapped(u32 addr, u32 size, bool writable) noexcept
 {
-	if (!g_pbd_fault_capture_active.load(std::memory_order_relaxed) || !g_fxo->is_init<pbd::rollback_session>())
+	// The caller has changed the page flags. Either the first protection sees them, or this sees that it has begun.
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	if (!g_pbd_fault_capture_active.load(std::memory_order_seq_cst) || !g_fxo->is_init<pbd::rollback_session>())
 		return;
 	g_fxo->get<pbd::rollback_session>().tick_pages_remapped(addr, size, writable);
 }

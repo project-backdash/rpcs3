@@ -3,6 +3,9 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_session.h"
 #include "Emu/PBD/emulator/session/pbd_leave_request.h"
+#include "Emu/PBD/emulator/session/pbd_emulation_stop.h"
+#include "Emu/PBD/emulator/session/pbd_memory_wait.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
 #include "Emu/PBD/core/display/pbd_settings_signals.h"
 #include "Emu/PBD/core/replay/pbd_replay_control_buttons.h"
 #include "Emu/PBD/core/replay/pbd_replay_rewind.h"
@@ -16,22 +19,37 @@ using namespace pbd::session_runtime;
 
 namespace
 {
+	void publish_fast_forward(u32 match)
+	{
+		auto view = pbd::replay_viewer::presentation.load();
+		view.enabled = 1;
+		view.fast = 1;
+		view.menu = 0;
+		view.takeover = pbd::replay_takeover::phase::watching;
+		view.fighting = view.frame_panel = false;
+		view.history_shown = {};
+		view.match = match;
+		pbd::replay_viewer::presentation.store(view);
+	}
+
 	void write_round(auto& file, u32 match_number, u32 round, u32 match_frame, u32 index)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "round")
-		                      .integer("match", match_number)
-		                      .integer("round", round)
-		                      .integer("match_frame", match_frame)
-		                      .integer("boundary", index)
-		                      .line();
-		file.write(text.data(), text.size());
+		file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "round")
+			        .integer("match", match_number)
+			        .integer("round", round)
+			        .integer("match_frame", match_frame)
+			        .integer("boundary", index)
+			        .line();
+			});
 	}
 } // namespace
 
-bool pbd::session_runtime::replay_session::leave_held(u16 pad, session_clock::time_point now)
+bool pbd::session_runtime::replay_session::leave_held(std::span<const u16> pads, session_clock::time_point now)
 {
-	return leave_asked(engine.session, engine.shown_stats(), playback.replay.leave, pad, now);
+	return leave_asked(engine.session, engine.shown_stats(), playback.replay.leave, pads, now);
 }
 
 replay_control_result pbd::session_runtime::replay_session::apply_controls(u32 index)
@@ -44,35 +62,29 @@ replay_control_result pbd::session_runtime::replay_session::apply_controls(u32 i
 	const bool round_start = update_replay_round(index, fighting);
 	playback.replay.was_fighting = fighting;
 	rewind_schedule(index, fighting, round_start);
+	replay_control_result result;
 	if (playback.replay.fast.active)
 	{
-		auto view = pbd::replay_viewer::presentation.load();
-		view.enabled = 1;
-		view.fast = 1;
-		view.menu = 0;
-		view.takeover = pbd::replay_takeover::phase::watching;
-		view.fighting = view.frame_panel = false;
-		view.history_shown = {};
-		view.match = engine.session.matches;
-		pbd::replay_viewer::presentation.store(view);
-		// The in-game Settings menu holds this controller here too, so a hold made in the menu never leaves the replay.
-		// Select alone brings up no leave prompt while the picture runs fast.
-		constexpr u16 chord = pad_bits::select | pad_bits::start;
-		const u16 pad = pbd::settings_menu::claimed() ? 0 : pbd_local_pad_word();
-		leave_held((pad & chord) == chord ? pad : 0);
-		// A running seek keeps reading Left / Right, so the newest target wins and holding either keeps going.
-		if (playback.rewind.seeking && engine.session.pending_end == collecting)
+		publish_fast_forward(engine.session.matches);
+		// Hold this dispatch without applying the normal pause speed or replacing the seek target.
+		for (u32 polls = 0; pbd::settings_menu::claimed() && engine.session.pending_end == collecting; ++polls)
 		{
-			replay_steps steps{*this, index, fighting};
-			if (steps.seek_poll())
+			if (engine.stop_file.written())
 			{
-				playback.takeover.redispatch = false;
-				return replay_control_result::restored;
+				engine.session.pending_end = user_stopped;
+				break;
 			}
+			if (pbd_emulation_stopping(ppu))
+				return replay_control_result::stopped;
+			if (polls % 3 == 0)
+				rsx::set_native_ui_flip();
+			sleep_unlocked(ppu, std::chrono::milliseconds(5));
 		}
-		return replay_control_result::go;
+		replay_steps steps{*this, index, fighting};
+		result = steps.fast_controls() ? replay_control_result::restored : replay_control_result::go;
 	}
-	const auto result = replay_controls_at(index);
+	else
+		result = replay_controls_at(index);
 	if (result == replay_control_result::restored)
 		playback.takeover.redispatch = false;
 	return result;
@@ -82,8 +94,10 @@ bool pbd::session_runtime::replay_session::update_replay_round(u32 index, bool f
 {
 	bool round_start = false;
 	const u32 recorded_round = engine.direct_match.recorded_round(index);
+	// The latest recorded initializer can still be the preceding round's. The viewer's round
+	// travels with a rewind checkpoint, so a stale marker must not move it backwards.
 	if (engine.session.in_match && recorded_round)
-		playback.replay.round = recorded_round;
+		playback.replay.round = std::max(playback.replay.round, recorded_round);
 	if (!engine.session.in_match)
 		playback.replay.round = 0;
 	else if (fighting && !playback.replay.was_fighting)
@@ -91,17 +105,26 @@ bool pbd::session_runtime::replay_session::update_replay_round(u32 index, bool f
 		round_start = true;
 		if (!recorded_round)
 			playback.replay.round++;
+		else if (playback.replay.round < 32 && !engine.direct_match.round_frame(playback.replay.round + 1))
+		{
+			// A gap in fight steps alone need not mean a new round. Check the zero-based ordinal
+			// at the fight without inventing a recorded initializer or changing any guest word.
+			u32 ordinal = 0;
+			if (read_word(game_address::round_ordinal, ordinal) && ordinal == playback.replay.round)
+				++playback.replay.round;
+		}
 		const u32 frame = pbd::session_runtime::match_frame(engine, index);
-		pbd::replay_viewer::observe_round(playback.replay.viewer_rounds, engine.session.matches, playback.replay.round, frame);
+		pbd::try_optional([&]
+			{
+				pbd::replay_viewer::observe_round(playback.replay.viewer_rounds, engine.session.matches, playback.replay.round, frame);
+			});
 		write_round(playback.replay.control_file, engine.session.matches, playback.replay.round, frame, index);
 		if (playback.replay.takeover_fast && playback.takeover.phase == pbd::replay_takeover::phase::watching)
 			request_takeover_capture(index);
-		if (pbd::replay_viewer::round_forward_finished(playback.takeover.next_match, playback.takeover.next_round,
+		const auto& fast = playback.replay.fast;
+		if (pbd::replay_viewer::round_forward_finished(fast.to_match, fast.to_round,
 				engine.session.matches, engine.session.in_match, playback.replay.round, true))
-		{
-			playback.takeover.next_round = 0;
 			end_replay_fast(engine.pacing, playback, index, engine.session.matches);
-		}
 	}
 
 	return round_start;
@@ -109,14 +132,14 @@ bool pbd::session_runtime::replay_session::update_replay_round(u32 index, bool f
 
 void pbd::session_runtime::replay_session::finish_fast_playback(u32 index)
 {
-	// Watching from a moment: the fast forward ends at that frame of that match.
-	if (playback.replay.fast.active && playback.replay.fast.to_match &&
-		pbd::replay_viewer::seek_finished(playback.replay.fast.to_match, playback.replay.fast.to_frame,
-			engine.session.matches, engine.session.in_match, pbd::session_runtime::match_frame(engine, index)))
-		end_replay_fast(engine.pacing, playback, index, engine.session.matches);
-	if (playback.replay.fast.active &&
-		pbd::replay_viewer::round_forward_finished(playback.takeover.next_match, playback.takeover.next_round,
-			engine.session.matches, engine.session.in_match, playback.replay.round, playback.replay.was_fighting))
+	const auto& fast = playback.replay.fast;
+	if (!fast.active || !fast.to_match)
+		return;
+	const auto& session = engine.session;
+	const bool arrived = fast.to_round ?
+	                         pbd::replay_viewer::round_forward_finished(fast.to_match, fast.to_round, session.matches, session.in_match, playback.replay.round, playback.replay.was_fighting) :
+	                         pbd::replay_viewer::seek_finished(fast.to_match, fast.to_frame, session.matches, session.in_match, pbd::session_runtime::match_frame(engine, index));
+	if (arrived)
 		end_replay_fast(engine.pacing, playback, index, engine.session.matches);
 }
 
@@ -158,24 +181,26 @@ replay_control_result pbd::session_runtime::replay_session::replay_controls_at(u
 void pbd::session_runtime::replay_steps::log_event(const char* kind, s32 value)
 {
 	const u32 remaining = playback.takeover.active_frames_left(index);
-	const auto text = pbd::json::object_writer{}
-	                      .string("type", kind)
-	                      .integer("boundary", index)
-	                      .integer("value", value)
-	                      .integer("speed", playback.replay.speed)
-	                      .boolean("paused", playback.replay.paused)
-	                      .integer("control", playback.replay.control_port)
-	                      .integer("match", engine.session.matches)
-	                      .boolean("in_match", engine.session.in_match)
-	                      .integer("match_frame", pbd::session_runtime::match_frame(engine, index))
-	                      .integer("takeover", static_cast<u32>(playback.takeover.phase))
-	                      .integer("frames_left", remaining)
-	                      .integer("take_start", playback.takeover.start)
-	                      .integer("take_deadline", playback.takeover.deadline)
-	                      .integer("take_port", playback.takeover.port)
-	                      .integer("take_choice", playback.takeover.choice)
-	                      .line();
-	playback.replay.control_file.write(text.data(), text.size());
+	playback.replay.control_file.write_row([&]
+		{
+			return pbd::json::object_writer{}
+		        .string("type", kind)
+		        .integer("boundary", index)
+		        .integer("value", value)
+		        .integer("speed", playback.replay.speed)
+		        .boolean("paused", playback.replay.paused)
+		        .integer("control", playback.replay.control_port)
+		        .integer("match", engine.session.matches)
+		        .boolean("in_match", engine.session.in_match)
+		        .integer("match_frame", pbd::session_runtime::match_frame(engine, index))
+		        .integer("takeover", static_cast<u32>(playback.takeover.phase))
+		        .integer("frames_left", remaining)
+		        .integer("take_start", playback.takeover.start)
+		        .integer("take_deadline", playback.takeover.deadline)
+		        .integer("take_port", playback.takeover.port)
+		        .integer("take_choice", playback.takeover.choice)
+		        .line();
+		});
 }
 
 // The pace of the chosen speed. Slow motion and frame steps hold the boundary instead, so they run at the player's rate.
@@ -206,16 +231,16 @@ void pbd::session_runtime::replay_steps::set_speed(s32 speed)
 	log_event("speed", speed);
 }
 
-void pbd::session_runtime::replay_steps::take(u32 port)
+bool pbd::session_runtime::replay_steps::take(u32 port, bool await_anchor)
 {
 	if (port == playback.replay.control_port)
-		return;
-	if (engine.direct_match.enabled() &&
-		(!engine.direct_match.begun() || (!playback.takeover.null_input && !engine.direct_match.set_continuation(engine.generation,
-																			   static_cast<pbd::replay_continuation>(port)))))
+		return true;
+	if (engine.direct_match.enabled() && (!engine.direct_match.begun() ||
+			(!playback.takeover.null_input && !(await_anchor ? engine.direct_match.can_take(engine.generation)
+				: engine.direct_match.set_continuation(engine.generation, static_cast<pbd::replay_continuation>(port))))))
 	{
 		log_event("take_refused", static_cast<s32>(port));
-		return;
+		return false;
 	}
 	playback.replay.control_port = port;
 	if (port)
@@ -225,6 +250,7 @@ void pbd::session_runtime::replay_steps::take(u32 port)
 		set_pause(false);
 	}
 	log_event("take", static_cast<s32>(port));
+	return true;
 }
 
 void pbd::session_runtime::replay_steps::publish()
@@ -252,8 +278,8 @@ void pbd::session_runtime::replay_steps::publish()
 	pbd::practice::native::frame_boundary(counter, counter_valid);
 	if (fighting_now)
 		pbd::practice::native::frame_feedback(view.fighters);
-	for (const auto& r : playback.replay.viewer_rounds)
-		if (r.match == engine.session.matches && view.count < view.rounds.size())
+	for (const auto& r : pbd::replay_viewer::visible_rounds(playback.replay.viewer_rounds, engine.session.matches))
+		if (view.count < view.rounds.size())
 			view.rounds[view.count++] = r.round;
 	for (usz side = 0; side < 2; side++)
 		view.history[side] = playback.replay.viewer_history[side].rows;
@@ -261,8 +287,12 @@ void pbd::session_runtime::replay_steps::publish()
 	if (engine.direct_match.enabled() && !engine.direct_match.live_inputs())
 	{
 		const auto& names = engine.direct_match.player_names();
-		view.strip.left_name = names[0];
-		view.strip.right_name = names[1];
+		if (!pbd::try_optional([&]
+				{
+					view.strip.left_name = names[0];
+					view.strip.right_name = names[1];
+				}))
+			view.strip = {};
 		if (playback.replay.set)
 		{
 			view.strip.first_to = playback.replay.set->first_to;
@@ -281,16 +311,23 @@ void pbd::session_runtime::replay_steps::start_takeover(u32 port)
 		rsx::overlays::queue_message(std::string("Take Control is available once the replay reaches the fight."), 3'000'000);
 		return;
 	}
-	playback.replay.viewer_bookmarked = pbd::replay_viewer::bookmark_state::none;
-	if (playback.replay.takeover_fast && (!playback.takeover.keyframe.valid || playback.takeover.keyframe.index != index))
+	// Capture the cursor before changing sides. A refused handoff must leave the viewer and any round capture alone.
+	const bool pending = playback.takeover.capture_pending && playback.takeover.capture_index == index;
+	if (!pending && playback.replay.takeover_fast && (!playback.takeover.keyframe.checkpoint.valid || playback.takeover.keyframe.index != index))
 		request_takeover_capture(index);
+	if (!take(port, playback.takeover.capture_pending && !practice.enabled))
+	{
+		playback.takeover.capture_pending = pending;
+		return;
+	}
+	playback.replay.viewer_bookmarked = pbd::replay_viewer::bookmark_state::none;
 	playback.takeover.phase = pbd::replay_takeover::phase::controlling;
 	playback.takeover.port = port;
+	playback.takeover.first_word = 0;
 	playback.takeover.start = index;
 	playback.takeover.start_frame = pbd::session_runtime::match_frame(engine, index);
 	playback.takeover.match = engine.session.matches;
 	playback.takeover.deadline = index + playback.takeover.frames;
-	take(port);
 	set_speed(0);
 	set_pause(false);
 	log_event("takeover_start", static_cast<s32>(port));
@@ -358,15 +395,24 @@ void pbd::session_runtime::replay_steps::return_to_replay()
 
 replay_steps::control_input pbd::session_runtime::replay_steps::read_controls() const
 {
-	control_input input{pbd_replay_pad_words()};
-	// The in-game Settings menu holds this controller while it is open and until its buttons are released after it closes:
-	// no replay control acts and a taken fighter receives a neutral word.
+	return read_controls(pbd_replay_pad_words());
+}
+
+replay_steps::control_input pbd::session_runtime::replay_steps::read_controls(std::array<u16, 2> pads) const
+{
+	// Only live controls pass through Settings. Recorded fighter inputs never do.
 	if (engine.game_overlay.claim || pbd::settings_menu::claimed())
-		return input;
+		return {};
+	const u16 closing = pbd::settings_menu::closing_buttons();
+	for (auto& pad : pads)
+		pad &= ~closing;
+	control_input input{pads};
 	const u16 keys = pbd::replay_controls::keyboard_word();
-	input.word = diagnostic_hooks::scripted_pad(engine, static_cast<u16>(input.pads[0] | input.pads[1] | keys));
+	const u16 live = static_cast<u16>(input.pads[0] | input.pads[1] | keys);
+	input.word = diagnostic_hooks::scripted_pad(engine, live);
+	input.keys = input.word == live ? keys : input.word;
 	// The HUD button is D-pad Up alone: the word above folds the left stick into the directions.
-	const u16 dpad = diagnostic_hooks::scripted_pad(engine, static_cast<u16>(pbd_replay_dpad_word() | keys));
+	const u16 dpad = diagnostic_hooks::scripted_pad(engine, static_cast<u16>((pbd_replay_dpad_word() & ~closing) | keys));
 	input.hud = (dpad & pbd::replay_controls::hud_button) != 0;
 	return input;
 }
@@ -376,10 +422,10 @@ void pbd::session_runtime::replay_steps::read_pad()
 {
 	const auto input = read_controls();
 	playback.replay.hud = input.hud;
-	act_on_pad(input.pads, input.word);
+	act_on_pad(input.pads, input.word, input.keys);
 }
 
-void pbd::session_runtime::replay_steps::act_on_pad(const std::array<u16, 2>& pads, u16 pad)
+void pbd::session_runtime::replay_steps::act_on_pad(const std::array<u16, 2>& pads, u16 pad, u16 keys)
 {
 	settings_pause();
 	// While the press that acted is held, the controller gives the game a neutral word; releasing every button ends it.
@@ -399,7 +445,8 @@ void pbd::session_runtime::replay_steps::act_on_pad(const std::array<u16, 2>& pa
 	if (playback.replay.control_port)
 		playback.replay.pad = pbd::controllers::settings::remap_attacks(pbd::replay_controls::taken_word(playback.replay.pad, pads,
 			pbd::replay_controls::taken_input_port(playback.replay.control_port, playback.replay.input_port)));
-	if (leave_held(pad))
+	// Two viewers each holding one of the buttons do not leave.
+	if (leave_held(std::array{pads[0], pads[1], keys}))
 	{
 		log_event("leave", 0);
 		pbd_session_log.warning("Replay: START + SELECT held at boundary %u: the player leaves the replay.", index);

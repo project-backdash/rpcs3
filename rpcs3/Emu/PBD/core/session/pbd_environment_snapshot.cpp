@@ -4,6 +4,7 @@
 #include "Emu/PBD/core/session/pbd_environment_names.h"
 
 #include <mutex>
+#include <set>
 
 namespace
 {
@@ -62,13 +63,17 @@ namespace pbd::configuration
 		const char* measurement = find("PBD_MEASUREMENT");
 		d.measured = !(measurement && std::string_view(measurement) == "0");
 		d.rollback_input = filled(find_native("PBD_UPDATE_TAPE")) || filled(find_native("PBD_UPDATE_TRACE"));
+		d.fight_timing = d.session && is_one(find("PBD_PEER_LIVE")) && (d.lobby_set || d.match_standby);
+		const auto* tags = find_native("PBD_PRESENT_IDENTITY_QUEUE_TAG");
+		// A fixed match releases its picture only on a verified VS or battle flip. Standby can bind either kind of set.
+		d.queue_tags = d.fight_timing || d.match_standby || (d.lobby_set && is_one(find("PBD_LOBBY_PRESELECT"))) ||
+		               (tags && env::is(tags, "1"));
 		d.game_host = copy(find("PBD_GAME_HOST"));
 		d.quiet_window = copy(find("PBD_QUIET_WINDOW"));
 		d.ordinary_output = path("PBD_ORDINARY_OUTPUT");
 	}
 
-	environment::environment(const environment* replaced)
-		: older(replaced)
+	environment::environment()
 	{
 		const std::span opt_in(&replay_switches::opt_in, 1);
 		const auto narrow_value = [](std::string_view key)
@@ -123,8 +128,12 @@ namespace pbd::configuration
 			static std::mutex capturing;
 			std::lock_guard lock(capturing);
 			auto& published = detail::published;
-			const auto* snapshot = new environment(published.current.load(std::memory_order_relaxed));
-			published.current.store(snapshot, std::memory_order_release);
+			// Readers may keep a pointer even through another boot or static teardown. Keep one stable node per
+			// distinct environment; an equal candidate was never published and can be discarded immediately.
+			static auto& retained = *new std::set<environment>;
+			const auto* snapshot = &*retained.emplace().first;
+			if (published.current.load(std::memory_order_relaxed) != snapshot)
+				published.current.store(snapshot, std::memory_order_release);
 			if (for_boot)
 				published.boot.store(snapshot, std::memory_order_release);
 			return *snapshot;

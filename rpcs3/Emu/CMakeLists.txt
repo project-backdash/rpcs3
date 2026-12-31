@@ -1,3 +1,4 @@
+# Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 add_library(rpcs3_emu STATIC
     cache_utils.cpp
     games_config.cpp
@@ -117,6 +118,7 @@ set(RPCS3_EXCEPTION_CONSUMERS
     "../util/logs.cpp"
     "../../Utilities/File.cpp"
     "System.cpp"
+    "savestate_utils.cpp"
     "Cell/Modules/cellAtracXdec.cpp"
     "Cell/Modules/cellPad.cpp"
     "GDB.cpp"
@@ -124,6 +126,7 @@ set(RPCS3_EXCEPTION_CONSUMERS
     "Cell/PPUTranslator.cpp"
     "RSX/Core/RSXDisplayEngine.cpp"
     "RSX/Core/RSXRendererFactory.cpp"
+    "RSX/Overlays/overlay_glyph_cells.cpp"
     "RSX/Overlays/overlay_perf_metrics.cpp"
     "RSX/RSXThread.cpp"
     "RSX/GL/GLDraw.cpp"
@@ -133,10 +136,17 @@ set(RPCS3_EXCEPTION_CONSUMERS
     "RSX/GL/GLTexture.cpp"
     "RSX/GL/GLVertexBuffers.cpp"
     "RSX/VK/VKDraw.cpp"
+    "RSX/VK/VKFramebuffer.cpp"
     "RSX/VK/VKGSRender.cpp"
     "RSX/VK/VKHelpers.cpp"
     "RSX/VK/VKPresent.cpp"
+    "RSX/VK/vkutils/buffer_object.cpp"
+    "RSX/VK/vkutils/device.cpp"
+    "RSX/VK/vkutils/image.cpp"
+    "RSX/VK/vkutils/memory.cpp"
+    "RSX/VK/vkutils/swapchain.cpp"
     "RSX/VK/VKQueryPool.cpp"
+    "RSX/VK/VKRenderPass.cpp"
     "RSX/VK/VKResourceManager.cpp"
     "RSX/VK/VKTexture.cpp"
     "RSX/VK/VKVertexBuffers.cpp"
@@ -224,12 +234,12 @@ endif()
 # captures and the records of a boot
 if(PBD_DIAGNOSTIC_BUILD)
     target_sources(rpcs3_emu PRIVATE
-        PBD/emulator/display/pbd_exact_frame_capture.cpp
-        PBD/emulator/game/pbd_function_hook_experiments.cpp
-        PBD/emulator/input/pbd_pad_synth.cpp
-        PBD/emulator/replay/pbd_replay_script.cpp
-        PBD/emulator/rollback/pbd_diagnostic_session.cpp
-        PBD/emulator/session/pbd_boot_records.cpp
+        PBD/emulator/diagnostics/pbd_exact_frame_capture.cpp
+        PBD/emulator/diagnostics/pbd_function_hook_experiments.cpp
+        PBD/emulator/diagnostics/pbd_pad_synth.cpp
+        PBD/emulator/diagnostics/pbd_replay_script.cpp
+        PBD/emulator/diagnostics/pbd_diagnostic_session.cpp
+        PBD/emulator/diagnostics/pbd_boot_records.cpp
     )
 endif()
 
@@ -271,7 +281,6 @@ target_sources(rpcs3_emu PRIVATE
     PBD/emulator/session/pbd_end_codes.cpp
     PBD/emulator/session/pbd_host_entropy.cpp
     PBD/emulator/session/pbd_freeze_records.cpp
-    PBD/emulator/session/pbd_freeze_readers.cpp
     PBD/emulator/session/pbd_segment_barrier.cpp
     PBD/emulator/session/pbd_session_start_sync.cpp
     PBD/emulator/input/pbd_first_run_report.cpp
@@ -289,7 +298,6 @@ target_sources(rpcs3_emu PRIVATE
     PBD/emulator/peer/pbd_state_comparison.cpp
     PBD/emulator/practice/pbd_practice_boundary_commands.cpp
     PBD/emulator/practice/pbd_practice_frame_observation.cpp
-    PBD/emulator/practice/pbd_practice_lesson_boundary.cpp
     PBD/emulator/practice/pbd_practice_menu_navigation.cpp
     PBD/emulator/practice/pbd_practice_move_observation.cpp
     PBD/emulator/practice/pbd_practice_opening.cpp
@@ -329,6 +337,7 @@ target_sources(rpcs3_emu PRIVATE
     PBD/emulator/game/pbd_function_hook_dispatch.cpp
     PBD/emulator/game/pbd_function_hook_game.cpp
     PBD/emulator/game/pbd_function_hook_gates.cpp
+    PBD/emulator/game/pbd_match_observer.cpp
     PBD/emulator/game/pbd_move_observer.cpp
     PBD/emulator/game/pbd_function_hook_random.cpp
     PBD/emulator/game/pbd_function_hook_report.cpp
@@ -336,7 +345,6 @@ target_sources(rpcs3_emu PRIVATE
     PBD/emulator/game/pbd_function_hook_voice.cpp
     PBD/emulator/game/pbd_hle_slots.cpp
     PBD/emulator/practice/pbd_practice_menu_builder.cpp
-    PBD/emulator/practice/pbd_practice_menu_rows.cpp
     PBD/emulator/rollback/pbd_rollback_session_capture.cpp
     PBD/emulator/rollback/pbd_write_capture.cpp
     PBD/emulator/rollback/pbd_rollback_session_configure.cpp
@@ -420,6 +428,7 @@ target_sources(rpcs3_emu PRIVATE
     PBD/core/match/pbd_rank_stakes.cpp
     PBD/core/match/pbd_search_badge.cpp
     PBD/core/match/pbd_select_band.cpp
+    PBD/core/match/pbd_select_steering.cpp
     PBD/core/match/pbd_select_timer.cpp
     PBD/core/match/pbd_spectator_packet.cpp
     PBD/core/match/pbd_spectator_presentation.cpp
@@ -474,7 +483,6 @@ target_sources(rpcs3_emu PRIVATE
     PBD/core/practice/pbd_practice_wall_classification.cpp
     PBD/core/practice/pbd_practice_frame_calculator.cpp
     PBD/core/practice/pbd_practice_whiff.cpp
-    PBD/core/practice/pbd_practice_lesson_channel.cpp
     PBD/core/practice/pbd_practice_store.cpp
     PBD/core/practice/pbd_practice_store_codec.cpp
     PBD/core/practice/pbd_practice_menu_model.cpp
@@ -557,13 +565,10 @@ target_sources(rpcs3_emu PRIVATE
     PBD/platform/pbd_peer_local_route.cpp
     PBD/platform/windows/pbd_raw_keyboard.cpp
     PBD/emulator/game/pbd_memory_dump_native.cpp
-    PBD/emulator/replay/pbd_replay_bone_segments.cpp
     PBD/emulator/replay/pbd_replay_boot.cpp
     PBD/emulator/replay/pbd_replay_carry.cpp
     PBD/emulator/replay/pbd_replay_capsule_start.cpp
     PBD/emulator/replay/pbd_replay_game_carry.cpp
-    PBD/emulator/replay/pbd_replay_hit_contacts.cpp
-    PBD/emulator/replay/pbd_replay_reaction.cpp
     PBD/emulator/replay/pbd_replay_reaction_result.cpp
     PBD/emulator/replay/pbd_replay_resource_cursor.cpp
     PBD/emulator/replay/pbd_replay_restore.cpp

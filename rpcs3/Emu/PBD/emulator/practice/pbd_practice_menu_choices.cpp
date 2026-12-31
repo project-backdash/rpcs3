@@ -23,7 +23,7 @@ void pbd::session_runtime::move_list_menu::open(u32 target)
 	std::vector<u32> chosen;
 	if (target == view::offense_target)
 	{
-		const auto& reactions = settings.move_bank.get().link.reactions;
+		const auto& reactions = settings.move_bank.get().reactions;
 		for (const auto* reaction : {&reactions.after_guard, &reactions.after_hit})
 			if (reaction->kind == pbd::practice::dummy_move::source::moves)
 				chosen.insert(chosen.end(), reaction->ids.begin(), reaction->ids.end());
@@ -46,6 +46,11 @@ void pbd::session_runtime::move_list_menu::close()
 {
 	namespace view = pbd::practice::move_list_view;
 	list.open = false;
+	if (!list.can_apply())
+	{
+		list.rows.clear();
+		return;
+	}
 	const auto chosen = list.chosen;
 	const auto name = list.chosen_name();
 	const std::string what = chosen.empty()     ? std::string("No moves") :
@@ -61,7 +66,10 @@ void pbd::session_runtime::move_list_menu::close()
 		auto& slot = settings.dummy.slots[list.target];
 		slot.moves = chosen;
 		slot.move_sequence.clear();
+		if (slot.moves.empty() && slot.frames.empty())
+			settings.offense.reaction.slot_emptied(list.target);
 		settings.dummy.pick_slot_move(list.target, settings.move_bank);
+		settings.dummy.slot_changed(list.target);
 		settings.view.show_notice(dummy_slot_name(list.target) + "\t" + what, std::chrono::seconds(3));
 	}
 	settings.dummy.log(practice_row("practice_move_list_close", settings.index)
@@ -79,12 +87,12 @@ void pbd::session_runtime::move_list_menu::react_with(const std::vector<u32>& ch
 	using pbd::practice::dummy_move::source;
 	if (!chosen.empty())
 	{
-		settings.move_bank.get().link.reactions = {{source::moves, 0, chosen}, {source::moves, 0, chosen}};
+		settings.move_bank.get().reactions = {{source::moves, 0, chosen}, {source::moves, 0, chosen}};
 		settings.offense.reaction.kind = after_contact::moves;
 	}
 	else if (settings.offense.reaction.kind == after_contact::moves)
 	{
-		settings.move_bank.get().link.reactions = {};
+		settings.move_bank.get().reactions = {};
 		settings.offense.reaction.kind = after_contact::none;
 	}
 	settings.offense_off = false;
@@ -154,6 +162,8 @@ void pbd::session_runtime::practice_control_steps::restore_defaults()
 		}
 		native_pending = *queued;
 		settings().restore_offense_defaults();
+		if (!native_pending)
+			practice.reactions.options_restored();
 	}
 	else if (page == category::restart_settings)
 		restart_settings(practice.menu.row).restore_defaults();

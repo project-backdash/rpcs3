@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/match/pbd_lobby_session.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
@@ -13,14 +14,12 @@ void pbd::session_runtime::lobby_session::prepare_clean_start(pbd::lobby_set::cl
 	clean.seed = engine.session.seed;
 	clean.generation = engine.generation;
 	clean.title_id = Emu.GetTitleID();
-	clean.require_round_state = true;
-	if (const auto* early = pbd::configuration::current().find("PBD_SPECTATOR_FROM_START"))
-		clean.publish_from_start = std::string_view(early) == "1";
-	if (match.lobby.match_spectator_from_start)
-		clean.publish_from_start = *match.lobby.match_spectator_from_start;
+	const auto* early = pbd::configuration::current().find("PBD_SPECTATOR_FROM_START");
+	const bool from_selection = match.lobby.match_spectator_from_start.value_or(early && std::string_view(early) == "1");
+	clean.stream = from_selection ? pbd::lobby_set::stream_start::from_selection : pbd::lobby_set::stream_start::round_call;
 	clean.start_skip = engine.session.start_skip;
 	clean.exit_gate = engine.session.gate.enabled;
-	clean.phase_delay = match.peer.phase.delay_on;
+	clean.phase_delay = match.peer.live.enabled;
 	clean.ban_jinpachi = pbd::character_rule::banned(engine.generation);
 	clean.battle_clock_version = engine.battle_clock.version();
 	clean.menu_hash_mask = engine.session.menu_hash_mask;
@@ -32,9 +31,9 @@ void pbd::session_runtime::lobby_session::prepare_clean_start(pbd::lobby_set::cl
 	clean.verified = identity && identity->emulation_generation == engine.generation && pbd::json::is_sha256(identity->sha256) &&
 	                 pbd::json::is_sha256(clean.recipe_sha256) && !engine.next_index && !engine.session.matches &&
 	                 clean.title_id == pbd::supported_game::title_id &&
-	                 vm::try_access(pbd::supported_game::scene_address, scene.data(), sizeof(scene), false) &&
+	                 pbd::guest_memory::read_array(pbd::supported_game::scene_address, scene) &&
 	                 scene[0] == pbd::supported_game::scene::character_select && scene[1] == pbd::supported_game::scene::nothing_pending &&
-	                 read_word(pbd::supported_game::frame_counter, counter) &&
+	                 pbd::guest_memory::read_word(pbd::supported_game::frame_counter, counter) &&
 	                 counter == (0x80000000u | (engine.session.seed & 0x00ffffffu)) && engine.session.generator_syncs && engine.session.random_panel_syncs;
 }
 
@@ -52,7 +51,7 @@ bool pbd::session_runtime::lobby_session::accept_selection()
 	if (!pbd::hidden_selection::pinned_binary())
 	{
 		match.lobby.set->refuse("selection_binary_mismatch", "This game binary has no verified lobby selection driver.");
-		finish(guard_failed);
+		end_at_guard("selection_binary_mismatch", guard_record::detail);
 		engine.release_callback();
 		return true;
 	}
@@ -61,14 +60,14 @@ bool pbd::session_runtime::lobby_session::accept_selection()
 	if (!tables)
 	{
 		match.lobby.set->refuse("selection_table_unverified", "Native selection table refusal: " + selection_refusal);
-		finish(guard_failed);
+		end_at_guard("selection_table_unverified", guard_record::detail);
 		engine.release_callback();
 		return true;
 	}
 	if (engine.game_overlay.panel.visible)
 	{
 		match.lobby.set->refuse("selection_menu_visible", "A visible game menu owns the native selection input.");
-		finish(guard_failed);
+		end_at_guard("selection_menu_visible", guard_record::detail);
 		engine.release_callback();
 		return true;
 	}

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "overlay_fonts.h"
 #include "Emu/emu_callbacks.h"
@@ -236,8 +237,12 @@ namespace rsx
 			{
 				// Read font
 				const fs::file f(file_path);
-				std::vector<u8> bytes;
-				return f && f.read(bytes, f.size()) && use(bytes, file_path);
+				const u64 size = f.size_checked();
+				// The size is umax when it cannot be read. No font comes near the limit, so a damaged entry cannot ask for more
+				if (!size || size > 0x1000'0000)
+					return false;
+				std::vector<u8> bytes(size);
+				return f.read_checked(bytes.data(), size) == size && use(bytes, file_path);
 			};
 
 			for (const std::string& font_file : fs_settings.font_names)
@@ -523,15 +528,18 @@ namespace rsx
 						quad = get_char(c, x_advance, y_advance);
 					}
 
+					// A CJK or Hangul character can break on either side. Keep it in the range being wrapped.
+					const bool single = classify(get_page_id(c)) != language_class::default_;
+					if (single)
+						begin_of_word = result.size();
+
 					// Add the glyph's vertices.
 					result.emplace_back(quad.x0, quad.y0, quad.s0, quad.t0);
 					result.emplace_back(quad.x1, quad.y0, quad.s1, quad.t0);
 					result.emplace_back(quad.x0, quad.y1, quad.s0, quad.t1);
 					result.emplace_back(quad.x1, quad.y1, quad.s1, quad.t1);
 
-					// The next word will begin after any whitespaces. CJK/Hangul scripts don't use spaces
-					// between words, so also allow breaking right after each such character.
-					if (is_whitespace || classify(get_page_id(c)) != language_class::default_)
+					if (is_whitespace)
 					{
 						begin_of_word = result.size();
 					}
@@ -571,6 +579,8 @@ namespace rsx
 						}
 					}
 
+					if (single)
+						begin_of_word = result.size();
 					break;
 				}
 				} // switch

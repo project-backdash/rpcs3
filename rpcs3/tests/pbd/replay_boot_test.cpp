@@ -27,6 +27,19 @@ PBD_TEST(PbdReplayBoot, AReplayStartsOnlyFromAFreshCharacterSelect)
 	}
 }
 
+PBD_TEST(PbdReplayBoot, ReachingSelectAtTheDeadlineStillRequiresTheWholeHold)
+{
+	select_hold hold;
+	observation value{.mode = versus_mode, .scene = scene::character_select, .subscene = scene::nothing_pending, .elapsed_ms = 119999, .readable = true};
+	for (std::uint32_t i = 1; i <= select_hold_boundaries; ++i, ++value.elapsed_ms)
+	{
+		check(!refusal(value));
+		check(hold.observe(value) == (i == select_hold_boundaries));
+	}
+	value.subscene = 43;
+	check(refusal(value) && !hold.observe(value));
+}
+
 PBD_TEST(PbdReplayBoot, AReplayNeedsConsecutiveSelectFramesOfItsOwn)
 {
 	const observation select{.mode = versus_mode, .scene = scene::character_select, .subscene = scene::nothing_pending, .readable = true};
@@ -42,13 +55,27 @@ PBD_TEST(PbdReplayBoot, AReplayNeedsConsecutiveSelectFramesOfItsOwn)
 	check(second.observe(select));
 }
 
+PBD_TEST(PbdReplayBoot, APartialReadRestartsTheSelectHold)
+{
+	observation state{.mode = versus_mode, .scene = scene::character_select, .subscene = scene::nothing_pending, .readable = true};
+	select_hold hold;
+	for (std::uint32_t i = 1; i < select_hold_boundaries; ++i)
+		check(!hold.observe(state));
+	state.readable = false;
+	check(!refusal(state) && !hold.observe(state) && !hold.boundaries);
+	state.readable = true;
+	for (std::uint32_t i = 1; i < select_hold_boundaries; ++i)
+		check(!hold.observe(state));
+	check(hold.observe(state));
+}
+
 PBD_TEST(PbdReplayBoot, ARefusedStartSaysWhy)
 {
 	for (const observation state : {
 			 observation{.mode = versus_mode, .scene = scene::round_load, .subscene = scene::nothing_pending, .readable = true},
 			 observation{.mode = versus_mode, .scene = scene::round_play, .subscene = scene::nothing_pending, .readable = true},
-			 observation{.mode = versus_mode, .scene = scene::character_select, .subscene = scene::nothing_pending, .elapsed_ms = 120000, .readable = true},
-			 observation{.mode = versus_mode, .scene = scene::character_select, .subscene = scene::nothing_pending},
+			 observation{.mode = versus_mode, .scene = scene::character_select, .subscene = 43, .elapsed_ms = 120000, .readable = true},
+			 observation{.elapsed_ms = 120000},
 		 })
 	{
 		check(!ready(state), "Unverified/battle/expired start accepted");

@@ -38,6 +38,7 @@ namespace pbd::match_bind
 		const auto* prediction = optional("predictionBound");
 		const auto* rule = optional("throwBreak");
 		const auto* rules = optional("delayRules");
+		const auto* automatic = optional("autoDelay");
 		const auto invalid = [](std::string_view field) -> json::result<configuration>
 		{
 			return {{}, refused_field("match_bind_identity_or_peer_invalid", field)};
@@ -50,7 +51,7 @@ namespace pbd::match_bind
 			return invalid("number of fields");
 		if (stream && stream->kind != json_kind::boolean)
 			return invalid("spectatorFromStart");
-		if (!is(value.find("schema"), "pbd-match-bind-1"))
+		if (!is(value.find("schema"), automatic ? "pbd-match-bind-2" : "pbd-match-bind-1"))
 			return invalid("schema");
 		if (!is(value.find("nativeGeneration"), std::to_string(expected.generation)))
 			return invalid("nativeGeneration");
@@ -66,7 +67,7 @@ namespace pbd::match_bind
 			return invalid("seed");
 		if (!peer || peer->kind != json_kind::object)
 			return invalid("peer");
-		if (peer->fields.size() != 5u + (route ? 1u : 0u) + (delay || prediction ? 2u : 0u) + (rule ? 1u : 0u) + (rules ? 1u : 0u))
+		if (peer->fields.size() != 5u + (route ? 1u : 0u) + (delay || prediction ? 2u : 0u) + (rule ? 1u : 0u) + (rules ? 1u : 0u) + (automatic ? 1u : 0u))
 			return invalid("number of peer fields");
 		if (route && out.route == peer_endpoint::route::unstated)
 			return invalid("peer.route");
@@ -116,6 +117,23 @@ namespace pbd::match_bind
 			if (!is(delay, "auto"))
 				out.input_delay = frames;
 		}
+		if (automatic)
+		{
+			set_delay::auto_policy policy;
+			const auto* depth = automatic->find("depth");
+			const auto* both = automatic->find("bothMeasured");
+			std::uint32_t frames = 0;
+			if (automatic->kind != json_kind::object || automatic->fields.size() != (depth ? 3u : 2u) ||
+				!number32(automatic->find("extra"), 0, 2, policy.extra) || !both || both->kind != json_kind::boolean ||
+				(depth && !number32(depth, 0, 8, frames)))
+				return invalid("peer.autoDelay");
+			if (depth)
+				policy.depth = frames;
+			policy.both_measured = both->truth;
+			if (!policy.valid(out.input_delay.value_or(0)))
+				return invalid("peer.autoDelay");
+			out.auto_delay = policy;
+		}
 		out.set_id = value.find("setId")->text;
 		out.spectator_from_start = stream && stream->truth;
 		out.address = peer->find("address")->text;
@@ -139,6 +157,7 @@ namespace pbd::match_bind
 		    .boolean("delayAtBind", true)
 		    .integer("throwBreakAtBind", throw_break::rule_version)
 		    .integer("delayRulesAtBind", 1)
+		    .integer("autoDelayAtBind", 1)
 		    .boolean("returnAtEnd", true)
 		    .boolean("watchAtBind", true)
 		    .line();
@@ -166,6 +185,15 @@ namespace pbd::match_bind
 			if (peer->delay_rules->opponent)
 				rules.integer("opponentDelay", *peer->delay_rules->opponent).integer("floor", peer->delay_rules->floor);
 			out.value("delayRules", rules.text());
+		}
+		if (peer && peer->auto_delay)
+		{
+			const auto& policy = *peer->auto_delay;
+			json::object_writer automatic;
+			automatic.integer("extra", policy.extra).boolean("bothMeasured", policy.both_measured);
+			if (policy.depth)
+				automatic.integer("depth", *policy.depth);
+			out.value("autoDelay", automatic.text());
 		}
 		return out.line();
 	}

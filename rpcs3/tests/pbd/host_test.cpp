@@ -1,13 +1,13 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
+#include "Emu/PBD/platform/pbd_host_detection.h"
 
 #include "Emu/PBD/core/util/pbd_host.h"
 #include "Emu/PBD/core/session/pbd_stall_metrics.h"
-#include "Emu/PBD/core/util/pbd_env.h"
 
 #include <chrono>
-#include <cstdlib>
+#include <cstdint>
 #include <string>
-#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -27,9 +27,9 @@ namespace
 PBD_TEST(PbdHost, OnlyWineSignsMakeAWineHost)
 {
 	check(pbd::host::classify({}) == std::pair{kind::other, wine_sign::none}, "A build that is not for Windows is neither");
-	check(pbd::host::classify({true}) == std::pair{kind::windows, wine_sign::none}, "No sign of Wine is Windows");
-	check(pbd::host::classify({true, true}) == std::pair{kind::wine, wine_sign::exported}, "The ntdll export is Wine");
-	check(pbd::host::classify({true, false, true}) == std::pair{kind::wine, wine_sign::install}, "A hidden export with Wine's key and tool is Wine");
+	check(pbd::host::classify({true, false, false, {}}) == std::pair{kind::windows, wine_sign::none}, "No sign of Wine is Windows");
+	check(pbd::host::classify({true, true, false, {}}) == std::pair{kind::wine, wine_sign::exported}, "The ntdll export is Wine");
+	check(pbd::host::classify({true, false, true, {}}) == std::pair{kind::wine, wine_sign::install}, "A hidden export with Wine's key and tool is Wine");
 	check(pbd::host::classify({true, true, false, "wine"}) == std::pair{kind::wine, wine_sign::exported}, "A real export wins over the test switch");
 	check(pbd::host::classify({true, false, false, "wine"}) == std::pair{kind::wine, wine_sign::forced}, "The test switch makes Windows act as Wine");
 	check(pbd::host::classify({true, false, false, "1"}) == std::pair{kind::windows, wine_sign::none}, "Only the word wine forces it");
@@ -114,12 +114,33 @@ PBD_TEST(PbdHost, ForcedWineScopesCountWithoutAClock)
 	check(none.scopes == 0 && none.cpu_scopes == 0 && none.points == 0, "On Windows nothing is counted");
 }
 
-PBD_TEST(PbdHostMetrics, TheCounterKeepsTimeAtItsFrequency)
+PBD_TEST(PbdHostMetrics, CounterAndFrequencyUseTheSameNativeClock)
 {
-	const auto began = pbd::host::metrics::counter();
-	std::this_thread::sleep_for(std::chrono::milliseconds(20));
-	const auto passed = pbd::host::metrics::counter() - began;
-	const auto frequency = pbd::host::metrics::frequency();
-	// A sleep may end a little early.
-	check(frequency != 0 && passed * 1000 >= frequency * 15, "20 ms of sleep take as long on the counter");
+	// Bracket the sample with independent host readings. A slow scheduler can widen the interval without failing it.
+#ifdef _WIN32
+	LARGE_INTEGER before{}, after{}, frequency{};
+	check(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0);
+	check(QueryPerformanceCounter(&before));
+	const auto sample = pbd::host::metrics::counter();
+	check(QueryPerformanceCounter(&after));
+	check(sample >= static_cast<std::uint64_t>(before.QuadPart) && sample <= static_cast<std::uint64_t>(after.QuadPart));
+	check(pbd::host::metrics::frequency() == static_cast<std::uint64_t>(frequency.QuadPart));
+#else
+	using clock = std::chrono::steady_clock;
+	const auto before = clock::now();
+	const clock::time_point sample{clock::duration{static_cast<clock::rep>(pbd::host::metrics::counter())}};
+	check(before <= sample && sample <= clock::now());
+	check(pbd::host::metrics::frequency() == static_cast<std::uint64_t>(std::chrono::duration_cast<clock::duration>(std::chrono::seconds(1)).count()));
+#endif
+}
+
+PBD_TEST(PbdHost, WineRecognitionSurvivesMissingVersionStorage)
+{
+	const std::string build(128, 'x');
+	const auto result = pbd::host::detect_host({true, true, false, {}}, [&](pbd::host::facts& host)
+	{
+		const pbd::test::failing_allocations fail;
+		host.build = pbd::host::printable(build);
+	});
+	check(result.host == kind::wine && result.seen == wine_sign::exported && result.build.empty());
 }

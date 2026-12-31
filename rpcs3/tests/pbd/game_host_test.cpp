@@ -3,7 +3,9 @@
 #include "Emu/PBD/core/display/pbd_game_host_policy.h"
 #include "Emu/PBD/core/display/pbd_game_host_screen_policy.h"
 #include "Emu/PBD/platform/pbd_window_contract.h"
+#include "Emu/PBD/platform/linux/pbd_host_channel.h"
 #include "Emu/PBD/platform/windows/pbd_game_host_visibility.h"
+#include "Emu/PBD/platform/windows/pbd_present_window.h"
 #include "Emu/PBD/platform/windows/pbd_game_host_shell.h"
 #include "Emu/PBD/core/display/pbd_screen_check.h"
 
@@ -20,6 +22,24 @@
 #endif
 
 using pbd::test::check;
+
+PBD_TEST(PbdGameHost, CloseLivesThroughTheNextRequestOnlyAfterAcknowledgement)
+{
+	pbd::game_host::close_request close;
+	close.begin(true);
+	check(!close.take());
+	close.begin(false); // The reply failed. This ACK belongs to Visible.
+	close.acknowledge([]
+		{
+			check(false);
+		});
+	check(!close.take());
+	close.begin(true);
+	close.acknowledge([] {}); // No wake delivered.
+	close.begin(false);
+	check(close.take());
+	check(!close.take());
+}
 
 PBD_TEST(PbdGameHost, ChallengeListUsesAuthenticatedControl)
 {
@@ -46,9 +66,9 @@ PBD_TEST(PbdGameHost, AudioRequiresExactTokenRangeAndMute)
 			check(parse_control("PBD1 42 audio " + std::to_string(volume) + " " + std::to_string(muted) + " 17\n", 42, &audio) == control::audio);
 			check(audio.volume == volume && audio.muted == (muted == 1) && audio.revision == 17);
 		}
-	for (const auto request : {"PBD1 41 audio 50 0\n", "PBD1 42 audio -1 0\n", "PBD1 42 audio 101 0\n",
-			 "PBD1 42 audio 50 2\n", "PBD1 42 audio 50 true\n", "PBD1 42 audio 50\n", "PBD1 42 audio 050 0\n",
-			 "PBD1 42 audio 50 0 \n", "PBD1 42 audio 50 0\nclose\n", "PBD1 42 audio 50.0 0\n", "PBD1 42 audio +50 0\n",
+	for (const auto request : {"PBD1 42 audio 50 0\n", "PBD1 42 audio -1 0 17\n", "PBD1 42 audio 101 0 17\n",
+			 "PBD1 42 audio 50 2 17\n", "PBD1 42 audio 50 true 17\n", "PBD1 42 audio 50 17\n", "PBD1 42 audio 050 0 17\n",
+			 "PBD1 42 audio 50 0 17 \n", "PBD1 42 audio 50 0 17\nclose\n", "PBD1 42 audio 50.0 0 17\n", "PBD1 42 audio +50 0 17\n",
 			 "PBD1 42 audio 50 0 0\n", "PBD1 42 audio 50 0 01\n", "PBD1 42 audio 50 0 4294967296\n",
 			 "PBD1 42 audio 50 0 17 extra\n", "PBD1 41 audio 50 0 17\n"})
 	{
@@ -65,6 +85,8 @@ PBD_TEST(PbdGameHost, AContractGivesTheSameAnswersOnEverySystem)
 	{
 		return parse_window_contract("{\"schema\":\"pbd-game-host-1\"" + fields + "}", 100);
 	};
+	check(!parse(R"(,"pid":42,"token":7,"presentation":true)"));
+	check(!parse(R"(,"pid":42,"token":7,"displayMode":7)"));
 	const auto least = parse(",\"pid\":42,\"token\":7");
 	check(least && least->launcher_pid == 42 && least->token == 7 && !least->launcher_window);
 	check(least->display == display_mode::windowed && least->hosted && least->surface == "child");
@@ -239,6 +261,23 @@ PBD_TEST(PbdGameHost, ScreenCheckConfirmsTheGamesOwnPicture)
 	check(!pbd::game_host::screen_confirmed(covered, nullptr));
 	// Near-black frames never confirm: the launcher's page is dark too.
 	check(!pbd::game_host::screen_confirmed(uniform(0x020202, 0x000000), nullptr));
+}
+
+PBD_TEST(PbdGameHost, TheScreenChecksLogHasNumbersOfPointsAndNoColours)
+{
+	using pbd::game_host::describe_sample;
+	auto sample = moving(0, 0, true);
+	check(describe_sample(sample, nullptr) == "16 of 16 points usable, 16 show the game");
+	// Another program covers all but three points.
+	sample.usable = 0x0007;
+	for (std::uint32_t i = 3; i < pbd::game_host::screen_points; ++i)
+		sample.screen[i] = 0xabcdef;
+	check(describe_sample(sample, nullptr) == "3 of 16 points usable, 3 show the game");
+	sample.stretched = sample.screen;
+	sample.screen.fill(0);
+	sample.scaled = true;
+	check(describe_sample(sample, nullptr) == "3 of 16 points usable, 3 show the game (scaled)");
+	check(describe_sample(uniform(0xabcdef, 0, false), nullptr) == "16 of 16 points usable, no frame to compare");
 }
 
 PBD_TEST(PbdGameHost, ScreenCheckFindsTheLauncherBackgroundWhereTheGameDraws)
@@ -593,6 +632,41 @@ PBD_TEST(PbdGameHost, AForcedHiddenVerdictFailsTheCheckForHardwareTests)
 }
 
 #ifdef _WIN32
+PBD_TEST(PbdGameHost, RaiseOnlyAtAnUnobstructedFirstShow)
+{
+	using pbd::game_host::raise_on_show;
+	check(raise_on_show(true, false, false, false, false));
+	check(!raise_on_show(false, false, false, false, false));
+	check(!raise_on_show(true, true, false, false, false));
+	check(!raise_on_show(true, false, true, false, false));
+	check(!raise_on_show(true, false, false, true, false));
+	check(!raise_on_show(true, false, false, false, true));
+}
+
+PBD_TEST(PbdGameHost, NoControlPipeWithoutACompletionEvent)
+{
+	pbd::game_host::control_pipe pipe;
+	const bool opened = pipe.open({}, {}, [](LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR) -> HANDLE
+		{
+			return nullptr;
+		});
+	check(!opened);
+}
+
+PBD_TEST(PbdGameHost, ADoubleClickAlsoDeliversTheSecondPress)
+{
+	using pbd::game_host::pointer_down;
+	unsigned presses = 0;
+	for (const UINT message : {WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP})
+		presses += pointer_down(message) == WM_LBUTTONDOWN;
+	check(presses == 2);
+	check(pointer_down(WM_LBUTTONDOWN, true) == WM_LBUTTONDOWN);
+	check(pointer_down(WM_LBUTTONDBLCLK, true) == WM_LBUTTONDBLCLK,
+		"a second press on an option must not reach the page it uncovered");
+	check(pointer_down(WM_RBUTTONDBLCLK) == WM_RBUTTONDOWN);
+	check(pointer_down(WM_MBUTTONDBLCLK) == WM_MBUTTONDOWN);
+}
+
 PBD_TEST(PbdGameHost, QtShellPolicyCoversHostedStandaloneAndQuietProcesses)
 {
 	using pbd::game_host::qt_shell_required;
@@ -604,6 +678,17 @@ PBD_TEST(PbdGameHost, QtShellPolicyCoversHostedStandaloneAndQuietProcesses)
 	check(qt_shell_required("hosted contract", nullptr));
 	check(qt_shell_required("standalone contract", "0"));
 	check(qt_shell_required("Steam contract", "1"));
+}
+
+PBD_TEST(PbdGameHost, PopupRecoveryNeedsTheLauncherAndBothStyles)
+{
+	using namespace pbd::game_host;
+	const auto launcher = reinterpret_cast<HWND>(std::uintptr_t{1});
+	check(owned_popup(launcher, launcher, WS_POPUP | WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW));
+	check(owned_popup(launcher, launcher, popup_style, WS_EX_TOOLWINDOW | WS_EX_TOPMOST));
+	check(!owned_popup(launcher, nullptr, popup_style, WS_EX_TOOLWINDOW));
+	check(!owned_popup(launcher, launcher, WS_CHILD | WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW));
+	check(!owned_popup(launcher, launcher, popup_style, WS_EX_APPWINDOW));
 }
 
 PBD_TEST(PbdGameHost, QtShellStylePreservesEveryUnrelatedBit)
@@ -626,10 +711,11 @@ PBD_TEST(PbdGameHost, ObservesHiddenWindowsAndRejectsWrongRoot)
 {
 	using pbd::game_host::launcher_visibility;
 	using pbd::game_host::observe_launcher_visibility;
+	check(pbd::present_window::describe(nullptr) == "client rect unavailable");
 	using pbd::game_host::observe_window_visibility;
 	const launcher_visibility covered{{-1920, 0, 0, 1080}, true};
 	check(covered.describe() == "launcherRect=-1920,0,0,1080 taskbar=over");
-	check(observe_launcher_visibility(nullptr).describe() == "launcherRect=0,0,0,0 taskbar=under");
+	check(observe_launcher_visibility(nullptr).describe() == "launcherRect=0,0,0,0 taskbar=unknown");
 	check(!observe_window_visibility(nullptr, nullptr).state.verified());
 	struct owned_window
 	{

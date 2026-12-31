@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10.
 #include "stdafx.h"
 #include "qt_utils.h"
 #include "window_geometry.h"

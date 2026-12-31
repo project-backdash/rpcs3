@@ -1,4 +1,7 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "gs_frame.h"
+#include "pbd_screenshot.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "pbd_game_window_lifetime.h"
 #include "pbd_clips_controller.h"
 #include "pbd_game_host.h"
@@ -397,18 +400,7 @@ void gs_frame::handle_shortcut(gui::shortcuts::shortcut shortcut_key, const QKey
 	}
 	case gui::shortcuts::shortcut::gw_savestate:
 	{
-		if (!g_cfg.savestate.suspend_emu)
-		{
-			Emu.after_kill_callback = []()
-			{
-				Emu.Restart(true, false);
-			};
-
-			// Make sure we keep the game window opened
-			Emu.SetContinuousMode(true);
-		}
-
-		Emu.Kill(false, true);
+		Emu.SaveCurrentGame();
 		return;
 	}
 	case gui::shortcuts::shortcut::gw_rsx_capture:
@@ -798,7 +790,7 @@ display_handle_t gs_frame::handle() const
 #endif
 #ifdef HAVE_X11
 	{
-		return std::make_pair(XOpenDisplay(0), static_cast<ulong>(this->winId()));
+		return std::make_pair(XOpenDisplay(0), x11_window_id());
 	}
 #else
 		fmt::throw_exception("Vulkan X11 support disabled at compile-time.");
@@ -925,14 +917,30 @@ void gs_frame::present_frame(std::vector<u8>&& data, u32 pitch, u32 width, u32 h
 
 void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 sshot_height, bool is_bgra)
 {
-	std::thread(
-		[sshot_width, sshot_height, is_bgra](std::vector<u8> sshot_data)
+	try
+	{
+		screenshot_info manager;
+		{
+			auto& source = g_fxo->get<screenshot_manager>();
+			std::lock_guard lock(source.mutex);
+			manager = source;
+		}
+		const auto& avconf = g_fxo->get<rsx::avconf>();
+		const auto frame_size = avconf.aspect_convert_dimensions(size2u{sshot_width, sshot_height});
+		const auto overlay_size = avconf.aspect_convert_dimensions(size2u{avconf.resolution_x, avconf.resolution_y});
+		const auto* renderer = rsx::get_current_renderer();
+		const int scale = renderer ? renderer->resolution_scaling_config.scale_percent : 100;
+		auto write = [sshot_width, sshot_height, is_bgra, sshot_data = std::move(data), id = Emu.GetTitleID(),
+			generation = Emu.GetEmulationIdentifier(), hints = !!g_cfg.misc.show_capture_hints, frame_size, overlay_size, scale,
+			photo_title = manager.get_photo_title(), game_title = manager.get_game_title(),
+			cell_sshot_overlay_path = manager.is_enabled ? manager.get_overlay_path() : std::string{},
+			cell_sshot_filename = manager.is_enabled ? g_emu_callbacks.get_photo_path(manager.get_photo_title() + ".png") : std::string{},
+			manager]() mutable
 		{
 			thread_base::set_name("Screenshot");
 
 			screenshot_log.notice("Taking screenshot (%dx%d)", sshot_width, sshot_height);
 
-			const std::string& id = Emu.GetTitleID();
 			std::string screen_path = fs::get_config_dir() + "screenshots/";
 			if (!id.empty())
 			{
@@ -951,9 +959,10 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 				filename += id + "_";
 			}
 
-			filename += "screenshot_" + date_time::current_time_narrow<'_'>() + ".png";
+			filename += "screenshot_" + date_time::current_time_narrow<'_'>();
 
-			fs::file sshot_file(filename, fs::open_mode::create + fs::open_mode::write + fs::open_mode::excl);
+			filename += ".png";
+			auto sshot_file = pbd::screenshot::open_png(filename);
 			if (!sshot_file)
 			{
 				screenshot_log.error("Failed to save screenshot \"%s\" : %s", filename, fs::g_tls_error);
@@ -979,13 +988,6 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 				}
 			}
 
-			screenshot_info manager;
-			{
-				auto& s = g_fxo->get<screenshot_manager>();
-				std::lock_guard lock(s.mutex);
-				manager = s;
-			}
-
 			struct scoped_png_ptrs
 			{
 				png_structp write_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -1003,10 +1005,7 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 
 			const QDateTime date_time       = QDateTime::currentDateTime();
 			const std::string creation_time = date_time.toString("yyyy:MM:dd hh:mm:ss").toStdString();
-			const std::string photo_title   = manager.get_photo_title();
-			const std::string game_title    = manager.get_game_title();
 			const std::string game_comment  = manager.get_game_comment();
-			const std::string& title_id     = Emu.GetTitleID();
 
 			// Write tEXt chunk
 			text[num_text].compression = PNG_TEXT_COMPRESSION_NONE;
@@ -1019,7 +1018,7 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 			++num_text;
 			text[num_text].compression = PNG_TEXT_COMPRESSION_NONE;
 			text[num_text].key         = const_cast<char*>("Title ID");
-			text[num_text].text        = const_cast<char*>(title_id.c_str());
+			text[num_text].text        = const_cast<char*>(id.c_str());
 			++num_text;
 
 			// Write tTXt chunk (they probably meant zTXt)
@@ -1039,8 +1038,7 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 			QImage img(sshot_data_alpha.data(), sshot_width, sshot_height, sshot_width * 4, QImage::Format_RGBA8888);
 
 			// Scale image if necessary
-			const auto& avconf = g_fxo->get<rsx::avconf>();
-			auto new_size = avconf.aspect_convert_dimensions(size2u{ u32(img.width()), u32(img.height()) });
+			auto new_size = frame_size;
 
 			if (new_size.width != static_cast<u32>(img.width()) || new_size.height != static_cast<u32>(img.height()))
 			{
@@ -1070,13 +1068,18 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 			};
 
 			write_png();
-			sshot_file.write(encoded_png.data(), encoded_png.size());
+			if (!pbd::screenshot::write(sshot_file, encoded_png))
+			{
+				screenshot_log.error("Failed to save screenshot \"%s\" : %s", filename, fs::g_tls_error);
+				sshot_file.close();
+				fs::remove_file(filename);
+				return;
+			}
 
 			screenshot_log.success("Successfully saved screenshot to %s", filename);
 
 			if (manager.is_enabled)
 			{
-				const std::string cell_sshot_overlay_path = manager.get_overlay_path();
 				if (fs::is_file(cell_sshot_overlay_path))
 				{
 					screenshot_log.notice("Adding overlay to cell screenshot from %s", cell_sshot_overlay_path);
@@ -1093,11 +1096,10 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 					// We need to scale the overlay if our resolution scaling causes the image to have a different size.
 
 					// Scale the resolution first (as seen before with the image)
-					new_size = avconf.aspect_convert_dimensions(size2u{ avconf.resolution_x, avconf.resolution_y });
+					new_size = overlay_size;
 
 					if (new_size.width != static_cast<u32>(img.width()) || new_size.height != static_cast<u32>(img.height()))
 					{
-						const int scale = rsx::get_current_renderer()->resolution_scaling_config.scale_percent;
 						const int x = (scale * manager.overlay_offset_x) / 100;
 						const int y = (scale * manager.overlay_offset_y) / 100;
 						const int width = (scale * overlay_img.width()) / 100;
@@ -1127,7 +1129,6 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 					}
 				}
 
-				const std::string cell_sshot_filename = g_emu_callbacks.get_photo_path(manager.get_photo_title() + ".png");
 				const std::string cell_sshot_dir      = fs::get_parent_dir(cell_sshot_filename);
 
 				screenshot_log.notice("Saving cell screenshot to %s", cell_sshot_filename);
@@ -1138,7 +1139,7 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 					return;
 				}
 
-				fs::file cell_sshot_file(cell_sshot_filename, fs::open_mode::create + fs::open_mode::write + fs::open_mode::excl);
+				auto cell_sshot_file = pbd::screenshot::open_png(cell_sshot_filename);
 				if (!cell_sshot_file)
 				{
 					screenshot_log.error("Failed to save cell screenshot \"%s\" : %s", cell_sshot_filename, fs::g_tls_error);
@@ -1147,13 +1148,19 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 
 				encoded_png.clear();
 				write_png();
-				cell_sshot_file.write(encoded_png.data(), encoded_png.size());
+				if (!pbd::screenshot::write(cell_sshot_file, encoded_png))
+				{
+					screenshot_log.error("Failed to save cell screenshot \"%s\" : %s", cell_sshot_filename, fs::g_tls_error);
+					cell_sshot_file.close();
+					fs::remove_file(cell_sshot_filename);
+					return;
+				}
 
 				screenshot_log.success("Successfully saved cell screenshot to %s", cell_sshot_filename);
 			}
 
 			// Play a sound
-			Emu.CallFromMainThread([]()
+			Emu.CallFromMainThread([hints, filename]()
 			{
 				if (const std::string sound_path = fs::get_config_dir() + "sounds/snd_screenshot.wav"; fs::is_file(sound_path))
 				{
@@ -1163,19 +1170,21 @@ void gs_frame::take_screenshot(std::vector<u8>&& data, u32 sshot_width, u32 ssho
 				{
 					QApplication::beep();
 				}
-			});
 
-			if (g_cfg.misc.show_capture_hints)
-			{
-				ensure(filename.starts_with(fs::get_config_dir()));
-				const std::string shortpath = filename.substr(fs::get_config_dir().size() - 1); // -1 for /
-				rsx::overlays::queue_message(tr("Screenshot saved: %0").arg(QString::fromStdString(shortpath)).toStdString());
-			}
-
-			return;
-		},
-		std::move(data))
-		.detach();
+				if (hints)
+				{
+					ensure(filename.starts_with(fs::get_config_dir()));
+					const std::string shortpath = filename.substr(fs::get_config_dir().size() - 1);
+					rsx::overlays::queue_message(tr("Screenshot saved: %0").arg(QString::fromStdString(shortpath)).toStdString());
+				}
+			}, generation);
+		};
+		std::thread([write = std::move(write)]() mutable { pbd::try_optional(write); }).detach();
+	}
+	catch (...)
+	{
+		// A failed snapshot or thread launch drops this screenshot.
+	}
 }
 
 void gs_frame::update_title(double fps)

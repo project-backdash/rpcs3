@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "util/types.hpp"
@@ -244,6 +245,13 @@ public:
 		{
 			g_tls_this_thread->set_name(std::move(name));
 		}
+	}
+
+	// Zero marks a failed sample. The next good reading starts a new interval.
+	static u64 cycle_delta(atomic_t<u64>& last, u64 current)
+	{
+		const u64 previous = last.exchange(current);
+		return previous && current >= previous ? current - previous : 0;
 	}
 
 	template <typename T>

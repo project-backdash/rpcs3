@@ -35,20 +35,22 @@ namespace pbd::session_runtime
 		inline constexpr u64 arrival_slack_us = 3000; // how much later than its expected time a datagram may come
 		inline constexpr double behind_error = -0.3;  // a PC that far behind needs the frame time to catch up
 	} // namespace fresh_input
-	// A hold for the other PC: how often it sends again, and the seconds after which a match without a key ends.
+	// How often a hold for the other PC sends again.
 	namespace peer_hold
 	{
-		inline constexpr u32 resend_ms = 10, opening_limit_s = 300, limit_s = 60;
+		inline constexpr u32 resend_ms = 10;
 	} // namespace peer_hold
 
 	struct peer_boundary_steps : tick_call
 	{
+		const match_pass& match_view;
 		peer_session peer;
 		confirmed_rows confirmed;
 		const bool replay_vblank;
 		bool& roll_trigger; // set where a correction must run
 		bool lockstep = false, wait_counted = false, held = false, ahead_reported = false;
 		bool stop_seen = false, emu_stopping = false, left_waiting = false, lobby_ended = false;
+		const char* hold_timeout = nullptr;
 		u32 ahead0 = 0;
 		u64 pause_credit = 0;
 		double one_way_us = -1.0, sync_error = 0.0;
@@ -60,6 +62,10 @@ namespace pbd::session_runtime
 
 		// The opening's input delay, and how far this PC runs ahead of the other one (pbd_peer_timing.cpp).
 		bool auto_input_delay();
+		// A session that loads through its opening can run this far without hearing role 0's delay. From here it waits for
+		// it like for any input: every message role 0 sends from its own decision on carries the delay.
+		static constexpr u32 opening_delay_due = 600;
+		bool awaits_opening_delay() const;
 		void decide_input_delay();
 		void apply_input_delay();
 		void sync_timing();

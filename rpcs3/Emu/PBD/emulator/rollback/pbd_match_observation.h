@@ -17,6 +17,7 @@ namespace pbd::session_runtime
 		replay_playback& playback;
 		practice_state& practice;
 		const std::array<be_t<u32>, 2> scene_now;
+		const match_pass& match_view;
 		bool fight_frame = false; // the set saw a fight at this boundary
 
 		confirmed_rows confirmed() noexcept

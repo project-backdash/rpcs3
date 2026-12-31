@@ -27,6 +27,8 @@ namespace pbd::env
 		}
 		if (base == 0)
 			base = 10;
+		if (base != 10 && base != 16)
+			return false;
 		if (text.empty())
 			return false;
 		std::uint64_t result = 0;

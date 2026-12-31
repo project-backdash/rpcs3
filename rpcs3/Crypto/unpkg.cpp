@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "aes.h"
 #include "sha1.h"
@@ -11,6 +12,7 @@
 #include "Emu/VFS.h"
 #include "unpkg.h"
 #include "package_path.h"
+#include "package_install.h"
 #include "util/sysinfo.hpp"
 #include "Loader/PSF.h"
 
@@ -928,9 +930,6 @@ bool package_reader::set_install_path()
 		return false;
 	}
 
-	// If false, an existing directory is being overwritten: cannot cancel the operation
-	m_was_null = !fs::is_dir(dir);
-
 	m_install_path = std::move(dir);
 	return true;
 }
@@ -942,7 +941,10 @@ bool package_reader::fill_data(std::map<std::string, install_entry*>& all_instal
 		return false;
 	}
 
-	if (!fs::create_path(m_install_path))
+	// If false, an existing directory is being overwritten: cannot cancel the operation. Only the creation itself proves it.
+	m_was_null = fs::create_path(fs::get_parent_dir(m_install_path)) && fs::create_dir(m_install_path);
+
+	if (!m_was_null && !fs::create_path(m_install_path))
 	{
 		pkg_log.error("Could not create the installation directory %s (error=%s)", m_install_path, fs::g_tls_error);
 		return false;
@@ -1215,7 +1217,7 @@ void package_reader::extract_worker()
 				pkg_log.warning("NPDRM EDAT!");
 			}
 
-			if (fs::file out{ path, did_overwrite ? fs::rewrite : fs::write_new })
+			if (fs::pending_file pending(path); pending.file)
 			{
 				bool extract_success = true;
 
@@ -1402,16 +1404,26 @@ void package_reader::extract_worker()
 					break;
 				}
 
-				while (usz read_size = final_data.read(buffer.data(), buffer.size() - BUF_PADDING))
+				// A decoded stream reports the length of the output, which can differ from its container.
+				if (!pkg_install::copy_entry(final_data.size(), [&]
+						{
+							return final_data.read(buffer.data(), buffer.size() - BUF_PADDING);
+						},
+						[&](usz size)
+						{
+							if (!pkg_install::write_chunk(pending.file, buffer.data(), size))
+								return false;
+							m_written_bytes += size;
+							return true;
+						}))
 				{
-					out.write(buffer.data(), read_size);
-					m_written_bytes += read_size;
+					extract_success = false;
+					pkg_log.error("Incomplete package file %s (error=%s)", path, fs::g_tls_error);
 				}
 
 				final_data.close();
-				out.close();
 
-				if (extract_success)
+				if (pkg_install::publish(pending, extract_success, did_overwrite))
 				{
 					if (did_overwrite)
 					{
@@ -1431,6 +1443,9 @@ void package_reader::extract_worker()
 				else
 				{
 					m_num_failures++;
+
+					if (extract_success)
+						pkg_log.error("Failed to publish package file %s (error=%s)", path, fs::g_tls_error);
 				}
 			}
 			else

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-29.
 #include "stdafx.h"
 #include "instance.h"
 
@@ -380,39 +381,7 @@ namespace vk
 			return swapchain;
 		}
 
-		// Get the list of VkFormat's that are supported:
-		u32 formatCount;
-		CHECK_RESULT(vkGetPhysicalDeviceSurfaceFormatsKHR(dev, m_surface, &formatCount, nullptr));
-
-		std::vector<VkSurfaceFormatKHR> surfFormats(formatCount);
-		CHECK_RESULT(vkGetPhysicalDeviceSurfaceFormatsKHR(dev, m_surface, &formatCount, surfFormats.data()));
-
-		VkFormat format;
-		VkColorSpaceKHR color_space;
-
-		if (formatCount == 1 && surfFormats[0].format == VK_FORMAT_UNDEFINED)
-		{
-			format = VK_FORMAT_B8G8R8A8_UNORM;
-		}
-		else
-		{
-			if (!formatCount) fmt::throw_exception("Format count is zero!");
-			format = surfFormats[0].format;
-
-			//Prefer BGRA8_UNORM to avoid sRGB compression (RADV)
-			for (auto& surface_format : surfFormats)
-			{
-				if (surface_format.format == VK_FORMAT_B8G8R8A8_UNORM)
-				{
-					format = VK_FORMAT_B8G8R8A8_UNORM;
-					break;
-				}
-			}
-		}
-
-		color_space = surfFormats[0].colorSpace;
-
-		auto swapchain = new swapchain_WSI(dev, present_queue_idx, graphics_queue_idx, transfer_queue_idx, format, m_surface, color_space, !surface_config.supports_automatic_wm_reports);
+		auto swapchain = new swapchain_WSI(dev, present_queue_idx, graphics_queue_idx, transfer_queue_idx, m_surface, !surface_config.supports_automatic_wm_reports);
 		swapchain->create(window_handle);
 		return swapchain;
 	}

@@ -74,6 +74,7 @@ namespace pbd::corner_chat
 	inline state surface;
 	bool publish(u64 generation, bool visible, const std::vector<message>& additions);
 	snapshot load();
+	// The callback runs under the surface lock and must not reenter publication.
 	// Keep hide publication ordered against compilation: after a hide is acknowledged, an older copied surface cannot compile.
 	template <typename Compile>
 	inline auto compile_if_current(const snapshot& expected, Compile&& compile) -> decltype(compile())

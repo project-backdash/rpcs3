@@ -33,8 +33,8 @@ namespace pbd::replay_restore
 	bool store(u32 address, const T& value)
 	{
 		T copy = value, readback{};
-		return vm::try_access(address, &copy, sizeof(copy), true) &&
-		       vm::try_access(address, &readback, sizeof(readback), false) && readback == value;
+		return pbd::guest_memory::access(address, &copy, sizeof(copy), true) &&
+		       pbd::guest_memory::access(address, &readback, sizeof(readback), false) && readback == value;
 	}
 
 	inline bool store_word(u32 address, u32 value)

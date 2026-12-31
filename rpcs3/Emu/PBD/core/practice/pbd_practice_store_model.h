@@ -96,9 +96,7 @@ namespace pbd::practice_store
 	using game_options = std::array<u32, pbd::practice::game_option_count>;
 	inline game_options restorable_options(game_options options) noexcept
 	{
-		// Zero is an uninitialized Attack Data value; committing it hides the game's HUD.
-		if (options[3] == 0)
-			options[3] = 1;
+		pbd::practice::prepare_game_options(options);
 		return options;
 	}
 	struct last_pick

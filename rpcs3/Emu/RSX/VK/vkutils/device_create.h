@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string_view>
 #include <vulkan/vulkan_core.h>
 
@@ -11,11 +12,13 @@ namespace vk
 		bool dropped_exclusive;
 	};
 
-	inline device_creation create_logical_device(VkPhysicalDevice gpu, const VkDeviceCreateInfo& info, VkDevice& device)
+	inline constexpr std::array<float, 2> queue_priorities{0.f, 0.f};
+
+	template <typename Create>
+	device_creation create_logical_device(VkPhysicalDevice gpu, const VkDeviceCreateInfo& info, VkDevice& device, Create create)
 	{
-		const auto result = vkCreateDevice(gpu, &info, nullptr, &device);
-		// The Windows request appends fullscreen exclusive to the stock list. A
-		// diagnostic present-wait chain has further extensions and must stay intact.
+		const auto result = create(gpu, &info, nullptr, &device);
+		// Fullscreen exclusive follows any present-wait extensions. Only the last name may be dropped.
 		if (result != VK_ERROR_EXTENSION_NOT_PRESENT || !info.enabledExtensionCount ||
 			std::string_view(info.ppEnabledExtensionNames[info.enabledExtensionCount - 1]) != "VK_EXT_full_screen_exclusive")
 		{
@@ -24,6 +27,6 @@ namespace vk
 
 		auto stock = info;
 		--stock.enabledExtensionCount;
-		return {vkCreateDevice(gpu, &stock, nullptr, &device), true};
+		return {create(gpu, &stock, nullptr, &device), true};
 	}
 } // namespace vk

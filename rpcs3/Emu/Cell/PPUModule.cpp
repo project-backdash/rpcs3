@@ -1,7 +1,8 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-29.
 #include "stdafx.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
-#include "Emu/PBD/core/session/pbd_supported_title.h"
+#include "Emu/PBD/emulator/game/pbd_loaded_profile.h"
 #include "Emu/PBD/emulator/customs/pbd_custom_catalogue_native.h"
 
 #include "Utilities/bin_patch.h"
@@ -1579,7 +1580,7 @@ struct prx_names_table
 			}
 
 			// Doesn't support addresses above 256MB because it wastes memory and is very unlikely (if somehow does occur increase it)
-			const u32 max0 = (seg.addr + seg.size - 1) >> 16;
+			const u32 max0 = ((seg.addr + seg.size - 1) >> 16) + 1;
 			const u32 max = std::min<u32>(::size32(lut), max0);
 
 			if (max0 > max)
@@ -2133,7 +2134,38 @@ void ppu_unload_prx(const lv2_prx& prx)
 	}
 }
 
-bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::string& elf_path, utils::serial* ar)
+pbd::loaded_image pbd::identify_image(const ppu_exec_object& elf, std::string_view title)
+{
+	// RPCS3's patch/cache identity includes the big-endian type and flags of non-LOAD segments too.
+	loaded_image out{};
+	sha1_context sha;
+	sha1_starts(&sha);
+	for (const auto& prog : elf.progs)
+	{
+		sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_type), sizeof(prog.p_type));
+		sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_flags), sizeof(prog.p_flags));
+		if (prog.p_type == 1u && prog.p_memsz)
+		{
+			sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_vaddr), sizeof(prog.p_vaddr));
+			sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_memsz), sizeof(prog.p_memsz));
+			sha1_update(&sha, prog.bin.data(), prog.bin.size());
+		}
+	}
+	sha1_finish(&sha, out.digest.data());
+	out.patch_name.reserve(44);
+	out.patch_name = "PPU-";
+	for (const u8 byte : out.digest)
+	{
+		constexpr auto hex = "0123456789abcdef";
+		out.patch_name += hex[byte >> 4];
+		out.patch_name += hex[byte & 15];
+	}
+	out.profile = executables::select(title, out.patch_name);
+	out.unknown_revision = !out.profile && executables::catalogued_title(title);
+	return out;
+}
+
+bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::string& elf_path, const pbd::loaded_image& image, utils::serial* ar)
 {
 	if (elf != elf_error::ok)
 	{
@@ -2156,9 +2188,9 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 		}
 	}
 
-	// PBD: the supported title's probe sites are checked against this executable's code before anything is mapped, and a
-	// bad configuration stops the launch. Other titles get no probe sites (pbd::fn_hook::observe_at), so nothing is checked.
-	if (!virtual_load && pbd::supported_title::running())
+	// PBD: the verified executable's probe sites are checked against this executable's code before anything is mapped, and a
+	// bad configuration stops the launch. Other revisions get no probe sites (pbd::fn_hook::observe_at), so nothing is checked.
+	if (!virtual_load && pbd::executables::native_driver(image.profile))
 	{
 		std::vector<std::pair<u32, u32>> code_ranges;
 		for (const auto& prog : elf.progs)
@@ -2176,7 +2208,7 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	// below vm::main, which moves the firmware modules, user memory, RSX context and thread stacks. The rollback spans
 	// (pbd_replay_capture.h) and every guest address in a boot state or replay assume one main area holding the low
 	// segments and every module, so the supported title gets that layout. Every other title keeps upstream's layout.
-	const bool pbd_single_main_area = pbd::supported_title::running();
+	const bool pbd_single_main_area = pbd::executables::native_driver(image.profile);
 
 	// Process information
 	u32 sdk_version = SYS_PROCESS_PARAM_SDK_VERSION_UNKNOWN;
@@ -2331,9 +2363,8 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	// Limit for analysis
 	u32 end = 0;
 
-	// Executable hash
-	sha1_context sha;
-	sha1_starts(&sha);
+	_main.pbd_profile = image.profile;
+	_main.pbd_unknown_revision = image.unknown_revision;
 
 	struct on_fatal_error
 	{
@@ -2378,10 +2409,6 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 
 		_seg.flags  = prog.p_flags;
 		_seg.filesz = ::narrow<u32>(prog.p_filesz);
-
-		// Hash big-endian values
-		sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_type), sizeof(prog.p_type));
-		sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_flags), sizeof(prog.p_flags));
 
 		if (type == 0x1 /* LOAD */ && prog.p_memsz)
 		{
@@ -2438,7 +2465,7 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			_main.segs.emplace_back(_seg);
 			_main.addr_to_seg_index.emplace(addr, ::size32(_main.segs) - 1);
 
-			// Copy segment data, hash it
+			// Copy segment data
 			if (!already_loaded)
 			{
 				std::memcpy(_main.get_ptr<void>(addr), prog.bin.data(), prog.bin.size());
@@ -2450,10 +2477,6 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 				const u32 addr0 = addr & -0x10000;
 				vm::page_protect(addr0, size0, 0, vm::page_writable | vm::page_readable, vm::page_executable);
 			}
-
-			sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_vaddr), sizeof(prog.p_vaddr));
-			sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_memsz), sizeof(prog.p_memsz));
-			sha1_update(&sha, prog.bin.data(), prog.bin.size());
 
 			// Initialize executable code if necessary
 			if (prog.p_flags & 0x1 && !virtual_load)
@@ -2491,18 +2514,13 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 		}
 	}
 
-	sha1_finish(&sha, _main.sha1);
+	std::copy(image.digest.begin(), image.digest.end(), _main.sha1);
+	const auto& hash = image.patch_name;
 
-	// Format patch name
-	std::string hash("PPU-0000000000000000000000000000000000000000");
-	for (u32 i = 0; i < 20; i++)
+	if (!virtual_load)
 	{
-		constexpr auto pal = "0123456789abcdef";
-		hash[4 + i * 2] = pal[_main.sha1[i] >> 4];
-		hash[5 + i * 2] = pal[_main.sha1[i] & 15];
+		Emu.SetExecutableHash(hash);
 	}
-
-	Emu.SetExecutableHash(hash);
 
 	// Apply the patch
 	std::vector<u32> applied;

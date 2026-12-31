@@ -1,5 +1,7 @@
 #include "Emu/PBD/platform/linux/pbd_host_channel.h"
 
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -8,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
+#include <thread>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -37,30 +40,50 @@ namespace pbd::game_host
 		const auto deadline = clock::now() + std::chrono::milliseconds(std::max(timeout, 0));
 		for (;;)
 		{
-			if (launcher.ended())
+			pollfd waits[]{{stop_event.value, POLLIN, 0}, {launcher.value, POLLIN, 0}, {fd, events, 0}};
+			const auto attempt = [&]
+			{
+				const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
+				const int remaining = timeout < 0 ? -1 : static_cast<int>(std::max<std::int64_t>(left, 0));
+				return ::poll(waits, 3, remaining);
+			};
+			const auto failed = [&](int error, bool transient)
+			{
+				if (transient)
+				{
+					const auto pause = clock::now() + std::chrono::milliseconds(100);
+					std::this_thread::sleep_until(timeout < 0 ? pause : std::min(pause, deadline));
+				}
+				else if (fd == listener.value)
+					std::fprintf(stderr, "game_host_listener_wait_failed %d\n", error);
+			};
+			if (process_watch::poll_until(attempt, failed, [&]
+					{
+						return stopping.load() || (timeout >= 0 && clock::now() >= deadline);
+					}) < 0)
+				return false;
+			if (waits[0].revents)
+				return false;
+			if (process_watch::exit_event(waits[1].revents))
 			{
 				// Match the host's fail-stop on Windows; no GUI heartbeat or load deadline ends a healthy game.
 				::unlink(path.c_str());
 				::_exit(2);
 			}
-			const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
-			const int remaining = timeout < 0 ? -1 : static_cast<int>(std::max<std::int64_t>(left, 0));
-			pollfd waits[]{{stop_event.value, POLLIN, 0}, {launcher.value, POLLIN, 0}, {fd, events, 0}};
-			const int result = ::poll(waits, 3, remaining);
-			if (result < 0)
-			{
-				if (errno == EINTR)
-					continue;
-				return false;
-			}
-			if (waits[0].revents)
-				return false;
 			if (waits[1].revents)
-				continue;
+			{
+				// An invalid pidfd stays ready. Keep serving the socket without polling it again.
+				std::fputs("game_host_parent_watch_failed\n", stderr);
+				launcher.close();
+			}
 			if (waits[2].revents & events)
 				return true;
 			if (waits[2].revents & (POLLERR | POLLHUP | POLLNVAL))
+			{
+				if (fd == listener.value)
+					std::fprintf(stderr, "game_host_listener_failed %d\n", waits[2].revents);
 				return false;
+			}
 			if (timeout >= 0 && clock::now() >= deadline)
 				return false;
 		}
@@ -148,6 +171,7 @@ namespace pbd::game_host
 
 	void channel::stop()
 	{
+		stopping.store(true);
 		// An interrupted write has not queued a wake; a full counter already has one pending.
 		while (::eventfd_write(stop_event.value, 1) < 0 && errno == EINTR)
 		{
@@ -158,21 +182,21 @@ namespace pbd::game_host
 	{
 		while (!stop.stop_requested() && wait(listener.value, POLLIN, -1))
 		{
-			const os_handle client(::accept4(listener.value, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
+			const os_handle client(accept_connection(
+				[&] { return ::accept4(listener.value, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); },
+				[&](int delay) { wait(-1, 0, delay); }));
 			if (client.value < 0)
-			{
-				// Without a free descriptor or memory the connection stays pending and poll would return at once, so this is a
-				// pause before the next try. stop() and the launcher's end cut it short.
-				if (errno != ECONNABORTED && errno != EAGAIN && errno != EINTR)
-					wait(-1, 0, 1000);
 				continue;
-			}
-			std::string bytes;
-			if (!read_message(client.value, bytes))
-				continue;
-			const auto reply = request(bytes);
-			if (write_message(client.value, reply) && read_message(client.value, bytes) && bytes == "ACK\n")
-				acknowledged();
+			// One exchange without memory is lost, and the launcher asks again. The game plays on.
+			pbd::try_optional([&]
+				{
+					std::string bytes;
+					if (!read_message(client.value, bytes))
+						return;
+					const auto reply = request(bytes);
+					if (write_message(client.value, reply) && read_message(client.value, bytes) && bytes == "ACK\n")
+						acknowledged();
+				});
 		}
 	}
 } // namespace pbd::game_host

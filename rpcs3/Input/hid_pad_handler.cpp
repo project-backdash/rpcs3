@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #include "hid_pad_handler.h"
 #include "ds3_pad_handler.h"
 #include "ds4_pad_handler.h"
@@ -260,6 +261,7 @@ void hid_pad_handler<Device>::enumerate_devices()
 #endif
 
 	std::lock_guard lock(m_enumeration_mutex);
+	m_scan_ready = true;
 	m_new_enumerated_devices = std::move(device_paths);
 	m_new_enumerated_serials = std::move(serials);
 }
@@ -270,12 +272,14 @@ void hid_pad_handler<Device>::update_devices()
 	{
 		std::lock_guard lock(m_enumeration_mutex);
 
-		if (m_enumerated_devices == m_new_enumerated_devices)
+		// Retry a path that was listed before it could be opened, once per enumeration.
+		if (!std::exchange(m_scan_ready, false) || (!m_retry_add && m_enumerated_devices == m_new_enumerated_devices))
 		{
 			return;
 		}
 
-		m_enumerated_devices = m_new_enumerated_devices;
+		m_retry_add = false;
+		m_enumerated_devices = std::move(m_new_enumerated_devices);
 		m_enumerated_serials = std::move(m_new_enumerated_serials);
 	}
 
@@ -288,19 +292,31 @@ void hid_pad_handler<Device>::update_devices()
 		if (controller.second && controller.second->path != hid_enumerated_device_default && !m_enumerated_devices.contains(controller.second->path))
 		{
 			controller.second->close();
-			cfg_pad* config = controller.second->config;
-			controller.second.reset(new Device());
-			controller.second->config = config;
+			const auto fresh = std::make_shared<Device>();
+			fresh->config = controller.second->config;
+			fresh->player_id = controller.second->player_id;
+			// A port in play follows its slot. The pad can come back under another path, which only the slot learns.
+			for (pad_ensemble& binding : m_bindings)
+			{
+				if (binding.device == controller.second)
+					binding.device = fresh;
+			}
+			controller.second = fresh;
 		}
 	}
 
 	bool warn_about_drivers = false;
 
+	const auto has_slot = [&]
+	{
+		return std::any_of(m_controllers.cbegin(), m_controllers.cend(), [](const auto& c) { return !c.second || !c.second->hidDevice; });
+	};
+
 	// Find and add new devices
 	for (const auto& path : m_enumerated_devices)
 	{
 		// Check if we have at least one virtual controller left
-		if (std::none_of(m_controllers.cbegin(), m_controllers.cend(), [](const auto& c) { return !c.second || !c.second->hidDevice; }))
+		if (!has_slot())
 			break;
 
 		// Check if we already have this controller
@@ -345,6 +361,12 @@ void hid_pad_handler<Device>::update_devices()
 			warn_about_drivers = true;
 		}
 	}
+
+	// A handler can also reject an opened pad during its initial feature reads.
+	m_retry_add = has_slot() && std::any_of(m_enumerated_devices.begin(), m_enumerated_devices.end(), [&](const auto& path)
+	{
+		return std::none_of(m_controllers.begin(), m_controllers.end(), [&](const auto& c) { return c.second && c.second->path == path; });
+	});
 
 	if (warn_about_drivers)
 	{

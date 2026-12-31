@@ -11,9 +11,9 @@ namespace pbd::practice
 			return field ? std::to_string(*field) : std::string(unknown_value);
 		}
 
-		constexpr float panel_height(std::size_t lines) noexcept
+		constexpr float panel_height(std::size_t lines, float pitch = panel_pitch) noexcept
 		{
-			return panel_pitch * static_cast<float>(lines) + 2.f * panel_inset;
+			return pitch * static_cast<float>(lines) + 2.f * panel_inset;
 		}
 	} // namespace
 
@@ -36,6 +36,10 @@ namespace pbd::practice
 		auto& shared = state();
 		std::lock_guard lock(shared.mutex);
 		shared.current = value;
+		punish::replacing.store(value.active && value.hud_visible && value.fight_live && !value.native_menu &&
+									value.dummy != dummy_state::recording && value.dummy != dummy_state::ready && shown_displays(value).frame_data &&
+									punish::font_ready.load(std::memory_order_acquire),
+			std::memory_order_release);
 	}
 
 	snapshot load()
@@ -43,6 +47,13 @@ namespace pbd::practice
 		auto& shared = state();
 		std::lock_guard lock(shared.mutex);
 		return shared.current;
+	}
+
+	menu_state open_menu()
+	{
+		auto& shared = state();
+		std::lock_guard lock(shared.mutex);
+		return {shared.current.active && shared.current.native_menu, shared.current.menu_generation};
 	}
 
 	bool requested() noexcept
@@ -94,9 +105,25 @@ namespace pbd::practice
 		}};
 	}
 
-	panel_layout place_panels(std::size_t side, bool history_shown, bool attack_info, bool frame_data, float bottom) noexcept
+	panel_layout place_panels(std::size_t side, bool history_shown, bool attack_info, bool frame_data, float bottom,
+		display_shape::shape picture) noexcept
 	{
 		panel_layout out;
+		if (picture == display_shape::shape::standard)
+		{
+			const auto stand = [&](std::size_t lines)
+			{
+				const float h = panel_height(lines, stacked_pitch);
+				const panel_rect left{stacked_x, bottom - h, panel_width, h};
+				bottom -= h + stacked_gap;
+				return side ? mirrored(left) : left;
+			};
+			if (frame_data)
+				out.frame_data = stand(frame_data_lines);
+			if (attack_info)
+				out.attack_info = stand(attack_info_lines);
+			return out;
+		}
 		float x = history_shown ? history_column.x + history_column.w + 22.f : 56.f;
 		const auto place = [&](std::size_t lines)
 		{

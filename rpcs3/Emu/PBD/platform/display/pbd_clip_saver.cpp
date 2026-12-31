@@ -27,12 +27,23 @@ namespace pbd::clips
 		try
 		{
 			const auto file = m_open(clip);
-			for (const auto& packet : clip.packets)
-				file->append(packet);
-			const auto written = file->finish();
+			bool all_packets = true;
+			std::string failure;
+			try
+			{
+				for (const auto& packet : clip.packets)
+					file->append(packet);
+			}
+			catch (...)
+			{
+				// A failed packet can follow many complete pictures. Close and keep what reached the disk.
+				all_packets = false;
+				failure = pbd::current_exception_text();
+			}
+			const auto written = file->finish(all_packets);
 			if (written.complete)
 				return {env::to_utf8(written.path), {}, {}};
-			return {{}, written.path.empty() ? save_error : "Couldn't finish the clip. The unfinished file is in the Clips folder.", {}};
+			return {{}, written.path.empty() ? save_error : "Couldn't finish the clip. The unfinished file is in the Clips folder.", std::move(failure)};
 		}
 		catch (...)
 		{
@@ -55,18 +66,22 @@ namespace pbd::clips
 				clip = std::move(m_jobs.front());
 				m_jobs.pop_front();
 			}
-			auto finished = write(clip);
-			{
-				std::lock_guard lock(m_mutex);
-				m_results.push_back(std::move(finished));
-			}
-			m_saved();
+			// Losing a completion notice must not strand the remaining jobs.
+			pbd::try_optional([&]
+				{
+					auto finished = write(clip);
+					{
+						std::lock_guard lock(m_mutex);
+						m_results.push_back(std::move(finished));
+					}
+					m_saved();
+				});
 		}
 	}
 	bool clip_saver::add(job clip)
 	{
 		std::lock_guard lock(m_mutex);
-		if (m_jobs.size() >= 2)
+		if (m_stopping || m_jobs.size() >= 2)
 			return false;
 		m_jobs.push_back(std::move(clip));
 		m_wake.notify_one();

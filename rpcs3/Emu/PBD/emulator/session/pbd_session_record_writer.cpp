@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/session/pbd_optional_worker.h"
 #include "Emu/PBD/emulator/session/pbd_session_record_writer.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/session/pbd_freeze_records.h"
@@ -9,12 +10,15 @@
 #include "Emu/PBD/core/display/pbd_held_presentation.h"
 #include "Emu/PBD/core/display/pbd_shader_build.h"
 #include "Emu/PBD/core/session/pbd_stall_metrics.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/PBD/core/util/pbd_json.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Emu/System.h"
 #include "Emu/RSX/RSXThread.h"
 
 #include <chrono>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -37,28 +41,81 @@ void record_writer::refresh_diagnostic()
 bool record_writer::disposable() const noexcept
 {
 	// Finite verification runs still require their complete output.
-	return data.rows.practice_continuous || data.shared.trace;
+	return data.settings.optional_trace || data.rows.practice_continuous || data.shared.trace || data.settings.trace_missing;
 }
 
-void record_writer::run()
+void record_writer::run(const std::function<void()>& wait_for_watch, const watch_launcher& launch)
 {
+	// Even opening a diagnostic file can block. Keep the STOP and stall clocks running independently of all sinks.
+	// Whichever thread sees the owner drain first delivers the channel events. The other must wait for delivery
+	// before writing either end record, even when a peer notice has already gone out from the parked owner.
+	std::once_flag announced;
+	const auto announce = [&](u32 reason)
+	{
+		std::call_once(announced, announce_end, reason);
+	};
+	std::optional<pbd::stop_request::session_poll> fallback;
+	std::jthread watch;
+	if (const u32 reason = data.shared.reason.load(); reason != collecting && !data.shared.callback.inside())
+		announce(reason);
+	else if (data.settings.session_enabled)
+	{
+		const bool started = pbd::start_optional_worker([&]
+			{
+				const auto follow = [&](std::stop_token stop)
+				{
+					while (!stop.stop_requested())
+					{
+						const u32 end = data.shared.reason.load();
+						if (end == collecting)
+							watch_step();
+						else if (!data.shared.callback.inside())
+						{
+							try
+							{
+								announce(end);
+							}
+							catch (...)
+							{
+								// A throwing announcement leaves the writer free to take the same call.
+							}
+							return;
+						}
+						wait_for_watch();
+					}
+				};
+				watch = launch ? launch(follow) : std::jthread(follow);
+			});
+		if (!started || !watch.joinable())
+		{
+			fallback.emplace(data.shared.stop_file);
+			pbd_session_log.warning("Session watch thread unavailable. Polling on the record writer.");
+		}
+	}
 	// Routine health rows use published host facts; a triggered freeze record also reads saved fields and guest memory.
 	if (data.settings.session_enabled)
-	{
-		const auto name = pbd::env::to_utf8(data.settings.directory / "session-health.jsonl");
-		health.open(name, fs::rewrite);
-		const auto snapshot_name = pbd::env::to_utf8(data.settings.directory / "session-health.snapshot");
-		health_snapshot.open(snapshot_name, fs::rewrite);
-		// Write the whole page before play, allocating its disk extent while capacity is available.
-		observe_health();
-	}
+		observe_health(true);
 
 	for (;;)
 	{
-		look_for_stop();
+		if (!watch.joinable())
+			watch_step();
 		pbd::stall_metrics::drain(false);
 		const u32 available = data.rows.published.load(std::memory_order_acquire);
-		if (data.shared.trace)
+		// A shared standby chooses rolling history before publishing its first row. Read that choice only after
+		// acquiring a nonempty prefix. A quiet live watch and rolling Practice count completed rows on the owner.
+		if (data.settings.trace_missing || data.rows.practice_continuous || (available && data.rows.quiet_watch()))
+		{
+			// A stalled health write must never retain the slots in its window.
+			if (data.settings.trace_missing && !output_bad)
+			{
+				output_bad = true;
+				pbd_session_log.error("Raw trace buffer unavailable. Diagnostic output incomplete.");
+			}
+			written = available;
+			data.shared.written_through.store(written, std::memory_order_release);
+		}
+		else if (data.shared.trace)
 		{
 			data.shared.trace->consume([&](const pbd::session_runtime::trace_snapshot& captured)
 				{
@@ -97,6 +154,8 @@ void record_writer::run()
 			written = available;
 			data.shared.written_through.store(written, std::memory_order_release);
 		}
+		if (!output_bad || disposable())
+			data.rewind.pause.pause_if_drained(written);
 		const u32 rewind_request = data.rewind.request.load(std::memory_order_acquire);
 		if ((!output_bad || disposable()) && rewind_request != data.rewind.ack.load(std::memory_order_relaxed))
 		{
@@ -109,7 +168,8 @@ void record_writer::run()
 		{
 			if (!output_bad && written != data.rows.published.load(std::memory_order_acquire))
 				continue;
-			announce_end(reason);
+			announce(reason);
+			drain_summaries(true);
 			const bool end_written = !output_bad && write_end(reason);
 			const u32 final_reason = disposable() ? reason : output_bad || !end_written ? output_failed :
 			                                                                              reason;
@@ -119,6 +179,7 @@ void record_writer::run()
 			publish_end(final_reason);
 			return;
 		}
+		drain_summaries(false);
 		observe_health();
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
@@ -129,7 +190,7 @@ bool record_writer::write_row(u32 index, const char* partial_reason, const pbd::
 	if (!captured && !data.rows.contains(index))
 		return false;
 	const auto& row = captured ? captured->row : data.rows.sample_at(index);
-	const u32 injected = u32{row.ports[0].injected} + u32{row.ports[1].injected};
+	const u32 injected = u32{row.ports[0].injected_r3.has_value()} + u32{row.ports[1].injected_r3.has_value()};
 	const u32 posted = u32{row.ports[0].posted} + u32{row.ports[1].posted};
 	if (data.settings.quiet)
 	{
@@ -143,20 +204,22 @@ bool record_writer::write_row(u32 index, const char* partial_reason, const pbd::
 	for (u32 port = 0; port < 2; port++)
 	{
 		const auto& sample = row.ports[port];
+		const bool latched = sample.latched.has_value();
+		const auto words = sample.latched.value_or(latched_words{});
 		if (port)
 			ports += ',';
 		ports += pbd::json::object_writer{}
 		             .integer("port", port)
-		             .boolean("injected", sample.injected)
+		             .boolean("injected", sample.injected_r3.has_value())
 		             .boolean("posted", sample.posted)
-		             .value("original_r3", number_or_null(sample.input_read_seen, sample.original_r3))
-		             .value("injected_r3", number_or_null(sample.injected, sample.injected_r3))
-		             .value("raw", number_or_null(sample.post_seen, sample.raw))
-		             .value("effective", number_or_null(sample.post_seen, sample.effective))
-		             .value("held", number_or_null(sample.post_seen, sample.held))
-		             .value("rising", number_or_null(sample.post_seen, sample.rising))
-		             .value("stored_held", number_or_null(sample.stored_held_read, sample.stored_held))
-		             .value("stored_rising", number_or_null(sample.stored_rising_read, sample.stored_rising))
+		             .value("original_r3", number_or_null(sample.original_r3))
+		             .value("injected_r3", number_or_null(sample.injected_r3))
+		             .value("raw", number_or_null(latched, words.raw))
+		             .value("effective", number_or_null(latched, words.effective))
+		             .value("held", number_or_null(latched, words.held))
+		             .value("rising", number_or_null(latched, words.rising))
+		             .value("stored_held", number_or_null(sample.stored_held))
+		             .value("stored_rising", number_or_null(sample.stored_rising))
 		             .text();
 	}
 	ports += ']';
@@ -170,7 +233,7 @@ bool record_writer::write_row(u32 index, const char* partial_reason, const pbd::
 	                      .integer("host_end_ns", row.host_end_ns)
 	                      .integer("hook_duration_ns", row.hook_duration_ns)
 	                      .value("before_counter", number_or_null(row.before_read, row.before_counter))
-	                      .value("after_counter", number_or_null(row.after_read, row.after_counter))
+	                      .value("after_counter", number_or_null(row.after_counter))
 	                      .value("entry_r1", number_or_null(row.entry_seen, row.entry_r1))
 	                      .integer_array("raw", row.raw)
 	                      .integer("injected_ports", injected)
@@ -180,13 +243,29 @@ bool record_writer::write_row(u32 index, const char* partial_reason, const pbd::
 	                      .value("soft", nullable_quoted(row.soft))
 	                      .value("ports", ports)
 	                      .line();
-	if (data.files.updates.write(line.data(), line.size()) != line.size())
+	const bool stored = partial_reason ? data.files.updates.write(line.data(), line.size()) == line.size() : data.files.updates.write_step(line);
+	if (!stored)
 		return false;
 	const bool battle = data.settings.session_enabled && (captured ? captured->in_match : data.rows.match_at(index) != 0);
-	if (!write_tick_row(index, row, partial_reason, battle, captured ? &captured->tick : nullptr))
+	bool ticked = tick_failed;
+	if (!ticked && !pbd::try_optional([&]
+					   {
+						   ticked = write_tick_row(index, row, partial_reason, battle, captured ? &captured->tick : nullptr);
+					   }))
+		ticked = false;
+	if (!ticked && !allow_tick_failure())
 		return false;
 	completed += row.completed;
 	injected_total += injected;
+	return true;
+}
+
+bool record_writer::allow_tick_failure()
+{
+	if (!disposable())
+		return false;
+	tick_failed = true;
+	pbd_session_log.error("Tick trace stopped. Input tracing continues.");
 	return true;
 }
 
@@ -202,14 +281,15 @@ bool record_writer::write_tick_row(u32 index, const update_sample& row, const ch
 		pbd::json::object_writer line;
 		line.string("type", "tick")
 			.integer("index", index)
-			.integer("consumer", row.before_counter)
+			.value("consumer", number_or_null(row.before_read, row.before_counter))
+			.boolean("input_counter_gap", row.counter_gap)
 			.integer("session_segment", tick.session_segment)
 			.integer("sync_hash_mask", mask)
 			.integer("gate_hold", tick.gate_hold)
 			.boolean("witness_read", tick.counted)
 			.integer_array("witness", tick.battle_counters)
-			.boolean("checked", tick.checked)
-			.value("one_tick", tick.checked ? json_bool(tick.one_tick) : "null");
+			.boolean("checked", tick.one_tick.has_value())
+			.value("one_tick", tick.one_tick ? json_bool(*tick.one_tick) : "null");
 		line.boolean("ring_captured", tick.ring_captured)
 			.integer("ring_capture_ns", tick.ring_capture_ns)
 			.integer("ring_pages_ns", tick.ring_pages_ns)
@@ -228,8 +308,8 @@ bool record_writer::write_tick_row(u32 index, const update_sample& row, const ch
 			.integer("generator_base", tick.generator_base)
 			.hex("generator_seed", tick.generator_seed)
 			.hex("generator_digest", tick.generator_digest);
-		line.boolean("countdown_read", tick.countdown_read)
-			.integer("countdown", tick.countdown)
+		line.boolean("countdown_read", tick.countdown.has_value())
+			.integer("countdown", tick.countdown.value_or(0))
 			.integer("battle_time", tick.battle_time)
 			.integer("battle_reads", tick.battle_reads)
 			.integer("battle_clock_version", tick.battle_clock_version)
@@ -267,14 +347,16 @@ bool record_writer::rewind_rows(u32 rewind_request)
 		completed = data.rows.practice_rewind_prefix.completed;
 		injected_total = data.rows.practice_rewind_prefix.injected;
 	}
-	else
+	else if (!output_bad)
 	{
 		const u32 limit = data.rows.extent();
 		for (u32 t = to; t < from && t < limit; t++)
 		{
 			const auto& old = data.rows.sample_at(t);
+			if (old.trace_dropped)
+				continue;
 			completed -= old.completed;
-			injected_total -= u32{old.ports[0].injected} + u32{old.ports[1].injected};
+			injected_total -= u32{old.ports[0].injected_r3.has_value()} + u32{old.ports[1].injected_r3.has_value()};
 		}
 	}
 	const auto marker = pbd::json::object_writer{}
@@ -286,30 +368,40 @@ bool record_writer::rewind_rows(u32 rewind_request)
 	                        .integer("restore_ns", data.rewind.ns)
 	                        .integer("pages", data.rewind.pages)
 	                        .line();
-	if (!data.settings.quiet && !output_bad &&
-		(data.files.updates.write(marker.data(), marker.size()) != marker.size() ||
-			(data.settings.tick && data.files.ticks.write(marker.data(), marker.size()) != marker.size())))
-	{
-		output_bad = true;
-		if (!disposable())
+	// All rewind fields and old rows have now been consumed. Only the local marker is needed for the write.
+	const bool optional = disposable();
+	const bool ok = pbd::undo_restore::publish_rewind(optional, [&]
 		{
-			fail_output();
-			return false;
-		}
-	}
-	written = to;
-	data.shared.written_through.store(to, std::memory_order_release);
-	data.rewind.ack.store(rewind_request, std::memory_order_release);
-	return true;
+			written = to;
+			data.shared.written_through.store(to, std::memory_order_release);
+			data.rewind.ack.store(rewind_request, std::memory_order_release);
+		},
+		[&]
+		{
+			if (data.settings.quiet || output_bad)
+				return true;
+			if (data.files.updates.write(marker.data(), marker.size()) != marker.size())
+				return false;
+			return !data.settings.tick || tick_failed || data.files.ticks.write(marker.data(), marker.size()) == marker.size() ||
+		           allow_tick_failure();
+		});
+	if (!ok && !optional)
+		fail_output();
+	return ok;
 }
 
 bool record_writer::write_end(u32 reason)
 {
 	if (reason == output_failed)
 		return false;
+	if (data.rows.practice_continuous || data.rows.quiet_watch())
+	{
+		completed = data.rows.owner_totals.completed;
+		injected_total = data.rows.owner_totals.injected;
+	}
 	// Stop can arrive between port probes. After the gate drains, the
 	// inactive producer cannot touch its unfinished row; emit it explicitly.
-	if (!data.shared.trace && data.ending.update_active && (data.rows.practice_continuous || written < data.rows.extent()))
+	if (!data.shared.trace && !data.rows.quiet_watch() && data.ending.update_active && (data.rows.practice_continuous || written < data.rows.extent()))
 	{
 		if (!write_row(written, reason_text(reason)))
 		{
@@ -319,7 +411,8 @@ bool record_writer::write_end(u32 reason)
 		written++;
 	}
 	const u32 requested = data.settings.end_index && !data.ending.taken ? data.settings.end_index : data.rows.extent();
-	const bool complete = reason == update_limit && completed == requested && (!data.shared.trace || !data.shared.trace->dropped());
+	const bool dropped = data.shared.trace && data.shared.trace->dropped();
+	const bool complete = reason == update_limit && completed == requested && !dropped;
 	const auto end = pbd::json::object_writer{}
 	                     .string("type", "end")
 	                     .integer("observed_updates", written)
@@ -334,7 +427,7 @@ bool record_writer::write_end(u32 reason)
 		pbd_session_log.error("Update trace end write failed; output incomplete.");
 		success = false;
 	}
-	if (data.settings.tick && !data.settings.quiet)
+	if (data.settings.tick && !data.settings.quiet && !tick_failed)
 	{
 		const auto tick_end = pbd::json::object_writer{}
 		                          .string("type", "end")
@@ -352,38 +445,53 @@ bool record_writer::write_end(u32 reason)
 			success = false;
 		}
 	}
-	if (!complete)
+	const bool normal_end = reason == match_ended || reason == lobby_set_ended || reason == user_stopped || reason == left_vs_mode;
+	if (normal_end && !data.settings.end_index && !dropped && success && !tick_failed)
+		pbd_session_log.notice("Update latch stopped (%s) without a fixed end, %u updates completed, %u ports injected.", reason_text(reason), completed, injected_total);
+	else if (!complete)
 		pbd_session_log.error("Update latch ended incomplete (%s); %u updates completed, %u ports injected.", reason_text(reason), completed, injected_total);
 	return success;
 }
 
-void record_writer::observe_health()
+bool record_writer::observe_quiet(pbd::session_health::quiet_clock& clock, u64 now_ns) const
 {
+	// Read before the callback's time, so a hold's entry cannot count as an idle boundary.
+	const bool idle = !data.shared.callback.inside();
+	const u64 menu_poll = data.shared.callback.menu_poll_ns();
+	clock.observe(Emu.IsPaused(), pbd::held_presentation::output().parked(), !idle && pbd::game_overlay::hold_live(now_ns, menu_poll), now_ns);
+	return idle;
+}
+
+void record_writer::observe_health(bool opening) noexcept
+try
+{
+	if (opening)
+	{
+		health.open(pbd::env::to_utf8(data.settings.directory / "session-health.jsonl"), fs::rewrite);
+		health_snapshot.open(pbd::env::to_utf8(data.settings.directory / "session-health.snapshot"), fs::rewrite);
+		// Write the whole page before play, allocating its disk extent while capacity is available.
+	}
 	if (const u64 now = data.now_ns(); now >= diagnostic_next_ns)
 	{
 		diagnostic_next_ns = now + 1'000'000'000ull;
 		refresh_diagnostic();
 	}
-	// Read before the callback's time, so a hold's entry cannot count as an idle boundary.
-	const bool idle = !data.shared.callback.inside();
-	const u64 menu_poll = data.shared.callback.menu_poll_ns();
-	freeze_quiet.observe(Emu.IsPaused(), pbd::held_presentation::output().parked(),
-		!idle && pbd::game_overlay::hold_live(data.now_ns(), menu_poll), data.now_ns());
+	// Count only up to this observation. Health output below can itself block until after a suspension.
+	const u64 now_ns = data.now_ns();
+	const bool idle = observe_quiet(freeze_quiet, now_ns);
 	const bool battle = data.published_battle();
-	if (battle)
-		pbd::shader_build::renderer().mark_fight();
 	const auto traffic = data.shared.network.try_traffic();
 	health_network_lock_busy = !traffic;
 	const auto network_sequence = traffic ? traffic->sequence : health_network_sequence;
-	if (const u64 now = data.now_ns(); traffic && (health || health_snapshot) && (now >= health_next_ns || network_sequence != health_network_sequence))
+	if (const u64 now = data.now_ns(); traffic && data.settings.session_enabled && (now >= health_next_ns || network_sequence != health_network_sequence))
 	{
-		const auto captured = data.shared.network.try_get();
+		const auto captured = capture_health(data.shared.network);
 		health_network_lock_busy = !captured;
 		if (captured)
 		{
 			const auto& network = *captured;
 			health_network_sequence = network.sequence;
-			health_next_ns = now + 1'000'000'000ull;
+			health_next_ns = now + pbd::session_health::pulse_ns;
 			const u64 last = freeze_quiet.since(data.shared.callback.last_ns());
 			const auto at_us = session_us();
 			const auto state =
@@ -392,37 +500,70 @@ void record_writer::observe_health()
 				network.enabled ? std::optional(pbd::peer_recovery::status_json(network, at_us)) : std::nullopt, network.progress);
 			if (health && health.write(line.data(), line.size()) != line.size())
 				health.close();
-			if (health_snapshot)
-			{
-				// A page that could not be written is written again with the next pulse: the launcher calls a game without
-				// pulses frozen.
-				if (const auto page = pbd::session_health::snapshot(line); page && health_snapshot.seek(0) == 0)
-					health_snapshot.write(page->data(), page->size());
-			}
+			// Retry a failed page on the next pulse even when the history log has also stopped.
+			if (const auto page = pbd::session_health::snapshot(line); page && health_snapshot.begin_snapshot())
+				health_snapshot.write(page->data(), page->size());
 		}
 	}
 	if (const u64 last = data.shared.callback.last_ns(); idle && last)
 	{
-		const u64 now_ns = data.now_ns();
 		const u64 quiet_from = freeze_quiet.since(last);
 		if (freeze_stalls.take(freeze_quiet.held(), quiet_from, now_ns))
 			dump_freeze(now_ns, last);
-		// The stall watch acts where the probe only records: 10 s without a boundary in battle
-		// while the other PC is still heard ends the game as frozen.
-		const auto now_us = session_us();
-		const auto build = pbd::shader_build::renderer().read();
-		const u64 built_ns = session_ns(build.ended_ns);
-		if (!stall_stopped && pbd::session_health::stalled({.idle = true,
-								  .battle = battle,
-								  .held = freeze_quiet.held(),
-								  .boundary_seen = true,
-								  .quiet_from_ns = quiet_from,
-								  .now_ns = now_ns,
-								  .peer_heard_us = data.shared.peer_heard_us.load(std::memory_order_acquire),
-								  .now_us = now_us,
-								  .renderer_building = build.current != pbd::shader_build::kind::none,
-								  .renderer_built_ns = built_ns}))
-			stall_stopped = stall_stop((now_ns - quiet_from) / 1'000'000);
+	}
+}
+
+catch (...)
+{
+	// A missing diagnostic pulse or freeze probe must not disable input or bypass normal end publication.
+	pbd_session_log.error("Session health or freeze record skipped.");
+}
+
+pbd::session_health::stall_facts record_writer::look_at_stall(u64 now_ns, u64 now_us)
+{
+	const bool idle = observe_quiet(stall_quiet, now_ns);
+	const u64 last = data.shared.callback.last_ns();
+	return {.idle = idle,
+		.battle = data.published_battle(),
+		.held = stall_quiet.held(),
+		.boundary_seen = last != 0,
+		.quiet_from_ns = stall_quiet.since(last),
+		.now_ns = now_ns,
+		.peer_heard_us = data.shared.peer_heard_us.load(std::memory_order_acquire),
+		.now_us = now_us};
+}
+
+void record_writer::watch_step()
+{
+	look_for_stop();
+	if (data.published_battle())
+		pbd::shader_build::renderer().mark_fight();
+	check_stall(data.now_ns(), session_us());
+}
+
+// The stall watch acts where the probe only records: 60 s without a boundary in battle while the other PC is still heard
+// ends the game as frozen.
+void record_writer::check_stall(u64 now_ns, u64 now_us)
+{
+	if (stall_stopped)
+		return;
+	const auto facts = look_at_stall(now_ns, now_us);
+	if (!pbd::session_health::stalled(facts) || data.shared.reason.load() != collecting)
+		return;
+	// The game may run on while the stop record is prepared, so the facts are read again just before it is published. They are
+	// judged at the same time: how long a slow disk took to write says nothing about the game.
+	const auto current = [&]
+	{
+		return data.shared.reason.load() == collecting && pbd::session_health::stalled(look_at_stall(now_ns, now_us));
+	};
+	try
+	{
+		stall_stopped = stall_stop((facts.now_ns - facts.quiet_from_ns) / 1'000'000, current);
+	}
+	catch (...)
+	{
+		// Describing the renderer for the log can fail after the stop record has already been committed.
+		pbd_session_log.error("Game stall report incomplete.");
 	}
 }
 

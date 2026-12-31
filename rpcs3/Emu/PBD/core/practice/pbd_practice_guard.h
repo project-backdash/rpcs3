@@ -84,6 +84,10 @@ namespace pbd::practice
 			drawn = false;
 			neutral_frames = quiet_frames = 0;
 		}
+		constexpr bool needs_neutral(const guard_frame& now) const noexcept
+		{
+			return option == guard_option::after_first_hit && guarding && !now.hit && !now.blocked;
+		}
 		constexpr bool lifted() const noexcept
 		{
 			return option == guard_option::after_first_hit ? !guarding : option == guard_option::random && drawn && !guarding;

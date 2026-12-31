@@ -19,7 +19,7 @@ from pbd_check_format import BASE  # noqa: E402
 # One character of UTF-8 above ASCII, as bytes.
 CHARACTER = re.compile(rb"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}")
 ABOVE_ASCII = re.compile(r"[^\x00-\x7f]{2,}")
-HUNK = re.compile(r"^@@ -\S+ \+(\d+)")
+HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))?")
 
 
 def page_byte(character):
@@ -46,16 +46,18 @@ def encoded_twice(line):
 
 def findings(diff):
     """(path, line, the text meant) for every place encoded twice in the added lines of a diff without context."""
-    path, number, found = "", 0, []
+    path, number, left, found = "", 0, 0, []
     for line in diff.split("\n"):
         hunk = HUNK.match(line)
         if hunk:
             number = int(hunk.group(1))
-        elif line.startswith("+++ "):
+            left = int(hunk.group(2) or 1)
+        elif not left and line.startswith("+++ "):
             path = line[4:].removeprefix("b/").rstrip("\t")
-        elif line.startswith("+"):
+        elif left and line.startswith("+"):
             found += [(path, number, meant) for meant in encoded_twice(line[1:])]
             number += 1
+            left -= 1
     return found
 
 

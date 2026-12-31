@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "Utilities/JIT.h"
 #include "Utilities/date_time.h"
@@ -9,6 +10,7 @@
 #include "Emu/VFS.h"
 #include "Emu/IdManager.h"
 #include "Emu/System.h"
+#include "Emu/PBD/emulator/game/pbd_spu_join.h"
 #include "Emu/perf_meter.hpp"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/ErrorCodes.h"
@@ -1914,6 +1916,7 @@ spu_thread::spu_thread(utils::serial& ar, lv2_spu_group* group)
 	range_lock = vm::alloc_range_lock();
 
 	serialize_common(ar);
+	pbd::restore_spu_exit(exit_status, last_exit_status);
 
 	raddr = ::narrow<u32>(ar.pop<u64>());
 

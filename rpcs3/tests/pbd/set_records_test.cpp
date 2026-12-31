@@ -364,6 +364,17 @@ PBD_TEST(PbdSetChannel, InGameRecordsShareOneRecordAcrossCostumes)
 	text = changed(text, R"("name":"Right",)", R"("name":"Right","records":[],)");
 	const auto chosen = *parse_manifest(text, supported).value;
 	set_tally tally{};
+	// Distinct records in the manifest keep their own totals before and after carry.
+	auto split = chosen;
+	split.left.records->push_back({{26}, {7, 0}});
+	tally[0][25].wins = 1;
+	tally[0][26].losses = 1;
+	const auto before = shown_records(split, tally, {26, 40}, &characters);
+	check(before[0] == game_record{7, 1});
+	fold_games(*split.left.records, tally[0], &characters);
+	tally = {};
+	check(shown_records(split, tally, {26, 40}, &characters) == before);
+	check(shown_records(split, tally, {27, 40}, &characters)[0] == game_record{5, 1});
 	// The table names one costume only; the others still take its record.
 	check(shown_records(chosen, tally, {26, 40}, &characters)[0] == game_record{4, 1});
 	check(shown_records(chosen, tally, {26, 40})[0] == game_record{0, 0});

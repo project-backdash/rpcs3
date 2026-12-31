@@ -105,6 +105,9 @@ namespace pbd::settings_menu
 			return out;
 		}
 		case row::window: return {{"fullscreen", m.borderless ? "Borderless" : "Fullscreen"}, {"windowed", "Windowed"}};
+		case row::combo_counter:
+		case row::punish:
+		case row::counter_hit:
 		case row::vsync: return {{"on", "On"}, {"off", "Off"}};
 		case row::audio_output: return capped(m.audio_outputs);
 		case row::display: return capped(m.displays);
@@ -123,6 +126,9 @@ namespace pbd::settings_menu
 		case row::volume: return std::to_string(v.volume);
 		case row::resolution: return std::to_string(v.resolution);
 		case row::window: return v.fullscreen ? "fullscreen" : "windowed";
+		case row::combo_counter: return v.indicators.combo ? "on" : "off";
+		case row::punish: return v.indicators.punish ? "on" : "off";
+		case row::counter_hit: return v.indicators.counter ? "on" : "off";
 		case row::vsync: return v.vsync ? "on" : "off";
 		case row::audio_output: return v.audio_output;
 		case row::display: return v.display;
@@ -165,6 +171,9 @@ namespace pbd::settings_menu
 			}
 			break;
 		case row::window: v.fullscreen = o.id == "fullscreen"; break;
+		case row::combo_counter: v.indicators.combo = o.id == "on"; break;
+		case row::punish: v.indicators.punish = o.id == "on"; break;
+		case row::counter_hit: v.indicators.counter = o.id == "on"; break;
 		case row::vsync: v.vsync = o.id == "on"; break;
 		case row::audio_output: v.audio_output = o.id; break;
 		case row::display: v.display = o.id; break;

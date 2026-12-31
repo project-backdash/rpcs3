@@ -112,11 +112,25 @@ namespace
 	{
 		stand_in_fight& fight;
 		const scenario& c;
+		u32 changed_port_at = 0;
+		u16 stock_buttons = 0;
 
 		void load_word(fighter& f)
 		{
 			fight.thread().gpr[30] = c.port;
+			// Give the probe a neutral interval ending at this input update. Only an actual remote
+			// read in the later battle step can shorten it, on the first pass or during correction.
+			auto& peer = fight.session.match().peer;
+			auto& run = peer.confirmation;
+			const auto index = fight.engine().throw_break.executing.value();
+			const auto from = run.neutral_from, end = run.neutral_end;
+			run.neutral_from = index;
+			run.neutral_end = index + 1;
 			call(f, word_load);
+			const auto& use = fight.engine().rows.sample_at(index).throw_break[c.port].use;
+			check(run.neutral_from == index + (c.port != peer.role && use.reads() ? 1u : 0u));
+			run.neutral_from = from;
+			run.neutral_end = end;
 		}
 		void latch(fighter& f, u16 held, u16 pressed)
 		{
@@ -126,21 +140,28 @@ namespace
 		}
 		void enter_scan(fighter& f)
 		{
+			stock_buttons = read16(f.g, c.actor + actor_field::buttons);
 			call(f, scan_entry);
 		}
 		void leave_scan(fighter& f)
 		{
 			call(f, scan_exit);
+			check(read16(f.g, c.actor + actor_field::buttons) == stock_buttons, "the scan left a substituted button word");
 		}
 
 	private:
 		void call(fighter& f, u32 pc)
 		{
+			// Present the other port only to the selected probe. It still belongs to the same actor's step.
+			if (pc == changed_port_at)
+				f.g.state.put16(c.actor + actor_field::port, static_cast<u16>(1 - c.port));
 			store_pages(fight, f.g.state);
 			fight.thread().gpr[31] = c.actor;
 			fight.session.runtime.throw_break_probe(fight.thread(), pc);
 			fight.check_alive();
 			f.g.state = load_state(fight);
+			if (pc == changed_port_at)
+				f.g.state.put16(c.actor + actor_field::port, c.port);
 		}
 	};
 
@@ -155,17 +176,26 @@ namespace
 
 	// The hold on the PC of port `role`. The other PC's words come three to four ticks after the tick that runs them until the
 	// throw is over, and in time from then on.
-	pc_result play(const scenario& c, u32 role, const std::array<std::vector<u16>, 2>& words, const std::vector<trace_snapshot>* reported)
+	pc_result play(const scenario& c, u32 role, const std::array<std::vector<u16>, 2>& words, const std::vector<trace_snapshot>* reported, bool single_restart = false,
+		u32 changed_port_at = 0)
 	{
 		constexpr u32 needed_at_once = stand_in_fight::first_predicted + delay, over = 60;
 		stand_in_fight::setup setup{.role = role, .fight_ticks = extent, .delay = delay, .words = words, .reported = reported};
 		for (u32 t = 0; t < extent; ++t)
 		{
 			const u32 late = t + 3 + (t % 5 == 0), in_time = t <= needed_at_once ? 0 : t - delay;
-			setup.arrivals.push_back({t, t > needed_at_once && t < over ? late : in_time});
+			if (single_restart)
+			{
+				// A late direction rewinds just the first tick of the hold. The punch comes after this correction.
+				const u32 arrival = t == 41 ? 42u : t >= 42 && t <= 44 ? 43u :
+				                                                         in_time;
+				setup.arrivals.push_back({t, arrival});
+			}
+			else
+				setup.arrivals.push_back({t, t > needed_at_once && t < over ? late : in_time});
 		}
 		stand_in_fight fight(std::move(setup));
-		fight.engine().throw_break.configure_peer(setting::on, setting::off, true, delay);
+		fight.engine().throw_break.configure_peer(setting::on, true, delay);
 		std::set<u32> blocks;
 		for (const auto& [page, bytes] : c.w->lay.banks.pages)
 			blocks.insert(page >> 4 << 16);
@@ -177,8 +207,10 @@ namespace
 
 		fight.play(last_tick, [&](const auto& held, const auto&)
 			{
+				if (single_restart && fight.tick() == 41)
+					check(fight.engine().rows.published.load() <= 41, "the battle step can still read a predicted punch");
 				fighter f = load_fighter(fight, *c.w);
-				tick(c, f, session_probes{fight, c}, fight.tick(), static_cast<u16>(held[c.port]), static_cast<u16>(held[1 - c.port]));
+				tick(c, f, session_probes{fight, c, changed_port_at}, fight.tick(), static_cast<u16>(held[c.port]), static_cast<u16>(held[1 - c.port]));
 				store_fighter(fight, f);
 			});
 		const fighter last = load_fighter(fight, *c.w);
@@ -236,4 +268,43 @@ PBD_TEST(PbdThrowBreakSession, BothPcsAgreeOnAThrowBreak)
 			// The word itself runs the delay later: only the word read ahead takes the thrower's PC back this far.
 			check(first_restart(thrower.played) == pressed, "the thrower's PC did not go back to the first tick that read the press ahead" + where);
 		}
+}
+
+PBD_TEST(PbdThrowBreakSession, ACorrectedInputWaitsForItsBattleStepBeforePublication)
+{
+	const world w = throw_world({{1, 15, 15, break_class::one}});
+	scenario c = base_of(w, last_tick + 1);
+	c.grab = ~0u;
+	c.thrower = {{0, held_mask(one | three), 1, 0xffff, 1, 1}};
+	c.hooks = hook::rule;
+	c.port = 1;
+	c.actor = side_1;
+	const std::array<std::vector<u16>, 2> words{
+		words_with(extent, {{40, one | three, 1}}),
+		words_with(extent, {{41, pad_back, 1}, {41 + delay, one, 1}})};
+	const auto result = play(c, 0, words, nullptr, true);
+	check(std::count(result.played.begin(), result.played.end(), stand_in_fight::played_tick{41, true}) == 2);
+	check(result.rows.size() == last_tick);
+	const auto& use = result.rows[41].row.throw_break[1].use;
+	check(use.source == 41 + delay && (use.word & one));
+}
+
+PBD_TEST(PbdThrowBreakSession, BothScanProbesBelongToTheWordLoad)
+{
+	auto escape = on(0, 0x2003, 2, 3, 11, 12);
+	escape.extra = pair_class;
+	const world w = single_escape(escape, 14);
+	auto c = base_of(w, last_tick + 1);
+	c.grab = 41;
+	c.hooks = hook::rule;
+	c.port = 1;
+	c.actor = side_1;
+	const std::array<std::vector<u16>, 2> words{std::vector<u16>(extent), words_with(extent, {{c.grab + 10 + delay, both, 1}})};
+	const auto clean = play(c, 1, words, nullptr);
+	check(!clean.commits.empty() && clean.commits.back().second == 2);
+	for (const u32 pc : {scan_entry, scan_exit})
+	{
+		const auto other = play(c, 1, words, nullptr, false, pc);
+		check(other.commits == clean.commits && other.memory == clean.memory);
+	}
 }

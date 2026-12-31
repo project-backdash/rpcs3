@@ -48,7 +48,7 @@ namespace pbd::clips
 		unsigned m_input_credit = 0;
 		unsigned m_encoding = 0; // frames whose packet is still to come
 		std::optional<usz> m_keyframe_ms;
-		bool m_gpu_input = false;
+		bool m_gpu_input = false, m_draining = false, m_output_changed = false;
 
 		void property(const GUID& key, unsigned value);
 		void start(IMFActivate& choice, bool on_card);
@@ -69,12 +69,18 @@ namespace pbd::clips
 		bool submit(const utils::video_sink::encoder_frame& value);
 		// Hands over the packets that are ready.
 		void pump(const std::function<void(packet_ptr)>& deliver);
+		// Ask for any buffered pictures without feeding the encoder another frame.
+		void drain();
 		// Whether packets are still to come: pump() has to be called again for them.
 		bool busy() const
 		{
-			return m_encoding != 0;
+			return m_encoding != 0 || m_draining;
 		}
 		void force_keyframe();
+		bool output_changed() const noexcept
+		{
+			return m_output_changed;
+		}
 		// The parameter sets every file starts with; empty while the encoder names none.
 		std::vector<u8> header() const;
 	};

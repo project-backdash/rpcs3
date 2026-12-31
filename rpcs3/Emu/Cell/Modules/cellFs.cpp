@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-27 to 2026-12-30.
 #include "stdafx.h"
 #include "Emu/VFS.h"
 #include "Emu/IdManager.h"
@@ -890,6 +891,7 @@ s32 cellFsStReadWaitCallback(u32 fd, u64 size, vm::ptr<void(s32 xfd, u64 xsize)>
 
 using fs_aio_cb_t = vm::ptr<void(vm::ptr<CellFsAio> xaio, s32 error, s32 xid, u64 size)>;
 
+// This HLE worker is disabled. The style read diagnostic runs on the live path in lv2/sys_fs.cpp.
 struct fs_aio_thread : ppu_thread
 {
 	using ppu_thread::ppu_thread;

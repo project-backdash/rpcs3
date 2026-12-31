@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified by Project Backdash, 2026-12-10 to 2026-12-29. -->
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Generated Files">
@@ -208,6 +209,24 @@
     <Filter Include="Gui\sound effect manager">
       <UniqueIdentifier>{640b7d83-1522-4384-8bf7-a4fbd5873ae7}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Emu">
+      <UniqueIdentifier>{f2716d2a-f42b-5f8f-b8fb-c06ee22bef12}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Emu\PBD">
+      <UniqueIdentifier>{ae58a78a-95d7-5cc2-aff2-2b8bf0b03e37}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Emu\PBD\platform">
+      <UniqueIdentifier>{714b3caf-30a6-507f-aa0a-06d82bce7afe}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Emu\PBD\platform\input">
+      <UniqueIdentifier>{d996248f-431f-5689-a3d8-7409d36a9857}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Emu\PBD\platform\qt">
+      <UniqueIdentifier>{1059ef7a-d968-5a6e-8245-c9980f3f530d}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Emu\PBD\platform\windows">
+      <UniqueIdentifier>{e1653091-008d-5470-a025-b5141c628782}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp">
@@ -414,21 +433,6 @@
     <ClCompile Include="Input\pad_thread.cpp">
       <Filter>Io</Filter>
     </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\input\pbd_controller_backend.cpp">
-      <Filter>Io</Filter>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\input\pbd_controller_stream.cpp">
-      <Filter>Io</Filter>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\input\pbd_launcher_controls.cpp">
-      <Filter>Io</Filter>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\input\pbd_replay_keys.cpp">
-      <Filter>Io</Filter>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\input\pbd_sdl_pads.cpp">
-      <Filter>Io</Filter>
-    </ClCompile>
     <ClCompile Include="Input\pbd_controller_ports.cpp">
       <Filter>Io</Filter>
     </ClCompile>
@@ -475,9 +479,6 @@
       <Filter>Gui\game window</Filter>
     </ClCompile>
     <ClCompile Include="rpcs3qt\pbd_game_window.cpp">
-      <Filter>Gui\game window</Filter>
-    </ClCompile>
-    <ClCompile Include="Emu\PBD\platform\qt\pbd_game_window_settings.cpp">
       <Filter>Gui\game window</Filter>
     </ClCompile>
     <ClCompile Include="rpcs3qt\pad_settings_dialog.cpp">
@@ -1403,6 +1404,54 @@
     </ClCompile>
     <ClCompile Include="rpcs3qt\auto_scroll_label.cpp">
       <Filter>Gui\widgets</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\input\pbd_controller_backend.cpp">
+      <Filter>Emu\PBD\platform\input</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\input\pbd_controller_keyboard.cpp">
+      <Filter>Emu\PBD\platform\input</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\input\pbd_controller_stream.cpp">
+      <Filter>Emu\PBD\platform\input</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\input\pbd_launcher_controls.cpp">
+      <Filter>Emu\PBD\platform\input</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\input\pbd_replay_keys.cpp">
+      <Filter>Emu\PBD\platform\input</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\input\pbd_sdl_pads.cpp">
+      <Filter>Emu\PBD\platform\input</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\qt\pbd_clips_controller.cpp">
+      <Filter>Emu\PBD\platform\qt</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\qt\pbd_game_host.cpp">
+      <Filter>Emu\PBD\platform\qt</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\qt\pbd_game_window_settings.cpp">
+      <Filter>Emu\PBD\platform\qt</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\qt\pbd_settings_devices.cpp">
+      <Filter>Emu\PBD\platform\qt</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_input.cpp">
+      <Filter>Emu\PBD\platform\windows</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_pipe.cpp">
+      <Filter>Emu\PBD\platform\windows</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_request.cpp">
+      <Filter>Emu\PBD\platform\windows</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_screen_check.cpp">
+      <Filter>Emu\PBD\platform\windows</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_visibility.cpp">
+      <Filter>Emu\PBD\platform\windows</Filter>
+    </ClCompile>
+    <ClCompile Include="Emu\PBD\platform\windows\pbd_game_host_window.cpp">
+      <Filter>Emu\PBD\platform\windows</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

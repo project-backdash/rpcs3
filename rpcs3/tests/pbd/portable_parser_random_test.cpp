@@ -77,7 +77,9 @@ PBD_TEST(PbdPortableRandom, DecimalAndSceneMutationsKeepTheirStrictContracts)
 		std::uint32_t out = 0;
 		check(pbd::env::parse_u32_decimal(valid, out) && out == number, "every generated u32 reads exactly");
 		auto invalid = valid;
-		invalid.insert(random() % (invalid.size() + 1), 1, static_cast<wchar_t>(L':' + random() % 64));
+		// Two arguments may be evaluated in either order, and a seed has to give the same trial everywhere.
+		const auto at = random() % (invalid.size() + 1);
+		invalid.insert(at, 1, static_cast<wchar_t>(L':' + random() % 64));
 		out = 0xdeadbeef;
 		check(!pbd::env::parse_u32_decimal(invalid, out) && out == 0xdeadbeef, "refusal never changes the output");
 		const auto pair = valid + L"/" + std::to_wstring(random());
@@ -168,6 +170,11 @@ PBD_TEST(PbdPortableRandom, ReplayMutationsKeepAcceptedInputExtentsConsistent)
 		R"("ticks":3,"counter":100,"sourceSegment":1,"startTick":0,"changes":[[0,64,32],[2,0,0]]}]}]})";
 	const auto original = pbd::replay_game_file::parse(identity);
 	check(original.value && original.value->inputs.size() == 3, "the replay corpus starts with a valid input stream");
+	const auto counter = identity.find("\"counter\":100") + std::string_view("\"counter\":").size();
+	const auto last = pbd::replay_game_file::parse(std::string(identity).replace(counter, 3, "4294967293"));
+	check(last.value && last.value->inputs.size() == 3 && last.value->inputs.back().counter == ~0u);
+	const auto wrapped = pbd::replay_game_file::parse(std::string(identity).replace(counter, 3, "4294967294"));
+	check(!wrapped.value && wrapped.error == "replay_input_ticks");
 	for (unsigned i = 0; i < trials; ++i)
 	{
 		const auto parsed = pbd::replay_game_file::parse(mutate(identity, random));
@@ -176,8 +183,9 @@ PBD_TEST(PbdPortableRandom, ReplayMutationsKeepAcceptedInputExtentsConsistent)
 		{
 			check(!parsed.value->inputs.empty() && parsed.value->inputs.size() <= pbd::replay_game_file::max_inputs);
 			for (std::size_t k = 1; k < parsed.value->inputs.size(); ++k)
-				check(parsed.value->inputs[k].counter == parsed.value->inputs[k - 1].counter + 1,
-					"accepted input counters advance without an overflow");
+				if (parsed.value->inputs[k].segment == parsed.value->inputs[k - 1].segment)
+					check(parsed.value->inputs[k].counter == std::uint64_t{parsed.value->inputs[k - 1].counter} + 1,
+						"accepted input counters advance without an overflow");
 		}
 	}
 }

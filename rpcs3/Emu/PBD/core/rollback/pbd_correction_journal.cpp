@@ -17,19 +17,32 @@ namespace pbd::correction_journal
 		};
 		char* const text = out.data();
 		const std::size_t capacity = out.size();
-		int at = std::snprintf(text, capacity,
+		std::size_t at = 0;
+		bool complete = true;
+		const auto append = [&](int length)
+		{
+			if (length < 0 || static_cast<std::size_t>(length) >= capacity - at)
+				complete = false;
+			else
+				at += static_cast<std::size_t>(length);
+		};
+		append(std::snprintf(text, capacity,
 			"{\"type\":\"correction_journal_end\",\"rows_written\":%llu,\"bytes_written\":%llu,\"rows_dropped\":%llu,\"bytes_dropped\":%llu",
-			n(t.rows_written), n(t.bytes_written), n(t.rows_dropped), n(t.bytes_dropped));
+			n(t.rows_written), n(t.bytes_written), n(t.rows_dropped), n(t.bytes_dropped)));
 		for (std::size_t k = 0; k < kind_count; ++k)
-			at += std::snprintf(text + at, capacity - static_cast<std::size_t>(at), ",\"dropped_%s\":%llu", kind_names[k], n(t.dropped_by_kind[k]));
-		at += std::snprintf(text + at, capacity - static_cast<std::size_t>(at),
-			",\"rows_unwritten\":%llu,\"queue_capacity_bytes\":%llu,\"queue_high_water_bytes\":%llu,\"owner_enqueue_max_ns\":%llu,\"worker_write_max_ns\":%llu,"
-		    "\"worker_writes_over_ms\":{",
-			n(t.rows_unwritten), n(t.capacity), n(t.high_water), n(t.enqueue_max_ns), n(t.write_max_ns));
+			if (complete)
+				append(std::snprintf(text + at, capacity - at, ",\"dropped_%s\":%llu", kind_names[k], n(t.dropped_by_kind[k])));
+		if (complete)
+			append(std::snprintf(text + at, capacity - at,
+				",\"rows_unwritten\":%llu,\"queue_capacity_bytes\":%llu,\"queue_high_water_bytes\":%llu,\"owner_enqueue_max_ns\":%llu,\"worker_write_max_ns\":%llu,"
+				"\"worker_writes_over_ms\":{",
+				n(t.rows_unwritten), n(t.capacity), n(t.high_water), n(t.enqueue_max_ns), n(t.write_max_ns)));
 		for (std::size_t i = 0; i < slow_write_ns.size(); ++i)
-			at += std::snprintf(text + at, capacity - static_cast<std::size_t>(at), "%s\"%s\":%llu", i ? "," : "", slow_write_names[i], n(t.slow_writes[i]));
-		at += std::snprintf(text + at, capacity - static_cast<std::size_t>(at), "},\"write_failed\":%s}\n", t.write_failed ? "true" : "false");
-		return static_cast<std::size_t>(at);
+			if (complete)
+				append(std::snprintf(text + at, capacity - at, "%s\"%s\":%llu", i ? "," : "", slow_write_names[i], n(t.slow_writes[i])));
+		if (complete)
+			append(std::snprintf(text + at, capacity - at, "},\"write_failed\":%s}\n", t.write_failed ? "true" : "false"));
+		return complete ? at : 0;
 	}
 
 	std::string summary_row(const totals& t)

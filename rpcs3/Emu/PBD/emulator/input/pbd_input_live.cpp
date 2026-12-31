@@ -9,7 +9,7 @@
 #include "Emu/PBD/core/util/pbd_json.h"
 #include "Emu/PBD/emulator/customs/pbd_custom_catalogue_native.h"
 #include "Emu/System.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Utilities/File.h"
 #include "Utilities/StrFmt.h"
 
@@ -139,7 +139,7 @@ namespace pbd
 	std::optional<u64> input_live::read_field(const field_ref& f)
 	{
 		std::array<u8, 4> bytes{};
-		if (!vm::try_access(f.addr, bytes.data(), f.width, false))
+		if (!pbd::guest_memory::access(f.addr, bytes.data(), f.width, false))
 			return std::nullopt;
 		u64 value = 0;
 		for (u32 i = 0; i < f.width; i++)
@@ -154,10 +154,7 @@ namespace pbd
 			out.emplace_back(f.name, read_field(field_ref{f.name, f.addr, f.width}));
 		for (const auto& p : m_cmd.ack)
 		{
-			bool known = false;
-			for (const auto& f : known_fields)
-				known |= p.field.name == f.name;
-			if (!known)
+			if (std::none_of(out.begin(), out.end(), [&](const auto& field) { return field.first == p.field.name; }))
 				out.emplace_back(p.field.name, read_field(p.field));
 		}
 		return out;
@@ -189,13 +186,19 @@ namespace pbd
 			return;
 		const std::string text = file.to_string();
 		file.close();
+		m_cmd_poll = m_phase_poll = m_poll;
+		m_last_command_poll = m_poll;
+		m_stable = 0;
+		m_press_poll = m_release_poll = 0;
+		m_pressed_polls = m_released_polls = 0;
+		m_pre.clear();
 		command cmd;
 		std::string error;
 		input_command_parser reader{m_run_id, m_seq, cmd, error};
 		if (!reader.parse(text))
 		{
-			command refused{m_seq, "refused"};
-			write_observation(refused, "refused:" + error, read_all(), {});
+			m_cmd = command{m_seq, "refused"};
+			write_observation(m_cmd, "refused:" + error, read_all(), {});
 			m_history.push_back(pbd::json::object_writer{}
 					.integer("seq", m_seq)
 					.string("op", "refused")
@@ -203,17 +206,10 @@ namespace pbd
 					.text());
 			m_history_ok = false;
 			m_seq++;
-			m_last_command_poll = m_poll;
 			return;
 		}
 		m_cmd = std::move(cmd);
 		m_active = true;
-		m_cmd_poll = m_phase_poll = m_poll;
-		m_last_command_poll = m_poll;
-		m_stable = 0;
-		m_press_poll = m_release_poll = 0;
-		m_pressed_polls = m_released_polls = 0;
-		m_pre.clear();
 		for (const auto& p : m_cmd.ack)
 			if (const auto v = read_field(p.field))
 				m_pre.emplace_back(p.field.name, *v);
@@ -320,11 +316,14 @@ namespace pbd
 	{
 		const auto values = read_all();
 		std::vector<std::string> files;
-		for (const auto& d : m_cmd.dumps)
+		for (usz i = 0; i < m_cmd.dumps.size(); ++i)
 		{
+			const auto& d = m_cmd.dumps[i];
 			std::vector<u8> buffer(d.size);
-			const auto name = fmt::format("dump-%06u-%08x.bin", m_cmd.seq, d.addr);
-			if (vm::try_access(d.addr, buffer.data(), d.size, false))
+			const bool repeated = std::any_of(m_cmd.dumps.begin(), m_cmd.dumps.begin() + i, [&](const auto& prior) { return prior.addr == d.addr; });
+			const auto name = repeated ? fmt::format("dump-%06u-%08x-%u.bin", m_cmd.seq, d.addr, i) :
+			                             fmt::format("dump-%06u-%08x.bin", m_cmd.seq, d.addr);
+			if (pbd::guest_memory::access(d.addr, buffer.data(), d.size, false))
 			{
 				fs::file out(pbd::env::to_utf8(m_dir / name), fs::rewrite);
 				if (out && out.write_checked(buffer.data(), buffer.size()) == buffer.size())
@@ -400,8 +399,8 @@ namespace pbd
 			return read_field(field_ref{name, addr, width});
 		};
 		capture.practice = m_checkpoint_kind == "practice";
-		capture.prefs_read = vm::try_access(game_address::save_preferences, capture.prefs.data(), capture.prefs.size(), false);
-		capture.keys_read = vm::try_access(game_address::save_keys, capture.keys.data(), capture.keys.size(), false);
+		capture.prefs_read = pbd::guest_memory::access(game_address::save_preferences, capture.prefs.data(), capture.prefs.size(), false);
+		capture.keys_read = pbd::guest_memory::access(game_address::save_keys, capture.keys.data(), capture.keys.size(), false);
 		capture.scene = get("scene", pbd::supported_game::scene_address, 4);
 		capture.subscene = get("subscene", pbd::supported_game::subscene_address, 4);
 		capture.mode = get("mode", pbd::supported_game::game_mode_address, 4);
@@ -424,8 +423,8 @@ namespace pbd
 		{
 			be_t<u32> agreed1{start_cursors[0]}, agreed2{start_cursors[1]};
 			// The verification record keeps the values found (saved_last_characters_found); a failed write fails the check below.
-			vm::try_access(game_address::save_last_characters[0], &agreed1, sizeof(agreed1), true);
-			vm::try_access(game_address::save_last_characters[1], &agreed2, sizeof(agreed2), true);
+			pbd::guest_memory::access(game_address::save_last_characters[0], &agreed1, sizeof(agreed1), true);
+			pbd::guest_memory::access(game_address::save_last_characters[1], &agreed2, sizeof(agreed2), true);
 		}
 		capture.last1 = get("saved_last_p1", game_address::save_last_characters[0], 4);
 		capture.last2 = get("saved_last_p2", game_address::save_last_characters[1], 4);
@@ -496,7 +495,7 @@ namespace pbd
 		return checks;
 	}
 
-	bool input_live::write_verification(
+	setup_capture::boundary_result input_live::make_verification(
 		const checkpoint_reading& capture, const std::vector<check>& checks, const pad_facts& pads, u64 poll, u32 cia, u32 lr) const
 	{
 		bool valid = true;
@@ -527,7 +526,7 @@ namespace pbd
 			                           .boolean("neutral", pads.port1_neutral)
 			                           .value("neutral_basis", R"(["live_channel_neutral_port0","connected_ldd_port1"])")
 			                           .text();
-			const auto text = pbd::json::object_writer{}
+			auto text = pbd::json::object_writer{}
 			                      .string("schema", "dr2026-first-run-verification-v2")
 			                      .string("emitter", "dr2026-first-run-native")
 			                      .string("input_source", "live-v1")
@@ -557,10 +556,9 @@ namespace pbd
 			                      .integer("main_thread_cia", cia)
 			                      .integer("main_thread_lr", lr)
 			                      .line();
-			// Setup refuses a report that is missing or cut short.
-			fs::file(pbd::env::to_utf8(m_verify_path), fs::rewrite).write_checked(text.data(), text.size());
+			return {valid, std::move(text)};
 		}
-		return valid;
+		return {false, std::string{}};
 	}
 
 	void input_live::checkpoint(const pad_facts& pads)
@@ -574,7 +572,14 @@ namespace pbd
 					return c.ok;
 				}))
 		{
-			write_verification(capture, checks, pads, m_poll, 0, 0);
+			const auto result = make_verification(capture, checks, pads, m_poll, 0, 0);
+			if (!result.verification->empty())
+			{
+				const auto& text = *result.verification;
+				fs::file out(pbd::env::to_utf8(m_verify_path), fs::rewrite);
+				if (!out || out.write_checked(text.data(), text.size()) != text.size())
+					m_refusal = "could not write the verification record";
+			}
 			complete("checkpoint_refused");
 			finish(false);
 			return;
@@ -587,17 +592,17 @@ namespace pbd
 		finish(true);
 	}
 
-	bool input_live::capture_at_boundary(u32 cia, u32 lr)
+	setup_capture::boundary_result input_live::capture_at_boundary(u32 cia, u32 lr)
 	{
 		auto capture = read_checkpoint(true);
 		// The scene was stable for this long when the command came; a scene that changed since has not been.
 		capture.stable_polls = capture.scene.value_or(~u64{0}) == m_capture_scene ? m_capture_stable : 0;
 		auto checks = checkpoint_checks(capture, m_capture_pads, true);
 		checks.push_back({"main_thread_at_boundary", pbd::setup_capture::held_at_boundary(cia, lr)});
-		const bool valid = write_verification(capture, checks, m_capture_pads, m_capture_poll, cia, lr);
-		if (valid && !capture.practice)
+		auto result = make_verification(capture, checks, m_capture_pads, m_capture_poll, cia, lr);
+		if (result.valid && !capture.practice)
 			custom_catalogue::write_at_setup();
-		return valid;
+		return result;
 	}
 
 	void input_live::finish(bool save)

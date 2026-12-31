@@ -137,7 +137,7 @@ PBD_TEST(PbdSessionHealth, ParkedStandbyStaysHeldUntilActivation)
 	check(health.observe(0, activated, false, quiet.held(), false) == "loading", "an activated standby did not report loading");
 }
 
-PBD_TEST(PbdSessionHealth, AStalledGameWithALivePeerStopsAfterTenSeconds)
+PBD_TEST(PbdSessionHealth, AStalledGameWithALivePeerStopsAfterSixtySeconds)
 {
 	using namespace pbd::session_health;
 	constexpr std::uint64_t second = 1'000'000'000, second_us = 1'000'000;
@@ -153,18 +153,43 @@ PBD_TEST(PbdSessionHealth, AStalledGameWithALivePeerStopsAfterTenSeconds)
 			.peer_heard_us = peer_heard_us,
 			.now_us = now_ns / 1000};
 	};
-	check(!stalled(at(110 * second - 1, 110 * second_us - 16'000)), "a game stopped for less than 10 s was ended");
-	check(stalled(at(110 * second, 110 * second_us - 16'000)), "a game stopped for 10 s with a live peer kept waiting");
-	check(stalled(at(110 * second, 110 * second_us + 5)), "input stamped just after the clock read did not count as heard");
-	auto facts = at(137 * second, 137 * second_us - 16'000);
+	check(!stalled(at(160 * second - 1, 160 * second_us - 16'000)), "a game stopped for less than 60 s was ended");
+	check(stalled(at(160 * second, 160 * second_us - 16'000)), "a game stopped for 60 s with a live peer kept waiting");
+	check(stalled(at(160 * second, 160 * second_us + 5)), "input stamped just after the clock read did not count as heard");
+	auto facts = at(187 * second, 187 * second_us - 16'000);
 	facts.idle = false;
 	check(!stalled(facts), "a wait inside the boundary call was ended by the stall watch instead of its own timeouts");
-	facts = at(137 * second, 137 * second_us - 16'000);
+	facts = at(187 * second, 187 * second_us - 16'000);
 	facts.battle = false;
 	check(!stalled(facts), "a load outside battle was ended as a stall");
-	facts = at(137 * second, 137 * second_us - 16'000);
+	facts = at(187 * second, 187 * second_us - 16'000);
 	facts.boundary_seen = false;
 	check(!stalled(facts), "a game that never reached its first boundary was ended as a stall");
+}
+
+PBD_TEST(PbdSessionHealth, FreshTrafficAfterSuspensionDoesNotProveAGameStall)
+{
+	using namespace pbd::session_health;
+	constexpr std::uint64_t second = 1'000'000'000, last = 100 * second;
+	const auto check_at = [&](quiet_clock& quiet, std::uint64_t now)
+	{
+		quiet.observe(false, false, false, now);
+		return stalled({.idle = true,
+			.battle = true,
+			.boundary_seen = true,
+			.quiet_from_ns = quiet.since(last),
+			.now_ns = now,
+			.peer_heard_us = now / 1000 - 1,
+			.now_us = now / 1000});
+	};
+	quiet_clock continuous, suspended;
+	check(!check_at(suspended, last));
+	for (unsigned i = 0; i <= 60; ++i)
+		check(check_at(continuous, last + i * second) == (i == 60));
+	// The receiver ran first after the whole process resumed. The owner has not run yet.
+	const auto resumed = last + 61 * second;
+	for (unsigned i = 0; i <= 60; ++i)
+		check(check_at(suspended, resumed + i * second) == (i == 60));
 }
 
 PBD_TEST(PbdSessionHealth, ASilentPeerIsLeftToTheSilenceWatch)
@@ -178,12 +203,12 @@ PBD_TEST(PbdSessionHealth, ASilentPeerIsLeftToTheSilenceWatch)
 			.held = false,
 			.boundary_seen = true,
 			.quiet_from_ns = 100 * second,
-			.now_ns = 120 * second,
+			.now_ns = 170 * second,
 			.peer_heard_us = peer_heard_us,
-			.now_us = 120 * second_us};
+			.now_us = 170 * second_us};
 	};
-	check(stalled(at(120 * second_us - peer_silence_us + 1)), "a peer heard inside the silence limit was treated as silent");
-	check(!stalled(at(120 * second_us - peer_silence_us)), "a peer silent for the receiver's limit was blamed on this game");
+	check(stalled(at(170 * second_us - peer_silence_us + 1)), "a peer heard inside the silence limit was treated as silent");
+	check(!stalled(at(170 * second_us - peer_silence_us)), "a peer outside the recent-input window was blamed on this game");
 	check(!stalled(at(105 * second_us)), "a long-silent peer was blamed on this game");
 	check(!stalled(at(0)), "a session without a fail-stop receiver, or a peer never heard, was ended as a stall");
 }
@@ -211,8 +236,8 @@ PBD_TEST(PbdSessionHealth, APausedOrParkedHoldIsNeverAStall)
 		check(!stalled(facts(quiet, 100 * second, 161 * second)), "a held game was ended as a stall");
 		// The hold ends at 161 s: the quiet time restarts there.
 		quiet.observe(false, false, false, 161 * second);
-		check(!stalled(facts(quiet, 100 * second, 170 * second)), "the quiet time before the hold counted toward a stall");
-		check(stalled(facts(quiet, 100 * second, 171 * second)), "a game stopped 10 s after its hold ended kept waiting");
+		check(!stalled(facts(quiet, 100 * second, 220 * second)), "the quiet time before the hold counted toward a stall");
+		check(stalled(facts(quiet, 100 * second, 221 * second)), "a game stopped 60 s after its hold ended kept waiting");
 	}
 }
 
@@ -239,4 +264,15 @@ PBD_TEST(PbdSessionHealth, FixedExtentAndChecksumSurviveSequenceGrowth)
 		allocated[header_bytes + length / 2] ^= 1;
 		check(expected != checksum(std::string_view(allocated.data() + header_bytes, length)), "a torn payload could refresh the heartbeat");
 	}
+}
+
+PBD_TEST(PbdSessionHealth, AQuietFriendCanResumeForAMinute)
+{
+	using namespace pbd::session_health;
+	constexpr std::uint64_t heard = 1'000'000;
+	check(!receiver_silent(heard, heard + 10'000'000));
+	check(!receiver_silent(heard, heard + 59'999'999));
+	check(receiver_silent(heard, heard + 60'000'000));
+	check(!receiver_silent(0, heard + 60'000'000));
+	check(!receiver_silent(heard + 1, heard));
 }

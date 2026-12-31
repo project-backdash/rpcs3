@@ -73,6 +73,9 @@ namespace pbd::actor_field
 	inline constexpr u32 contact_level = 0x150;
 	// u16, the guard the contact check reads, which the game derives from live_flags every frame.
 	inline constexpr u32 contact_guard = 0x152;
+	// u8, set by a move property part-way through a reaction and cleared when the next move starts: while it is set the
+	// game gives the fighter a guard on every frame its stick is held back or down.
+	inline constexpr u32 reaction_guard = 0x199;
 	// u8 each: the break the open throw escape asks for, whether the latched input matched it, and the break input the
 	// latch took.
 	inline constexpr u32 escape_wanted = 0x192, escape_matched = 0x193, escape_latch = 0x204;
@@ -87,6 +90,8 @@ namespace pbd::actor_field
 	inline constexpr u32 descriptor_deltas = 0x2b8;
 	// s16, how many of the eight words from 0xf8 on name a hit that the running move has made. The game stops at seven.
 	inline constexpr u32 hit_list_count = 0x17c, hit_list_last = 7;
+	// u8, set on accepted contact (0x17eb0), tested on the last active cursor before the whiff pulse (0x17d20).
+	inline constexpr u32 attack_contact = 0x188;
 	// u16, a countdown the per-frame state records.
 	inline constexpr u32 countdown = 0x2d6;
 	// u16, the input lock's count.
@@ -185,8 +190,6 @@ namespace pbd::moveset_field
 	inline constexpr u32 record_bytes = 0x50, record_result = 16;
 	inline constexpr u32 group_bytes = 12, group_result = 8;
 	inline constexpr u32 sample_bytes = 2;
-	// u16 each, the moves a fighter is put into by the hit and by the block a record describes.
-	inline constexpr u32 record_hit_move = 0x34, record_block_move = 0x48;
 	// The requirement lists (u16 id, u16 parameter), the cancels' extra words and the moves' properties, each with its
 	// count.
 	inline constexpr u32 requirements = 0x190, extras = 0x1c0, properties = 0x1c8;
@@ -222,8 +225,6 @@ namespace pbd::move_field
 	inline constexpr u32 flags = 0x0c, hit_level = 0x10;
 	// The move's first cancel.
 	inline constexpr u32 cancels = 0x14;
-	// The address of the group of records that says what its contact leads to.
-	inline constexpr u32 contact_group = 0x20;
 	// u16, the move's length in frames.
 	inline constexpr u32 length = 0x24;
 	// u16 each, the landing pair that splits launches from knockdowns.

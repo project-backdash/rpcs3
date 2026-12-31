@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <string>
 
 namespace pbd::stall_metrics
@@ -22,7 +23,6 @@ namespace pbd::stall_metrics
 		// Several megabytes, made by the first measured session that asks for the trace. requested() makes it before it answers
 		// yes, so whoever got that answer may use it.
 		std::unique_ptr<queue<>> records;
-		std::atomic<std::uint32_t> current_boundary{0};
 		struct cost
 		{
 			std::atomic<u64> calls{0}, elapsed_ns{0}, maximum_ns{0};
@@ -34,6 +34,12 @@ namespace pbd::stall_metrics
 				while (previous < elapsed && !maximum_ns.compare_exchange_weak(previous, elapsed, std::memory_order_relaxed))
 				{
 				}
+			}
+			void clear() noexcept
+			{
+				calls = 0;
+				elapsed_ns = 0;
+				maximum_ns = 0;
 			}
 			void append(std::string& text, const char* name, u64 at)
 			{
@@ -65,16 +71,19 @@ namespace pbd::stall_metrics
 			{
 				const auto* path = pbd::configuration::current().find("PBD_ORDINARY_OUTPUT");
 				const bool on = path && *path && pbd::session_mode::session_requested() && pbd::session_mode::measured();
+				producer_cost.clear();
 				if (on && records)
 					records->restart();
 				else if (on)
-					records = std::make_unique<queue<>>();
-				return on;
+					records.reset(new (std::nothrow) queue<>);
+				// Without the memory this game plays on unmeasured.
+				return on && records;
 			});
 	}
 	void boundary(std::uint32_t index) noexcept
 	{
-		current_boundary.store(index, std::memory_order_relaxed);
+		if (requested())
+			records->boundary(index);
 	}
 	void point(const char* site, std::uint32_t represented_boundary, std::uint64_t bytes, std::uint64_t detail) noexcept
 	{
@@ -101,7 +110,7 @@ namespace pbd::stall_metrics
 		value.site = site;
 		value.bytes = bytes;
 		value.detail = detail;
-		value.boundary = current_boundary.load(std::memory_order_relaxed);
+		value.boundary = records->boundary();
 #ifdef _WIN32
 		value.thread = pbd::host::metrics::current_thread_id();
 #endif
@@ -137,11 +146,14 @@ namespace pbd::stall_metrics
 		static std::unique_ptr<pbd::diagnostic_output> output;
 		static generation_flag opened;
 		static u64 next_cost_ns = 0;
+		[[maybe_unused]] static u64 next_resources_ns = 0;
 		try
 		{
 			opened.get(static_cast<u64>(Emu.GetEmulationIdentifier()), [&]
 				{
 					output.reset();
+					next_cost_ns = next_resources_ns = 0;
+					writer_cost.clear();
 					const auto directory = pbd::configuration::current().path("PBD_ORDINARY_OUTPUT");
 					const auto path = pbd::env::to_utf8(directory / "stall-metrics.csv");
 					output = std::make_unique<pbd::diagnostic_output>(path, fs::write_new + fs::isfile);
@@ -158,7 +170,6 @@ namespace pbd::stall_metrics
 				});
 			std::string text;
 #ifdef _WIN32
-			static std::uint64_t next_resources_ns = 0;
 			const auto at = steady_ns();
 			// The process snapshot is several requests to Wine's server process; under Wine only the clock anchor is written.
 			const bool process_facts = !pbd::host::wine();

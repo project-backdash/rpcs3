@@ -20,6 +20,26 @@ namespace pbd::replay_standby
 	inline constexpr std::string_view picture_schema = "pbd-replay-standby-picture-1";
 	bool requested() noexcept;
 	bool shared() noexcept;
+	enum class bind_choice
+	{
+		replay,
+		watch,
+		conflict,
+		read_failed
+	};
+
+	// The replay file was read first. If the watch appeared since then, check for a competing replay again.
+	template <typename Exists>
+	bind_choice shared_choice(bool replay_read, Exists exists)
+	{
+		std::error_code ec;
+		if (!exists("spectator-session.json", ec))
+			return ec ? bind_choice::read_failed : bind_choice::replay;
+		if (replay_read || exists(bind_file, ec))
+			return bind_choice::conflict;
+		return ec ? bind_choice::read_failed : bind_choice::watch;
+	}
+
 	struct bind_record
 	{
 		std::uint64_t generation = 0;
@@ -44,12 +64,14 @@ namespace pbd::replay_standby
 		bool published = false;
 		bool picture_published = false;
 		bool failure_told = false;
+		bool lost = false; // the binding could not be kept, so neither report comes
 		std::shared_ptr<report_writer> delivery;
 	};
 	// Written and polled by the input boundary's owner. Render/audio callbacks publish only atomic observations.
 	presentation_report& current_report();
+	std::shared_ptr<report_writer> start_reports();
 	bool bind_presentation(const std::filesystem::path& root, const bind_record& binding,
-		pbd::held_presentation::lifecycle& presentation = pbd::held_presentation::output());
+		pbd::held_presentation::lifecycle& presentation = pbd::held_presentation::output(), std::shared_ptr<report_writer> (*launch)() = start_reports);
 	// Queues the reports that are due; a thread of its own writes them. False once, when one could not be written: playback
 	// goes on.
 	bool playback_publish_presentation(pbd::held_presentation::lifecycle& presentation = pbd::held_presentation::output());

@@ -36,7 +36,15 @@ namespace pbd
 			unsigned expected = requested;
 			if (!phase.compare_exchange_strong(expected, writing, std::memory_order_acq_rel))
 				return;
-			value = capture();
+			try
+			{
+				value = capture();
+			}
+			catch (...)
+			{
+				phase.store(requested, std::memory_order_release);
+				return;
+			}
 			phase.store(ready, std::memory_order_release);
 		}
 		std::optional<T> take() noexcept

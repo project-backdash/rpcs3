@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/util/pbd_fnv1a.h"
 
@@ -84,14 +86,33 @@ namespace pbd::setup_digest
 		return out;
 	}
 
-	// The guard a segment digest difference ends the session with. Segment 0 (keyed 1) is the session start, which includes the
-	// setup parts above: there a difference means the two PCs' setups differ, and running the setup again is what fixes it.
+	// The first segment combines game state, save data and the effective code target in one word. A mismatch
+	// cannot tell us which part differed or whether running setup again would help.
+	constexpr std::optional<u32> start_state(u32 segment, const parts& setup, std::string_view target) noexcept
+	{
+		if (!setup.complete)
+			return {};
+		fnv1a32 digest{segment};
+		digest.add_word(setup.save);
+		digest.add_word(setup.record0);
+		digest.add_word(setup.record1);
+		fnv1a32 target_digest;
+		for (const char c : target)
+			target_digest.add_byte(static_cast<u8>(c));
+		digest.add_word(target_digest.value());
+		return digest.value();
+	}
+
+	inline constexpr const char* start_state_mismatch = "session_start_state_mismatch";
 	constexpr const char* segment_mismatch_guard(u32 key)
 	{
-		return key == 1 ? "session_setup_mismatch" : "session_segment_state_mismatch";
+		return key == 1 ? start_state_mismatch : "session_segment_state_mismatch";
 	}
 
 	inline constexpr const char* setup_refusal = "The two players' setups differ; both need to run the setup again.";
+
+	// What a player whose processor cannot run the shared code target reads instead: no setup changes that.
+	inline constexpr const char* processor_refusal = "This processor can't run PROJECT BACKDASH. It needs AVX2 and FMA3.";
 
 	// The guard a peer session ends with at its start when its own setup digest is incomplete, and what the player reads.
 	inline constexpr const char* setup_unreadable_guard = "session_setup_unreadable";

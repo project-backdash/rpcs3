@@ -44,13 +44,13 @@ namespace rsx::overlays::pbd_ui::notices
 				out.row = fontmgr::get(display_font, 13);
 				out.row_end = fontmgr::get(display_font, 16);
 			}
-			const bool barlow = bundled(label_font) && bundled(body_font);
-			if (barlow)
+			if (bundled(label_font))
 			{
 				out.caption = fontmgr::get(label_font, 11);
 				out.line = fontmgr::get(label_font, 14);
-				out.prompt = fontmgr::get(body_font, 13);
 			}
+			if (bundled(body_font))
+				out.prompt = fontmgr::get(body_font, 13);
 			for (font* f : {out.chrome, out.name, out.row, out.row_end, out.caption, out.line, out.prompt})
 			{
 				if (!f)
@@ -126,10 +126,15 @@ namespace rsx::overlays::pbd_ui::notices
 		if (!out)
 			return width;
 		const f32 left = place_x(x, width, a), base = baseline(f.chrome, centre, scale);
-		// The rim and the drop shadow.
-		out->text(f.chrome, rgb(0x000000, .85f), left, base + 2.f, text, scale, slant);
+		// Keep the same glyph positions for the shadow, rim and all eight colour bands.
+		const auto lead = text.find_first_not_of(U' ');
+		if (lead == std::u32string::npos)
+			return width;
+		const f32 indent = text_width(f.chrome, std::u32string_view(text).substr(0, lead)) * scale;
+		const auto verts = f.chrome->render_text(text.c_str() + lead);
+		out->text_quads(f.chrome, rgb(0x000000, .85f), left + indent, base + 2.f, verts, scale, slant);
 		for (const auto& [dx, dy] : {std::pair{-1.f, 0.f}, std::pair{1.f, 0.f}, std::pair{0.f, -1.f}, std::pair{0.f, 1.f}})
-			out->text(f.chrome, rgb(0x000000, .9f), left + dx, base + dy, text, scale, slant);
+			out->text_quads(f.chrome, rgb(0x000000, .9f), left + dx + indent, base + dy, verts, scale, slant);
 		// The gradient runs over the line box (1.1 em); eight bands over the letters.
 		static constexpr std::array<gradient_stop, 4> steel{{{0.f, 0xFFFFFF}, {.44f, 0xFFFFFF}, {.56f, 0xD9DDE3}, {1.f, 0x9AA3AD}}};
 		static constexpr std::array<gradient_stop, 5> warm{{{0.f, 0xFFF7D6}, {.36f, 0xFFE28E}, {.54f, 0xF2B844}, {.76f, 0xC98A22}, {1.f, 0x8F5F17}}};
@@ -141,7 +146,7 @@ namespace rsx::overlays::pbd_ui::notices
 		{
 			const f32 y0 = top + (bottom - top) * static_cast<f32>(i) / bands, y1 = top + (bottom - top) * static_cast<f32>(i + 1) / bands;
 			const f32 mid = (y0 + y1) / 2.f;
-			out->text_band(f.chrome, gradient_at(stops, (mid - box_top) / box_h), left, base, text, scale, slant, i ? y0 : -1e9f, i + 1 < bands ? y1 : 1e9f);
+			out->text_quads(f.chrome, gradient_at(stops, (mid - box_top) / box_h), left + indent, base, verts, scale, slant, i ? y0 : -1e9f, i + 1 < bands ? y1 : 1e9f);
 		}
 		return width;
 	}
@@ -180,11 +185,6 @@ namespace rsx::overlays::pbd_ui::notices
 		return width;
 	}
 
-	// A decoded picture that can be drawn, else null.
-	static const image_info* drawable(const std::unique_ptr<image_info>& image)
-	{
-		return image && image->w > 0 && image->h > 0 && image->get_data() ? image.get() : nullptr;
-	}
 	const image_info* picture(u32 id)
 	{
 		static std::mutex mutex;
@@ -368,7 +368,7 @@ namespace rsx::overlays::pbd_ui::notices
 	{
 		const auto& s = shades::get();
 		const auto& p = at::picture();
-		out.rect(layer::b_under, rgb(0x050203, shade), 0.f, 0.f, 1280.f, 720.f);
+		out.shade(layer::b_under, rgb(0x050203, shade));
 		out.image(layer::b_under, &s.top, white, p.left, 0.f, p.right, 220.f);
 		out.image(layer::b_under, &s.bottom, white, p.left, 610.f, p.right, 720.f);
 		const auto& side = deep ? s.left_deep : s.left;

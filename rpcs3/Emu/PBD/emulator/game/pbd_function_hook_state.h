@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/peer/pbd_peer_log.h"
 #include "Emu/PBD/core/session/pbd_session_policy.h"
 #include "Emu/PBD/core/session/pbd_stage_sync.h"
 #include "Emu/PBD/core/session/pbd_voice_health.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 
 LOG_CHANNEL(pbd_fn_log, "PBD fn probe");
@@ -21,6 +23,7 @@ LOG_CHANNEL(pbd_fn_log, "PBD fn probe");
 namespace pbd::fn_hook
 {
 	using hook_clock = std::chrono::steady_clock;
+	using supported_game::session_sites;
 	// Game code the probes in this module act at.
 	namespace game_code
 	{
@@ -43,7 +46,7 @@ namespace pbd::fn_hook
 		struct voice_leases
 		{
 			pbd::voice_health::monitor health; // Protected by lease_mutex; never restored with guest memory.
-			// Low bits count ALL active claims (including fail-open ones); high bit excludes claims during a restore.
+			// Low bits count active and waiting claims. The high bit excludes claims during a restore.
 			per_game<u32> activity, owner;
 			u32 foreign_active = 0;
 			u64 foreign_sequence = 0;
@@ -54,18 +57,25 @@ namespace pbd::fn_hook
 			};
 			claim_event foreign_last; // the newest claim or release that foreign_sequence counts
 		};
+		// Only the producers share this lock. The disk worker owns no voice or producer lock.
+		struct voice_trace_file
+		{
+			pbd::peer_log::buffered_file<pbd::diagnostics::file> file;
+			std::mutex mutex;
+			u64 sequence = 0;
+		};
 		// Voice leases are shared by guest claimers and checkpoint restores; they own only their own state.
 		struct voice_state : voice_leases
 		{
 			bool lock = false;
-			u64 timeout_us = 250000;
 			std::atomic<u64> claims{0}, contentions{0}, timeouts{0}, faults{0}, fail_stops{0}, restores{0}, restore_refused{0};
 			std::atomic<u64> restore_waits{0}, foreign_claim_rewound{0}, balance_errors{0};
 			// Short host-only bookkeeping sections; never held across guest code, sleeps, or restore writes.
 			std::mutex lease_mutex;
+			std::optional<voice_trace_file> trace;
 		};
 		voice_state& voice_runtime() noexcept;
-		void voice_actions(ppu_thread& ppu, u32 address);
+		bool voice_actions(ppu_thread& ppu, u32 address);
 
 		// Everything but stage_sync belongs to one game, and the next game starts it afresh.
 		struct random_state
@@ -165,6 +175,12 @@ namespace pbd::fn_hook
 				return m_report.compare_exchange_strong(expected, report_outcome::attempted);
 			}
 
+			// The next game of this process ends in a folder of its own and leaves its own report there.
+			void allow_next_report() noexcept
+			{
+				m_report.store(report_outcome::unattempted);
+			}
+
 			void finish_report(bool succeeded) noexcept
 			{
 				m_report.store(succeeded ? report_outcome::succeeded : report_outcome::failed);
@@ -216,6 +232,7 @@ namespace pbd::fn_hook
 				return {observed_sites, skippable, tag, early_flush_live};
 			}
 
+			bool hud_commit_only = false, hud_contact_only = false;
 			std::vector<u32> observed_sites; // compile time: probe only
 			std::vector<u32> skippable;      // compile time: probe + skip path
 			std::vector<u32> skip;           // run time: which skippable entries are skipped
@@ -225,7 +242,7 @@ namespace pbd::fn_hook
 			// Keeps the stage camera draw live when its mode is 2 or unreadable, since
 			// mode 2 writes cache keys the next live frame reads.
 			bool gate_stage_camera = false;
-			// The session policy's fight skips (replay_fight_skips), sorted: skipped in a re-executed tick only while the
+			// The session policy's fight skips (session_sites::fight_draws), sorted: skipped in a re-executed tick only while the
 			// scene and the pending update say a round is being fought; any other state, or an unreadable one, runs them.
 			std::vector<u32> fight_skips;
 			// The live early flush publishes PUT at the flip's label handshake before the guest waits for vblank.
@@ -246,6 +263,8 @@ namespace pbd::fn_hook
 		// What the hooks did since the process started, for write_report.
 		struct hook_record
 		{
+			// A game can stop after the loader has selected it but before any hook has been configured.
+			std::atomic<const config*> settings{nullptr};
 			probe_capture probe;
 			u64 skip_vetoed = 0; // by any gate
 			u64 gate_stage_skipped = 0, gate_stage_vetoed = 0;
@@ -283,9 +302,10 @@ namespace pbd::fn_hook
 		void sort_unique(std::vector<u32>& addresses);
 		extern std::vector<std::string> configuration_errors;
 		extern std::vector<std::pair<std::string, std::vector<u32>>> supplied_addresses;
-		void voice_enter(ppu_thread& ppu) noexcept;
+		bool voice_yield(ppu_thread& ppu) noexcept;
+		bool voice_enter(ppu_thread& ppu, bool (*yield)(ppu_thread&) noexcept = voice_yield) noexcept;
 		void voice_leave(ppu_thread& ppu) noexcept;
-		extern thread_local u32 voice_slot;
+		void configure_voice_trace() noexcept;
 		void trace_voice(ppu_thread& ppu, u32 address);
 
 		// For the reports: guest addresses as a JSON array of "0x..." strings, and a gate's counts of the verdicts 1 to 3.

@@ -77,6 +77,13 @@ namespace pbd::settings_menu
 			json_members out;
 			if ((m.strip_edited || m.current.online_strip != m.start.online_strip) && pbd::online_strip::known(m.current.online_strip))
 				out.push_back("\"practiceOnlineStrip\":" + pbd::json::quoted(m.current.online_strip));
+			const auto& indicators = m.current.indicators;
+			if (to_save(m, row::combo_counter))
+				out.push_back(std::string("\"comboCounter\":") + (indicators.combo ? "true" : "false"));
+			if (to_save(m, row::punish))
+				out.push_back(std::string("\"punish\":") + (indicators.punish ? "true" : "false"));
+			if (to_save(m, row::counter_hit))
+				out.push_back(std::string("\"counterHit\":") + (indicators.counter ? "true" : "false"));
 			if (!m.watch_view.empty())
 				out.push_back("\"watchView\":" + pbd::json::quoted(m.watch_view));
 			return out;
@@ -109,6 +116,8 @@ namespace pbd::settings_menu
 
 	run_kind this_run()
 	{
+		if (pbd::session_mode::match_standby() && held_presentation::output().watching())
+			return run_kind::spectating;
 		if (pbd::session_mode::has_peer_role() || pbd::session_mode::lobby_set() || pbd::session_mode::match_standby())
 			return run_kind::online_set;
 		if (pbd::session_mode::offline_play())
@@ -210,6 +219,18 @@ namespace pbd::settings_menu
 	{
 		const char* text = pbd::configuration::current().find("PBD_LAUNCHER_PID");
 		return text ? parse_launcher_process_id(text) : std::nullopt;
+	}
+
+	match_indicators::choices saved_indicators(std::string_view text)
+	{
+		const auto parsed = pbd::json::json_parser(text).parse();
+		const auto* game = parsed.value ? parsed.value->find("game") : nullptr;
+		const auto on = [&](std::string_view key)
+		{
+			const auto* value = game ? game->find(key) : nullptr;
+			return !value || value->kind != pbd::json::json_kind::boolean || value->truth;
+		};
+		return {on("comboCounter"), on("punish"), on("counterHit")};
 	}
 
 	std::string saved_online_strip(std::string_view text)

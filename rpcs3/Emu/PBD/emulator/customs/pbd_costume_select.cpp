@@ -1,3 +1,4 @@
+#include "Emu/PBD/core/match/pbd_select_timer.h"
 #include "Emu/PBD/emulator/customs/pbd_costume_select.h"
 
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
@@ -9,14 +10,6 @@ namespace pbd::costume_select
 	namespace
 	{
 		constexpr u16 reserved = pad_bits::face | l1 | r1 | start;
-
-		// Whether the side stands on the characters of a Practice or Versus select, where its confirm buttons name a costume.
-		bool picks_a_character(const hidden_selection::observation& seen)
-		{
-			const bool mode_has_row = seen.mode == supported_game::practice_mode || seen.mode == supported_game::versus_mode;
-			const bool select_rests = seen.scene == supported_game::scene::character_select && seen.subscene == supported_game::scene::nothing_pending;
-			return seen.verified && mode_has_row && select_rests && seen.grid_mode == game_address::fighter_grid && seen.state == select_timer::state_character;
-		}
 	} // namespace
 
 	bool confirm_release::holds(u16 raw) noexcept
@@ -38,12 +31,13 @@ namespace pbd::costume_select
 				out.push_back({custom_look::look{row}, plan->confirm, {}});
 		if (out.empty())
 			return out;
-		for (u32 slot = 0; slot < std::min<std::size_t>(customs.size(), custom_slots); ++slot)
+		for (u32 at = 0; at < std::min<std::size_t>(customs.size(), 2 * custom_slots); ++at)
 		{
-			if (!customs[slot])
+			if (!customs[at])
 				continue;
-			const auto normal = custom_look::normalise(*customs[slot]);
-			const auto plan = hidden_selection::resolve(tables, customs[slot]->row);
+			const u32 slot = at % custom_slots;
+			const auto normal = custom_look::normalise(*customs[at]);
+			const auto plan = hidden_selection::resolve(tables, customs[at]->row);
 			const auto* entry = normal ? custom_look::catalogue_row(normal->row) : nullptr;
 			if (entry && entry->dressable && plan && plan->character == fighter)
 				out.push_back({*normal, plan->confirm, slot});
@@ -61,19 +55,38 @@ namespace pbd::costume_select
 		return {picked.confirm, picked, false};
 	}
 
+	// Whether the side stands on the characters of a Practice or Versus select, where its confirm buttons name a costume.
+	bool row::selecting(const hidden_selection::observation& seen, u16 raw)
+	{
+		const bool mode_has_row = seen.mode == supported_game::practice_mode || seen.mode == supported_game::versus_mode;
+		const bool select_rests = seen.scene == supported_game::scene::character_select && seen.subscene == supported_game::scene::nothing_pending;
+		if (seen.verified && mode_has_row && select_rests && seen.grid_mode == game_address::fighter_grid && seen.state == select_timer::state_character)
+			return true;
+		m_held = raw;
+		m_open = m_release = false;
+		m_cards.clear();
+		m_committed.reset();
+		m_fighter = ~u32{0};
+		return false;
+	}
+
 	result row::step(const hidden_selection::tables& tables, const hidden_selection::observation& seen, u16 raw,
 		std::span<const std::optional<custom_look::look>> customs, bool expired)
 	{
+		return sample(seen, raw, expired, [&]
+			{
+				return &tables;
+			},
+			[&]
+			{
+				return customs;
+			});
+	}
+
+	result row::pick(const hidden_selection::observation& seen, u16 raw, bool expired)
+	{
 		const u16 pressed = raw & ~m_held;
 		m_held = raw;
-		if (!picks_a_character(seen))
-		{
-			m_open = m_release = false;
-			m_cards.clear();
-			m_committed.reset();
-			m_fighter = ~u32{0};
-			return {};
-		}
 		if (seen.base_character != m_fighter)
 			m_committed.reset();
 		// A timeout may wait for a confirmation already in flight. Every retry keeps the same highlighted costume.
@@ -88,7 +101,6 @@ namespace pbd::costume_select
 		{
 			m_open = false;
 			m_fighter = seen.base_character;
-			m_cards = cards(tables, m_fighter, customs);
 			m_focus = 0;
 		}
 		if (m_cards.empty())

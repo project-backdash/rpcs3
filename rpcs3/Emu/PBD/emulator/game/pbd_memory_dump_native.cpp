@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "pbd_memory_dump_native.h"
 #include "Emu/Memory/vm.h"
 
@@ -30,7 +31,7 @@ namespace pbd::memory_dump
 		file_sink sink{out};
 		const auto read = [](u32 address, std::span<u8, page_size> page)
 		{
-			return vm::check_addr(address, vm::page_readable) && vm::try_access(address, page.data(), page_size, false);
+			return vm::check_addr(address, vm::page_readable) && pbd::guest_memory::access(address, page.data(), page_size, false);
 		};
 		return write(ranges, read, sink);
 	}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Emu/PBD/core/display/pbd_control_bar.h"
+#include "Emu/PBD/core/display/pbd_live_stats.h"
 #include "Emu/PBD/core/display/pbd_settings_model.h"
 #include "Emu/PBD/core/display/pbd_settings_run.h"
 
@@ -57,6 +58,15 @@ namespace pbd::settings_menu
 		std::vector<prompt> prompts;
 	};
 	view make_view(const model& m, const controller& c, run_kind run);
+
+	// The link can change without any input or change to the menu revision.
+	struct connection_line
+	{
+		std::string text;
+		std::uint32_t bars = 0;
+		bool operator==(const connection_line&) const = default;
+	};
+	connection_line connection(const view& menu, const live_stats::snapshot& stats);
 
 	// The window publishes a view when something moved; the overlay draws the last one on the render thread.
 	void publish(view value);

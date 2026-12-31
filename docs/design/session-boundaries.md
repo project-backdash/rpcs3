@@ -1,5 +1,7 @@
 # Session boundaries
 
+What ends a session, and why, is listed in [session-ends.md](session-ends.md).
+
 ## Setup checkpoints
 
 Source: `rpcs3/Emu/PBD/core/session/pbd_setup_capture.h`.
@@ -25,8 +27,8 @@ Some controls act on one PC only, and would stop or change one side of a match. 
   toggles (`session_ignores_shortcut()` in `rpcs3/rpcs3qt/pbd_game_window.cpp`)
 - the PS button's Home Menu, and the pause when the window loses focus
 
-The question they ask is `session_mode::active()`: whether `PBD_SESSION` was exactly `1` when it was first asked. The switch
-`PBD_SESSION_POLICY=direct-v1` starts a session as well, but does not answer this question; the launcher sets both.
+`session_mode::active()` tests for `PBD_SESSION=1` in the current environment snapshot.
+`PBD_SESSION_POLICY=direct-v1` also starts a session but does not set this flag.
 
 ## Prediction depth
 

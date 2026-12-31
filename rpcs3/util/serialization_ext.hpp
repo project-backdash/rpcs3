@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-14 to 2026-12-28.
 #pragma once
 
 #include "util/serialization.hpp"
@@ -71,6 +72,7 @@ struct compressed_serialization_file_handler : utils::serialization_file_handler
 	{
 	}
 
+	~compressed_serialization_file_handler() override;
 	compressed_serialization_file_handler(const compressed_serialization_file_handler&) = delete;
 	compressed_serialization_file_handler& operator=(const compressed_serialization_file_handler&) = delete;
 
@@ -166,6 +168,8 @@ private:
 	bool m_write_inited = false;
 	bool m_read_inited = false;
 	atomic_t<bool> m_errored = false;
+	// Only the file writer touches this until it joins. Compressors must still drain their inputs.
+	bool m_write_failed = false;
 
 	usz m_input_buffer_index = 0;
 	atomic_t<usz> m_output_buffer_index = 0;

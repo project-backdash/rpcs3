@@ -9,6 +9,12 @@ namespace pbd::live_stats
 {
 	namespace
 	{
+		// The publisher saturates long samples at UINT32_MAX. Round in a wider type so they cannot wrap to zero.
+		constexpr std::uint32_t rounded_ms(std::uint32_t us) noexcept
+		{
+			return static_cast<std::uint32_t>((std::uint64_t{us} + 500) / 1000);
+		}
+
 		template <typename Char>
 		std::string_view short_ascii(const Char* value, std::array<char, 8>& buffer) noexcept
 		{
@@ -100,7 +106,7 @@ namespace pbd::live_stats
 			return 1;
 		if (!s.rtt_samples)
 			return 0; // no measurement yet: all bars dim
-		return net_bars((s.rtt_avg_us + 500) / 1000, (s.rtt_jitter_us + 500) / 1000, s.loss_permille);
+		return net_bars(rounded_ms(s.rtt_avg_us), rounded_ms(s.rtt_jitter_us), s.loss_permille);
 	}
 
 	leave_hold::reading leave_hold::read(std::uint16_t pad, std::chrono::steady_clock::time_point now) noexcept
@@ -118,6 +124,28 @@ namespace pbd::live_stats
 		return {true, done ? leave_hold_total_ms : static_cast<std::uint32_t>(held.count()), done};
 	}
 
+	leave_hold::reading leave_hold::read(std::span<const std::uint16_t> pads, std::chrono::steady_clock::time_point now) noexcept
+	{
+		constexpr std::uint16_t chord = pad_bits::select | pad_bits::start;
+		const auto holds = [&](std::size_t device)
+		{
+			return device < pads.size() && (pads[device] & chord) == chord;
+		};
+		if (!holds(m_device))
+		{
+			m_from.reset();
+			m_device = 0;
+			while (m_device < pads.size() && !holds(m_device))
+				++m_device;
+		}
+		if (holds(m_device))
+			return read(pads[m_device], now);
+		std::uint16_t any = 0;
+		for (const auto pad : pads)
+			any |= pad;
+		return read(static_cast<std::uint16_t>(any & ~pad_bits::start), now);
+	}
+
 	std::string delay_text(const snapshot& s)
 	{
 		std::string value = "Delay " + std::to_string(s.input_delay) + "f";
@@ -133,7 +161,7 @@ namespace pbd::live_stats
 
 	std::string net_text(const snapshot& s)
 	{
-		const auto rtt = s.rtt_samples ? std::to_string((s.rtt_avg_us + 500) / 1000) + " ms" : std::string("-- ms");
+		const auto rtt = s.rtt_samples ? std::to_string(rounded_ms(s.rtt_avg_us)) + " ms" : std::string("-- ms");
 		return rtt + "  \xC2\xB7  " + delay_text(s) + "  \xC2\xB7  Rollback " + std::to_string(s.depth_recent) + "f" +
 		       (s.game_slow ? "  \xC2\xB7  Game slow" : "");
 	}

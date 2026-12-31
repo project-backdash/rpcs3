@@ -43,6 +43,7 @@ namespace pbd::controllers::settings
 		{
 			entry.mapped = true;
 			entry.mapping = for_player(entry.id, entry.id == player1 ? 0 : 1);
+			entry.first_default = saved.contains(entry.id) ? std::nullopt : std::optional{first};
 		}
 		return {true, std::move(current), std::move(devices)};
 	}
@@ -111,10 +112,30 @@ namespace pbd::controllers::settings
 		return result;
 	}
 
+	layout seated_layout(std::string_view id, unsigned side)
+	{
+		std::lock_guard lock(detail::shared.mutex);
+		for (const auto& entry : detail::shared.current.devices)
+			if (entry.id == id && entry.mapped)
+				return entry.seated(side);
+		return values{}.mapping;
+	}
+
 	std::uint64_t current_revision()
 	{
 		std::lock_guard lock(detail::shared.mutex);
 		return detail::shared.revision;
+	}
+
+	// An edited controller shows its new layout at once; the backend may publish its own list a moment later.
+	void show_edit(std::vector<device>& devices, const values& edit)
+	{
+		for (auto& entry : devices)
+			if (entry.id == edit.device && entry.mapped)
+			{
+				entry.mapping = edit.mapping;
+				entry.first_default.reset();
+			}
 	}
 
 	void publish(values value, std::vector<device> devices, std::uint64_t seen)
@@ -126,6 +147,9 @@ namespace pbd::controllers::settings
 			apply_mapping(value);
 			detail::shared.current.current = std::move(value);
 		}
+		for (const auto& pending : detail::shared.requested)
+			if (pending.revision > seen)
+				show_edit(devices, pending.value);
 		detail::shared.current.available = true;
 		detail::shared.current.devices = std::move(devices);
 	}
@@ -148,6 +172,7 @@ namespace pbd::controllers::settings
 			});
 		detail::shared.requested.push_back({value, ++detail::shared.revision});
 		detail::shared.current.current = value;
+		show_edit(detail::shared.current.devices, value);
 		apply_mapping(value);
 		return true;
 	}

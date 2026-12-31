@@ -1,6 +1,6 @@
 #include "Emu/PBD/core/rollback/pbd_checkpoint_write_plan.h"
 
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/rollback/pbd_rewind_ranges.h"
 
 namespace pbd::checkpoint_memory
 {

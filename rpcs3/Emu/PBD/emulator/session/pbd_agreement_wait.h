@@ -25,16 +25,20 @@ namespace pbd::session_runtime
 
 		segment_agreement& agreement;
 		const u32 announce; // the boundary that this PC's datagrams name meanwhile
-		const session_clock::time_point from = session_clock::now();
+		const session_clock::time_point from;
+		const agreement_clock now;
 		const u64 pause_credit = agreement.peer().pause_credit();
-		session_clock::time_point last_send = from;
+		// The load may have started long before this boundary's first send.
+		session_clock::time_point last_send = now();
 		// "Waiting for <name>'s game to load..." until the other PC arrives, with Leave after 30 s.
 		session_wait_modal modal{agreement.lobby().session_wait_leave()};
 		ending ended = ending::none;
-		// Until close(): every step here works on the state of this PC and of the link, none on guest memory.
+		// The wait works on host state. Reacquire the share for any outstanding local read and again at close().
 		std::optional<memory_wait> away{std::in_place, agreement.ppu};
 
-		agreement_wait(segment_agreement& view, u32 boundary) : agreement(view), announce(boundary)
+		agreement_wait(segment_agreement& view, u32 boundary, session_clock::time_point start = session_clock::now(),
+			agreement_clock clock_now = session_clock::now)
+			: agreement(view), announce(boundary), from(start), now(clock_now)
 		{
 			send();
 		}
@@ -65,17 +69,27 @@ namespace pbd::session_runtime
 		}
 		void resend()
 		{
-			if (session_clock::now() - last_send <= std::chrono::milliseconds(10))
+			if (now() - last_send <= std::chrono::milliseconds(10))
 				return;
 			send();
-			last_send = session_clock::now();
+			last_send = now();
 		}
-		bool expired(u64 seconds, const char* guard)
+		// The packet that settles the wait may be behind the last poll's batch. Check the queue once,
+		// then let the ordinary readiness and validation rules decide before committing the timeout.
+		template <typename Ready>
+		bool expired(pbd::peer_recovery::wait_limit limit, const char* guard, Ready ready, u32 gate_segment = 0)
 		{
-			if (!agreement.peer().wait_expired(from, seconds, pause_credit))
+			const char* timeout = agreement.peer().wait_timeout(from, limit, pause_credit, guard, session_us(now()));
+			if (!timeout)
 				return false;
-			if (!agreement.match.peer.fault)
-				agreement.match.peer.fault = guard;
+			auto& fault = agreement.match.peer.fault;
+			if (fault)
+				return true;
+			agreement.peer().poll_before_timeout(announce, gate_segment);
+			if (fault || ready())
+				return true;
+			if (!fault) // The scene check can itself reject the announcement.
+				fault = timeout;
 			return true;
 		}
 		bool end(ending why)
@@ -85,6 +99,6 @@ namespace pbd::session_runtime
 		}
 
 		// Ends the session for what ended the wait. False when the other PC arrived or a guard failed, which the caller names.
-		bool close(const std::string& place, u32 boundary);
+		bool close(const char* place, u32 segment, u32 boundary);
 	};
 } // namespace pbd::session_runtime

@@ -38,7 +38,8 @@ namespace rsx
 			static const pbd_ui::fonts type = pbd_ui::preload_fonts();
 			const auto legend = pbd::clips::hud::legend_for(pbd::clips::hud::load(), pbd::controllers::read_display());
 			pbd_ui::layer out;
-			pbd_ui::clip_toast(out, pbd_ui::atlas_ref::pick(m_output_scale, pbd_xbox_glyphs()), type, toast, legend, at);
+			out.fit_across(pbd::overlay_canvas::toast_line);
+			pbd_ui::clip_toast(out, pbd_ui::atlas_ref::pick(m_output_scale * pbd_ui::fitted_scale(), pbd_xbox_glyphs()), type, toast, legend, at);
 			out.flush(m_compiled);
 		}
 

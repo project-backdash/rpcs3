@@ -1,6 +1,6 @@
 #include "pbd_test.h"
 
-#include "Emu/PBD/core/input/pbd_controller_display.h"
+#include "Emu/PBD/platform/display/pbd_controller_glyphs.h"
 
 #include <array>
 #include <cstdint>
@@ -9,6 +9,18 @@
 
 using namespace pbd::controllers;
 using pbd::test::check;
+
+PBD_TEST(PbdControllerPrompts, AnUnknownDirectionDoesNotNameRight)
+{
+	pbd::controllers::display d{};
+	d.active = true;
+	d.family = "xbox";
+	d.bindings[pbd::controllers::right] = "cross";
+	check(prompt_tokens("dpad:x", d) == std::vector<std::string>{"dpad:x"});
+	d.family = "keyboard";
+	d.keys[pbd::controllers::right] = "R";
+	check(glyph_label("dpad:x", d).empty());
+}
 
 PBD_TEST(PbdControllerPrompts, AButtonIsNamedAsOnTheControllerInUse)
 {
@@ -155,4 +167,56 @@ PBD_TEST(PbdControllerPrompts, AttacksSitOnTheFaceButtonsPressed)
 	pad.family = "playstation";
 	pad.active = false;
 	check(!attack_face_positions(pad), "no controller, no face buttons");
+}
+
+namespace
+{
+	struct restore_display
+	{
+		display old = read_display();
+		~restore_display()
+		{
+			publish(std::move(old));
+		}
+	};
+} // namespace
+
+PBD_TEST(PbdControllerPrompts, ReplayCanReadTheActiveFlagWithoutCopyingPromptText)
+{
+	restore_display saved;
+	for (bool active : {true, false})
+	{
+		publish(device_display(std::string(256, 'a'), active));
+		check(display_active() == active);
+	}
+}
+
+PBD_TEST(PbdControllerPrompts, AStationaryCostumePanelCanObserveAPadChange)
+{
+	restore_display saved;
+	auto owner = device_display("pad", true);
+	publish(owner);
+	const auto before = display_revision();
+	publish(owner);
+	check(display_revision() == before);
+	owner.family = "xbox";
+	publish(owner);
+	check(display_revision() == before + 1 && read_display().family == "xbox");
+}
+
+PBD_TEST(PbdControllerPrompts, AControllerChangeWaitsForTheNextPracticeFrame)
+{
+	restore_display saved;
+	publish(device_display("first", true));
+	const auto frame = read_display();
+	auto next = device_display("second", true);
+	next.family = "xbox";
+	const auto family = [](const display& pad)
+	{
+		return pad.family;
+	};
+	const auto prompts = with_display(&frame, family);
+	publish(std::move(next));
+	check(prompts == "playstation" && with_display(&frame, family) == prompts);
+	check(with_display(nullptr, family) == "xbox");
 }

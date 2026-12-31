@@ -1,8 +1,16 @@
 #include "peer_match_fixture.h"
+#include "pbd_test_directory.h"
+#include "Emu/PBD/emulator/rollback/pbd_combat_history.h"
+#include "Emu/PBD/emulator/game/pbd_function_hook_game.h"
+#include "Emu/PBD/emulator/rollback/pbd_match_observation.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_boundary_steps.h"
 #include "Emu/PBD/emulator/rollback/pbd_checkpoint_memory.h"
 #include "Emu/PBD/emulator/rollback/pbd_correction_steps.h"
 #include "Emu/PBD/emulator/rollback/pbd_rollback_tick_dispatch.h"
+#include "Emu/PBD/emulator/rollback/pbd_tick_recorder.h"
+#include "Emu/PBD/emulator/session/pbd_segment_agreement.h"
+#include "Emu/PBD/emulator/session/pbd_memory_wait.h"
+#include "Emu/PBD/core/game/pbd_actor_layout.h"
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
 
@@ -12,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 using namespace pbd;
 using namespace pbd::session_runtime;
@@ -20,6 +29,305 @@ using pbd::test::no_kernel_objects;
 using pbd::test::peer_match_fixture;
 using pbd::test::round_call_memory;
 using pbd::test::running_ppu;
+
+PBD_TEST(PbdPeerState, MissingReadbackDetailsCannotChangeStrictVerification)
+{
+	checkpoint_memory_writer writer;
+	const std::vector<u32> pages{0x1000};
+	writer.build(pages, {{0x1002, 0x1003}});
+	std::vector<u8> before(4096), after(4096);
+	after[0] = after[2] = after[3] = 1;
+	for (const bool listing : {false, true})
+	{
+		checkpoint_restore_result result;
+		check(result.matches());
+		result.readback_spans = writer.byte_differences(pages, before, after, result.readback_diff, result.readback_excluded, listing);
+		check(result.readback_diff == 2 && result.readback_excluded == 1 && !result.matches());
+		check(result.readback_spans == (listing ? "[4096,1],[4099,1]" : ""));
+		result.readback_diff = 0;
+		result.readback_ok = false;
+		check(!result.matches());
+	}
+}
+
+PBD_TEST(PbdPeerState, BarrierStartAndBothObserversUseOnePhasePerPass)
+{
+	round_call_memory memory;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	engine.session.start_skip = true;
+	const std::array<be_t<u32>, 2> scene{supported_game::scene::round_play, supported_game::scene::nothing_pending};
+	vm::write32(round_call_memory::scene, scene[0]);
+	vm::write32(round_call_memory::scene + 4, scene[1]);
+	vm::write32(round_call_memory::pending, supported_game::battle_phase::fight);
+	auto call = session.make_boundary();
+	check(!call.segments().barrier(call.match_view));
+	// Any second transfer at Start or in the observers would see a different word.
+	vm::write32(round_call_memory::pending, supported_game::battle_phase::round_call);
+	tick_dispatch tick{call, 0, engine.rows.claim_sample(0)};
+	check(!tick.verify_boundary_scene(true, scene, false));
+	check(tick.row.start_phase.verified && tick.row.start_phase.pending == supported_game::battle_phase::fight);
+	match_observation observation{tick.this_tick(), session.playback(), session.practice(), scene, tick.match_view};
+	check(observation.match_view.pending_phase() == supported_game::battle_phase::fight);
+	check(observation.match_view.pending_phase() == supported_game::battle_phase::fight);
+	// A wait can also let a guest writer through before this callback returns.
+	tick.ppu.state += cpu_flag::wait;
+	{
+		const memory_wait away{tick.ppu};
+	}
+	check(observation.match_view.pending_phase() == supported_game::battle_phase::round_call);
+	// A restored pass at the very same index has no live barrier or earlier phase.
+	tick_dispatch again{session.make_boundary(), 0, engine.rows.claim_sample(0)};
+	check(!again.verify_boundary_scene(true, scene, false));
+	check(again.row.start_phase.verified && again.row.start_phase.pending == supported_game::battle_phase::round_call);
+}
+
+PBD_TEST(PbdPeerState, LobbyAndRecorderShareOnlyAVerifiedScoreUntilTheNextPass)
+{
+	round_call_memory memory;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	auto& recording = session.playback().match_replay;
+	recording.requested = recording.attempted = recording.context = true;
+	engine.rows.extend(true);
+	check(recording.lifecycle.begin(1, 0, 123, 3, true).refused == match_recording::refusal::none);
+	lobby_set::clean_start start{123, engine.generation, std::string(64, 'b'), "NPUB30009", true};
+	check(session.match().lobby.set->begin(0, 123, std::move(start)));
+	const std::array<be_t<u32>, 2> scene{supported_game::scene::round_play, supported_game::scene::nothing_pending};
+	vm::write32(round_call_memory::pending, supported_game::battle_phase::fight);
+	for (u32 side = 0; side < 2; ++side)
+		vm::write32(game_address::actor_pointers[side], game_address::actor(side));
+	const auto left = game_address::actor(0) + actor_field::result;
+	const auto right = game_address::actor(1) + actor_field::result;
+	for (const u16 score : std::array<u16, 3>{1, 2, 6})
+	{
+		tick_dispatch tick{session.make_boundary(), 0, engine.rows.claim_sample(0)};
+		match_observation seen{tick.this_tick(), session.playback(), session.practice(), scene, tick.match_view};
+		vm::write16(left, score);
+		vm::write16(right, 1);
+		check(!seen.observe_set());
+		// An unreadable or invalid pair cannot prevent a later verified observation.
+		vm::write16(left, 3);
+		vm::write16(right, 2);
+		seen.observe_recording();
+		check(!recording.refused && engine.rows.match_replay_observed[0]);
+		const auto& recorded = engine.rows.match_replay_observations[0];
+		check(recorded.result_verified && recorded.score_left == (score == 6 ? 3u : u32{score}) && recorded.score_right == (score == 6 ? 2u : 1u));
+		tick.ppu.state += cpu_flag::wait;
+		{
+			const memory_wait away{tick.ppu};
+			vm::write16(left, 0);
+		}
+		match_recording::observation after_wait{};
+		tick.match_view.read_score(after_wait);
+		check(after_wait.result_verified && after_wait.score_left == 0 && after_wait.score_right == 2);
+	}
+}
+
+PBD_TEST(PbdPeerState, OnlyReadableStageControllersCanDisagreeWithTheOtherGame)
+{
+	round_call_memory memory;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	struct restore
+	{
+		std::vector<u32> saved = std::exchange(fn_hook::stage_controllers, {});
+		~restore()
+		{
+			fn_hook::stage_controllers = std::move(saved);
+		}
+	} controllers;
+	auto& engine = session.engine();
+	auto& peer = session.match().peer;
+	const auto path = test.directory / "stage.jsonl";
+	check(peer.file.open(pbd::env::to_utf8(path)));
+	tick_dispatch tick{session.make_boundary(), 0, engine.rows.claim_sample(0)};
+	match_observation observation{tick.this_tick(), session.playback(), session.practice(), {}, tick.match_view};
+	auto& digests = engine.session.digests;
+	engine.session.matches = 1;
+	digests.receive({.stage_match = 1, .stage = 41});
+	fn_hook::stage_controllers = {0x10080000, 0x104c0000};
+	observation.record_stage_digest();
+	check(fn_hook::stage_controllers.empty() && !peer.fault && !digests.stage.compared() && !digests.message().stage_match);
+	engine.session.matches = 2;
+	fn_hook::running.controllers_incomplete = true;
+	observation.record_stage_digest();
+	check(!fn_hook::running.controllers_incomplete && !digests.message().stage_match && !peer.fault);
+	digests.receive({.stage_match = 2, .stage = 42});
+	fn_hook::stage_controllers = {0x10080000};
+	vm::write32(0x10080048, 31);
+	observation.record_stage_digest();
+	check(digests.stage.compared() && digests.message().stage_match == 2 && digests.stage.differs());
+	check(peer.fault && std::string_view(peer.fault) == "session_stage_mismatch");
+	peer.file.drain();
+	std::ifstream input(path, std::ios::binary);
+	std::string line;
+	check(std::getline(input, line) && line.find(R"("controllers":2,"complete":false)") != std::string::npos);
+	check(std::getline(input, line) && line.find(R"("controllers":0,"complete":false)") != std::string::npos);
+	check(std::getline(input, line) && line.find(R"("controllers":1,"complete":true)") != std::string::npos);
+}
+
+PBD_TEST(PbdPeerState, SelectCanStartBeforeTheFirstReadableInputCount)
+{
+	round_call_memory memory;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	vm::write32(supported_game::scene_address, supported_game::scene::character_select);
+	vm::write32(game_address::battle_consumer_counter, 31);
+	check_start_observations(engine, "players");
+	check(engine.start.battle_counter == 31 && engine.carried.consumer_unread);
+	memory.add_block(counter_address & ~0xffffu);
+	vm::write32(counter_address, 19);
+	session.owner->lr = supported_game::boundary_lr;
+	session.owner->gpr[1] = 0x210;
+	bool reset = false;
+	tick_dispatch tick{session.make_boundary(), 0, engine.rows.claim_sample(0)};
+	check(!tick.read_boundary_input(false, reset) && tick.row.before_read && !reset);
+	check(!engine.carried.consumer_unread && tick.row.before_counter == 19 && engine.carried.consumer_offset == 19);
+}
+
+PBD_TEST(PbdPeerState, OnlyFixedStartsAndStrictOfflineUpdatesRequireAnExactCount)
+{
+	round_call_memory memory;
+	memory.add_block(counter_address & ~0xffffu);
+	vm::write32(counter_address, 52);
+	const auto verify = [](bool peer, bool live_session, bool soft, u32 index, bool required)
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& engine = session.engine();
+		engine.session.enabled = live_session;
+		session.match().peer.enabled = peer;
+		session.owner->lr = supported_game::boundary_lr;
+		session.owner->gpr[1] = 0x210;
+		tick_dispatch tick{session.make_boundary(), index, engine.rows.claim_sample(index)};
+		bool reset = false;
+		check(tick.read_boundary_input(soft, reset) == required);
+		const char* report = required ? tick.row.failure : tick.row.soft;
+		check(report && std::string_view(report) == "entry_consumer_mismatch");
+		check(required || (reset && engine.start.input_counter + index + static_cast<u32>(engine.carried.consumer_offset) == 52));
+	};
+	verify(true, true, false, 0, false);
+	verify(true, false, false, 0, true);
+	verify(true, false, false, 1, false);
+	verify(false, false, false, 1, true);
+	verify(false, false, true, 1, false);
+}
+
+PBD_TEST(PbdPeerState, AnUnreadCountNeverExcusesAnUnknownCaller)
+{
+	round_call_memory memory;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	session.owner->lr = 0;
+	session.owner->gpr[1] = 0x210;
+	tick_dispatch tick{session.make_boundary(), 0, session.engine().rows.claim_sample(0)};
+	bool reset = false;
+	check(tick.read_boundary_input(false, reset) && tick.row.counter_gap);
+	check(tick.row.failure && std::string_view(tick.row.failure) == "entry_caller_or_stack_mismatch");
+}
+
+PBD_TEST(PbdPeerState, MissingInputCountsRebaseWithoutSkippingTheInputGuards)
+{
+	round_call_memory memory;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	session.owner->lr = supported_game::boundary_lr;
+	session.owner->gpr[1] = 0x210;
+	auto& row = engine.rows.claim_sample(0);
+	tick_dispatch tick{session.make_boundary(), 0, row};
+	bool reset = false;
+	check(!tick.read_boundary_input(false, reset) && !row.before_read && !reset);
+	tick_input load{tick.this_tick(), input_load_pc, session.playback(), session.practice(), session.spectator()};
+	tick_input post{tick.this_tick(), tick_complete_pc, session.playback(), session.practice(), session.spectator()};
+	check(!load.read_input_counter(false) && !post.read_input_counter(false));
+	check(row.counter_gap && !row.after_counter && engine.carried.consumer_unread && engine.active.load());
+	memory.add_block(counter_address & ~0xffffu);
+	vm::write32(counter_address, 23);
+	auto& next = engine.rows.claim_sample(1);
+	tick_dispatch again{session.make_boundary(), 1, next};
+	check(!again.read_boundary_input(false, reset) && next.before_read && next.before_counter == 23 && !reset);
+	check(!engine.carried.consumer_unread && !next.soft && engine.start.input_counter + 1 + static_cast<u32>(engine.carried.consumer_offset) == 23);
+
+	// A missing counter does not excuse a word that the game did not apply.
+	session.owner->gpr[25] = 0;
+	check(load.verify_input(0, row.ports[0], 0x10));
+	check(row.failure && std::string_view(row.failure) == "native_raw_held_or_rising_mismatch");
+}
+
+PBD_TEST(PbdPeerState, AZeroFirstSeenAtCompletionDoesNotInventAWrappedEntry)
+{
+	round_call_memory memory;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	engine.start.input_counter = 45;
+	session.owner->lr = supported_game::boundary_lr;
+	session.owner->gpr[1] = 0x210;
+	tick_dispatch tick{session.make_boundary(), 0, engine.rows.claim_sample(0)};
+	bool reset = false;
+	check(!tick.read_boundary_input(false, reset) && !tick.row.before_read);
+	memory.add_block(counter_address & ~0xffffu);
+	vm::write32(counter_address, 0);
+	tick_input post{tick.this_tick(), tick_complete_pc, session.playback(), session.practice(), session.spectator()};
+	check(!post.read_input_counter(false) && tick.row.after_counter && tick.row.before_counter == 45 && !tick.row.before_read);
+	check(!engine.carried.consumer_unread && engine.start.input_counter + 1 + static_cast<u32>(engine.carried.consumer_offset) == 0);
+}
+
+PBD_TEST(PbdPeerState, AResetDuringInputDoesNotRewriteTheMeasuredEntry)
+{
+	for (const bool gap : {false, true})
+	{
+		round_call_memory memory;
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		auto& engine = session.engine();
+		engine.round_lifecycle = true;
+		auto& row = engine.rows.claim_sample(0);
+		row.before_read = true;
+		row.before_counter = 123;
+		tick_dispatch tick{session.make_boundary(), 0, row};
+		tick_input load{tick.this_tick(), input_load_pc, session.playback(), session.practice(), session.spectator()};
+		if (gap)
+			check(!load.read_input_counter(false) && row.counter_gap);
+		memory.add_block(counter_address & ~0xffffu);
+		if (gap)
+		{
+			vm::write32(counter_address, 8);
+			check(!load.read_input_counter(false) && !engine.carried.consumer_unread);
+		}
+		vm::write32(counter_address, 0);
+		check(!load.read_input_counter(false) && engine.rows.tick_at(0).round_reset);
+		vm::write32(counter_address, 1);
+		tick_input post{tick.this_tick(), tick_complete_pc, session.playback(), session.practice(), session.spectator()};
+		check(!post.read_input_counter(false) && !row.soft && row.after_counter == 1u);
+		check(row.before_read && row.before_counter == 123 && row.counter_gap == gap);
+		check(row.effective_counter() == 0, "the recording still uses the reset count");
+	}
+}
+
+PBD_TEST(PbdPeerState, AnInputCountFirstReadAtCompletionIncludesThisTick)
+{
+	round_call_memory memory;
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	auto& row = engine.rows.claim_sample(0);
+	row.before_read = true;
+	row.before_counter = 123;
+	tick_dispatch tick{session.make_boundary(), 0, row};
+	tick_input load{tick.this_tick(), input_load_pc, session.playback(), session.practice(), session.spectator()};
+	check(!load.read_input_counter(false) && row.counter_gap);
+	memory.add_block(counter_address & ~0xffffu);
+	vm::write32(counter_address, 8);
+	tick_input post{tick.this_tick(), tick_complete_pc, session.playback(), session.practice(), session.spectator()};
+	check(!post.read_input_counter(false) && row.after_counter == 8u && row.before_counter == 123);
+	check(!engine.carried.consumer_unread && !row.soft && engine.start.input_counter + 1 + static_cast<u32>(engine.carried.consumer_offset) == 8);
+}
 
 namespace
 {
@@ -228,7 +536,6 @@ PBD_TEST(PbdPeerState, StatesFarAheadWaitForThisPc)
 	peer_match_fixture session(test.directory);
 	auto& peer = session.match().peer;
 	open_fight(session, 60);
-	peer.live.assigned_any = true;
 	peer.live.assigned_through = 56;
 	for (const u32 tick : {23u, 39u, 55u})
 		report_state(session, tick, state_of(tick), 20);
@@ -331,6 +638,165 @@ PBD_TEST(PbdPeerState, DifferingHashesEndTheSet)
 		}
 }
 
+static void check_loading_gap(bool rule)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	auto& rows = engine.rows;
+	auto& match = session.match();
+	match.lobby.set.reset();
+	match.peer.prediction.use_arrived = true;
+	const u32 remote = 1 - match.peer.role;
+	engine.throw_break.on = rule;
+	constexpr u32 length = 1000;
+	rows.inputs.resize(length + 2);
+	rows.extend(false);
+	rows.peer_remote_arrival.fill(-1);
+	auto call = session.make_boundary();
+	const auto resolve = [&](u32 index)
+	{
+		rows.claim_neutral(index) = 1;
+		tick_dispatch tick{call, index, rows.claim_sample(index)};
+		bool correction = false;
+		peer_boundary_steps steps{tick, correction};
+		check(!steps.resolve_peer_inputs() && !correction);
+	};
+	u32 visited = 0;
+	for (u32 index = 0; index < length; ++index)
+	{
+		// All but the first arrive one boundary late. The gap still prevents publication.
+		if (index > 1)
+		{
+			rows.peer_remote_value.claim(index - 1) = 0x20;
+			rows.peer_remote_arrival.claim(index - 1) = static_cast<s32>(index);
+		}
+		resolve(index);
+		check(!rows.sample_at(index ? index - 1 : 0).raw[remote]);
+		check(call.readiness().first_mispredicted(index, index, [&](u32)
+				  {
+					  ++visited;
+					  return true;
+				  },
+				  0) == index);
+	}
+	check(!visited && !rows.published.load());
+	check(!call.segments().peer_segment_ready(1, length));
+	check(!rows.sample_at(length - 2).raw[remote]);
+	// The same rows still require a full comparison when a throw break reads ahead.
+	engine.throw_break.on = true;
+	auto& use = rows.claim_sample(2).throw_break[remote].use;
+	use.source = 3;
+	use.mask = 0xffff;
+	// The fighter loads its word after the input update, here on a corrected tick.
+	auto& run = match.peer.confirmation;
+	check(run.only_neutral_before(length));
+	run.read_ahead(2);
+	run.read_ahead(1);
+	check(run.neutral_from == 3 && !run.only_neutral_before(length));
+	// Lowering the current delay cannot erase the actual read at 2.
+	engine.throw_break.peer_lookahead[remote] = 0;
+	check(call.readiness().first_mispredicted(length, length, [](u32)
+			  {
+				  return true;
+			  },
+			  0) == 2);
+	engine.throw_break.on = false;
+	use = {};
+	rows.peer_remote_value.claim(0) = 0x10;
+	rows.peer_remote_arrival.claim(0) = length;
+	resolve(length);
+	check(rows.published.load() == length - 1 && rows.sample_at(0).raw[remote] == 0x10);
+	for (u32 i = 1; i < length - 1; ++i)
+		check(rows.sample_at(i).raw[remote] == 0x20);
+	// A real input past a gap must still be compared, even after a long neutral load.
+	rows.peer_remote_value.claim(length + 1) = 0x40;
+	rows.peer_remote_arrival.claim(length + 1) = length + 1;
+	check(call.readiness().first_mispredicted(length + 2, length + 2, [](u32)
+			  {
+				  return false;
+			  },
+			  length - 1) == length + 1);
+}
+
+PBD_TEST(PbdPeerState, ALoadingGapVisitsOnlyNewlyConfirmedNeutralWords)
+{
+	check_loading_gap(false);
+	check_loading_gap(true);
+}
+
+PBD_TEST(PbdPeerState, NeutralLoadingRetiresTheImageButHandsOffEveryJournal)
+{
+	lobby_test_state::sample_document test;
+	round_call_memory memory;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	auto& run = session.match().peer.confirmation;
+	auto& checkpoint = engine.checkpoint;
+	constexpr u32 address = 0x10081000;
+	checkpoint.pages.start({address}, 0);
+	checkpoint.ring.resize(2);
+	for (auto& slot : checkpoint.ring)
+	{
+		slot.pages.resize(4096, 0x55);
+		slot.valid = true;
+	}
+	vm::write8(address, 0x7f);
+	engine.rows.inputs.resize(72);
+	engine.rows.extend(false);
+	auto call = session.make_boundary();
+	const auto capture = [&](u32 index, bool neutral, bool copy)
+	{
+		auto& entry = checkpoint.ring[index % checkpoint.ring.size()];
+		entry.undo_overflow = true;
+		engine.rows.claim_neutral(index) = neutral;
+		tick_dispatch dispatch{call, index, engine.rows.claim_sample(index)};
+		auto& tick = engine.rows.claim_tick(index);
+		tick_recorder{dispatch.this_tick(), tick}.capture_checkpoint();
+		check(entry.index == index && !entry.undo_overflow);
+		check(entry.valid == copy && tick.ring_captured == copy);
+		check(tick.ring_bytes == (copy ? 4096u : 0u));
+		check(entry.pages.front() == (copy ? 0x7f : 0x55));
+	};
+	for (u32 index = 0; index < 64; ++index)
+	{
+		capture(index, true, false);
+		run.neutral_end = index + 1;
+	}
+	capture(64, false, true);
+	capture(65, true, true); // a pending fight row can still need the intervening journal
+	run.scan_from = 66;
+	engine.throw_break.on = true;
+	capture(66, true, true);
+}
+
+PBD_TEST(PbdPeerState, MissingNeutralRowsNeedNoPredictionButKeepTheirConfirmedWords)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	auto& peer = session.match().peer;
+	auto& rows = engine.rows;
+	rows.inputs.resize(100);
+	rows.extend(false);
+	peer.prediction.use_arrived = true;
+	rows.peer_remote_value.claim(0) = 0x20;
+	rows.peer_remote_arrival.claim(0) = 0;
+	auto call = session.make_boundary();
+	for (u32 index = 1; index <= 88; ++index)
+	{
+		rows.claim_neutral(index) = 1;
+		check(!call.readiness().remote_row_word(index, index));
+	}
+	check(call.readiness().first_unconfirmed(89) == 1);
+	check(call.readiness().remote_row_word(89, 89) == 0x20, "the next fight still predicts the last usable word");
+	rows.peer_remote_value.claim(1) = 0x10;
+	rows.peer_remote_arrival.claim(1) = 89;
+	check(call.readiness().remote_row_word(1, 89) == 0x10);
+	check(session_runtime::keep_neutral_word(rows, engine.session, peer.role, 1));
+	check(rows.sample_at(1).raw[1 - peer.role] == 0x10 && call.readiness().first_unconfirmed(89) == 2);
+}
+
 // The other PC stalls and then takes a catch-up frame while this PC runs on. The ticks it has not sent yet keep
 // the prediction from its last word however far this PC runs past them, and the word it then sends is the one run.
 PBD_TEST(PbdPeerState, AWordTheOtherPcHasNotSentIsPredictedUntilItArrives)
@@ -415,7 +881,7 @@ PBD_TEST(PbdPeerState, TheWaitForGuestLocksLetsAStoreThrough)
 // The other PC's word for a tick comes after three rows ran with the word before it. The boundary that learns it takes
 // the game back to the first of them: the pages every checkpoint copies, the pages a tick saved before its first
 // store there, and the registers. Guest locks that stay busy do not stop it, and their words are left alone.
-PBD_TEST(PbdPeerState, ALateWordTakesTheGameBack)
+static void check_late_word(bool count_missing, u32 pending, bool record = true)
 {
 	no_kernel_objects objects;
 	lobby_test_state::sample_document test;
@@ -426,6 +892,9 @@ PBD_TEST(PbdPeerState, ALateWordTakesTheGameBack)
 	constexpr u32 index = 20, wrong = 17;
 	constexpr u32 fighter = 0x10081000, lock_word = fighter + 0x100, reaction = 0x10091000, effect = 0x10092000;
 	open_fight(session, wrong - 1);
+	engine.session.start_skip = true;
+	const session_start::phase phase{supported_game::scene::round_play, pending, true};
+	engine.rows.claim_sample(wrong).start_phase = phase;
 	engine.correction.enabled = true;
 	auto& checkpoint = engine.checkpoint;
 	checkpoint.pages.start({fighter}, 0);
@@ -442,6 +911,7 @@ PBD_TEST(PbdPeerState, ALateWordTakesTheGameBack)
 		entry.valid = true;
 		entry.index = t;
 		entry.counter = 1000 + t;
+		entry.carried.consumer_unread = count_missing && t == wrong;
 		entry.carried.previous_held = {t, t + 1};
 		check(session_runtime::read_pages(pages, entry.pages));
 		session.owner->gpr[3] = t;
@@ -459,15 +929,16 @@ PBD_TEST(PbdPeerState, ALateWordTakesTheGameBack)
 	}
 	session.owner->gpr[3] = index;
 
-	constexpr u16 punch = 0x0010;
+	constexpr u16 punch = 0x0010, pressed = punch | pad_bits::start;
 	peer_message::input_message late;
 	late.sync.boundary = index;
 	for (u32 t = wrong; t <= index; ++t)
-		late.inputs[late.count++] = {t, punch};
+		late.inputs[late.count++] = {t, t == wrong ? pressed : punch};
 	session.queue_message(late, index);
 	auto call = session.make_boundary();
 	engine.next_index = index;
-	check(engine.correction.open_journal(test.directory));
+	if (record)
+		check(engine.correction.open_journal(test.directory));
 	session_runtime::tick_dispatch tick{call, index, engine.rows.claim_sample(index)};
 	check(tick.correction(), "the boundary ran on with a wrong word behind it");
 	check(engine.active.load() && !match.peer.fault);
@@ -477,15 +948,75 @@ PBD_TEST(PbdPeerState, ALateWordTakesTheGameBack)
 	check(match.peer.prediction.corrections == 1 && engine.correction.window.at() == index && engine.correction.window.depth() == index - wrong);
 	check(vm::read32(fighter) == 100u && vm::read32(reaction) == 100u && vm::read32(effect) == 100u, "a page kept the wrong rows' stores");
 	check(vm::read32(lock_word) == index - 1, "the restore wrote a guest lock");
-	engine.correction.file.close();
-	const auto journal = json::read_text(test.directory / "tick-correction.jsonl").value.value_or("");
-	check(journal.find(R"("undo_pages_applied":2,)") != journal.npos && journal.find(R"("readback_ok":true,"readback_differing_bytes":0,)") != journal.npos &&
-			  journal.find(R"("readback_checked":true,)") != journal.npos,
-		"the correction's row does not say what the restore did");
+	if (record)
+	{
+		engine.correction.file.close();
+		const auto journal = json::read_text(test.directory / "tick-correction.jsonl").value.value_or("");
+		check(journal.find(R"("undo_pages_applied":2,)") != journal.npos && journal.find(R"("readback_ok":true,"readback_differing_bytes":0,)") != journal.npos &&
+				  journal.find(R"("readback_checked":true,)") != journal.npos,
+			"the correction's row does not say what the restore did");
+	}
 	check(session.owner->gpr[3] == wrong && engine.carried.previous_held == std::array<u32, 2>{wrong, wrong + 1});
 	// The first wrong row runs again from its start, now with the word the other PC sent. The rows before it are final.
 	check(engine.reexecution.active() && engine.reexecution.index() == wrong && engine.stage == 1);
 	const auto& again = engine.rows.sample_at(wrong);
-	check(again.entry_seen && again.before_read && again.before_counter == 1000 + wrong && !again.completed);
-	check(call.readiness().remote_word(wrong, index) == punch && engine.rows.published.load() == wrong);
+	check(again.entry_seen && again.before_read == !count_missing && again.before_counter == 1000 + wrong && !again.completed);
+	check(again.counter_gap == count_missing && engine.carried.consumer_unread == count_missing);
+	check(call.readiness().remote_word(wrong, index) == pressed && engine.rows.published.load() == wrong);
+	check(again.start_phase.verified && again.start_phase.scene == phase.scene && again.start_phase.pending == pending);
+	const auto ordinary = session_start::filter(pressed, phase, false);
+	const auto corrected = session_start::filter(pressed, again.start_phase, false);
+	check(corrected.word == ordinary.word && corrected.suppressed == ordinary.suppressed);
+}
+
+PBD_TEST(PbdPeerState, ALateWordTakesTheGameBack)
+{
+	check_late_word(false, supported_game::battle_phase::first_result);
+	check_late_word(true, supported_game::battle_phase::fight);
+	check_late_word(false, supported_game::battle_phase::fight, false);
+}
+
+PBD_TEST(PbdPeerState, APartialReportCannotCloseTheNextPollToALateAgreement)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& peer = session.match().peer;
+	open_fight(session, 235);
+	check(!fight_boundary(session, 226));
+	for (u32 tick = 100; tick <= 222; ++tick)
+	{
+		if (tick == 159 || (tick > 160 && tick != 222))
+			continue;
+		auto remote = state_of(tick);
+		++remote[1];
+		report_state(session, tick, remote, 227);
+	}
+	auto partial = state_of(224);
+	partial[1] = pbd::confirmed_hash::unread_region;
+	report_state(session, 224, partial, 227);
+	check(!fight_boundary(session, 227) && peer.confirmation.hash_checked == 222);
+	report_state(session, 159, state_of(159), 228);
+	report_state(session, 224, {}, 228);
+	check(!fight_boundary(session, 228) && !peer.fault && peer.confirmation.hash_checked == 224);
+}
+
+PBD_TEST(PbdPeerState, TheEarlierLateDifferenceKeepsItsWholeWindowThroughARingWrap)
+{
+	pbd::test::temporary_directory directory;
+	combat_history history;
+	check(history.prepare());
+	for (u32 tick = 84; tick <= 108; ++tick)
+		history.claim(tick)->r0[0] = static_cast<u8>(tick);
+	history.preserve(1, 108);
+	history.preserve(1, 100);
+	for (u32 tick = 109; tick <= 240; ++tick)
+		history.claim(tick);
+	check(!history.find(100));
+	pbd::diagnostic_output complete;
+	check(complete.open(env::to_utf8(directory.path / "mismatch-100.bin")));
+	const auto written = history.write(complete, 100);
+	check(written.state == mismatch_bundle::status::complete && written.ticks == 17);
+	pbd::diagnostic_output missing;
+	check(missing.open(env::to_utf8(directory.path / "mismatch-80.bin")));
+	check(history.write(missing, 80).state == mismatch_bundle::status::partial);
 }

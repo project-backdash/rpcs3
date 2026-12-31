@@ -31,7 +31,7 @@ namespace pbd::session_runtime
 		flushed = std::chrono::steady_clock::now();
 	}
 
-	void practice_input_capture::append(const std::string& text) noexcept
+	void practice_input_capture::append(std::string_view text) noexcept
 	{
 		try
 		{
@@ -74,8 +74,11 @@ void pbd::session_runtime::practice_capture::capture_inputs()
 		if (capture.last[port] == word)
 			continue;
 		capture.last[port] = word;
-		capture.append(pbd::practice::movement::input_row(input_frame, completed.index, port + 1, word,
-			completed.sides[port], port ? pbd::practice::movement::screen_side::right : pbd::practice::movement::screen_side::left));
+		capture.write_row([&]
+			{
+				return pbd::practice::movement::input_row(input_frame, completed.index, port + 1, word,
+					completed.sides[port], port ? pbd::practice::movement::screen_side::right : pbd::practice::movement::screen_side::left);
+			});
 	}
 	// A held direction can leave the last burst buffered indefinitely because it produces no further rows.
 	// Persist it once per second of advancing gameplay, including when a bounded capture later closes the process.
@@ -88,15 +91,17 @@ void pbd::session_runtime::practice_capture::capture_inputs()
 void pbd::session_runtime::practice_capture::capture_mark(const char* kind, u32 index)
 {
 	pbd::practice::native::frame_reset();
-	lessons.invalidate_capture();
 	auto& capture = inputs;
 	if (!capture.active())
 		return;
 	capture.last = {};
 	movement.moves_logged = {};
-	capture.append(pbd::json::object_writer{}
-			.string("type", kind)
-			.integer("frame", input_frame)
-			.integer("boundary", index)
-			.line());
+	capture.write_row([&]
+		{
+			return pbd::json::object_writer{}
+				.string("type", kind)
+				.integer("frame", input_frame)
+				.integer("boundary", index)
+				.line();
+		});
 }

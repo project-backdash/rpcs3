@@ -1,11 +1,12 @@
 #pragma once
 
-#include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
+#include "Emu/PBD/core/rollback/pbd_tag_trace.h"
 #include "Emu/PBD/core/rollback/pbd_frame_tags.h"
+#include "util/types.hpp"
 
 #include <atomic>
 #include <array>
-#include <string>
+#include <optional>
 #include <map>
 
 namespace pbd::frame_presentation
@@ -49,15 +50,9 @@ namespace pbd::frame_presentation
 	// Only a diagnostic build writes it; in a player build active() is false and no row is made.
 	class tag_trace
 	{
-		pbd::diagnostic_output output;
-		std::mutex mutex;
 		std::map<u32, u64> active_sequences;
-		u64 ordinal = 0;
-		// Set when the file opens and cleared by a failed write. The rows read it before they lock, so a game without
-		// the trace formats, locks and tracks nothing for it.
-		std::atomic<bool> enabled{false};
+		std::optional<tag_output<>> output;
 		tag_trace() noexcept;
-		void write_locked(std::string text) noexcept;
 
 	public:
 		static tag_trace& get() noexcept;

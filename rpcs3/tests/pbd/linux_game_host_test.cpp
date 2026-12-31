@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include <cerrno>
 #include "test_switches.h"
 #include "rpcs3qt/pbd_game_host.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
@@ -80,9 +81,16 @@ namespace
 		pbd::test::check(::connect(socket.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
 		const std::string request = "PBD1 12345 " + std::string(command) + "\n";
 		pbd::test::check(::send(socket.value, request.data(), request.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(request.size()));
-		char reply[16]{};
-		const auto received = ::recv(socket.value, reply, sizeof(reply), 0);
-		pbd::test::check(received == 3 && std::string_view(reply, 3) == "OK\n");
+		char reply[3]{};
+		for (std::size_t used = 0; used < sizeof(reply);)
+		{
+			const auto received = ::recv(socket.value, reply + used, sizeof(reply) - used, 0);
+			if (received < 0 && errno == EINTR)
+				continue;
+			pbd::test::check(received > 0);
+			used += static_cast<std::size_t>(received);
+		}
+		pbd::test::check(std::string_view(reply, 3) == "OK\n");
 		if (replied)
 			replied->set_value();
 		if (acknowledge.valid())

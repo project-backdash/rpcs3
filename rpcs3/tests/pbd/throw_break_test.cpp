@@ -24,7 +24,8 @@ PBD_TEST(PbdThrowBreak, TheModelBreaksAsTheGameDoesOffline)
 	c.samples = timeline({{c.grab, one, 1}});
 	check(run(c).committed(2), "a press on the grab frame counts: the hold is committed before the input step");
 	c.samples = timeline({{c.grab + 3, two, 1}, {c.grab + 5, one, 1}});
-	check(!run(c).committed(2) && run(c).wanted == 1 && !run(c).matched, "the first button decides");
+	const outcome first_press = run(c);
+	check(!first_press.committed(2) && first_press.wanted == 1 && !first_press.matched, "the first button decides");
 	const world press_frame = throw_world({{1, 15, 1, break_class::one}});
 	scenario d = base_of(press_frame);
 	d.samples = timeline({{d.grab + 6, one, 1}});
@@ -38,7 +39,9 @@ PBD_TEST(PbdThrowBreak, AThrowBreakCountsAtOfflineTiming)
 	{
 		const world w = throw_world(windows);
 		const break_class wanted = windows.front().wanted;
-		const auto counts = sweep(base_of(w, 130), windows.back().last + 4, [&](s64 k)
+		// Only the old rule fills the gap of a two-window move.
+		const auto base = base_of(w, 130);
+		const auto counts = sweep(windows.size() > 1 ? version_two(base) : base, windows.back().last + 4, [&](s64 k)
 			{
 				return patterns(button_for(wanted), wrong_for(wanted), k, 12);
 			});
@@ -48,7 +51,7 @@ PBD_TEST(PbdThrowBreak, AThrowBreakCountsAtOfflineTiming)
 	check(compared > 10000 && differ, "the sweep ran; without the rule late presses miss and early ones count");
 }
 
-PBD_TEST(PbdThrowBreak, EveryKindOfEscapeCountsAtOfflineTiming)
+PBD_TEST(PbdThrowBreakVersionTwo, EveryKindOfEscapeCountsAtOfflineTiming)
 {
 	struct code
 	{
@@ -72,7 +75,7 @@ PBD_TEST(PbdThrowBreak, EveryKindOfEscapeCountsAtOfflineTiming)
 	for (const code& each : codes)
 	{
 		const world w = single_escape(on(each.direction, each.buttons, 2, each.first, each.last), static_cast<u16>(each.last + 10));
-		const auto counts = sweep(base_of(w, each.last + 40u), each.last + 4, [&](s64 k)
+		const auto counts = sweep(version_two(base_of(w, each.last + 40u)), each.last + 4, [&](s64 k)
 			{
 				return patterns(each.right, each.wrong, k, 12);
 			});
@@ -103,14 +106,14 @@ PBD_TEST(PbdThrowBreak, AWrongButtonFirstLocksTheEscapeOutAsOffline)
 	}
 }
 
-PBD_TEST(PbdThrowBreak, AMashBegunInTheMountCountsInTheArmLock)
+PBD_TEST(PbdThrowBreakVersionTwo, AMashBegunInTheMountCountsInTheArmLock)
 {
 	// The mount's own escapes, and its presses mashed into the arm lock that the thrower starts at its frame 45: the mount
 	// can still lead into another hold until then, so every press made in it counts at offline timing.
 	const world w = mount_chain_world();
 	constexpr u32 lock = 44; // the arm lock's first tick after the grab
 	for (const auto& buttons : {std::pair<u16, u16>{two, one}, std::pair<u16, u16>{both, two}})
-		sweep(mount_chain(w, mount_path::lock, 140), 24, [&](s64 k)
+		sweep(version_two(mount_chain(w, mount_path::lock, 140)), 24, [&](s64 k)
 			{
 				return patterns(buttons.first, buttons.second, k, 12);
 			});
@@ -130,9 +133,9 @@ PBD_TEST(PbdThrowBreak, AMashBegunInTheMountCountsInTheArmLock)
 		out.push_back({{k, two, 1}, {k + 2, both, 1}, {k + 4, two, 1}, {k + 6, both, 1}});
 		return out;
 	};
-	const auto counts = sweep(mount_chain(w, mount_path::lock, 140), lock + 31, mash, 20);
+	const auto counts = sweep(version_two(mount_chain(w, mount_path::lock, 140)), lock + 31, mash, 20);
 	check(counts.differ_without, "without the rule the delay moves the mash against the window");
-	scenario mashed = mount_chain(w, mount_path::lock, 140);
+	scenario mashed = version_two(mount_chain(w, mount_path::lock, 140));
 	std::vector<press> presses;
 	for (const u32 at : {50u, 53u, 56u, 59u})
 		presses.push_back({mashed.grab + at, two, 1});
@@ -144,14 +147,14 @@ PBD_TEST(PbdThrowBreak, AMashBegunInTheMountCountsInTheArmLock)
 	check(run(mashed).last_move() == 6, "and reverses on six");
 }
 
-PBD_TEST(PbdThrowBreak, AMashPressBetweenWindowsCountsOnceAtTheDelay)
+PBD_TEST(PbdThrowBreakVersionTwo, AMashPressBetweenWindowsCountsOnceAtTheDelay)
 {
 	// A press in a move that reads nothing and that the held fighter's own move led to (here the punch after the tackle;
 	// in a moveset, a fighter caught again after an escape), where no hold can go on, keeps the delay: it is never
 	// lost, it reaches the command history once, D ticks later, as online without the rule, while the presses inside the lock count at
 	// offline timing.
 	const world w = tackle_world(4);
-	scenario c = base_of(w, 110);
+	scenario c = version_two(base_of(w, 110));
 	const u32 between = c.grab + 22, lock = c.grab + 26;
 	const std::vector<press> presses{{between, two, 1}, {c.grab + 44, two, 1}, {c.grab + 47, two, 1}, {c.grab + 50, two, 1}, {c.grab + 53, both, 1}};
 	c.samples = timeline(presses);
@@ -178,7 +181,7 @@ PBD_TEST(PbdThrowBreak, AMashPressBetweenWindowsCountsOnceAtTheDelay)
 	}
 }
 
-PBD_TEST(PbdThrowBreak, ASequenceSeesPressesInOfflineOrder)
+PBD_TEST(PbdThrowBreakVersionTwo, ASequenceSeesPressesInOfflineOrder)
 {
 	// A sequence matches the command history, so presses made before its move count for it, in order, while they are within
 	// its frames. Every press made while the hold can go on (the mount, and the left-right punch that reads nothing, while
@@ -201,8 +204,8 @@ PBD_TEST(PbdThrowBreak, ASequenceSeesPressesInOfflineOrder)
 		return out;
 	};
 	u32 differ = 0;
-	differ += sweep(mount_chain(w, mount_path::lock), 64, mash, 0).differ_without;
-	differ += sweep(mount_chain(w, mount_path::punches_then_lock), 80, mash, 10).differ_without;
+	differ += sweep(version_two(mount_chain(w, mount_path::lock)), 64, mash, 0).differ_without;
+	differ += sweep(version_two(mount_chain(w, mount_path::punches_then_lock)), 80, mash, 10).differ_without;
 	const auto punch = [](s64 k)
 	{
 		std::vector<std::vector<press>> out;
@@ -214,14 +217,14 @@ PBD_TEST(PbdThrowBreak, ASequenceSeesPressesInOfflineOrder)
 		}
 		return out;
 	};
-	differ += sweep(mount_chain(w, mount_path::punch), 62, punch, 10).differ_without;
+	differ += sweep(version_two(mount_chain(w, mount_path::punch)), 62, punch, 10).differ_without;
 	check(differ, "without the rule the delay changes which sequences land");
 
 	// The arm lock opens at grab + 44; six 2s from grab + 30, then 1+2 58 frames after the first reverse, 59 frames after it
 	// the first has left the 59 frames and four 2s then 1+2 escape instead.
 	for (const s64 after : {s64{58}, s64{59}})
 	{
-		scenario c = mount_chain(w, mount_path::lock);
+		scenario c = version_two(mount_chain(w, mount_path::lock));
 		const s64 first = static_cast<s64>(c.grab) + 30;
 		std::vector<press> presses;
 		for (s64 n = 0; n < 6; ++n)
@@ -231,14 +234,16 @@ PBD_TEST(PbdThrowBreak, ASequenceSeesPressesInOfflineOrder)
 		const outcome offline = run(c);
 		check(offline.last_move() == (after == 58 ? 6 : 5) && offline.committed(after == 58 ? 6 : 5) == first + after + 1, "offline");
 		for (u32 delay = 1; delay <= 6; ++delay)
-			check(run(online(c, delay, delay)) == offline,
-				"the oldest press ages out on its offline tick" + described(presses, delay, run(online(c, delay, delay)), offline));
+		{
+			const outcome with_rule = run(online(c, delay, delay));
+			check(with_rule == offline, "the oldest press ages out on its offline tick" + described(presses, delay, with_rule, offline));
+		}
 	}
 	// A press made before the grab, in the fighter's own moves, keeps the delay. Where its copy arrives in the mount's 2
 	// window, too early for it, it never escapes the mount and never reaches the command history either, which offline it
 	// does at its tick: a lock whose 59 frames reach back before the grab counts it offline only.
 	{
-		scenario c = mount_chain(w, mount_path::lock);
+		scenario c = version_two(mount_chain(w, mount_path::lock));
 		const s64 grab = static_cast<s64>(c.grab);
 		std::vector<press> presses{{grab - 5, two, 1}};
 		for (s64 n = 1; n < 6; ++n)
@@ -261,19 +266,19 @@ PBD_TEST(PbdThrowBreak, ASequenceSeesPressesInOfflineOrder)
 	for (const bool in_order : {true, false})
 		for (u32 delay = 1; delay <= 6; ++delay)
 		{
-			scenario c = mount_chain(w, mount_path::punch);
+			scenario c = version_two(mount_chain(w, mount_path::punch));
 			const s64 opens = static_cast<s64>(c.grab) + 44;
 			const std::vector<press> presses = in_order ? std::vector<press>{{opens - 3, one, 1}, {opens - 1, one, 1}, {opens + 1, two, 1}} :
 			                                              std::vector<press>{{opens - 3, one, 1}, {opens - 1, two, 1}, {opens + 1, one, 1}};
 			c.samples = timeline(presses);
 			const outcome offline = run(c);
 			check(offline.committed(5).has_value() == in_order, "offline");
-			check(run(online(c, delay, delay)) == offline,
-				"the punch's sequence in offline order" + described(presses, delay, run(online(c, delay, delay)), offline));
+			const outcome with_rule = run(online(c, delay, delay));
+			check(with_rule == offline, "the punch's sequence in offline order" + described(presses, delay, with_rule, offline));
 		}
 }
 
-PBD_TEST(PbdThrowBreak, AHoldGoesOnOnlyWithTheMoveThatGaveIt)
+PBD_TEST(PbdThrowBreakVersionTwo, AHoldGoesOnOnlyWithTheMoveThatGaveIt)
 {
 	// The mount outlasts the move whose pair gave it: at grab + 10 the thrower commits a move of its own that can start a
 	// pair (a walk, a throw attempt). The hold no longer goes on, so a press between the mount's windows keeps the delay, as
@@ -290,7 +295,7 @@ PBD_TEST(PbdThrowBreak, AHoldGoesOnOnlyWithTheMoveThatGaveIt)
 	};
 	for (const bool walked : {false, true})
 	{
-		scenario c = mount_chain(w, mount_path::lock, 100);
+		scenario c = version_two(mount_chain(w, mount_path::lock, 100));
 		c.thrower.clear();
 		if (walked)
 			c.thrower_own = {{c.grab + 10, 11}};
@@ -310,7 +315,7 @@ PBD_TEST(PbdThrowBreak, AHoldGoesOnOnlyWithTheMoveThatGaveIt)
 	}
 }
 
-PBD_TEST(PbdThrowBreak, APressBeforeAHoldThatGoesOnNeverCountsAfterALaterOne)
+PBD_TEST(PbdThrowBreakVersionTwo, APressBeforeAHoldThatGoesOnNeverCountsAfterALaterOne)
 {
 	// 2 just before the grab, 1 just after it. Offline both reach the command history, 2 first. Online the 1 counts at
 	// offline timing (the hold can go on), and the 2's copy arrives later: in the mount's 2 window it was too early, and in
@@ -325,7 +330,7 @@ PBD_TEST(PbdThrowBreak, APressBeforeAHoldThatGoesOnNeverCountsAfterALaterOne)
 				ticks.push_back(at);
 		return ticks;
 	};
-	scenario c = mount_chain(w, mount_path::lock, 100);
+	scenario c = version_two(mount_chain(w, mount_path::lock, 100));
 	c.samples = timeline({{c.grab - 1, two, 1}, {c.grab + 1, one, 1}});
 	const outcome offline = run(c);
 	check(fresh_ticks(offline, 2) == std::vector<u32>{c.grab - 1} && fresh_ticks(offline, 1) == std::vector<u32>{c.grab + 1}, "offline");
@@ -339,7 +344,7 @@ PBD_TEST(PbdThrowBreak, APressBeforeAHoldThatGoesOnNeverCountsAfterALaterOne)
 	}
 }
 
-PBD_TEST(PbdThrowBreak, ALatePressIsHeldOnlyOnTheStepItFires)
+PBD_TEST(PbdThrowBreakVersionTwo, ALatePressIsHeldOnlyOnTheStepItFires)
 {
 	// A hold whose 1, 1, 1, 2 sequence reads presses from frame 10 (its 30 frames reach back from 39), and whose 20..25
 	// tell 1+2 (to 2) from a plain 2 (to 3). 1 is held from frame 8, before anything reads it, to frame 19; 2 is pressed at
@@ -350,7 +355,7 @@ PBD_TEST(PbdThrowBreak, ALatePressIsHeldOnlyOnTheStepItFires)
 	set.moves = {{0}, {1, {on(0x8007, 0, 4, 39, 50), on(0, 0x2003, 2, 20, 25), on(0, 0x2002, 3, 20, 25), automatic(4, 60)}}, {1, {}, true},
 		{1, {}, true}, {1, {}, true}};
 	const world w(set);
-	scenario c = base_of(w, 100);
+	scenario c = version_two(base_of(w, 100));
 	c.samples = timeline({{c.grab + 7, one, 12}, {c.grab + 20, two, 1}});
 	const outcome offline = run(c);
 	check(offline.last_move() == 3 && offline.committed(3) == c.grab + 21, "offline a plain 2");
@@ -362,7 +367,7 @@ PBD_TEST(PbdThrowBreak, ALatePressIsHeldOnlyOnTheStepItFires)
 	}
 }
 
-PBD_TEST(PbdThrowBreak, TheExtraEscapesLandOnTheirOfflineTicks)
+PBD_TEST(PbdThrowBreakVersionTwo, TheExtraEscapesLandOnTheirOfflineTicks)
 {
 	// Three more inputs take the held fighter out of a hold, so they count as escapes: escape A (back held in 11..40,
 	// sf 11), escape B (d/b, d or d/f held in 1..30, sf 41) and escape C (1 in 50..105, sf 96). Each lands on its offline
@@ -383,7 +388,7 @@ PBD_TEST(PbdThrowBreak, TheExtraEscapesLandOnTheirOfflineTicks)
 	{
 		const world w = single_escape(each.escape, static_cast<u16>(each.escape.last + 10));
 		for (const auto& [right, wrong] : each.presses)
-			differ += sweep(base_of(w, each.escape.last + 40u), each.escape.last + 4, [&](s64 k)
+			differ += sweep(version_two(base_of(w, each.escape.last + 40u)), each.escape.last + 4, [&](s64 k)
 				{
 					return patterns(right, wrong, k, 12);
 				}).differ_without;
@@ -455,10 +460,10 @@ PBD_TEST(PbdThrowBreak, ATechRollKeepsTheDelay)
 				check(run(practice) == stock, "in Practice too");
 				as_offline += with_rule == expected;
 				++compared;
-				// PBD_THROW_BREAK_TECH_ROLLS=1 counts landing options as escapes.
-				scenario feel = online(offline, delay, delay);
+				// A version 2 recording may count landing options as escapes.
+				scenario feel = version_two(online(offline, delay, delay));
 				feel.tech_rolls = true;
-				check(run(feel) == expected, "with the developer switch, at offline timing");
+				check(run(feel) == expected, "with the recorded landing rule, at offline timing");
 			}
 		}
 	check(compared > 1000 && as_offline < compared, "the delay still moves tech rolls");
@@ -569,6 +574,7 @@ PBD_TEST(PbdThrowBreak, ATooEarlyPressMissesAsOffline)
 			{
 				scenario c = base_of(*each.w, 120);
 				c.held = each.held;
+				c.version_two = each.w == &chicken;
 				const s64 opens = static_cast<s64>(c.grab) + each.opens;
 				const std::string where = std::string(" (") + each.name + ", D " + std::to_string(delay) + ", " + std::to_string(before) + " before)";
 				c.samples = timeline({{opens - before, each.right, 1}, {0, each.all_along, 200}});
@@ -585,7 +591,7 @@ PBD_TEST(PbdThrowBreak, ATooEarlyPressMissesAsOffline)
 	check(counted_without && locked_out_without, "without the rule an early right press escapes and an early wrong one locks out");
 }
 
-PBD_TEST(PbdThrowBreak, BreakWindowsOfOneMoveReadAsOne)
+PBD_TEST(PbdThrowBreakVersionTwo, BreakWindowsOfOneMoveReadAsOne)
 {
 	// A chain stage breaks in 1..15 and again in 91..99. Once the first window's check has set the requested break the latch keeps
 	// running between them, so offline a press in the gap decides the second window: the right button breaks at its
@@ -595,17 +601,18 @@ PBD_TEST(PbdThrowBreak, BreakWindowsOfOneMoveReadAsOne)
 	for (u32 delay = 1; delay <= 6; ++delay)
 		for (s64 frame = 80; frame <= 90; ++frame)
 		{
-			scenario c = base_of(w, 130);
+			scenario c = version_two(base_of(w, 130));
 			const s64 at = static_cast<s64>(c.grab) + frame - 1;
 			c.samples = timeline({{at, one, 1}});
 			const outcome offline = run(c);
 			check(offline.committed(2) == c.grab + 91, "offline a gap press breaks at the second window's first frame");
-			check(run(online(c, delay, delay)) == offline,
-				"online with the rule on the same tick" + described({{at, one, 1}}, delay, run(online(c, delay, delay)), offline));
+			const outcome with_rule = run(online(c, delay, delay));
+			check(with_rule == offline, "online with the rule on the same tick" + described({{at, one, 1}}, delay, with_rule, offline));
 			differ_without += !(run(online(c, delay, 0, hook::none)) == offline);
 			c.samples = timeline({{at, two, 1}, {c.grab + 90, one, 1}});
-			check(!run(c).committed(2), "offline a wrong gap press freezes the latch");
-			check(run(online(c, delay, delay)) == run(c), "online with the rule too");
+			const outcome wrong = run(c);
+			check(!wrong.committed(2), "offline a wrong gap press freezes the latch");
+			check(run(online(c, delay, delay)) == wrong, "online with the rule too");
 		}
 	check(differ_without, "without the rule a late gap press breaks late");
 }
@@ -683,13 +690,13 @@ PBD_TEST(PbdThrowBreak, DirectionsAndOtherButtonsKeepTheDelay)
 	}
 }
 
-PBD_TEST(PbdThrowBreak, TheLiftsJustFrameBlockLandsOnItsOfflineTick)
+PBD_TEST(PbdThrowBreakVersionTwo, TheLiftsJustFrameBlockLandsOnItsOfflineTick)
 {
 	// The lift throw (u/f+1+2): after the thrower's d/f+2 the held fighter, still in the thrower's moveset, blocks the punch
 	// by holding back in frames 29..30 of the follow-up hold, and locks the block out by holding any direction in 10..28.
 	// The scan reads the directions of the word ahead there, so the block lands on its offline tick at every D.
 	const world w = lift_world();
-	scenario base = base_of(w, 100);
+	scenario base = version_two(base_of(w, 100));
 	const auto stick = [&](s64 k)
 	{
 		std::vector<std::vector<press>> out;
@@ -752,7 +759,7 @@ namespace
 
 PBD_TEST(PbdThrowBreak, ABreakInASharedMovesetKeepsItsOfflineTiming)
 {
-	// The break window counts ahead, an escape outside it keeps the delay.
+	// The paired class identifies the hold even when the two players share the same bank.
 	const world mirror = mirror_world();
 	scenario shared = base_of(mirror);
 	shared.shared = true;
@@ -762,7 +769,8 @@ PBD_TEST(PbdThrowBreak, ABreakInASharedMovesetKeepsItsOfflineTiming)
 		check(run(online(shared, 3, 3)) == run(shared), "a break in a shared moveset at offline timing");
 	}
 	shared.samples = timeline({{shared.grab + 17, two, 1}});
-	check(run(online(shared, 3, 3)) == run(online(shared, 3, 0, hook::none)), "an escape outside the break windows keeps the delay");
+	check(run(online(shared, 3, 3)) == run(shared), "a direct button escape in a shared bank");
+	check(run(version_two(online(shared, 3, 3))) == run(online(shared, 3, 0, hook::none)), "version 2 ignores shared-bank commands");
 }
 
 PBD_TEST(PbdThrowBreak, AComputerFighterPlaysAsStock)
@@ -876,4 +884,300 @@ PBD_TEST(PbdThrowBreak, AStepTheRuleDoesNotModelEndsTheMatch)
 	events.no_fresh = {16};
 	events.edge_reset = {18};
 	check(!refusal(events), "a paused simulation, a closed gate, a no-fresh frame and input mode 0 are modelled");
+}
+
+PBD_TEST(PbdThrowBreak, TheFirstPunchDecidesEvenWhenTheSecondIsOneFrameLater)
+{
+	const world w = throw_world({{1, 15, 15, break_class::both}});
+	for (const u16 first : {one, two})
+		for (const u32 separation : {0u, 1u, 2u, 3u})
+			for (const bool before : {false, true})
+			{
+				scenario c = base_of(w, 40);
+				const u32 second = c.grab + (before ? 0 : separation);
+				c.samples = timeline({{second - separation, first, 8}, {second, static_cast<u16>(both ^ first), 8}});
+				const bool breaks = !separation || before;
+				const outcome offline = run(c);
+				check(offline.committed(2).has_value() == breaks, "offline latch at the first scan");
+				for (u32 delay = 1; delay <= max_lookahead; ++delay)
+				{
+					const outcome played = run(online(c, delay, delay));
+					check(played == offline, "both button orders agree with the zero-delay latch");
+					check(!played.rows[second + 1][0].use.reads(), "no second look once the latch is set");
+				}
+			}
+}
+
+PBD_TEST(PbdThrowBreak, MissingTheCommandBeforeItsWindowCannotCostTheLastEscape)
+{
+	auto escape = on(0, 0x2003, 2, 3, 11, 12);
+	escape.extra = pair_class;
+	const world w = single_escape(escape, 14);
+	auto c = base_of(w, 36);
+	c.actor = side_1;
+	c.port = 1;
+	c.snapshots = true;
+	c.samples = timeline({{c.grab + 10, both, 1}});
+	const auto clean = run(online(c, 2, 2));
+	const auto recovered = run(online(c, 2, 2, hook::miss_command));
+	check(!clean.refusal && clean.last_move() == 2 && clean == recovered);
+	check(clean.snapshots == recovered.snapshots && !recovered.slot_changed);
+	check(!recovered.rows[c.grab][1].held_move && clean.rows[c.grab][1].held_move);
+}
+
+PBD_TEST(PbdThrowBreak, OnlyTheFirstPressInEachButtonWindowCounts)
+{
+	// A latch distinguishes the first punch. A direct command would normally try again every frame.
+	for (const auto& [code, right, wrong] : std::array<std::array<u16, 3>, 6>{{{0x2001, one, two}, {0x2002, two, one}, {0x2003, both, one},
+			 {0x2004, three, one}, {0x2008, four, two}, {0x200c, three | four, three}}})
+	{
+		auto escape = on(0, code, 2, 3, 11, 12);
+		escape.extra = pair_class;
+		const world w = single_escape(escape, 14);
+		for (const bool shared : {false, true})
+			for (u32 delay = 1; delay <= max_lookahead; ++delay)
+			{
+				scenario c = base_of(w, 36);
+				c.shared = shared;
+				const u32 first = c.grab + 2, last = c.grab + 10;
+				const auto check_press = [&](std::vector<press> presses, bool success)
+				{
+					c.samples = timeline(presses);
+					const outcome result = run(online(c, delay, delay));
+					if (result.refusal || result.last_move() != (success ? 2 : 3))
+						check(false, "one choice per stage" + described(presses, delay, result, run(c)));
+					check(fires_at_most_once(result, c.samples));
+					for (u32 i = 0; i < result.rows.size(); ++i)
+					{
+						const port_record& r = result.rows[i][0];
+						check(!r.view && !(r.use.mask & ~escape_buttons));
+						if (i < first || i > last)
+							check(!r.use.reads());
+					}
+				};
+				check_press({{last, right}}, true);
+				check_press({{first, wrong}}, false);
+				check_press({{first, wrong}, {first + 2, right}}, false);
+				check_press({{first - 1, right}}, false);
+				check_press({{last + 1, right}}, false);
+				check_press({{c.grab - 1, right, 20}}, false);
+				check_press({{first - 1, wrong}, {last, right}}, true);
+				check_press({{first, right, 20}}, true);
+				if (code == 0x2003 || code == 0x200c)
+					check_press({{first, wrong, 4}, {first + 1, static_cast<u16>(right ^ wrong)}}, false);
+			}
+	}
+}
+
+PBD_TEST(PbdThrowBreak, AClosedWindowNeverBorrowsAButton)
+{
+	const world tiger = throw_world({{1, 15, 1, break_class::one}, {91, 99, 100, break_class::one}});
+	const world tackle = mount_chain_world();
+	for (u32 delay = 1; delay <= max_lookahead; ++delay)
+	{
+		scenario c = base_of(tiger, 118);
+		c.samples = timeline({{c.grab + 98, one}});
+		const auto played = run(online(c, delay, delay));
+		check(played == run(c) && played.committed(2));
+		for (u32 age = 16; age <= 90; ++age)
+			check(!played.rows[c.grab + age - 1][0].use.reads(), "the gap between the two checks is closed");
+		c = mount_chain(tackle, mount_path::lock);
+		c.samples = timeline({{c.grab, one}, {c.grab + 18, both}});
+		const auto reversed = run(online(c, delay, delay));
+		check(reversed.committed(6) == c.grab + 20, "the reversal is a separate opportunity");
+		for (u32 age = 5; age < 18; ++age)
+			check(!reversed.rows[c.grab + age - 1][0].use.reads(), "no look-ahead to feed a later sequence");
+	}
+}
+
+PBD_TEST(PbdThrowBreak, WholeCommandsAndLandingKeepTheirDelay)
+{
+	const world mix = mount_world(), chain = mount_chain_world(), lift = lift_world();
+	const auto compare = [](scenario c, const std::vector<press>& inputs)
+	{
+		c.samples = timeline(inputs);
+		c.snapshots = true;
+		for (u32 delay = 1; delay <= max_lookahead; ++delay)
+		{
+			const auto stock = run(online(c, delay, 0, hook::none)), result = run(online(c, delay, delay));
+			check(result == stock && result.history == stock.history && result.snapshots == stock.snapshots, "one delayed command" + described(inputs, delay, result, stock));
+			for (const auto& row : result.rows)
+				check(!row[0].use.reads() && !row[0].view && !row[0].writes);
+		}
+	};
+	for (const auto& cancel : {on(0x40, 0x2005, 2, 1, 10), on(0x200, 0x200a, 2, 1, 10), on(0x10, 0, 2, 1, 10),
+			 on(0x410, 0, 2, 1, 10), on(0xe, 0, 2, 1, 10), on(0x8001, 0, 2, 1, 10), tech_roll(2, 1, 10),
+			 on(0, 0x4000, 2, 1, 10), on(0, 0x4001, 2, 1, 10)})
+	{
+		const world w = single_escape(cancel, 20);
+		auto c = base_of(w, 40);
+		for (const bool tech : {false, true})
+		{
+			c.tech_rolls = tech;
+			for (const u16 way : numpad_table[0])
+				compare(c, {{10, way, 3}, {12, one | three}, {14, two | four}, {16, way, 4}, {21, both}, {22, three}});
+		}
+	}
+	auto c = base_of(lift, 60);
+	c.held = 3;
+	for (const u16 way : numpad_table[0])
+		compare(c, {{c.grab + 28, way, 2}});
+	c = base_of(chain);
+	c.held = 2;
+	compare(c, {{13, two}, {16, two}, {19, two}, {22, two}, {25, two}, {28, two}, {31, both}});
+	compare(base_of(mix, 280), {{41, pad_back | both}, {60, two}, {64, two}, {68, two}, {72, two}, {78, both}});
+}
+
+PBD_TEST(PbdThrowBreak, AUsedButtonCannotJoinAnAttackAfterRelease)
+{
+	moveset_def set;
+	set.moves = {{0}, {1, {break_cancel(break_class::one, 2, 1, 10, 1)}},
+		{0, {on(0, 0x2003, 3, 1, 30), on(0, 0x2002, 4, 1, 30)}}, {0, {}, true}, {0, {}, true}};
+	const world w(set);
+	for (u32 delay = 1; delay <= max_lookahead; ++delay)
+	{
+		scenario c = base_of(w, 40);
+		c.samples = timeline({{c.grab, one, 15}, {c.grab + 1, two}});
+		const auto result = run(online(c, delay, delay));
+		check(result.committed(4) == c.grab + delay + 2 && !result.committed(3), "only the independent 2 may attack");
+		check(result.fired()[0] == 1);
+	}
+}
+
+PBD_TEST(PbdThrowBreak, ASequenceCannotBorrowTheBreaksTiming)
+{
+	const world w = mount_chain_world();
+	for (u32 delay = 1; delay <= max_lookahead; ++delay)
+	{
+		auto c = base_of(w, 72);
+		c.held = 3;
+		// The sequence finishes in the 10..23 latch window. Its last 2 must arrive at the normal delay.
+		c.samples = timeline({{12, one}, {14, one}, {22, two}});
+		const auto result = run(online(c, delay, delay));
+		check(result.committed(5) == 23 + delay && result.history == run(online(c, delay, 0, hook::none)).history);
+		c.samples = timeline({{c.grab + 22, one}});
+		check(run(online(c, delay, delay)).committed(8) == c.grab + 24, "a separate one-press break still works");
+	}
+}
+
+PBD_TEST(PbdThrowBreak, LinkedEscapesDoNotLendTheirTimingToGuardOrRecovery)
+{
+	// An end link can lead to a timed any-button escape or a mount guard. Only the
+	// former releases the fighter. The same commands on a free fighter stay delayed.
+	moveset_def set;
+	set.moves = {{0}, {1, {automatic(2, 3)}}, {1, {on(0, 0x100f, 3, 43, 47, 47)}}, {1, {}, true},
+		{1, {automatic(5, 3)}}, {1, {on(0, 0x2003, 6, 1, 255), on(0, 0x2001, 6, 1, 255), on(0, 0x2002, 6, 1, 255)}}, {1, {}, true}};
+	const world w(set);
+	for (const bool shared : {false, true})
+		for (u32 delay = 1; delay <= max_lookahead; ++delay)
+		{
+			auto c = base_of(w, 80);
+			c.shared = shared;
+			for (const auto key : button_bits)
+			{
+				c.samples = timeline({{c.grab + 49, key}});
+				const auto escaped = run(online(c, delay, delay));
+				check(escaped.committed(3) == c.grab + 50 && escaped.rows[c.grab + 49][0].use.mask == escape_buttons);
+			}
+			c.held = 4;
+			for (const u16 key : {one, two, both})
+			{
+				c.samples = timeline({{c.grab + 10, key}});
+				const auto guard = run(online(c, delay, delay));
+				check(guard.committed(6) == c.grab + 11 + delay && !guard.rows[c.grab + 10][0].use.reads());
+			}
+		}
+}
+
+PBD_TEST(PbdThrowBreak, AChainCanMoveFromAPunchBreakToAKickBreak)
+{
+	// The leg lock has a 1+2 break, followed by a separate pair with a one-frame 3+4.
+	// A bomb gives 3+4 until 15 and still takes a losing 1 or 2 until 20.
+	auto kick = on(0, 0x200c, 4, 54, 54, 55);
+	kick.extra = pair_class;
+	auto bomb = on(0, 0x200c, 4, 1, 15, 20);
+	bomb.extra = pair_class;
+	moveset_def set;
+	set.moves = {{0}, {1, {break_cancel(break_class::both, 4, 1, 15, 1)}}, {1, {kick}},
+		{1, {on(0, 0x1003, 5, 2, 20, 20), bomb}}, {1, {}, true}, {1, {}, true}};
+	const world w(set);
+	for (u32 delay = 1; delay <= max_lookahead; ++delay)
+	{
+		auto c = base_of(w, 100);
+		c.thrower = {{1, 0, 16, 16, 2}};
+		const u32 at = c.grab + 16 + 53;
+		for (const int offset : {-1, 0, 1})
+		{
+			c.samples = timeline({{c.grab, one}, {static_cast<s64>(at) + offset, three | four}});
+			const auto result = run(online(c, delay, delay));
+			check(result.committed(4).has_value() == (offset == 0), "the one-frame stage");
+			check(!result.rows[at - 1][0].use.reads() && !result.rows[at + 1][0].use.reads());
+		}
+		c.held = 3;
+		c.samples = timeline({{c.grab + 14, three | four}});
+		check(run(online(c, delay, delay)).committed(4) == c.grab + 20);
+		c.samples = timeline({{c.grab + 1, one}, {c.grab + 2, three | four}});
+		check(run(online(c, delay, delay)).committed(5) == c.grab + 20);
+		c.samples = timeline({{c.grab + 15, two}});
+		const auto closed = run(online(c, delay, delay));
+		check(!closed.rows[c.grab + 15][0].use.reads() && closed == run(online(c, delay, 0, hook::none)));
+	}
+}
+
+PBD_TEST(PbdThrowBreak, ASeparateBreakBesideADirectionNeverChangesTheStick)
+{
+	moveset_def set;
+	set.moves = {{0}, {1, {break_cancel(break_class::both, 2, 1, 15, 1), on(0xe, 0, 3, 1, 30, 41)}}, {1, {}, true}, {1, {}, true}};
+	const world w(set);
+	for (u32 delay = 1; delay <= max_lookahead; ++delay)
+		for (const u16 way : numpad_table[0])
+		{
+			auto c = base_of(w, 60);
+			c.samples = timeline({{c.grab + 14, static_cast<u16>(way | both)}});
+			const auto result = run(online(c, delay, delay));
+			const auto& row = result.rows[c.grab + 14][0];
+			check(result.committed(2) == c.grab + 15 && row.use.mask == both && !row.view);
+			check(result.history[c.grab + 14].direction == 0x20, "only the break reaches this scan");
+			c.samples = timeline({{c.grab + 20, way}});
+			const auto later = run(online(c, delay, delay));
+			check(!later.rows[c.grab + 20][0].use.reads() && later == run(online(c, delay, 0, hook::none)));
+		}
+}
+
+PBD_TEST(PbdThrowBreak, AnUnsuccessfulTackleChoiceKeepsItsPlaceInALaterMash)
+{
+	const world w = mount_chain_world();
+	auto c = mount_chain(w, mount_path::lock);
+	for (u32 delay = 1; delay <= max_lookahead; ++delay)
+		for (const u32 first : {16u, 17u, 18u, 19u})
+		{
+			const u32 at = c.grab + first;
+			// 2 alone cannot reverse the tackle. It can be the oldest of four
+			// presses at the inclusive history limit in the following arm lock.
+			c.samples = timeline({{at, two}, {at + 20, two}, {at + 30, two}, {at + 40, two}, {at + 58, both}});
+			const auto stock = run(online(c, delay, 0, hook::none)), result = run(online(c, delay, delay));
+			check(stock.committed(5) == at + 59 + delay);
+			check(result == stock && result.history == stock.history, "a failed reversal cannot age out a later mash");
+		}
+}
+
+PBD_TEST(PbdThrowBreak, AQueuedBreakDoesNotTakeTheNextAttack)
+{
+	// A successful 1 queues the escape for frame 4. The scan cannot run again
+	// before the commit. A separate 2 pressed on frame 4 must keep its delay.
+	auto escape = on(0, 0x2001, 2, 1, 10, 4);
+	escape.extra = pair_class;
+	moveset_def set;
+	set.moves = {{0}, {1, {escape}}, {0, {on(0, 0x2003, 3, 1, 30), on(0, 0x2002, 4, 1, 30)}}, {0, {}, true}, {0, {}, true}};
+	const world w(set);
+	for (u32 delay = 1; delay <= max_lookahead; ++delay)
+	{
+		auto c = base_of(w, 40);
+		c.samples = timeline({{c.grab, one, 20}, {c.grab + 3, two}});
+		const auto played = run(online(c, delay, delay));
+		check(played.committed(2) == c.grab + 4 && !played.committed(3));
+		check(played.committed(4) == c.grab + 4 + delay);
+		for (u32 age = 1; age <= 3; ++age)
+			check(!played.rows[c.grab + age][0].use.reads(), "a queued break needs no more input");
+	}
 }

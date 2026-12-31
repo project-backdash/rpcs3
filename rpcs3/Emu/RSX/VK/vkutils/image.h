@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-30.
 #pragma once
 
 #include "../VulkanAPI.h"
@@ -25,7 +26,9 @@ namespace vk
 		VK_IMAGE_CREATE_ALLOW_NULL_RPCS3 = 0x80000000,    // Special flag that allows null images to be created if there is no memory
 		VK_IMAGE_CREATE_SHAREABLE_RPCS3  = 0x40000000,    // Special flag to create a shareable image
 
-		VK_IMAGE_CREATE_SPECIAL_FLAGS_RPCS3 = (VK_IMAGE_CREATE_ALLOW_NULL_RPCS3 | VK_IMAGE_CREATE_SHAREABLE_RPCS3)
+		VK_IMAGE_CREATE_IGNORE_VMEM_PRESSURE_RPCS3 = 0x20000000, // Optional pictures cannot evict cached render targets.
+
+		VK_IMAGE_CREATE_SPECIAL_FLAGS_RPCS3 = (VK_IMAGE_CREATE_ALLOW_NULL_RPCS3 | VK_IMAGE_CREATE_SHAREABLE_RPCS3 | VK_IMAGE_CREATE_IGNORE_VMEM_PRESSURE_RPCS3)
 	};
 
 	class image : public unique_resource
@@ -131,6 +134,8 @@ namespace vk
 		VkFormat format() const { return info.format; }
 
 	private:
+		// A debug name can allocate after the view has been created.
+		explicit image_view(VkDevice dev) : m_device(dev) {}
 		std::unordered_map<VkFormat, std::unique_ptr<vk::image_view>> m_subviews;
 
 		VkDevice m_device;

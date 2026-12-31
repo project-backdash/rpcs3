@@ -161,7 +161,7 @@ namespace pbd::match_recording
 			return reason;
 		if (m_unscored)
 			return refusal::result_unverified;
-		if (o.result_verified && (o.score_left != m_score_left || o.score_right != m_score_right))
+		if ((o.result_verified || o.score_only) && (o.score_left != m_score_left || o.score_right != m_score_right))
 			return refusal::score_invalid;
 		// The confirmed rounds decide the match. The read at its end only has to agree with them, so one that failed
 		// takes nothing away.
@@ -207,8 +207,32 @@ namespace pbd::match_recording
 		return output;
 	}
 
-	events lifecycle::observe(const observation& o) noexcept
+	void observation::battle(u32 scene, u32 word) noexcept
 	{
+		// Both fields fit beside the outcome. Never truncate an unknown phase into a known one.
+		if (supported_game::battle_scene(scene) && word <= 0xff)
+		{
+			battle_scene = static_cast<std::uint8_t>(scene);
+			pending = static_cast<std::uint8_t>(word);
+		}
+	}
+
+	observation lifecycle::resolve(observation o) const noexcept
+	{
+		// A queued result may have closed the round since the exit or reload was sampled.
+		if (o.battle_scene)
+		{
+			const auto classified = classify(o.battle_scene, o.pending, round_closed(), may_be_decided());
+			o.native_phase = classified.value;
+			o.phase_verified = classified.verified;
+			o.battle_scene = 0;
+		}
+		return o;
+	}
+
+	events lifecycle::observe(const observation& sample) noexcept
+	{
+		const auto o = resolve(sample);
 		if (o.reexecution)
 			return {};
 		if (!m_active)

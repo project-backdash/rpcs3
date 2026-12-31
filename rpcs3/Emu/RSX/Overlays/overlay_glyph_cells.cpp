@@ -80,20 +80,57 @@ namespace rsx
 		{
 			std::lock_guard lock(m_mutex);
 			++m_frame;
+			// A failed batch must release every placeholder and invalidate text that used it.
+			const auto missing = [&]
+			{
+				for (const auto c : m_in_drawing)
+					place(c, {});
+			};
 			bool changed = false;
 			if (m_drawing.valid())
 			{
 				if (m_drawing.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
 					return false;
-				const auto drawn = m_drawing.get();
-				for (usz i = 0; i < drawn.size(); ++i)
-					place(m_in_drawing[i], drawn[i]);
+				try
+				{
+					const auto drawn = m_drawing.get();
+					for (usz i = 0; i < m_in_drawing.size(); ++i)
+					{
+						if (i < drawn.size())
+							place(m_in_drawing[i], drawn[i]);
+						else
+							place(m_in_drawing[i], {});
+					}
+				}
+				catch (...)
+				{
+					missing();
+				}
 				changed = true;
 			}
 			if (!m_wanted.empty())
 			{
 				m_in_drawing = std::exchange(m_wanted, {});
-				m_drawing = std::async(std::launch::async, draw_text, m_in_drawing);
+				try
+				{
+					// The Windows build's standard library does not catch for a task, so an error there would end the game.
+					m_drawing = std::async(std::launch::async, [draw_text, text = m_in_drawing]() -> std::vector<glyph>
+						{
+							try
+							{
+								return draw_text(text);
+							}
+							catch (...)
+							{
+								return {};
+							}
+						});
+				}
+				catch (...)
+				{
+					missing();
+					changed = true;
+				}
 			}
 			return changed;
 		}

@@ -3,7 +3,7 @@
 #include "Emu/PBD/emulator/display/pbd_present_pacing.h"
 #include "Emu/PBD/emulator/game/pbd_guest_code.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
-#include "Emu/PBD/core/session/pbd_session_policy.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/match/pbd_rematch.h"
 #include "Emu/RSX/RSXThread.h"
 
@@ -76,7 +76,7 @@ namespace pbd::fn_hook::detail
 
 	void hook_event::player_draw_gate()
 	{
-		if (!skip || address != pbd::session_policy::player_draw || !c.gate_player_draw)
+		if (!skip || address != session_sites.player_draw || !c.gate_player_draw)
 			return;
 		const auto verdict = judge_player_draw(static_cast<u32>(ppu.gpr[3]));
 		if (verdict == only_draws)
@@ -92,7 +92,7 @@ namespace pbd::fn_hook::detail
 
 	void hook_event::camera_gate()
 	{
-		if (!skip || address != pbd::session_policy::stage_camera_draw || !c.gate_stage_camera)
+		if (!skip || address != session_sites.stage_camera_draw || !c.gate_stage_camera)
 			return;
 		// In mode 2 the draw writes cache keys that the next live frame reads. An unreadable mode counts as that one.
 		constexpr u32 cache_mode = 2;
@@ -120,7 +120,7 @@ namespace pbd::fn_hook::detail
 			constexpr u32 current_update = game_address::current_phase;
 			constexpr u32 pending_update = game_address::pending_phase;
 			const bool readable = vm::check_addr(scene_word, vm::page_readable, 4) && vm::check_addr(current_update, vm::page_readable, 8);
-			const bool fight = readable && pbd::session_policy::fight_tick(vm::read32(scene_word), vm::read32(current_update), vm::read32(pending_update));
+			const bool fight = readable && pbd::supported_game::fight_tick(vm::read32(scene_word), vm::read32(current_update), vm::read32(pending_update));
 			if (!fight)
 			{
 				skip = false;
@@ -191,16 +191,29 @@ namespace pbd::fn_hook::detail
 		return {};
 	}
 
+	// While the session holds a round's result screen, the exit test hears that the copying fighter's next style is not
+	// loaded, and the screen stays as on a slower PC. The loads go on.
+	std::optional<hook_action> hook_event::style_gate()
+	{
+		if (address != game_address::style_ready_test || !gate_hold.load(std::memory_order_acquire) ||
+			std::ranges::find(game_address::style_ready_returns, static_cast<u32>(ppu.lr)) == game_address::style_ready_returns.end())
+			return {};
+		if (!can_skip)
+			return refuse();
+		ppu.gpr[3] = 0;
+		return hook_action::skip;
+	}
+
 	void hook_event::session_exit_gate()
 	{
-		if (address == pbd::session_policy::slot_step_start || address == pbd::session_policy::second_slot_step_start)
+		if (address == session_sites.slot_step_start || address == session_sites.second_slot_step_start)
 		{
 			// Session exit gate: the last readiness test of the load before the battle or of the load before the VS screen.
 			// Reaching it means every earlier test passed, so a ready slot ends the screen this tick.
 			const u32 scene = word_or(pbd::supported_game::scene_address, pbd::supported_game::scene::none);
 			const u32 id = static_cast<u32>(ppu.gpr[4]);
 			const u32 gated =
-				address == pbd::session_policy::slot_step_start ? pbd::supported_game::scene::pre_battle_load : pbd::supported_game::scene::pre_vs_load;
+				address == session_sites.slot_step_start ? pbd::supported_game::scene::pre_battle_load : pbd::supported_game::scene::pre_vs_load;
 			const auto slot = scene == gated && id <= last_slot ? find_slot(id) : slot_lookup{};
 			if (slot.ready)
 			{
@@ -221,7 +234,7 @@ namespace pbd::fn_hook::detail
 
 	void hook_event::clear_exit_gate()
 	{
-		if ((address == pbd::session_policy::slot_step_end || address == pbd::session_policy::second_slot_step_end) && running.gate_node)
+		if ((address == session_sites.slot_step_end || address == session_sites.second_slot_step_end) && running.gate_node)
 		{
 			vm::write32(running.gate_node + slot_state, slot_ready);
 			running.gate_node = 0;

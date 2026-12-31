@@ -5,6 +5,7 @@
 #include "Emu/PBD/core/util/pbd_numbered_files.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -21,15 +22,17 @@ namespace pbd::set_channel
 		side winner = side::left;
 	};
 
-	/** One emulation owner thread owns this object; a write failure poisons publication so later facts cannot overtake a gap. */
+	/** One emulation owner queues events. A blocked serial keeps its place ahead of all later facts. */
 	class channel
 	{
 		manifest session;
-		bool failed = false;
-		std::string failure;
+		std::string failure;      // invalid channel, envelope or payload
+		std::string send_failure; // a required event could not be queued or written
 		numbered_files::outgoing_series events;
 		numbered_files::incoming_series commands;
-		// In-game selection: the stage and rows the current game's game_started reported. Its game_result must repeat them.
+		bool command_blocked = false;
+		std::uint64_t ending_serial = 0; // the result and its following set_ended or between_games_ready
+		// The stage and rows the current game's game_started reported. Its game_result must repeat them.
 		std::optional<std::array<std::uint32_t, 3>> started_picks;
 		// In-game selection: this set's confirmed games by the row each side played. Games before a mid-set manifest start are
 		// not known here and are left out (display only; the records a later set names include them).
@@ -44,10 +47,9 @@ namespace pbd::set_channel
 		bool fail(std::string code);
 		// An event that cannot be sent poisons the channel when it is `required`; a bad payload always does.
 		bool publish_event(std::string_view type, json_value payload, bool required, std::size_t reserve);
-		void count_game(const decided_game& game);
 		// The next set's records: those next_set names, and for a player it names none, the finished set's record with this
 		// set's games added, `last` (the set's deciding game) included. A player without a record keeps none.
-		void carry_records(const command& applied, const std::optional<decided_game>& last);
+		void stage_records(command& next, const command& applied, const std::optional<decided_game>& last) const;
 
 		// The next event's file: what every event names, then its payload. A game's own start record is larger than any other
 		// payload.
@@ -69,13 +71,25 @@ namespace pbd::set_channel
 		{
 			return commands.taken();
 		}
+		bool valid() const
+		{
+			return failure.empty();
+		}
 		bool healthy() const
 		{
-			return !failed && !events.error();
+			return valid() && !output_failed();
 		}
 
 		bool flush() const noexcept;
 		bool output_failed() const noexcept;
+		bool retrying() const noexcept
+		{
+			return events.retrying();
+		}
+		bool ending_pending() const noexcept
+		{
+			return !events.published(ending_serial);
+		}
 
 		result<command> next_command(std::uint32_t current_game);
 

@@ -38,11 +38,13 @@ namespace pbd::clips
 	class live_recording
 	{
 		bool requested = false;
+		std::int64_t since_us = 0;
 		std::unique_ptr<File> file;
 
 	public:
-		void start() noexcept
+		void start(std::int64_t first_us = 0) noexcept
 		{
+			since_us = first_us;
 			requested = true;
 		}
 		bool active() const noexcept
@@ -54,6 +56,21 @@ namespace pbd::clips
 			requested = false;
 			return std::move(file);
 		}
+		// Keep accepting packets until the last picture arrives or the encoder runs out of time. A failed
+		// append already closed the file. Otherwise even a missing first keyframe needs a result.
+		template <class Pump, class MoreTime, class End>
+		void finish(Pump pump, MoreTime more_time, End end)
+		{
+			bool complete = false;
+			while (active())
+			{
+				complete = pump();
+				if (complete || !active() || !more_time())
+					break;
+			}
+			if (active())
+				end(stop(), complete);
+		}
 		// Publish the status when a file opens or a recording fails. `failed` takes the file with what was written before the
 		// failure, or none when it could not be opened.
 		template <class Open, class Failed>
@@ -62,20 +79,44 @@ namespace pbd::clips
 			if (!requested)
 				return false;
 			const bool opening = !file;
-			if (opening && (value->audio || !value->keyframe))
+			if (opening && (value->audio || !value->keyframe || value->time_us < since_us))
 				return false;
 			try
 			{
 				if (opening)
 					file = open(value->time_us);
-				file->append(value);
-				return opening;
+				if (file)
+				{
+					file->append(value);
+					return opening;
+				}
 			}
 			catch (...)
 			{
-				failed(stop());
-				return true;
+				// A thrown error and a null opener both hand the recording back below.
 			}
+			failed(stop());
+			return true;
+		}
+	};
+
+	// A missing file turns background capture off, and the same settings count as new once it is back.
+	class settings_file
+	{
+		std::optional<std::string> previous;
+		bool unreadable = false;
+
+	public:
+		bool changed(std::optional<std::string> bytes, bool present = false)
+		{
+			// One incomplete read can coincide with the launcher rewriting its label.
+			const bool failed = !bytes && present;
+			if (!std::exchange(unreadable, failed) && failed)
+				return false;
+			if (previous == bytes)
+				return false;
+			previous = std::move(bytes);
+			return true;
 		}
 	};
 
@@ -97,6 +138,7 @@ namespace pbd::clips
 		{
 			return m_bytes;
 		}
+		// Video packets arrive in encoder timestamp order. Audio may interleave out of order.
 		void push(packet_ptr value);
 		std::vector<packet_ptr> snapshot() const;
 	};

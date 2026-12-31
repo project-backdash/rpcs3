@@ -189,7 +189,6 @@
     <ClInclude Include="$(MSBuildThisFileDirectory)peer_auth_fixture.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)peer_match_fixture.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)practice_room_fixtures.h" />
-    <ClInclude Include="$(MSBuildThisFileDirectory)practice_store_model.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)replay_game_file_fixture.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)select_tables_fixture.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)session_fixture.h" />
@@ -238,10 +237,17 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)display_shape_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)overlay_fit_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)background_speed_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)clip_frames_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)controller_reconnect_test.cpp">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\hidapi\hidapi\hidapi;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)controller_takeover_test.cpp">
@@ -324,8 +330,12 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)fight_timing_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)failing_allocations.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)present_pacing_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories Condition="'$(PbdDiagnosticBuild)' == 'true'">$(VULKAN_SDK)\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)replay_pacing_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
@@ -377,11 +387,15 @@
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)output_gain_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rdparty\SoundTouch\soundtouch\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)peer_endpoint_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)peer_message_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)exit_gate_rule_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)confirmed_hash_test.cpp">
@@ -537,6 +551,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)set_notices_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)auto_delay_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)settings_menu_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
@@ -685,16 +702,19 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)move_result_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
-    <ClCompile Include="$(MSBuildThisFileDirectory)practice_lesson_test.cpp">
-      <ExceptionHandling>Sync</ExceptionHandling>
-    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)advantage_tone_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_readiness_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)match_indicators_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_punish_test.cpp">
+      <ExceptionHandling>Sync</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)practice_punish_popup_test.cpp">
       <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)practice_startup_test.cpp">

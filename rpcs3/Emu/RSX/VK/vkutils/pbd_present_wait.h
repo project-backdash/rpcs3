@@ -2,16 +2,19 @@
 
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/util/pbd_json.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Utilities/File.h"
 #include "../VulkanAPI.h"
 
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 // PBD_PRESENT_WAIT_TRACE=<absolute path>: records, for every presented frame, when it was handed to the swapchain and when
 // the driver reports it on screen (VK_KHR_present_wait), one JSON line each. Without the variable nothing is enabled and the
@@ -55,12 +58,25 @@ namespace pbd::present_wait
 		VkSwapchainKHR m_retiring = VK_NULL_HANDLE;  // the swapchain about to be destroyed
 		VkDevice m_device = VK_NULL_HANDLE;
 		PFN_vkWaitForPresentKHR m_wait = nullptr;
-		fs::file m_output;
 		std::thread m_thread;
 		bool m_stop = false;
 		u64 m_next_id = 0;
 
-		void run()
+		friend struct tracer_fixture;
+
+		void run(auto& output) noexcept
+		{
+			if (!pbd::try_optional([&] { consume(output); }))
+			{
+				std::lock_guard lock(m_mutex);
+				m_in_driver = VK_NULL_HANDLE;
+				m_stop = true;
+				m_frames.clear();
+				m_wake.notify_all();
+			}
+		}
+
+		void consume(auto& output)
 		{
 			std::unique_lock lock(m_mutex);
 			while (true)
@@ -93,6 +109,8 @@ namespace pbd::present_wait
 				m_wake.notify_all();
 				if (m_retiring == next.swapchain)
 					continue;
+				// Only the copied times and id are needed from here. Retirement and presentation can proceed during I/O.
+				lock.unlock();
 				pbd::json::object_writer row;
 				row.integer("id", next.id)
 					.integer("presented_ns", next.presented_ns);
@@ -102,7 +120,16 @@ namespace pbd::present_wait
 				else
 					row.integer("result", static_cast<int>(result));
 				const std::string line = row.line();
-				m_output.write_checked(line.data(), line.size());
+				const bool complete = output.write_checked(line.data(), line.size()) == line.size();
+				lock.lock();
+				if (!complete)
+				{
+					m_stop = true;
+					m_frames.clear();
+					lock.unlock();
+					std::fputs("PBD: present wait trace write failed\n", stderr);
+					return;
+				}
 			}
 		}
 
@@ -125,20 +152,31 @@ namespace pbd::present_wait
 		}
 
 		// Called once the device exists with present_id and present_wait enabled. False keeps tracing off.
-		bool start(VkDevice device)
+		bool start(VkDevice device) noexcept
+		{
+			bool started = false;
+			return pbd::try_optional([&] { started = launch(device); }) && started;
+		}
+
+		bool launch(VkDevice device)
 		{
 			std::lock_guard lock(m_mutex);
 			if (m_thread.joinable())
-				return m_device == device;
+				return !m_stop && m_device == device;
 			m_wait = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(device, "vkWaitForPresentKHR"));
-			if (!m_wait || !m_output.open(pbd::env::to_utf8(requested_path()), fs::write_new + fs::isfile))
+			fs::file output;
+			if (!m_wait || !output.open(pbd::env::to_utf8(requested_path()), fs::write_new + fs::isfile))
 				return false;
 			const std::string header = "{\"type\":\"header\",\"schema\":1,\"clock\":\"steady_ns\"}\n";
-			m_output.write_checked(header.data(), header.size());
+			if (output.write_checked(header.data(), header.size()) != header.size())
+			{
+				std::fputs("PBD: present wait trace header write failed\n", stderr);
+				return false;
+			}
 			m_device = device;
-			m_thread = std::thread([this]
+			m_thread = std::thread([this, output = std::move(output)]() mutable
 				{
-					run();
+					run(output);
 				});
 			return true;
 		}
@@ -147,7 +185,7 @@ namespace pbd::present_wait
 		u64 next_id()
 		{
 			std::lock_guard lock(m_mutex);
-			return ++m_next_id;
+			return m_stop ? 0 : ++m_next_id;
 		}
 
 		void presented(VkSwapchainKHR swapchain, u64 id)
@@ -155,9 +193,10 @@ namespace pbd::present_wait
 			const u64 presented_ns = pbd::steady_ns();
 			{
 				std::lock_guard lock(m_mutex);
-				if (!m_thread.joinable() || m_frames.size() >= 64)
+				if (m_stop || !m_thread.joinable() || m_frames.size() >= 64)
 					return;
-				m_frames.push_back({swapchain, id, presented_ns});
+				if (!pbd::try_optional([&] { m_frames.push_back({swapchain, id, presented_ns}); }))
+					m_stop = true;
 			}
 			m_wake.notify_all();
 		}

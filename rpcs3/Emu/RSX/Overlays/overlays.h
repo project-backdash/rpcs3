@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-29.
 #pragma once
 #include "overlay_animation.h"
 #include "overlay_controls.h"
@@ -47,6 +48,8 @@ namespace rsx
 			static constexpr u16 virtual_width = 1280;
 			static constexpr u16 virtual_height = 720;
 			bool use_window_space = false;
+			// Drawn over the game's picture rather than over the area a picture of the guest's display shape has.
+			bool over_picture = false;
 			// Drawn on screen only: screenshots, recordings and clips leave it out.
 			bool screen_only = false;
 

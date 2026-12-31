@@ -25,6 +25,14 @@ namespace pbd
 		return indices;
 	}
 
+	inline std::optional<std::wstring_view> barrier_path(std::span<const std::wstring_view> args)
+	{
+		for (std::size_t i = 1; i + 1 < args.size(); ++i)
+			if (args[i] == L"--")
+				return args[i + 1];
+		return std::nullopt;
+	}
+
 	// Select the last spelling of an install option before the argument separator.
 	inline std::optional<std::wstring_view> install_argument(std::span<const std::wstring_view> args, std::wstring_view option)
 	{
@@ -34,7 +42,7 @@ namespace pbd
 		{
 			if (args[i] == L"--")
 				break;
-			if (args[i] == option && i + 1 < args.size())
+			if (args[i] == option && i + 1 < args.size() && args[i + 1] != L"--")
 				value = args[++i];
 			else if (args[i].starts_with(named))
 				value = args[i].substr(named.size());

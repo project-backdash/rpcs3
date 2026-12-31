@@ -1,9 +1,12 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/input/pbd_controller_mapper.h"
+#include "Emu/PBD/platform/input/pbd_controller_keyboard.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 #include <array>
+#include <utility>
 
 using namespace pbd::controllers;
 using pbd::test::check;
@@ -16,6 +19,62 @@ namespace
 		return {{{"keyboard", {}, true}, {"pad-a", {}}, {"pad-b", {}}}};
 	}
 } // namespace
+
+PBD_TEST(PbdControllerMapper, KeyboardFocusGatesThePlatformBindingsAndMenuTogether)
+{
+	struct keyboard
+	{
+		mutable unsigned reads = 0;
+		bool menu = true;
+		bool pressed(std::string_view name) const
+		{
+			++reads;
+			return name == "Up";
+		}
+		bool menu_pressed() const
+		{
+			++reads;
+			return menu;
+		}
+	} keys;
+	std::array<std::vector<std::string>, count> bindings;
+	bindings[up] = {"Up"};
+	bindings[cross] = {"Num+Enter"};
+	check(pbd::platform::read_controller_keyboard(bindings, false, keys).buttons == 0 && keys.reads == 0);
+	check(pbd::platform::read_controller_keyboard(bindings, true, keys).buttons == (bit(up) | bit(home)) && keys.reads == 3);
+	keys.menu = false;
+	check(pbd::platform::read_controller_keyboard(bindings, true, keys).buttons == bit(up));
+}
+
+PBD_TEST(PbdControllerMapper, OldSymbolsShareOneVirtualKeyAndLeavePositionBindingsAlone)
+{
+	pbd::platform::keyboard_bindings keys;
+	keys[cross] = {"1", "K"};
+	keys[circle] = {"!", "Return"};
+	keys[square] = {"Scan:37:4b", "Num+Enter"};
+	keys[triangle] = {"J"};
+	keys[l1] = {"j"};
+	pbd::platform::saved_actions saved{};
+	saved[cross] = saved[circle] = saved[square] = saved[l1] = true;
+	// A US layout, independent of the machine running the test. The two Enter keys use raw levels.
+	const auto code = [](std::string_view name) -> std::uint8_t
+	{
+		if (name == "1" || name == "!")
+			return '1';
+		if (name == "K" || name == "Scan:37:4b")
+			return 'K';
+		return name == "J" || name == "j" ? 'J' : 0;
+	};
+	pbd::platform::remove_key_aliases(keys, saved, code);
+	check(sample_keyboard(keys, [&](auto name)
+			  {
+				  return code(name) == '1';
+			  })
+			  .buttons == bit(cross));
+	check(keys[circle] == std::vector<std::string>{"Return"});
+	check(keys[cross] == std::vector<std::string>{"1"} && keys[square] == std::vector<std::string>{"Scan:37:4b", "Num+Enter"});
+	check(keys[triangle].empty() && keys[l1] == std::vector<std::string>{"j"});
+}
 
 PBD_TEST(PbdControllerMapper, AFreshPressTakesOverAndAReleaseNever)
 {
@@ -43,6 +102,13 @@ PBD_TEST(PbdControllerMapper, TypingInTheChatNeverTakesThePad)
 	check(chosen.sample(inputs, true, true).buttons == bit(circle), "chat typing does not take the pad");
 	chosen.sample(inputs, true, false);
 	check(chosen.owner() == "pad-b", "holding a chat key after typing never claims");
+
+	auto keys = devices();
+	selector keyboard("keyboard");
+	keyboard.sample(keys, true, false);
+	keys[0].value.buttons = bit(square);
+	check(!keyboard.sample(keys, true, true).buttons && keyboard.owner() == "keyboard", "chat suspends the owning keyboard");
+	check(keyboard.sample(keys, true, false).buttons == bit(square), "the existing owner resumes its held level after chat");
 }
 
 PBD_TEST(PbdControllerMapper, AStickTakesOverPastItsNoiseAndAgainOnlyAfterItsRest)
@@ -68,6 +134,24 @@ PBD_TEST(PbdControllerMapper, AStickTakesOverPastItsNoiseAndAgainOnlyAfterItsRes
 	inputs[1].value.sticks[0] = .36f;
 	chosen.sample(inputs, true, false);
 	check(chosen.owner() == "pad-a", "neutral below .20 rearms the stick");
+}
+
+PBD_TEST(PbdControllerMapper, StableDevicesKeepTheirHistoryWithoutAllocating)
+{
+	auto inputs = devices();
+	inputs[1].id = "sdl3:controller@0123456789abcdef";
+	selector chosen(inputs[1].id);
+	chosen.sample(inputs, true, false);
+	pbd::test::counted_allocations = 0;
+	pbd::test::counting_allocations = true;
+	for (unsigned i = 0; i < 32; ++i)
+		chosen.sample(inputs, true, false);
+	pbd::test::counting_allocations = false;
+	check(std::exchange(pbd::test::counted_allocations, 0) == 0);
+
+	chosen.sample({}, true, false);
+	inputs[1].value.buttons = bit(circle);
+	check(!chosen.sample(inputs, true, false).buttons, "an omitted device returns as a new connection");
 }
 
 PBD_TEST(PbdControllerMapper, AReconnectedPadNeverPressesWhatItHeld)
@@ -139,27 +223,23 @@ PBD_TEST(PbdControllerMapper, AButtonHeldAtTheStartCountsAfterItsRelease)
 	check(chosen.sample(inputs, true, false).buttons == bit(start), "release then fresh press rearms startup input");
 }
 
-PBD_TEST(PbdControllerMapper, ATaughtInputIsReadAsItWasLearned)
+PBD_TEST(PbdControllerMapper, ATaughtInputIsReadAsItWasSaved)
 {
 	raw_state rest{{false, false}, {0.f, -1.f}, {0}};
 	auto pressed_raw = rest;
 	pressed_raw.buttons[1] = true;
-	check(learn(rest, rest, pressed_raw) == binding{binding::button, 1}, "learn uses the SDL raw button index");
-	layout learned{};
-	learned[start] = binding{binding::button, 1};
-	check(map({}, pressed_raw, learned).buttons == bit(start), "a taught Options button maps to Start");
+	layout taught{};
+	taught[start] = binding{binding::button, 1};
+	check(map({}, pressed_raw, taught).buttons == bit(start), "a taught Options button maps to Start");
 	pressed_raw = rest;
 	pressed_raw.hats[0] = 2;
-	const auto hat = learn(rest, rest, pressed_raw);
-	check(hat == binding{binding::hat, 0, 2}, "learn stores SDL hat mask without browser indices");
-	learned[right] = hat;
+	taught[right] = binding{binding::hat, 0, 2};
 	pressed_raw.hats[0] = 3;
-	check(map({}, pressed_raw, learned).buttons == bit(right), "a hat's diagonal keeps its direction");
+	check(map({}, pressed_raw, taught).buttons == bit(right), "a hat's diagonal keeps its direction");
 	pressed_raw = rest;
 	pressed_raw.axes[1] = 1.f;
-	const auto trigger = learn(rest, rest, pressed_raw);
-	check(trigger == binding{binding::axis, 1, 1, -1.f}, "trigger learn keeps its rest calibration");
-	check(!neutral(rest, pressed_raw) && neutral(rest, rest), "neutral waits for a calibrated trigger to release");
+	taught[r2] = binding{binding::axis, 1, 1, -1.f};
+	check((map({}, pressed_raw, taught).buttons & bit(r2)) && !(map({}, rest, taught).buttons & bit(r2)), "a trigger is measured from where it rests");
 	check(same_input({binding::axis, 2, 1, -1.f}, {binding::axis, 2, 1, 0.f}), "calibration never gives a raw trigger two jobs");
 }
 

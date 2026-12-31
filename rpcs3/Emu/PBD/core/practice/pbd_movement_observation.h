@@ -97,8 +97,8 @@ namespace pbd::practice::movement
 	// A take as run-length steps, the readable part of a saved sequence: [{"frames":3,"word":"0x4000","dirs":"d","buttons":""},...]
 	std::string steps_json(std::span<const std::uint16_t> take, screen_side side);
 
-	// Character-table rows (the game's table of character and costume variant; P2's row is the dummy's) of the three
-	// wavedash-capable characters, two rows each: 0x22-0x23, 0x24-0x25 and 0x44-0x45.
+	// Character-table rows (the game's table of character and costume variant; P2's row is the dummy's) for the three
+	// characters supported by the wavedash preset, two rows each: 0x22-0x23, 0x24-0x25 and 0x44-0x45.
 	inline constexpr bool wavedash_character(std::uint32_t row) noexcept
 	{
 		return (row >= 0x22 && row <= 0x25) || row == 0x44 || row == 0x45;

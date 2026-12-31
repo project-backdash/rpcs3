@@ -1,6 +1,9 @@
+// Modified by Project Backdash, 2026-12-29.
 #include "device.h"
 #include "shared.h"
 #include "util/logs.hpp"
+
+#include <utility>
 
 #ifndef _WIN32
 #include <signal.h>
@@ -129,8 +132,26 @@ namespace vk
 		return fault_message;
 	}
 
+	static thread_local optional_allocations* s_optional_allocations = nullptr;
+
+	optional_allocations::optional_allocations()
+		: m_outer(std::exchange(s_optional_allocations, this))
+	{
+	}
+
+	optional_allocations::~optional_allocations()
+	{
+		s_optional_allocations = m_outer;
+	}
+
 	bool die_with_error(VkResult error_code, std::string message, std::source_location src_loc)
 	{
+		if (s_optional_allocations && out_of_memory(error_code))
+		{
+			s_optional_allocations->m_refused = true;
+			return false;
+		}
+
 		std::string error_message, extra_info;
 		int severity = 0; // 0 - die, 1 - warn, 2 - nothing
 

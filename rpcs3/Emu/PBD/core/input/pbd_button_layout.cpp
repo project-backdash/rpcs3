@@ -23,6 +23,8 @@ namespace pbd::controllers::settings
 
 	assigned assign_slot(layout& mapping, std::string_view action, std::uint32_t slot)
 	{
+		if (slot >= mapping.size())
+			return assigned::unchanged;
 		const std::string previous = mapping[slot];
 		if (previous == action)
 		{

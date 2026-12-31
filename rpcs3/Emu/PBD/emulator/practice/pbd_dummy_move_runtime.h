@@ -28,6 +28,21 @@ namespace pbd::practice::dummy_move
 	{
 		return current.contacts.take();
 	}
+	// How far the recovery of fighter `side` was on frame `counter`.
+	void recovery(runtime& current, u32 counter, u32 side, u32 cursor, u32 first);
+
+	// Keeps the first free frame of a reaction the dummy ends crouching. The game never reports it, so a chosen move learns it here too.
+	inline void note_crouch_reaction(runtime& current) noexcept
+	{
+		if (!current.live || current.identity.port > 1)
+			return;
+		const auto& attack = pbd::practice::native::frame_calculated()[1 - current.identity.port];
+		if (!attack.contacted || !attack.impact || !attack.defender_ready || attack.defender_state != pbd::practice::frames::ready_state::crouch)
+			return;
+		const u32 contact = static_cast<u32>(*attack.impact), free = static_cast<u32>(*attack.defender_ready);
+		if (current.contacts.crouch_reaction(contact, free))
+			recovery(current, contact, current.identity.port, 0, free - contact);
+	}
 	inline bool can_act_next(const runtime& current, u32 counter) noexcept
 	{
 		return current.contacts.free_next(counter);
@@ -71,10 +86,9 @@ namespace pbd::practice::dummy_move
 	// The word of the move being played for this port, or nothing when none plays there.
 	std::optional<std::uint16_t> input(runtime& current, u32 port, bool allowed, bool on_right);
 
-	// The game's own code reports these from inside a frame: a contact it applied, how far the dummy's recovery is, and the
-	// start of a move.
+	// The game's own code reports these from inside a frame: a contact it applied, how far the dummy's recovery is
+	// (`recovery` above), and the start of a move.
 	void applied_contact(runtime& current, u32 counter, u32 defender, bool guard);
-	void recovery(runtime& current, u32 counter, u32 side, u32 cursor, u32 first);
 	void committed(runtime& current, u32 side, u32 counter, u32 move);
 
 	// What Practice knows at a frame boundary.
@@ -89,8 +103,8 @@ namespace pbd::practice::dummy_move
 	};
 	// The frames of a Dummy Action slot, or nothing for an empty one.
 	using recorded_action = std::function<std::optional<std::vector<std::uint16_t>>(u32 slot)>;
-	// Once per boundary: reads the dummy's move list when it changed, exchanges it with the launcher's move picker, and
-	// prepares and advances the move that answers a contact.
+	// Once per boundary: reads the dummy's move list when it changed, writes it for the launcher, and prepares
+	// and advances the move that answers a contact.
 	void boundary(runtime& current, ppu_thread& ppu, gate requested_gate, const boundary_state& now, practice_store::writer* files,
 		const recorded_action& recording);
 } // namespace pbd::practice::dummy_move

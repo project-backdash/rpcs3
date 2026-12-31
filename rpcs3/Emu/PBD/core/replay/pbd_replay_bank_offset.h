@@ -39,6 +39,8 @@ namespace pbd::replay_bank_offset
 	{
 		bank opposing, own;
 		std::array<bank, 2> stock{};
+		// The actor's current cursor or result in a fully readable fixed slot. Never taken from a file offset.
+		std::uint32_t retained = 0;
 	};
 
 	// A reaction cursor can point at a run of 8 halfwords inside this table of the executable.
@@ -55,11 +57,13 @@ namespace pbd::replay_bank_offset
 	// image of the pairing before, or nothing in a freshly started game. The fighters can still hold addresses into it from
 	// that pairing. Every frame's hash covers those addresses, so playback has to restore them exactly, but the match does
 	// not depend on what they point to. The whole slot therefore counts, under the style both fighters use.
-	constexpr bank unused_right_slot(bank left, bank right) noexcept
+	// The style-copying fighter shares that image too when it takes its opponent's style, with a small alternate image active.
+	constexpr bank unused_right_slot(bank one, bank other) noexcept
 	{
-		if (left.base != stock_slots[0] || right.base != stock_slots[0] || left.style != right.style)
+		if (!one.base || !other.base || one.style != other.style || one.base == stock_slots[1] || other.base == stock_slots[1] ||
+			(one.base != stock_slots[0] && other.base != stock_slots[0]))
 			return {};
-		return {stock_slots[1], left.style, stock_slots[1] + max_bank_span};
+		return {stock_slots[1], one.style, stock_slots[1] + max_bank_span};
 	}
 
 	constexpr std::string_view name(base_kind base) noexcept
@@ -118,13 +122,32 @@ namespace pbd::replay_bank_offset
 		}
 	}
 
+	// Which fixed slot must be checked for readability before keeping the actor's word past the current image.
+	constexpr std::uint32_t retained_slot(const banks& loaded, std::uint32_t address, std::uint32_t alignment) noexcept
+	{
+		for (const auto base : {base_kind::stock_left, base_kind::stock_right})
+		{
+			const bank slot = image_at(loaded, base);
+			if (slot.base && std::uint64_t{address} + alignment > slot.image_end &&
+				valid({base, address - slot.base, slot.style}, alignment))
+				return slot.base;
+		}
+		return 0;
+	}
+
 	constexpr std::optional<std::uint32_t> resolve(reference ref, const banks& loaded, std::uint32_t alignment) noexcept
 	{
 		if (!valid(ref, alignment))
 			return std::nullopt;
 		if (ref.base == base_kind::executable)
 			return executable_table + ref.byte_offset;
-		const bank slot = image_at(loaded, ref.base);
+		bank slot = image_at(loaded, ref.base);
+		// A shorter style can leave a reaction pointing past the new image. On playback the checked actor records
+		// go in first. Only the word already there may reach into the rest of the readable fixed slot.
+		const auto reach = alignment == cursor_alignment ? cursor_alignment : moveset_field::record_bytes;
+		if ((ref.base == base_kind::stock_left || ref.base == base_kind::stock_right) && slot.base && span(slot, {}) &&
+			loaded.retained == slot.base + ref.byte_offset && ref.byte_offset <= max_bank_span - reach)
+			slot.image_end = slot.base + max_bank_span;
 		std::uint32_t bytes = span(slot, {});
 		for (const auto base : com_bases)
 			bytes = std::min(bytes, span(slot, image_at(loaded, base)));

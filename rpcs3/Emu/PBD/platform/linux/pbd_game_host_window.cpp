@@ -10,6 +10,7 @@
 #include "Emu/PBD/core/session/pbd_output_gain.h"
 #include "Emu/PBD/emulator/session/pbd_player_volume.h"
 
+#include <QAbstractEventDispatcher>
 #include <QCoreApplication>
 #include <QEvent>
 #include <QKeyEvent>
@@ -42,7 +43,8 @@ namespace pbd::game_host
 		display_rate::latest rate{"Qt screen query has no successful result (default 60 Hz)"};
 		QObject screen_observer;
 		QMetaObject::Connection rate_connection;
-		bool close_after_reply = false; // the channel's thread alone
+		close_request close_after_reply;
+		QAbstractEventDispatcher* dispatcher = nullptr;
 		// Last, so that it ends before anything it uses does.
 		std::jthread control_thread;
 
@@ -90,7 +92,10 @@ namespace pbd::game_host
 		{
 			QObject::disconnect(rate_connection);
 			if (!screen)
+			{
+				rate.store({});
 				return;
+			}
 			const auto store_rate = [this, screen]
 			{
 				rate.store({screen->refreshRate(), "Qt QScreen::refreshRate, game screen " + screen->name().toStdString()});
@@ -102,10 +107,10 @@ namespace pbd::game_host
 		// Answers one launcher request, on the channel's thread. A command reaches the window as a Qt event.
 		std::string_view answer(std::string_view request)
 		{
-			close_after_reply = false;
 			audio_control audio;
 			strip_control strip;
 			const auto action = parse_control(request, token, &audio, &strip);
+			close_after_reply.begin(action == control::close);
 			// A concealed loading frame must not start the launcher's visibility timeout. Both a ready reply and an accepted
 			// recovery start that clock.
 			const bool ready = can_show_frame(frame.load(), pbd::held_presentation::output().can_show());
@@ -118,7 +123,7 @@ namespace pbd::game_host
 			// Qt can observe its own top-level window on X11 and Wayland; no foreign window is embedded.
 			case control::visible: return linux_visibility_response(ready, shown.load(), front.load(), minimized.load());
 			// Qt close stops this channel, so its response must be acknowledged first.
-			case control::close: close_after_reply = true; break;
+			case control::close: break;
 			default:
 				if (accepted)
 					post_command(action);
@@ -142,8 +147,10 @@ namespace pbd::game_host
 				},
 				[this]
 				{
-					if (close_after_reply)
-						post_command(control::close);
+					close_after_reply.acknowledge([this]
+						{
+							dispatcher->wakeUp();
+						});
 				});
 		}
 
@@ -197,7 +204,14 @@ namespace pbd::game_host
 			if (contract->display == display_mode::borderless)
 				game.setFlag(Qt::FramelessWindowHint, true);
 			token = contract->token;
-			if (!launcher_channel.open(contract->launcher_pid, endpoint_of(*contract)))
+			// Deliver acknowledged closes on the window thread without allocating a Qt event after the reply.
+			dispatcher = QAbstractEventDispatcher::instance();
+			if (!dispatcher || !QObject::connect(dispatcher, &QAbstractEventDispatcher::awake, &screen_observer, [this]
+								   {
+									   if (close_after_reply.take() && !closing.load())
+										   obey(control::close);
+								   }) ||
+				!launcher_channel.open(contract->launcher_pid, endpoint_of(*contract)))
 				throw std::runtime_error("The game could not start safely. Restart the launcher.");
 			launched = true;
 			native_window = static_cast<std::uintptr_t>(game.winId());

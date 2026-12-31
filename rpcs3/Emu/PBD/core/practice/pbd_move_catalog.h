@@ -2,7 +2,6 @@
 
 #include "Emu/PBD/core/practice/pbd_move_data.h"
 #include "Emu/PBD/core/practice/pbd_practice_frame_calculator.h"
-#include "Emu/PBD/core/practice/pbd_practice_reference.h"
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -157,9 +156,11 @@ namespace pbd::move_list
 					out.headers.push_back({static_cast<u32>(out.entries.size()), *title});
 				continue;
 			}
-			if (command_id >= commands || variants > 255 || u64{command_id} + variants >= commands)
+			// The row's own command comes first, whatever its count says.
+			const u32 row_commands = variants ? variants : 1;
+			if (variants > 255 || u64{command_id} + row_commands > commands)
 				return {};
-			for (u32 variant = 0; variant <= variants; ++variant)
+			for (u32 variant = 0; variant < row_commands; ++variant)
 				if (!read_command(bank, command_id + variant, word, half))
 					return {};
 			const auto name = text(word(record + list_row_field::name), half), notation = text(word(record + list_row_field::notation), half);
@@ -178,38 +179,6 @@ namespace pbd::move_list
 	}
 	namespace detail
 	{
-		// Whether a reaction's timing is what its cancels say in spite of its properties. That was checked for these alone:
-		// a fighter holding an input acted on the frame the cancels give.
-		template <class Word, class Half>
-		bool keeps_timing(u32 bank, u32 at, Word word, Half half)
-		{
-			if (!at)
-				return true;
-			u32 previous = 0;
-			for (unsigned index = 0; index < 4; ++index, at += property_field::bytes)
-			{
-				if (!move_data::contains(bank, move_data::properties, at, word))
-					return false;
-				const u32 frame = half(at + property_field::frame), id = half(at + property_field::id), value = word(at + property_field::value);
-				if (!frame)
-					return !id && !value;
-				if (frame <= previous)
-					return false;
-				previous = frame;
-				if (!((id == 0x8066 && (frame == 10 || frame == 13) && value == 0x00010000) ||
-						(id == 0x814a && frame == 1 && value == 0x04020000) ||
-						(id == 0x814d && frame == 3 && value == 0x01100000)))
-					return false;
-			}
-			return false;
-		}
-		// Whether the cancel's extra word is the plain one.
-		template <class Word>
-		bool enters_plainly(u32 bank, u32 cancel, Word word)
-		{
-			const u32 extra = word(cancel + cancel_field::extra);
-			return move_data::contains(bank, move_data::extras, extra, word) && word(extra) == move_data::plain_entry;
-		}
 		// Whether a requirement list asks for nothing.
 		template <class Word, class Half>
 		bool asks_nothing(u32 bank, u32 list, Word word, Half half)
@@ -258,7 +227,7 @@ namespace pbd::move_list
 				const u32 first = half(command + cancel_field::first);
 				if (!first || first > half(command + cancel_field::last) || (automatic.frame && automatic.frame <= first))
 					continue;
-				if (enters_plainly(bank, command, word) && asks_nothing(bank, word(command + cancel_field::requirements), word, half))
+				if (move_data::enters_plainly(bank, command, word) && asks_nothing(bank, word(command + cancel_field::requirements), word, half))
 					automatic = {first, half(command + cancel_field::target)};
 			}
 			return {};
@@ -290,90 +259,6 @@ namespace pbd::move_list
 			allocation = move_data::target_move(bank, end->target, word);
 		}
 		return {};
-	}
-
-	namespace detail
-	{
-		// The last cancel of an attack, or of the standing reaction to one, when nothing before it makes the move's end
-		// depend on the fight; otherwise nothing.
-		template <class Word, class Half>
-		pbd::practice::reference::terminal read_terminal(u32 bank, u32 move, bool reaction, Word word, Half half)
-		{
-			if (!move_data::contains(bank, move_data::moves, move, word) || (reaction && word(move + move_field::hit_level) != 0))
-				return {};
-			const u32 properties = word(move + move_field::properties);
-			if (reaction ? !keeps_timing(bank, properties, word, half) : properties != 0)
-				return {};
-			// Ordinary standing reactions can contain early input tests, which show as cancels without input.
-			const auto input_test = [&](u32 command)
-			{
-				const u32 extra = word(command + cancel_field::extra), option = half(command + cancel_field::option);
-				if (!move_data::contains(bank, move_data::extras, extra, word))
-					return false;
-				const u32 entry = word(extra);
-				return (entry == move_data::plain_entry || entry == 0x2400) &&
-				       (option == move_data::option_unread || option == (move_data::option_taken | move_data::option_unread));
-			};
-			u32 command = word(move + move_field::cancels);
-			for (unsigned index = 0; index < 256; ++index, command += cancel_field::bytes)
-			{
-				if (!move_data::is_cancel(bank, command, word))
-					return {};
-				const u32 input = word(command);
-				if (input == move_data::end_input)
-				{
-					// The option word of an ordinary move's last cancel.
-					constexpr u32 plain_end = 0x50;
-					if (!enters_plainly(bank, command, word) || half(command + cancel_field::option) != plain_end)
-						return {};
-					const u32 first = half(command + cancel_field::first), last = half(command + cancel_field::last);
-					const u32 length = half(move + move_field::length);
-					if (!first || first > last || first > length || length > 32767)
-						return {};
-					return {first, last, half(command + cancel_field::target), true};
-				}
-				if (half(command) >= move_data::cancel_end)
-					return {};
-				if (reaction ? input != 0 || !input_test(command) : input == 0)
-					return {};
-			}
-			return {};
-		}
-	} // namespace detail
-
-	// Reads the loaded move bank only: no guest code is called, and no guest state or random number is changed. Reactions
-	// that depend on a condition, moves that do not end in an ordinary stance and properties with an unknown effect on the
-	// timing stay unavailable.
-	template <class Word, class Half>
-	pbd::practice::reference::result read_timing(u32 bank, u32 allocation, Word word, Half half)
-	{
-		if (!move_data::moveset_address(bank) || !move_data::contains(bank, move_data::moves, allocation, word))
-			return {};
-		const u32 first = half(allocation + move_field::attack_first), last = half(allocation + move_field::attack_last);
-		const u32 length = half(allocation + move_field::length);
-		const pbd::practice::reference::move attack{first, last, length, pbd::practice::frames::attack_window(first, last, length),
-			word(allocation + move_field::properties) == 0, detail::read_terminal(bank, allocation, false, word, half)};
-		pbd::practice::reference::terminal block, hit;
-		const u32 contact = word(allocation + move_field::contact_group);
-		if (move_data::contains(bank, move_data::contact_groups, contact, word))
-		{
-			const u32 requirement = word(contact), record = word(contact + moveset_field::group_result);
-			const bool always = move_data::contains(bank, move_data::requirements, requirement, word) &&
-			                    half(requirement) == move_data::requirement_end && half(requirement + 2) == 0;
-			if (always && move_data::contains(bank, move_data::contact_records, record, word))
-			{
-				const auto reaction = [&](u32 number)
-				{
-					const u32 move = number < move_data::first_alias ? move_data::target_move(bank, number, word) : 0;
-					return move ? detail::read_terminal(bank, move, true, word, half) : pbd::practice::reference::terminal{};
-				};
-				block = reaction(half(record + moveset_field::record_block_move));
-				hit = reaction(half(record + moveset_field::record_hit_move));
-			}
-		}
-		auto out = pbd::practice::reference::calculate(attack, block, hit);
-		out.allocation = allocation;
-		return out;
 	}
 
 	struct queued_reading

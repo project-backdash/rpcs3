@@ -7,6 +7,7 @@
 #include "Emu/PBD/core/match/pbd_rematch.h"
 #include "Emu/PBD/core/input/pbd_button_layout.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
+#include "Emu/PBD/core/match/pbd_select_timer.h"
 
 #include <algorithm>
 #include <array>
@@ -152,6 +153,11 @@ namespace pbd::versus
 		unsigned leave_player = sides;
 		// What the select is doing for the players ("Rematch", "Random stage"), or a notice.
 		std::string banner;
+		// The exit warning has its own strip even when a clip notice occupies the banner.
+		bool visible() const noexcept
+		{
+			return select || menu || setup[0].open || setup[1].open || leave_player < sides || !banner.empty();
+		}
 		bool operator==(const view&) const = default;
 	};
 
@@ -169,10 +175,26 @@ namespace pbd::versus
 		std::array<u16, sides> words{};
 		// VS win halfwords, read before the select clears the tournament streaks.
 		std::array<u16, sides> wins{};
+		bool wins_verified = true;
 		std::array<std::string, sides> devices{}, names{};
 		std::array<layout, sides> layouts{};
+		layout (*read_layout)(std::string_view, unsigned) = nullptr;
+		bool (*submit_layout)(const pbd::controllers::settings::values&) = nullptr;
 		u32 random = 0;
 	};
+
+	// The pressure bytes follow the buttons the game gets: Triangle's is the press R1 gave it.
+	template <typename Byte>
+	constexpr void match_pressure(Byte& triangle_press, Byte& r1_press, u16 hidden, u16 added)
+	{
+		const u16 pressed = r1_press;
+		if (added & triangle)
+			triangle_press = pressed ? pressed : u16{255};
+		else if (hidden & triangle)
+			triangle_press = u16{0};
+		if (hidden & r1)
+			r1_press = u16{0};
+	}
 
 	struct output
 	{

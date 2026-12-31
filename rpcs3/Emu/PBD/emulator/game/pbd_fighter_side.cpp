@@ -43,7 +43,7 @@ namespace pbd::fighter_side
 				const u32 actor = side ? game_address::actor(1) : game_address::actor(0);
 				const u32 model = word(actor + actor_field::model);
 				be_t<s32> x{};
-				if (!model || model == ~0u || !vm::try_access(actor + actor_field::screen_x, &x, sizeof(x), false))
+				if (!model || model == ~0u || !pbd::guest_memory::access(actor + actor_field::screen_x, &x, sizeof(x), false))
 					return false;
 				sample.projected_x[side] = x;
 			}

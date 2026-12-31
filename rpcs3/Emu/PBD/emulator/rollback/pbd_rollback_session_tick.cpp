@@ -1,8 +1,11 @@
 // The stages of one boundary's tick: the entry stage and the input stages after it.
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_match_observer.h"
+#include "Emu/PBD/core/match/pbd_match_readings.h"
 #include "Emu/PBD/emulator/rollback/pbd_rollback_tick_dispatch.h"
 #include "Emu/PBD/emulator/rollback/pbd_match_observation.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/emulator/display/pbd_frame_presentation.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
@@ -11,9 +14,8 @@
 void pbd::session_runtime::tick_call::fail(const char* message)
 {
 	row.failure = message;
-	engine.guard_failure.store(message);
 	pbd_session_log.error("Guard '%s' failed at boundary %u (stage %u).", message, index, engine.stage);
-	finish(guard_failed);
+	end_at_guard(message);
 }
 
 void pbd::session_runtime::tick_call::soft_fail(const char* message)
@@ -63,10 +65,18 @@ void pbd::session_runtime::tick_dispatch::entry_stage(bool soft_mode)
 	if (read_boundary_input(soft_mode, round_reset))
 		return;
 	std::array<be_t<u32>, 2> scene_now{};
-	const bool scene_read = vm::try_access(pbd::supported_game::scene_address, scene_now.data(), sizeof(scene_now), false);
+	bool scene_read;
+	if (engine.session.enabled && !engine.reexecution.active())
+	{
+		const auto& live = engine.session.segments;
+		scene_now = {live.last_scene[0], live.last_scene[1]};
+		scene_read = live.last_scene_valid;
+	}
+	else
+		scene_read = pbd::guest_memory::read_array(pbd::supported_game::scene_address, scene_now);
 	if (verify_boundary_scene(scene_read, scene_now, soft_mode))
 		return;
-	match_observation seen{this_tick(), playback, practice, scene_now};
+	match_observation seen{this_tick(), playback, practice, scene_now, match_view};
 	seen.follow_scene();
 	if (advance_native_match())
 		return;
@@ -80,6 +90,24 @@ void pbd::session_runtime::tick_dispatch::entry_stage(bool soft_mode)
 		return;
 	if (!engine.reexecution.active())
 		engine.match_summary.boundary(index, engine.callback.entry_ns(), engine.checkpoint.tick && engine.rows.tick_at(index).fight);
+	if (!practice.enabled && match_indicators::display::enabled(match_indicators::output.token()))
+	{
+		match_indicators::checkpoint saved{};
+		if (engine.checkpoint.tick)
+		{
+			const auto& tick = engine.rows.tick_at(index);
+			saved.scene = tick.scene[0];
+			saved.now = tick.battle_counters[battle_counter::updates];
+			saved.usable = tick.read && tick.counted && !tick.round_reset && tick.combat_read;
+			if (const auto* kept = engine.session.combat_history.find(index))
+			{
+				saved.actors = &kept->r0;
+				saved.mode = bytes::be32(kept->r1.data());
+			}
+		}
+		match_observer::boundary(ppu, engine.generation, index, engine.rows.published.load(std::memory_order_acquire),
+			engine.checkpoint.tick ? &saved : nullptr);
+	}
 	if (correction())
 		return;
 	if (match.peer.live.enabled && match.lobby.set && !engine.reexecution.active() && pbd::fight_timing::requested())
@@ -104,11 +132,33 @@ void pbd::session_runtime::tick_dispatch::begin_throw_break_tick()
 	if (!state.on)
 		return;
 	const update_sample* const before = index && engine.rows.contains(index - 1) ? &engine.rows.sample_at(index - 1) : nullptr;
-	for (u32 port = 0; port < 2; ++port)
-		pbd::throw_break::carry(row.throw_break[port], before ? &before->throw_break[port] : nullptr, index);
-	state.executing = index;
+	const bool battle = !engine.session.enabled || engine.rows.match_at(index);
+	const u32 history = pbd::throw_break::history_start(state.playback, battle, index, match.peer.confirmation.segment_first);
+	// A verified peer menu has no battle step to read ahead. Carry the history as usual, but
+	// leave no probe armed to hold a final lockstep input out of the confirmed prefix.
+	if (state.peer && !battle && engine.session.segments.last_scene_valid)
+		state.executing.reset();
+	else
+		state.executing = index;
 	state.side_row = &row == diagnostic_hooks::repeat_sample(engine);
 	state.now = engine.reexecution.active() ? engine.correction.window.at() : index;
+	for (u32 port = 0; port < 2; ++port)
+	{
+		auto& record = row.throw_break[port];
+		pbd::throw_break::carry(record, before ? &before->throw_break[port] : nullptr, index, history);
+		if (state.peer || state.playback)
+			pbd::throw_break::retain_comparison(record, index, [&](u32 source) -> std::optional<u16>
+				{
+					u16 word = row.raw[port];
+					if (state.peer && port != match.peer.role)
+					{
+						if (engine.rows.peer_remote_arrival[source] < 0 || !readiness().usable(source, state.now))
+							return {};
+						word = engine.rows.peer_remote_value[source];
+					}
+					return static_cast<u16>(pbd::pad_bits::mapped_mask(word));
+				});
+	}
 	if (state.playback)
 	{
 		// A replay or a watched game runs each tick with the setting its recording or its game's controls name there.
@@ -122,6 +172,8 @@ void pbd::session_runtime::tick_dispatch::begin_throw_break_tick()
 				value.lookahead[1], before ? u32{before->throw_break[0].lookahead} : 0u, before ? u32{before->throw_break[1].lookahead} : 0u);
 			fail(refusal);
 		}
+		else if (watched && !value.any())
+			state.executing.reset();
 	}
 }
 
@@ -137,7 +189,7 @@ void pbd::session_runtime::tick_dispatch::input_stages(bool soft_mode)
 		return;
 	if (pc == tick_complete_pc)
 	{
-		if (!row.ports[0].injected || !row.ports[1].injected || !row.ports[0].posted || !row.ports[1].posted || ppu.gpr[26] != 2)
+		if (!row.ports[0].injected_r3 || !row.ports[1].injected_r3 || !row.ports[0].posted || !row.ports[1].posted || ppu.gpr[26] != 2)
 		{
 			if (!soft_mode)
 			{
@@ -165,18 +217,17 @@ void pbd::session_runtime::tick_dispatch::input_stages(bool soft_mode)
 		raw = 0; // session neutral input (see tick_rows::input_neutral_ticks)
 		row.soft = "session_neutral_input";
 	}
-	if (engine.session.enabled && engine.session.start_skip && index < engine.rows.extent())
+	// Practice replaces the scripted word at injection and keeps exactly that word for verification and replay.
+	if (!practice.enabled && engine.session.enabled && engine.session.start_skip && index < engine.rows.extent())
 	{
 		// Applied after the word is frozen, so it must touch only START and SELECT, which the throw break rule keeps from the
 		// stock word.
 		static_assert(pbd::throw_break::keeps_fight_buttons(pbd::pad_bits::start));
 		const u8 bit = static_cast<u8>(1u << port);
 		const auto input = pbd::session_start::filter(static_cast<u16>(raw), row.start_phase,
-			index > 0 && (engine.rows.session_start_suppressed[index - 1] & bit));
-		const bool suppress = engine.rows.match_at(index) && input.suppressed;
-		if (engine.rows.match_at(index) && (raw & pbd::pad_bits::start))
-			raw = input.word;
-		if (suppress)
+			index > 0 && (engine.rows.session_start_suppressed[index - 1] & bit), engine.rows.match_at(index));
+		raw = input.word;
+		if (input.suppressed)
 			engine.rows.session_start_suppressed.claim(index) |= bit;
 		else
 			engine.rows.session_start_suppressed.claim(index) &= static_cast<u8>(~bit);

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "util/types.hpp"
 #include "util/logs.hpp"
@@ -5,12 +6,18 @@
 #include "util/simd.hpp"
 #include "Utilities/File.h"
 #include "Utilities/StrFmt.h"
+#include "Utilities/StrUtil.h"
 #include "system_config.h"
 #include "savestate_utils.hpp"
 
 #include "System.h"
+#include "Emu/Cell/ErrorCodes.h"
+#include "Emu/Cell/Modules/cellGame.h"
+#include "Emu/Cell/Modules/cellSysutil.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/PBD/core/session/pbd_setup_capture.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+#include "Emu/PBD/emulator/game/pbd_spu_join.h"
 
 #include <set>
 #include <span>
@@ -44,7 +51,7 @@ static std::array<serial_ver_t, 34> s_serial_versions;
 
 SERIALIZATION_VER(global_version, 0,                            25) // For stuff not listed here
 SERIALIZATION_VER(ppu, 1,                                       1, 2/*PPU sleep order*/, 3/*PPU FNID and module*/)
-SERIALIZATION_VER(spu, 2,                                       1)
+SERIALIZATION_VER(spu, 2, 1, pbd::spu_join_version)
 SERIALIZATION_VER(lv2_sync, 3,                                  1)
 SERIALIZATION_VER(lv2_vm, 4,                                    1)
 SERIALIZATION_VER(lv2_net, 5,                                   1, 2/*TCP Feign conection loss*/, 3/*P2PS stream_disconnected status*/)
@@ -141,11 +148,12 @@ std::vector<version_entry> get_savestate_versioning_data(fs::file&& file, std::s
 	utils::serial ar;
 	ar.set_reading_state({}, true);
 
-	if (filepath.ends_with(".zst"))
+	const auto extension = fmt::to_lower(filepath.substr(filepath.find_last_of('.') + 1));
+	if (extension == "zst")
 	{
 		ar.m_file_handler = make_compressed_zstd_serialization_file_handler(std::move(file));
 	}
-	else if (filepath.ends_with(".gz"))
+	else if (extension == "gz")
 	{
 		ar.m_file_handler = make_compressed_serialization_file_handler(std::move(file));
 	}
@@ -177,25 +185,43 @@ std::vector<version_entry> get_savestate_versioning_data(fs::file&& file, std::s
 	return ver_data;
 }
 
+bool valid_savestate_game_directory(const std::string& name)
+{
+	return name.find('\0') == std::string::npos && sysutil_check_name_string(name.c_str(), 1, CELL_GAME_DIRNAME_SIZE) == 0;
+}
+
+std::string used_savestate_path(const std::string& path)
+{
+	const usz pos = path.find_last_of(fs::delim) + 1;
+	if (pos == path.size() || path.compare(pos, 5, "used_") == 0 || !fs::is_file(path))
+		return {};
+	return std::string(path).insert(pos, "used_");
+}
+
 std::shared_ptr<utils::serial> make_savestate_reader(const std::string& path)
+{
+	return make_savestate_reader(path, fs::file{path, fs::isfile + fs::read});
+}
+
+std::shared_ptr<utils::serial> make_savestate_reader(const std::string& path, fs::file&& save)
 {
 	std::shared_ptr<utils::serial> ar;
 
-	fs::file save{path, fs::isfile + fs::read};
-
-	if (!save)
+	if (!save || save.seek(0) != 0)
 	{
 		return ar;
 	}
 
-	if (path.ends_with(".SAVESTAT") && save.size() >= 8 && save.read<u64>() == "RPCS3SAV"_u64)
+	const auto extension = fmt::to_lower(path.substr(path.find_last_of('.') + 1));
+	u64 magic = 0;
+	if (extension == "savestat" && save.read_checked(&magic, sizeof(magic)) == sizeof(magic) && magic == "RPCS3SAV"_u64)
 	{
 		ar = std::make_shared<utils::serial>();
 		ar->set_reading_state();
 
 		ar->m_file_handler = make_uncompressed_serialization_file_handler(std::move(save));
 	}
-	else if (path.ends_with(".zst"))
+	else if (extension == "zst")
 	{
 		ar = std::make_shared<utils::serial>();
 		ar->set_reading_state();
@@ -211,7 +237,7 @@ std::shared_ptr<utils::serial> make_savestate_reader(const std::string& path)
 			ar->pos = 0;
 		}
 	}
-	else if (path.ends_with(".gz"))
+	else if (extension == "gz")
 	{
 		ar = std::make_shared<utils::serial>();
 		ar->set_reading_state();
@@ -492,7 +518,7 @@ bool boot_current_game_savestate(bool testing, u32 index)
 	{
 		const std::string savestate_path = get_savestate_file(Emu.GetTitleID(), Emu.GetBoot(), index);
 
-		const bool result = fs::is_file(savestate_path);
+		const bool result = is_savestate_compatible(savestate_path);
 
 		if (testing)
 		{
@@ -642,6 +668,35 @@ hle_locks_t::hle_locks_t()
 	fmt::throw_exception("Unreachable");
 }
 
+void hle_locks_t::call_names::push(std::string (*describe)()) noexcept
+{
+	const auto id = std::this_thread::get_id();
+	// Keep the named prefix intact through any number of unnamed nested calls.
+	pbd::try_optional([&]
+	{
+		auto& held = threads[id];
+		if (++held.unnamed == 1)
+		{
+			held.names.push_back(describe());
+			--held.unnamed;
+		}
+	});
+}
+
+void hle_locks_t::call_names::pop()
+{
+	const auto it = threads.find(std::this_thread::get_id());
+	if (it == threads.end())
+		return; // The first entry itself could not be allocated.
+	auto& held = it->second;
+	if (held.unnamed)
+		--held.unnamed;
+	else
+		held.names.pop_back();
+	if (!held.unnamed && held.names.empty())
+		threads.erase(it);
+}
+
 bool hle_locks_t::try_lock()
 {
 	while (true)
@@ -664,9 +719,12 @@ bool hle_locks_t::try_lock()
 		{
 			if (record_calls)
 			{
-				const auto ppu = get_current_cpu_thread<ppu_thread>();
-				calls[std::this_thread::get_id()].push_back(fmt::format("%s on %s",
-					ppu && ppu->current_function ? ppu->current_function : "unknown HLE call", thread_ctrl::get_name()));
+				calls.push([]
+				{
+					const auto ppu = get_current_cpu_thread<ppu_thread>();
+					return fmt::format("%s on %s",
+						ppu && ppu->current_function ? ppu->current_function : "unknown HLE call", thread_ctrl::get_name());
+				});
 			}
 			return true;
 		}
@@ -689,11 +747,7 @@ void hle_locks_t::unlock()
 	if (record_calls)
 	{
 		std::lock_guard lock(calls_mutex);
-		const auto it = calls.find(std::this_thread::get_id());
-		ensure(it != calls.end() && !it->second.empty());
-		it->second.pop_back();
-		if (it->second.empty())
-			calls.erase(it);
+		calls.pop();
 		lock_val--;
 		return;
 	}
@@ -704,40 +758,22 @@ std::string hle_locks_t::open_calls()
 {
 	std::lock_guard lock(calls_mutex);
 	std::string names;
-	for (const auto& [thread, held] : calls)
-		for (const auto& name : held)
-		{
-			if (!names.empty())
-				names += "; ";
-			names += name;
-		}
-	return names.empty() ? "unknown (guard ended before snapshot)" : names;
+	pbd::try_optional([&]
+	{
+		for (const auto& [thread, held] : calls.threads)
+			for (const auto& name : held.names)
+			{
+				if (!names.empty())
+					names += "; ";
+				names += name;
+			}
+		if (names.empty())
+			names = "unknown (guard ended before snapshot)";
+	});
+	return names;
 }
 
 bool hle_locks_t::try_finalize(std::function<bool()> test)
 {
-	if (!test())
-	{
-		return false;
-	}
-
-	if (!lock_val.compare_and_swap_test(0, waiting_for_evaluation))
-	{
-		return false;
-	}
-
-	if (!test())
-	{
-		// Failed
-		ensure(lock_val.compare_and_swap_test(waiting_for_evaluation, 0));
-		return false;
-	}
-
-	ensure(lock_val.compare_and_swap_test(waiting_for_evaluation, finalized));
-
-	// Sanity check when debugging (the result is not expected to change after finalization)
-	//ensure(test());
-
-	lock_val.notify_all();
-	return true;
+	return finalize(lock_val, std::move(test));
 }

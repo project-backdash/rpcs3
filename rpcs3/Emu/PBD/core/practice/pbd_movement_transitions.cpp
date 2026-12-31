@@ -3,11 +3,11 @@
 namespace pbd::practice::movement
 {
 	flow_plan plan_flow(const input_sequence& movement, std::span<const std::uint16_t> take, screen_side side,
-		wavedash_end end, dash_end dash) noexcept
+		wavedash_end end, dash_end dash, bool keep_wait) noexcept
 	{
 		flow_plan plan;
 		plan.at = movement.flow_at;
-		while (plan.first < take.size() && take[plan.first] == 0)
+		while (!keep_wait && plan.first < take.size() && take[plan.first] == 0)
 			++plan.first;
 		const std::uint16_t first = plan.first < take.size() ? take[plan.first] : std::uint16_t{0};
 		if (movement.tap && plan.at > 1 && joins(sequence_word(movement, movement.frames[plan.at - 1], side), play_word(first, side)))
@@ -69,7 +69,8 @@ namespace pbd::practice::movement
 		{
 			const bool first = !pending;
 			series_hit = (!first && series_hit) || hit;
-			left = (!first && left) || rest == false;
+			// Leaving rest before a contact, as a change of stance does, says nothing about the recovery from it.
+			left = (!first && !hit && !contacted && left) || rest == false;
 			pending = true;
 			waited = 0;
 			return first ? event::contact : event::none;

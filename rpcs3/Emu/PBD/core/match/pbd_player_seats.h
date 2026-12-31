@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/input/pbd_controller_mapper.h"
 
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -85,6 +86,7 @@ namespace pbd::controllers::seats
 
 		const std::string& player(unsigned i) const
 		{
+			assert(i < players);
 			return m_seat[i];
 		}
 		bool seated(std::string_view id) const

@@ -129,7 +129,7 @@ namespace pbd::replay_viewer
 		return v;
 	}
 
-	prompt_list prompts(const snapshot& s)
+	prompt_list prompts(const snapshot& s, const menu_view& view)
 	{
 		prompt_list p;
 		const auto leave = [&]()
@@ -149,7 +149,6 @@ namespace pbd::replay_viewer
 			leave();
 			return p;
 		}
-		const auto view = menu_layout(s);
 		if (view.kind == menu_view::shape::list)
 		{
 			const auto row = view.focus - view.first;
@@ -161,8 +160,8 @@ namespace pbd::replay_viewer
 			leave();
 			return p;
 		}
-		// The control bar's entries in order. The bar stops at the first entry that no longer fits, so the hold-to-leave entry (also
-		// Return to Launcher in the menu) comes last. While a fighter is taken or ready, Up is the fighter's and the bar has no HUD.
+		// The bar stops at the first entry that no longer fits. While a fighter is taken or ready, Up is
+		// the fighter's and the bar has no HUD. These shorter bars have room for the leave hold.
 		if (s.takeover == pbd::replay_takeover::phase::armed || s.takeover == pbd::replay_takeover::phase::controlling)
 		{
 			p.add("{start}", "Menu", pointer_options);
@@ -188,15 +187,14 @@ namespace pbd::replay_viewer
 			p.add("{l2}/{r2}", "Speed");
 		p.add("{start}", "Menu", pointer_options);
 		p.add("{dpad:lr}", "Rewind/FF");
-		leave();
+		// All eight slots are in use. Return to Launcher remains in the menu.
 		return p;
 	}
 
-	std::string help_line(const snapshot& s)
+	std::string help_line(const snapshot& s, const menu_view& view)
 	{
 		if (s.fast)
 			return {};
-		const auto view = menu_layout(s);
 		if (view.kind == menu_view::shape::list)
 		{
 			const auto row = view.focus - view.first;
@@ -205,7 +203,7 @@ namespace pbd::replay_viewer
 		if (view.kind == menu_view::shape::none && s.takeover == pbd::replay_takeover::phase::armed)
 		{
 			if (!s.fighting)
-				return "Wait for Fight!, then press a fresh fight input to take control.";
+				return "You take control at Fight!";
 			const auto seconds = s.frames_left / 60;
 			return "Press any fight input to take control for " + std::to_string(seconds) + (seconds == 1 ? " second." : " seconds.");
 		}
@@ -224,15 +222,15 @@ namespace pbd::replay_viewer
 		return text + dot + std::to_string(seconds / 60) + (seconds % 60 < 10 ? ":0" : ":") + std::to_string(seconds % 60);
 	}
 
-	hud_parts parts(const snapshot& s, pbd::watch_view::view v, bool leaving)
+	hud_parts parts(const snapshot& s, const menu_view& menu, pbd::watch_view::view v, bool leaving)
 	{
 		hud_parts p;
-		const bool open = menu_layout(s).kind != menu_view::shape::none;
+		const bool open = menu.kind != menu_view::shape::none;
 		p.strip = pbd::watch_view::overlay_on(v) && s.strip.drawn();
 		p.history = pbd::watch_view::controls_on(v);
 		p.paused = pbd::watch_view::controls_on(v) && s.paused && !s.fast;
 		p.bar = pbd::watch_view::controls_on(v) || open;
-		p.help = !p.bar && !help_line(s).empty();
+		p.help = !p.bar && !s.fast && s.takeover == pbd::replay_takeover::phase::armed;
 		p.leave = !p.bar && leaving;
 		return p;
 	}

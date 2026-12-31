@@ -89,13 +89,13 @@ namespace
 																											"") +
 		                   ", ahead " +
 		                   std::to_string(peer.prediction.max_prediction) + ", delay " +
-		                   (peer.delay.forced >= 0 ? std::to_string(peer.delay.forced) : peer.delay.automatic ? "auto" :
-																										   std::to_string(peer.delay.input_delay)) +
+		                   (peer.delay.forced >= 0 ? std::to_string(peer.delay.forced) : peer.delay.opening != delay_opening::configured ? "auto" :
+																																		   std::to_string(peer.delay.input_delay)) +
 		                   " from " + std::to_string(peer.delay.input_delay);
-		if (peer.delay.locked && peer.delay.choice.locked)
+		if (peer.delay.choice.locked)
 			text += ", locked";
-		if (peer.delay.per_seat)
-			text += ", other seat " + std::to_string(peer.delay.opponent_delay) + ", floor " + std::to_string(peer.delay.floor);
+		if (peer.delay.opponent_delay)
+			text += ", other seat " + std::to_string(*peer.delay.opponent_delay) + ", floor " + std::to_string(peer.delay.floor);
 		if (rule.on)
 			text += ", throw break " + std::to_string(rule.peer_lookahead[0]) + "/" + std::to_string(rule.peer_lookahead[1]);
 		return text;
@@ -107,10 +107,9 @@ namespace
 		const auto& peer = session.match().peer;
 		std::string text = "input used after " + std::to_string(peer.prediction.arrival_delay) + ", wait " + std::to_string(peer.prediction.wait_ns) +
 		                   " ns, first fight tick " + std::to_string(peer.phase.fight_start);
-		for (const auto& [on, name] : {std::pair{peer.live.enabled, ", live"}, std::pair{peer.phase.delay_on, ", phase delay"},
-				 std::pair{peer.live.bootstrap_sample, ", first sample"}, std::pair{peer.prediction.use_arrived, ", as it arrives"},
+		for (const auto& [on, name] : {std::pair{peer.live.enabled, ", live"}, std::pair{peer.prediction.use_arrived, ", as it arrives"},
 				 std::pair{peer.delay.allow_auto_zero, ", zero allowed"},
-				 std::pair{peer.phase.predict_fight_start, ", predicted start"},
+				 std::pair{peer.predicts_fight_start(), ", predicted start"},
 				 std::pair{session.engine().correction.check == restore_check::first_four, ", restores read back"}})
 			if (on)
 				text += name;
@@ -231,9 +230,9 @@ PBD_TEST(PbdMatchSettings, EveryMatchOfAProcessKeepsItsOwnSwitches)
 	for (const auto* bound : {static_cast<const match_bind::configuration*>(nullptr), static_cast<const match_bind::configuration*>(&bind)})
 	{
 		check_bytes(configured_match(started_for_a_match, bound, true),
-			"input used after 2, wait 10000000 ns, first fight tick 0, live, phase delay, first sample, as it arrives");
+			"input used after 2, wait 10000000 ns, first fight tick 0, live, as it arrives");
 		check_bytes(configured_match(measured, bound, true),
-			"input used after 2, wait 10000000 ns, first fight tick 126, live, phase delay, first sample, as it arrives, zero allowed, "
+			"input used after 2, wait 10000000 ns, first fight tick 126, live, as it arrives, zero allowed, "
 			"predicted start, restores read back");
 		check_bytes(configured_match(scripted, bound, true), "input used after 2, wait 0 ns, first fight tick 126");
 	}

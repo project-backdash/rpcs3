@@ -1,12 +1,21 @@
 #pragma once
 
 #include "Emu/PBD/core/session/pbd_freeze_external.h"
+#include "Emu/PBD/core/game/pbd_supported_game.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 
 namespace pbd::freeze_probe
 {
+	// The owner may have resumed and reached a resource request since the freeze was detected.
+	// Setting pending there would refuse the request. Keep its flags and wait edges only.
+	template <typename Snapshot>
+	bool request_registers(std::uint32_t id, Snapshot& snapshot) noexcept
+	{
+		return id != supported_game::main_ppu_id && snapshot.request();
+	}
+
 	// Called exclusively by the PPU owner through deferred diagnostic work.
 	template <typename Ppu>
 	ppu_snapshot capture_ppu(const Ppu& ppu) noexcept
@@ -25,8 +34,6 @@ namespace pbd::freeze_probe
 		}
 		return out;
 	}
-
-	outside_ppu read_ppu_snapshot(const ppu_snapshot& snapshot);
 
 	// Called exclusively by the RSX owner. Read the same saved FIFO and semaphore history as RSX dump_regs. GET in the DMA control
 	// can lag EXEC in the FIFO puller, so retain both instead of presenting either as a live host PC.

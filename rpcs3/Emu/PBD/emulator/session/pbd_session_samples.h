@@ -54,9 +54,6 @@ namespace pbd::session_runtime
 		std::string source = "default_arcade";
 	};
 	inline constexpr u32 counter_address = game_address::input_counter;
-	// The game's input ring: 16 big-endian words per port, port 1's 0x20 bytes after port 0's,
-	// and the count of slots written, which the input thread advances after writing both ports' words.
-	inline constexpr u32 input_ring_address = game_address::input_ring, input_ring_written_address = game_address::input_ring_written;
 	inline constexpr u32 masks_address = game_address::input_masks;
 	// Start + Select held for this many accepted local samples (2 s at 60 per second) ends the session (filter_local_sample).
 	inline constexpr u32 session_leave_hold_ticks = 120;
@@ -64,7 +61,6 @@ namespace pbd::session_runtime
 	// stay in it. This many consecutive boundaries without a scene (5 s) means the game left VS mode.
 	inline constexpr u32 session_left_vs_boundaries = 300;
 	inline constexpr u64 frame_period_us = 16667; // one 60 Hz game frame
-	inline constexpr u32 mapping_pointer = 0x468628;
 	inline constexpr u32 mapping_base = game_address::controller_mappings;
 	// Input load and return occur once per port between boundary entry and tick completion.
 	inline constexpr std::array<u32, 6> stage_pcs{pbd::supported_game::boundary_pc, pbd::supported_game::input_load, pbd::supported_game::input_return,
@@ -74,37 +70,38 @@ namespace pbd::session_runtime
 		const char* message;
 	};
 
+	// The words in the game's registers once it has latched the injected input.
+	struct latched_words
+	{
+		u64 raw = 0, effective = 0, held = 0, rising = 0;
+		bool operator==(const latched_words&) const = default;
+	};
+
 	struct port_sample
 	{
-		bool input_read_seen = false;
-		bool injected = false;
-		bool post_seen = false;
-		bool stored_held_read = false;
-		bool stored_rising_read = false;
-		bool posted = false;
-		u64 original_r3 = 0;
-		u16 injected_r3 = 0;
-		u64 raw = 0;
-		u64 effective = 0;
-		u64 held = 0;
-		u64 rising = 0;
-		u32 stored_held = 0;
-		u32 stored_rising = 0;
+		// Each reading is empty until the update reaches it.
+		std::optional<u64> original_r3;
+		std::optional<u16> injected_r3;
+		std::optional<latched_words> latched;
+		std::optional<u32> stored_held, stored_rising;
+		bool posted = false; // Every word read back as injected.
 	};
 
 	struct update_sample
 	{
 		bool entry_seen = false;
 		bool before_read = false;
-		bool after_read = false;
+		bool counter_gap = false;       // Any missing input-counter read, including one between entry and completion.
+		bool counter_restarted = false; // A reset inside this tick changes the working count, not what was read on entry.
 		bool completed = false;
+		bool trace_dropped = false; // Rewind only subtracts copies accepted by the writer.
 		u32 stage = 0;
 		u32 last_pc = 0;
 		u64 host_start_ns = 0;
 		u64 host_end_ns = 0;
 		u64 hook_duration_ns = 0;
 		u32 before_counter = 0;
-		u32 after_counter = 0;
+		std::optional<u32> after_counter; // empty while unread
 		u64 entry_r1 = 0;
 		std::array<u16, 2> raw{};
 		pbd::session_start::phase start_phase{};
@@ -114,6 +111,12 @@ namespace pbd::session_runtime
 		// The throw break rule's record of this tick per port: the input step, Practice's word before its delay and what
 		// the word load used. Re-executions record again.
 		std::array<pbd::throw_break::port_record, 2> throw_break{};
+
+		// Both the input check and recorded input stream count a late restart from zero.
+		u32 effective_counter() const noexcept
+		{
+			return counter_restarted ? 0 : before_counter;
+		}
 	};
 
 	// Five words of the game that show whether exactly one battle update ran between two boundaries. Only the battle update
@@ -152,16 +155,15 @@ namespace pbd::session_runtime
 
 	struct tick_sample
 	{
-		bool read = false;   // This boundary has its record.
-		bool counted = true; // The battle's counters could be read here.
-		bool checked = false;
-		bool one_tick = false;
-		bool round_reset = false;   // The game had set its input counter back at this boundary.
-		bool fight = false;         // Round lifecycle: exactly one battle update ran since the last boundary.
-		bool lockstep = false;      // This boundary ran in phase lockstep (no prediction, no correction).
-		u32 fight_count = 0;        // Round lifecycle: battle updates since the run's start; start.battle_counter and this make inputs_used.
-		std::array<u32, 2> scene{}; // Scene and subscene words read at this boundary (round_play with nothing pending is the in-battle pair).
-		u32 frame_counter = 0;      // Game-flow frame counter at this boundary (the match / round reseed source).
+		bool read = false;                // This boundary has its record.
+		bool counted = true;              // The battle's counters could be read here.
+		std::optional<bool> one_tick;     // Whether one battle update ran since the last boundary; empty where that was not checked.
+		bool round_reset = false;         // The game had set its input counter back at this boundary.
+		bool fight = false;               // Round lifecycle: exactly one battle update ran since the last boundary.
+		bool lockstep = false;            // This boundary ran in phase lockstep (no prediction, no correction).
+		u32 fight_count = 0;              // Round lifecycle: battle updates since the run's start; start.battle_counter and this make inputs_used.
+		std::array<u32, 2> scene{};       // Scene and subscene words read at this boundary (round_play with nothing pending is the in-battle pair).
+		std::optional<u32> frame_counter; // Game-flow counter (the match / round reseed source). Zero is a valid reading.
 		u32 session_segment = 0, gate_hold = 0;
 		std::array<u32, 2> look_slots{};
 		std::array<u32, battle_counter_addresses.size()> battle_counters{};
@@ -176,8 +178,7 @@ namespace pbd::session_runtime
 		bool generator_read = false;
 		u32 generator_base = 0, generator_seed = 0;
 		u64 generator_digest = 0;
-		bool countdown_read = false;
-		u16 countdown = 0;
+		std::optional<u16> countdown;
 		u64 battle_time = 0, battle_reads = 0; // Battle clock value for this tick and cumulative policy reads
 		// Sampled at the boundary because trace rows are formatted later.
 		u32 battle_clock_version = 0;
@@ -244,6 +245,7 @@ namespace pbd::session_runtime
 	{
 		// What the input counter differs by from start.input_counter + index. The game restarts the counter at phase changes.
 		s32 consumer_offset = 0;
+		bool consumer_unread = false; // Rebase on the next observation, including after a checkpoint restore.
 		// Corrections are confined to fights plus `delay` boundaries after the last; elsewhere boundaries run lockstep,
 		// because outside fights the render thread drives a shared frame object a restore would rewind.
 		u32 last_fight_index = 0;
@@ -296,9 +298,27 @@ namespace pbd::session_runtime
 
 	struct practice_route_snapshot
 	{
-		bool controlled = false, getup = false;
+		// Whether Practice's route drives the dummy, and if it does, whether it is getting the dummy up from a hit.
+		enum class drive : u8
+		{
+			none,
+			controlled,
+			getup
+		} driving = drive::none;
 		std::array<u32, 2> action{};
 		std::array<u32, 2> written{pbd::practice::dummy_action::controller, pbd::practice::dummy_action::controller};
+
+		bool controlled() const noexcept
+		{
+			return driving != drive::none;
+		}
+
+		// A chosen action may equal our temporary controller value. A comparison at release cannot tell them apart.
+		void action_committed(u32 chosen) noexcept
+		{
+			if (controlled())
+				action.fill(chosen);
+		}
 
 		bool operator==(const practice_route_snapshot&) const = default;
 	};
@@ -309,7 +329,6 @@ namespace pbd::session_runtime
 	struct takeover_anchor
 	{
 		std::shared_ptr<const pbd::practice::native::frame_state> frame_state;
-		bool valid = false;
 		practice_route_snapshot practice_route;
 		u32 index = 0, match = 0, frame = 0, segment = 0;
 		std::array<u32, 2> scene{};
@@ -318,7 +337,7 @@ namespace pbd::session_runtime
 		std::pair<u32, u32> fn_counters{};
 		// The pinned takeover boundary uses the ring's checkpoint type, so restore and resume consume it exactly as a
 		// correction consumes a ring entry.
-		ring_entry checkpoint{};
+		ring_entry checkpoint{}; // Its valid flag says whether the anchor as a whole can be restored.
 		takeover_host_slot host{};
 		pbd::replay_checkpoint::page_journal journal;
 	};

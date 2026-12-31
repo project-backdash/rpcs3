@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -137,8 +138,13 @@ namespace pbd::setup_capture
 		}
 	};
 
-	// The requester's check of the state at the boundary: false means the state must not be saved.
-	using boundary_check = bool (*)(std::uint32_t cia, std::uint32_t lr);
+	struct boundary_result
+	{
+		bool valid = false;
+		// Scripted captures already wrote their verification. Live captures supply a new one at each boundary.
+		std::optional<std::string> verification;
+	};
+	using boundary_check = boundary_result (*)(std::uint32_t cia, std::uint32_t lr);
 
 	// The pad poll that accepts a recipe's checkpoint command files the request; the main PPU takes it at its next frame
 	// boundary and saves there.
@@ -194,9 +200,5 @@ namespace pbd::setup_capture
 
 	// After take(), on the held main thread: whether the state may be saved. It may when the thread stands at the
 	// boundary and the requester's check agrees again for every attempted save.
-	inline bool confirm(std::uint32_t cia, std::uint32_t lr) noexcept
-	{
-		const auto at_boundary = detail::shared.at_boundary_check.load(std::memory_order_acquire);
-		return held_at_boundary(cia, lr) && (!at_boundary || at_boundary(cia, lr));
-	}
+	boundary_result confirm(std::uint32_t cia, std::uint32_t lr) noexcept;
 } // namespace pbd::setup_capture

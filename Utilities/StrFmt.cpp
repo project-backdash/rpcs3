@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-27.
 #include "StrFmt.h"
 #include "StrUtil.h"
 #include "cfmt.h"
@@ -750,7 +751,7 @@ struct fmt::cfmt_src
 	static constexpr usz size_diff  = sizeof(std::ptrdiff_t);
 };
 
-void fmt::raw_append(std::string& out, const char* fmt, const fmt_type_info* sup, const u64* args) noexcept
+void fmt::raw_append(std::string& out, const char* fmt, const fmt_type_info* sup, const u64* args)
 {
 	cfmt_append(out, fmt, cfmt_src{sup, args});
 }

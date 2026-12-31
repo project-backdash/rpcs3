@@ -54,6 +54,13 @@ namespace pbd::lobby_set
 		std::array<u32, 2> handicap{};
 		u32 time_index = 0;
 	};
+	// Where a spectate of a game can start.
+	enum class stream_start : std::uint8_t
+	{
+		any_intro,     // whichever intro comes first; no round call is checked
+		round_call,    // the round call, whose random words a watcher's game needs
+		from_selection // as round_call, and the stream is published from the select on (game_preparing)
+	};
 	struct clean_start
 	{
 		u32 seed = 0;
@@ -68,8 +75,7 @@ namespace pbd::lobby_set
 		u32 battle_clock_version = 0, menu_hash_mask = 0;
 		// The throw break rule the games run with once the agreed delay is applied.
 		pbd::throw_break::lookahead_setting throw_break{};
-		bool require_round_state = false;
-		bool publish_from_start = false;
+		stream_start stream = stream_start::any_intro;
 	};
 	struct input_records
 	{

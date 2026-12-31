@@ -60,14 +60,25 @@ namespace pbd::stall_metrics
 			std::atomic<std::uint64_t> sequence{0};
 			record row{};
 		};
-		std::array<slot, Capacity> rows{};
+		// Keep MSVC from expanding 65536 default slots here. restart sets every sequence and push writes
+		// the whole record before publishing the sequence that lets pop read it.
+		std::array<slot, Capacity> rows;
 		static constexpr std::uint64_t closed = std::uint64_t{1} << 63;
 		alignas(64) std::atomic<std::uint64_t> written{0};
 		alignas(64) std::uint64_t read = 0;
 		alignas(64) std::atomic<std::uint64_t> lost{0};
+		std::atomic<std::uint32_t> current_boundary{0};
 
 	public:
 		static constexpr std::size_t capacity = Capacity;
+		void boundary(std::uint32_t index) noexcept
+		{
+			current_boundary.store(index, std::memory_order_relaxed);
+		}
+		std::uint32_t boundary() const noexcept
+		{
+			return current_boundary.load(std::memory_order_relaxed);
+		}
 		queue() noexcept
 		{
 			restart();
@@ -78,6 +89,7 @@ namespace pbd::stall_metrics
 			for (std::size_t index = 0; index < Capacity; ++index)
 				rows[index].sequence.store(index, std::memory_order_relaxed);
 			read = 0;
+			boundary(0);
 			lost.store(0, std::memory_order_relaxed);
 			written.store(0, std::memory_order_release);
 		}
@@ -125,6 +137,7 @@ namespace pbd::stall_metrics
 		{
 			return lost.load(std::memory_order_relaxed);
 		}
+		// Closing waits for reserved slots. Keep all producers able to finish publication until the final drain returns.
 		template <typename Consume>
 		std::size_t consume(Consume consume, std::size_t limit = Capacity)
 		{

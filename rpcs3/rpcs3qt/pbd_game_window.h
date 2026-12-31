@@ -32,7 +32,8 @@ namespace pbd::game_window
 		static void window_closed();
 		static void shutdown(gs_frame& frame);
 
-		// The game's area of the window in physical pixels: the client size, and the aspect-correct viewport inside it.
+		// The game's area of the window in physical pixels: the client size, and the picture inside it,
+		// which is 4:3 for a 4:3 player.
 		struct game_area
 		{
 			size2u dimensions;

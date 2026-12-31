@@ -29,6 +29,30 @@ namespace pbd::ppu_import
 	inline constexpr auto update_latch = "__dr2026_update_latch";
 	inline constexpr auto function_probe = "__dr2026_fn_probe";
 	inline constexpr auto read_timebase = "__dr2026_get_tb";
+
+	// The main executable may also occur in the preload list. A successful resolver
+	// pass supplies dispatch even if an earlier object could not be loaded.
+	struct main_link
+	{
+		bool failed = false;
+
+		bool retry() const
+		{
+			return failed;
+		}
+		void load_failed()
+		{
+			failed = true;
+		}
+		void resolved()
+		{
+			failed = false;
+		}
+		const char* dispatch_error(bool compiled) const
+		{
+			return compiled && failed ? "update_hook_dispatch_conflict" : nullptr;
+		}
+	};
 } // namespace pbd::ppu_import
 
 namespace pbd::ppu_object_name
@@ -109,7 +133,7 @@ namespace pbd::ppu_object_name
 	{
 		observe,   // pbd::fn_hook::observe_at, named by the object's probe tag
 		skippable, // pbd::fn_hook::skippable_at, likewise
-		input,     // pbd::rollback_session::slot_for, named by the run's input tag
+		input,     // pbd::executables::input_slot, named by the run's input tag
 		copy_loop, // an unrolled copy loop head, named by "cp16a-"
 	};
 

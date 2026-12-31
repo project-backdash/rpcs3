@@ -28,15 +28,21 @@ namespace pbd::guest_code
 	}
 
 	// Whether a whole routine, `bytes` bytes at `address`, has the SHA-256 `expected` in lowercase hex.
-	inline bool body_matches(u32 address, u32 bytes, const char* expected)
+	inline bool body_matches(u32 address, u32 bytes, const char* expected) noexcept
+	try
 	{
 		if (bytes < 4 * code_digest::min_words)
 			return false;
 		std::vector<u8> data(bytes);
-		return vm::try_access(address, data.data(), bytes, false) && pbd::json::lower_hex(code_digest::of(data)) == expected;
+		return pbd::guest_memory::access(address, data.data(), bytes, false) && pbd::json::lower_hex(code_digest::of(data)) == expected;
+	}
+	catch (...)
+	{
+		// An unreadable routine cannot authorize a placement or a replay projection.
+		return false;
 	}
 
-	inline bool body_matches(const replay_memory::body_signature& code)
+	inline bool body_matches(const replay_memory::body_signature& code) noexcept
 	{
 		return body_matches(code.address, code.bytes, code.sha256);
 	}

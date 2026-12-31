@@ -4,25 +4,24 @@ Code: `pbd_ppu_object_name.h` and `.cpp` in `rpcs3/Emu/PBD/emulator/game/`, the 
 `ppu_initialize2` (`rpcs3/Emu/Cell/PPUThread.cpp`), the probe tests in `rpcs3/Emu/Cell/PPUTranslator.cpp`, and
 `--pbd-ppu-codegen` in `rpcs3/rpcs3.cpp`.
 
-## Why
+## Cache reuse
 
 RPCS3 takes a compiled object from the cache purely by its name. A name that stays the same while the emitted code changes
 makes one PC run code another PC does not: a crash, or two PCs that drift apart.
 
 Each launch mode of the supported game emits its own function probes (a lobby set, a watcher, Practice, a match); another
-title emits none. The game executable is split into objects of at least 100 KiB and 1000 functions, independently of any
-probe. A probe changes only the objects whose emitted code reaches it, so an object's name lists only the probes that
+title emits none. The splitter can end a group once it has 1,000 functions and adding the next would exceed 100 KiB.
+Grouping is independent of probes. An object's name lists only the probes that
 reach it. With the run's complete list in every name, objects with the same code would be compiled again for each mode.
 
-## How
+## Parts of an object name
 
 An object's name carries:
 
 - the prefix: the name revision, the ABI revision and the parts of the `ppu_thread` layout that the generated code uses;
 - the run's switch for input probes (`input1-`), which every game object of a session with rollback input carries;
 - the object's own probes: a hash of the probe and skippable sites the translator can test while it builds the object's
-  functions (`fn<hash>-`, none when there are none), and `cp16a-` when the object holds a copy loop that JIT copy16
-  compiles as one fused copy;
+  functions (`fn<hash>-`, none when there are none), and `cp16a-` for a candidate copy-loop head when copy16 is enabled,
 - the guest code hash, the settings and the CPU, as upstream.
 
 The sites an object can test are the instructions of each function it builds and the seven-word window of a copy loop on
@@ -43,14 +42,13 @@ stops, as for an object that fails LLVM verification:
 ## Revisions
 
 The ABI revision (`abiN` in the prefix) must change whenever emitted code changes without changing a field offset, a setting
-or a tag. It names firmware objects too, so a new revision makes every player compile all of `/dev_flash/sys/external` again
-on the next boot: minutes on a 4-core PC. A change that reaches only game code gets a new tag in `part_tags` instead, which
-relocatable parts never carry.
+or a tag. It also names firmware objects. A change limited to game code gets a tag in `part_tags`,
+which relocatable parts never carry.
 
-The per-object probe tags identify exactly the emitted code:
+The probe tags describe which sites can affect an object.
 
 - an object no probe of its run reaches (none at its instructions or in the window of a copy loop it holds) is built
-  exactly as in a run without probes, which has always named it without a probe tag;
+  exactly as in a run without probes, without a probe tag;
 - an object whose own probes are a set S is built with probes exactly at S, as in a run whose complete lists were S;
 - `cp16a-` marks only the objects that hold a copy loop head. JIT copy16 changes no other object's code, so the others
   share the name of a run without it.
@@ -71,15 +69,9 @@ The split revision (`split_revision` in `pbd_ppu_object_name.h`) counts changes 
 functions (`PPUAnalyser.cpp`) and grouped into objects (the split in `ppu_initialize`). Object names follow such a change
 through the guest code hash already; the identity below does not see the code, so the revision must change with either.
 
-## The launcher's question
+## Code generation identity
 
 `rpcs3 --pbd-ppu-codegen` prints, without booting, the identity of a run with the process's environment: the prefix, the
 split revision, the run's switches and the hash of the complete probe lists. Two runs with the same identity name every object
-of the same game, with the same settings and CPU, alike. The launcher prepares a mode again only when its identity (or its
-settings or cache folder) changed, or one of the objects its last preparation used is gone. The identity never decides which
-code runs; the emulator still looks every object up by its own name.
-
-The launcher asks once per emulator file and environment while it runs, and remembers a failed question as well, so it never
-starts the emulator over and over for an answer it does not get. A question is cancelled with the preparation that asked it:
-a starting game never waits for one. While an emulator that knows the question has not answered it, the launcher prepares
-nothing for that environment; only an emulator without the question is counted by its file's hash.
+of the same game, with the same settings and CPU, alike. The emulator looks each object up by its own name.
+For launcher preparation see `src/engine/rpcs3/ppuCodegen.ts` and `warmupCacheIdentity.ts`.

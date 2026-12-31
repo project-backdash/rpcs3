@@ -25,5 +25,5 @@ namespace pbd::practice
 
 	std::optional<pbd::game_lifecycle::placement_token> random_destination(
 		const pbd::practice::walls::boundary& arena, const pbd::game_lifecycle::practice_reset& command,
-		std::array<u32, 2> actor_addresses);
+		std::array<u32, 2> actor_addresses, pbd::game_lifecycle::receipt* result = nullptr);
 } // namespace pbd::practice

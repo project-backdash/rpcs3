@@ -13,6 +13,26 @@ import unittest
 class PlayerRecipes(unittest.TestCase):
     root = Path(__file__).resolve().parents[1]
 
+    def test_native_fonts_follow_the_executable(self):
+        rules = (self.root / "rpcs3/CMakeLists.txt").read_text(encoding="utf-8")
+        start = rules.index("add_custom_target(pbd_native_fonts")
+        stop = rules.index("add_dependencies(rpcs3 pbd_native_fonts)", start)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fonts = root / "Emu/RSX/Overlays/PbdFonts"
+            fonts.mkdir(parents=True)
+            (fonts / "face.ttf").write_bytes(b"font")
+            (root / "CMakeLists.txt").write_text(
+                'cmake_minimum_required(VERSION 3.20)\nproject(Fonts NONE)\n'
+                'add_executable(rpcs3 IMPORTED)\n'
+                'set_target_properties(rpcs3 PROPERTIES IMPORTED_LOCATION_MINSIZEREL '
+                '"${CMAKE_BINARY_DIR}/rpcs3/rpcs3")\n' + rules[start:stop])
+            subprocess.run(["cmake", "-G", "Ninja", "-B", "out", "-DCMAKE_BUILD_TYPE=MinSizeRel"],
+                           cwd=root, check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", "out", "--target", "pbd_native_fonts"],
+                           cwd=root, check=True, capture_output=True)
+            self.assertEqual((root / "out/rpcs3/fonts/face.ttf").read_bytes(), b"font")
+
     def test_linux_preset_resets_a_diagnostic_cache(self):
         rules = (self.root / "CMakeLists.txt").read_text(encoding="utf-8")
         start = rules.index("option(PBD_DIAGNOSTIC_BUILD ")
@@ -30,6 +50,31 @@ class PlayerRecipes(unittest.TestCase):
                 subprocess.run(["cmake", "--preset", "pbd-linux", *flags], cwd=root,
                                check=True, capture_output=True)
                 self.assertEqual((root / "build/linux/flag").read_text(), expected)
+
+    @unittest.skipUnless(os.name == "nt", "Visual Studio property sheet")
+    def test_qt_deployment_from_a_path_with_spaces(self):
+        with tempfile.TemporaryDirectory(prefix="qt fixture ") as directory:
+            root = Path(directory)
+            deploy = root / "bin/windeployqt.cmd"
+            deploy.parent.mkdir()
+            deploy.write_text("@echo ran>invoked\n@exit /b 17\n")
+            for project in ("rpcs3/rpcs3.vcxproj", "rpcs3/tests/rpcs3_test.vcxproj"):
+                rules = (self.root / project).read_text(encoding="utf-8")
+                commands = re.findall(r"<PostBuildEvent[^>]*>\s*<Command>(.*?)</Command>", rules, re.S)
+                self.assertEqual(len(commands), 2)
+                for command in commands:
+                    # Run the checked deployment command with a failing tool in place of the Qt binary.
+                    self.assertIn(r"$(QTDIR)\bin\windeployqt.exe", command)
+                    command = command.replace("$(QTDIR)", directory).replace("windeployqt.exe", "windeployqt.cmd")
+                    command = command.replace("$(TargetDir)", directory + "\\").replace("$(TargetPath)", "test.exe")
+                    command = command.replace("$(ProjectDir)", directory + "\\")
+                    script = root / "deploy.cmd"
+                    script.write_text("call " + command.strip() + "\nexit /b 0\n")
+                    result = subprocess.run(["cmd.exe", "/d", "/c", "call", script], cwd=root, capture_output=True)
+                    self.assertEqual(result.returncode, 17, result.stderr)
+                    self.assertTrue((root / "invoked").is_file())
+                    (root / "invoked").unlink()
+                    self.assertFalse((root / "fonts").exists())
 
     @unittest.skipUnless(os.name == "nt", "Visual Studio property sheet")
     def test_windows_diagnostic_definition_requires_opt_in(self):
@@ -173,6 +218,16 @@ class BuildFamilyTests(unittest.TestCase):
         self.assertNotEqual(original, output.read_text())
         self.assertIn(self.git("rev-parse", "HEAD^{tree}"), output.read_text())
 
+    def test_ambiguous_untracked_names_cannot_hide_local_changes(self):
+        for name in (["a;b.cpp"] if os.name == "nt" else ["a;b.cpp", "a\nb.cpp"]):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.write_text("local")
+                result, _ = self.generate("-ambiguous.h")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Ambiguous untracked native path", result.stderr)
+                path.unlink()
+
     def test_every_local_change_gets_a_family_of_its_own(self):
         seen = [self.family()]
 
@@ -219,6 +274,19 @@ class BuildFamilyTests(unittest.TestCase):
         self.assertEqual(len({committed, first, self.family()}), 3)
         refused, _ = self.generate("-release.h", "-DRELEASE_BUILD=ON")
         self.assertNotEqual(refused.returncode, 0)
+
+        if os.name == "nt":
+            script = Path(__file__).with_name("pbd") / "build-rpcs3.ps1"
+            command = next(line for line in script.read_text(encoding="utf-8").splitlines()
+                           if line.strip().startswith("& git ") and "--output=$sourcePatch" in line)
+            patch = library / "source.patch"
+            shell = shutil.which("powershell") or shutil.which("pwsh")
+            subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command",
+                            "$source = $env:FIXTURE; $sourcePatch = $env:PATCH; " + command + "; exit $LASTEXITCODE"],
+                           env=dict(os.environ, FIXTURE=str(self.root), PATCH=str(patch)), check=True)
+            (module / "library.c").write_text("committed\n")
+            self.git("apply", str(patch))
+            self.assertEqual((module / "library.c").read_text(), "second edit\n")
 
     def test_another_repository_inside_the_tree_does_not_stop_a_build(self):
         committed = self.family()

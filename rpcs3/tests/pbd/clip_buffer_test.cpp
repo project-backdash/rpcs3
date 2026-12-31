@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -67,6 +68,29 @@ PBD_TEST(PbdClipBuffer, AClipHoldsTheAskedForSecondsFromAKeyframe)
 	check(saved.snapshot().empty(), "never save an undecodable partial GOP");
 }
 
+PBD_TEST(PbdClipBuffer, LosingAndRestoringTheSameSettingsBothReconfigureCapture)
+{
+	settings_file settings;
+	buffer recent;
+	auto picture = std::make_shared<packet>();
+	picture->keyframe = true;
+	const auto reload = [&](std::optional<std::string> bytes)
+	{
+		if (!settings.changed(bytes))
+			return false;
+		if (bytes != "on")
+			recent.clear();
+		return true;
+	};
+	check(reload("on"));
+	recent.push(picture);
+	check(!reload("on") && !recent.snapshot().empty());
+	check(reload({}) && recent.snapshot().empty());
+	check(!reload({}) && reload("on"));
+	recent.push(picture);
+	check(reload("off") && recent.snapshot().empty());
+}
+
 PBD_TEST(PbdClipBuffer, AFileFailureEndsOnlyTheCurrentRecording)
 {
 	struct output
@@ -113,6 +137,60 @@ PBD_TEST(PbdClipBuffer, AFileFailureEndsOnlyTheCurrentRecording)
 	check(!recording.append(frame, open, failed));
 	auto saved = recording.stop();
 	check(saved && saved->written == 2 && !recording.active());
+	recording.start();
+	frame->keyframe = true;
+	check(recording.append(frame, [](std::int64_t)
+		{
+			return std::unique_ptr<output>{};
+		},
+		failed));
+	check(!recording.active() && failures == 3 && files == 1);
+}
+
+PBD_TEST(PbdClipBuffer, StopIncludesDelayedFirstAndLastPicturesAndReportsAnEmptyRecording)
+{
+	struct output
+	{
+		unsigned pictures = 0;
+		void append(const packet_ptr&)
+		{
+			++pictures;
+		}
+	};
+	live_recording<output> recording;
+	for (unsigned budget : {3u, 1u, 0u})
+	{
+		recording.start();
+		unsigned tick = 0, results = 0;
+		recording.finish([&]
+			{
+				if (tick == 1 || tick == 3)
+				{
+					auto picture = std::make_shared<packet>();
+					picture->keyframe = tick == 1;
+					recording.append(picture, [](std::int64_t)
+						{
+							return std::make_unique<output>();
+						},
+						[](auto)
+						{
+							check(false);
+						});
+				}
+				return tick == 3;
+			},
+			[&]
+			{
+				return tick++ < budget;
+			},
+			[&](std::unique_ptr<output> file, bool complete)
+			{
+				++results;
+				check(complete == (budget == 3));
+				check(budget ? file && file->pictures == (complete ? 2u : 1u) : !file);
+			});
+		check(!recording.active() && results == 1);
+	}
 }
 
 PBD_TEST(PbdClipBuffer, AnEncoderThatDoesNotStartLeavesTheNextOneItsTurn)
@@ -138,4 +216,61 @@ PBD_TEST(PbdClipBuffer, AnEncoderThatDoesNotStartLeavesTheNextOneItsTurn)
 	check(only(2) && tried == std::vector{1, 2} && failures == 1, "the second encoder runs when the first does not start");
 	check(only(1) && tried == std::vector{1} && !failures, "an encoder that starts is the only one touched");
 	check(!only(4) && tried == encoders && failures == 3, "no encoder that starts means no recording");
+}
+
+PBD_TEST(PbdClipBuffer, ARefusedRecorderDoesNotClaimWindowControls)
+{
+	bool published = false;
+	check(!start_capture([]
+		{
+			throw std::bad_alloc{};
+		},
+		[&]
+		{
+			published = true;
+		}));
+	check(!published);
+	check(start_capture([] {}, [&]
+			  {
+				  published = true;
+			  }) &&
+		  published);
+}
+
+PBD_TEST(PbdClipBuffer, AnUnreadableSettingsFileGetsOnlyOneRewritePass)
+{
+	settings_file file;
+	check(file.changed("on"));
+	check(!file.changed({}, true) && !file.changed("on"));
+	check(!file.changed({}, true) && file.changed({}, true));
+	check(!file.changed({}, true) && file.changed("on"));
+	check(!file.changed({}, true) && file.changed({}));
+}
+
+PBD_TEST(PbdClipBuffer, LateKeyframesBelongOnlyToTheBackgroundBuffer)
+{
+	struct output
+	{
+		void append(const packet_ptr&) {}
+	};
+	live_recording<output> recording;
+	auto picture = std::make_shared<packet>();
+	picture->keyframe = true;
+	std::int64_t origin = 0;
+	const auto open = [&](std::int64_t time)
+	{
+		origin = time;
+		return std::make_unique<output>();
+	};
+	const auto failed = [](auto)
+	{
+		check(false);
+	};
+	recording.start();
+	check(!recording.stop());
+	recording.start(40001);
+	picture->time_us = 40000;
+	check(!recording.append(picture, open, failed) && !origin);
+	picture->time_us = 56000;
+	check(recording.append(picture, open, failed) && origin == 56000);
 }

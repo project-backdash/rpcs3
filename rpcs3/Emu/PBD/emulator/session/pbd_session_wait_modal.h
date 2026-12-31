@@ -11,6 +11,7 @@ namespace pbd::session_runtime
 	{
 		session_clock::time_point from = session_clock::now(), next_flip{}, next_read{};
 		pbd::session_wait::leave_kind kind = pbd::session_wait::leave_kind::none;
+		std::chrono::seconds leave_after = pbd::session_wait::leave_after;
 		u32 published_seconds = 0;
 		pbd::session_wait::leave_read leave_read;
 		bool shown = false;
@@ -23,8 +24,10 @@ namespace pbd::session_runtime
 			end();
 		}
 
-		// Called on every pass of the wait loop; true when the player took Leave at this read.
-		bool poll();
+		// Leave opens once the wait has lasted `after`. A wait that is short of it again withdraws the offer and any hold with it.
+		void open_leave_after(std::chrono::seconds after) noexcept;
+		// A hidden input wait can cancel a carried press, but only a visible wait can take Leave.
+		bool poll(bool visible = true);
 		void end() noexcept;
 	};
 } // namespace pbd::session_runtime

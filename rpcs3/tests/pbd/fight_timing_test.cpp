@@ -1,45 +1,37 @@
+#include "failing_allocations.h"
 #include "pbd_test.h"
+#include "test_switches.h"
 
 #include "Emu/PBD/core/session/pbd_fight_timing.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <new>
 #include <utility>
 
 using pbd::test::check;
+using pbd::test::counted_allocations;
+using pbd::test::counting_allocations;
 
-// The heap allocations this thread makes while a test counts them, so a test can show that a path allocates nothing.
-// Allocation still goes to malloc and free, as the default operators do, so the rest of the binary runs as before.
-static thread_local bool counting_allocations = false;
-static thread_local std::size_t counted_allocations = 0;
-
-void* operator new(std::size_t size)
+PBD_TEST(PbdFightTiming, TheFirstFlipAfterABindReadsItsSwitchesWithoutAllocating)
 {
-	if (counting_allocations)
-		++counted_allocations;
-	if (void* block = std::malloc(size ? size : 1))
-		return block;
-	throw std::bad_alloc();
-}
-
-// The address checker has its own, whose blocks the operator delete below may not free.
-void* operator new(std::size_t size, const std::nothrow_t&) noexcept
-{
-	if (counting_allocations)
-		++counted_allocations;
-	return std::malloc(size ? size : 1);
-}
-
-void operator delete(void* block) noexcept
-{
-	std::free(block);
-}
-
-void operator delete(void* block, std::size_t) noexcept
-{
-	std::free(block);
+	pbd::test::test_switches switches{{"PBD_SESSION", "1"}, {"PBD_PEER_LIVE", "1"}, {"PBD_SET_CHANNEL", "set"},
+		{"PBD_PRESENT_IDENTITY_QUEUE_TAG", "0"}};
+	bool timed = false, tagged = false;
+	{
+		const pbd::test::failing_allocations fail;
+		timed = pbd::fight_timing::requested();
+		tagged = pbd::configuration::current().launch().queue_tags;
+	}
+	check(timed && tagged);
+	switches.set("PBD_PEER_LIVE", "0");
+	check(!pbd::fight_timing::requested() && !pbd::configuration::current().launch().queue_tags);
+	switches.set("PBD_PRESENT_IDENTITY_QUEUE_TAG", "1");
+#ifdef PBD_DIAGNOSTIC_BUILD
+	check(!pbd::fight_timing::requested() && pbd::configuration::current().launch().queue_tags);
+#else
+	check(!pbd::fight_timing::requested() && !pbd::configuration::current().launch().queue_tags);
+#endif
 }
 
 PBD_TEST(PbdFightTiming, OnlyDeliveredForwardFightIntervalsCount)
@@ -254,4 +246,84 @@ PBD_TEST(PbdFightTiming, AnUntimedGameSaysWhy)
 	check(!value.take(7, 0, 5));
 	const auto gaps = value.last_gaps();
 	check(gaps.unproved == 1 && gaps.hidden == 1 && gaps.out_of_order == 1);
+
+	// A game left without a result does not count its gaps towards the next one.
+	value.forward(8, 0, true);
+	value.produced(8, 0);
+	value.delivered(8, 0, start, true, true, false);
+	value.forward(9, 0, true);
+	value.produced(9, 0);
+	value.delivered(9, 0, start, true, false, true);
+	check(!value.take(9, 0, 1));
+	check(value.last_gaps().unproved == 1 && value.last_gaps().hidden == 0);
+}
+
+PBD_TEST(PbdFightTiming, AGameThatLostItsLabelsIsNotScoredByItsOpeningFrames)
+{
+	pbd::fight_timing::counter value;
+	constexpr auto period = pbd::fight_timing::counter::period_ns;
+	constexpr std::uint64_t start = 1'000'000'000;
+	for (unsigned frame = 0; frame < 5; ++frame)
+	{
+		value.forward(7, frame, true);
+		if (frame < 2)
+		{
+			value.produced(7, frame);
+			value.delivered(7, frame, start + frame * period, true, true, true);
+		}
+		else
+			value.unlabelled(7, frame);
+	}
+	check(!value.take(7, 0, 5));
+	time_set_game(value, 7, 5, start + 100 * period);
+	check(value.take(7, 5, 645).has_value(), "the next game is timed again");
+}
+
+PBD_TEST(PbdFightTiming, NestedAllocationFailuresRestoreTheOuterThreshold)
+{
+	void* block = nullptr;
+	{
+		const pbd::test::failing_allocations outer(512);
+		{
+			const pbd::test::failing_allocations inner;
+		}
+		block = ::operator new(512, std::nothrow);
+	}
+	const bool failed = !block;
+	::operator delete(block);
+	check(failed);
+}
+
+PBD_TEST(PbdFightTiming, ClockExhaustionDoesNotAllocateOnDelivery)
+{
+	pbd::fight_timing::counter value;
+	value.forward(7, 0, false);
+	counted_allocations = 0;
+	counting_allocations = true;
+	for (unsigned i = 0; i < 200; ++i)
+	{
+		value.forward(7, i, i % 2 == 0);
+		value.produced(7, i);
+		value.delivered(7, i, i + 1, true, true, true);
+	}
+	counting_allocations = false;
+	check(std::exchange(counted_allocations, 0) == 0);
+	check(!value.take(7, 0, 200) && value.last_gaps().incomplete);
+}
+
+PBD_TEST(PbdFightTiming, ASetWithoutMemoryForItsTimingPlaysOn)
+{
+	constexpr auto period = pbd::fight_timing::counter::period_ns;
+	for (const std::size_t failing : {std::size_t{100'000}, std::size_t{1}})
+	{
+		pbd::fight_timing::counter value;
+		{
+			pbd::test::failing_allocations none(failing);
+			time_set_game(value, 7, 0, 1'000'000'000);
+		}
+		check(!value.take(7, 0, 640), "a game without its frames has no timing");
+		// The next session has the memory again.
+		time_set_game(value, 8, 0, 1'000'000'000 + 1000 * period);
+		check(value.take(8, 0, 640).has_value());
+	}
 }

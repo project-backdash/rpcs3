@@ -3,10 +3,14 @@
 #include "test_switches.h"
 
 #include "Emu/PBD/core/display/pbd_game_overlay.h"
+#include "Emu/PBD/core/display/pbd_settings_signals.h"
+#include "Emu/PBD/core/input/pbd_controller_mapper.h"
+#include "Emu/PBD/core/input/pbd_controller_settings.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/session/pbd_session_wait.h"
 #include "Emu/PBD/core/practice/pbd_practice_match_prompt.h"
 #include "Emu/PBD/core/game/pbd_game_profile.h"
+#include "Emu/PBD/core/util/pbd_small_file.h"
 
 #include <chrono>
 #include <cstdint>
@@ -15,10 +19,35 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
 using pbd::test::check;
+
+PBD_TEST(PbdGameOverlay, NeverAcceptATitleOnlyPrefixOfALongerMenu)
+{
+	std::istringstream panel("title\nchoice one\nchoice two\n");
+	panel.seekg(6);
+	check(!pbd::small_file::read_measured(panel, 64).value);
+	panel.seekg(0, std::ios::end);
+	check(pbd::small_file::read_measured(panel, 64).value == panel.str());
+}
+
+PBD_TEST(PbdGameOverlay, AnIdenticalFileTimeCannotHideANewerGenerationForever)
+{
+	using namespace std::chrono_literals;
+	pbd::game_overlay::command_stamp cache;
+	const std::filesystem::file_time_type stamp{};
+	const std::chrono::steady_clock::time_point now{};
+	check(!cache.unchanged(stamp, now));
+	cache.remember(stamp, now, true);
+	check(!cache.unchanged(stamp, now + 8ms), "look again immediately after a change");
+	cache.remember(stamp, now + 8ms, false);
+	check(!cache.unchanged(stamp + 1s, now + 16ms));
+	check(cache.unchanged(stamp, now + 16ms));
+	check(!cache.unchanged(stamp, now + 72ms));
+}
 
 PBD_TEST(PbdGameOverlay, TheMenuFollowsItsChannel)
 {
@@ -93,6 +122,10 @@ PBD_TEST(PbdGameOverlay, SingleInputsDoNotRestartTheWaitForTheOtherPc)
 	for (const auto end = boundary + 2 * modal::input_stall::frames; boundary < end; ++boundary)
 		stall.enter(boundary);
 	check(stall.enter(boundary) == 0s && !stall.leave.offered, "the game played on");
+	// The next screen's wait begins afresh, though nothing waited, and nothing asked, during the round before it.
+	stall.add(32s, {true, false, true, 30100ms, 1900});
+	boundary += 600;
+	check(stall.enter(boundary) == 0s && !stall.leave.released && !stall.leave.held_from, "a round was played between the waits");
 	// One input for each 400 ms: no hold is long, yet Leave opens after its 30 seconds.
 	for (std::uint32_t frame = 0; frame < 75; ++frame)
 	{
@@ -100,6 +133,40 @@ PBD_TEST(PbdGameOverlay, SingleInputsDoNotRestartTheWaitForTheOtherPc)
 		stall.add(400ms);
 	}
 	check(stall.enter(boundary) == modal::leave_after);
+}
+
+PBD_TEST(PbdGameOverlay, HiddenInputWaitsCannotJoinTwoCirclePresses)
+{
+	namespace modal = pbd::session_wait;
+	using namespace std::chrono_literals;
+	for (const auto kind : {modal::leave_kind::set, modal::leave_kind::session})
+	{
+		modal::input_stall stall;
+		stall.enter(0);
+		stall.add(30s);
+		stall.leave = modal::read_leave(30s, kind, 0, {});
+		stall.leave = modal::read_leave(30s, kind, modal::leave_button, stall.leave);
+		for (std::uint32_t frame = 1; frame <= 25; ++frame)
+		{
+			const auto total = stall.enter(frame);
+			check(!stall.shows(80ms, total + 80ms));
+			stall.add(80ms);
+		}
+		const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(stall.enter(26)) + 110ms;
+		check(waited == 32110ms && stall.shows(110ms, waited));
+		const auto pressed = modal::read_leave(waited, kind, modal::leave_button, stall.leave);
+		check(!pressed.chosen && !pressed.held_ms, "an unobserved release joined two separate presses");
+		// Consecutive visible waits still count one deliberate hold.
+		auto read = modal::read_leave(waited, kind, 0, pressed);
+		read = modal::read_leave(waited, kind, modal::leave_button, read);
+		stall.add(110ms, read);
+		for (std::uint32_t frame = 27; frame <= 31; ++frame)
+		{
+			const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(stall.enter(frame)) + 400ms;
+			stall.add(400ms, modal::read_leave(now, kind, modal::leave_button, stall.leave));
+			check(stall.leave.chosen == (frame == 31));
+		}
+	}
 }
 
 PBD_TEST(PbdGameOverlay, WaitLeaveRequiresAnUninterruptedTwoSecondHoldAndResetsItsFill)
@@ -152,7 +219,14 @@ PBD_TEST(PbdGameOverlay, ChallengerOnlyInterruptsLocalPracticeForBoundedOffers)
 		check(interrupts(panel, true, false));
 		check(!interrupts(panel, false, false) && !interrupts(panel, true, true));
 	}
-	panel.timer.total_ms = 24001;
+	// A challenge from the online list carries the time it has left, up to thirty seconds.
+	for (const auto duration : {1000u, 24001u, 29640u, 30000u})
+	{
+		panel.timer.total_ms = duration;
+		check(interrupts(panel, true, false));
+		check(!interrupts(panel, false, false) && !interrupts(panel, true, true));
+	}
+	panel.timer.total_ms = 30001;
 	check(!interrupts(panel, true, false));
 	panel.row_count = 0;
 	panel.timer.total_ms = 1000;
@@ -180,13 +254,14 @@ PBD_TEST(PbdGameOverlay, RightClickBackBelongsToItsPanel)
 	++panel.generation;
 	publish(panel);
 	check(!take_back(42) && !take_back(41));
+	check(request_back() && !take_back(41) && take_back(42));
 	panel.practice = true;
 	publish(panel);
 	check(!request_back());
 	panel.practice = false;
 	panel.back.clear();
 	publish(panel);
-	check(!request_back());
+	check(!can_go_back(panel) && !request_back());
 	publish(snapshot{});
 	check(!request_back());
 }
@@ -313,8 +388,14 @@ namespace
 			if (std::ifstream file(folder / relative, std::ios::binary); file)
 				return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 			if (folder == folder.parent_path())
-				return {};
+				pbd::test::fail(relative.string() + " could not be opened", __FILE__, __LINE__);
 		}
+	}
+	pbd::game_overlay::snapshot notice_panel(std::string_view name)
+	{
+		auto parsed = pbd::game_overlay::parse(notice_fixture(name));
+		check(parsed.value, "fixtures/notices/" + std::string(name) + " " + parsed.error);
+		return std::move(*parsed.value);
 	}
 } // namespace
 
@@ -322,9 +403,7 @@ PBD_TEST(PbdGameOverlay, TheLaunchersNoticesReadAsItWritesThem)
 {
 	using namespace pbd::game_overlay;
 	{
-		const auto parsed = parse(notice_fixture("set-complete-placing-flip.pbd"));
-		check(parsed.value, parsed.error);
-		const auto& panel = *parsed.value;
+		const auto panel = notice_panel("set-complete-placing-flip.pbd");
 		check(panel.kind == panel_kind::post_set && panel.command_serial == 7 && panel.you == 'L' && panel.title == "YOU WIN");
 		check(panel.placement == placing{true, 2, 3, 5});
 		check(panel.rival == "Koi wants a rematch" && panel.link == link_line{true, 4, "Smooth \xC2\xB7 38 ms"});
@@ -332,17 +411,13 @@ PBD_TEST(PbdGameOverlay, TheLaunchersNoticesReadAsItWritesThem)
 		check(panel.rank.kind == rank_change::none && !panel.countdown_row && !panel.card.present && !panel.placement_pill);
 	}
 	{
-		const auto parsed = parse(notice_fixture("between-games-ranked.pbd"));
-		check(parsed.value, parsed.error);
-		const auto& panel = *parsed.value;
+		const auto panel = notice_panel("between-games-ranked.pbd");
 		check(panel.kind == panel_kind::menu && panel.you == 'R' && panel.row_count == 3 && panel.rows[1].label == "REMATCH \xC2\xB7 RANDOM STAGE");
 		check(panel.timer.present && panel.timer.total_ms == 15000 && panel.timer.detail == "Koi is choosing");
 		check(panel.rival == "Koi is choosing" && panel.countdown_row == 0u && !panel.placement.present && !panel.link.present);
 	}
 	{
-		const auto parsed = parse(notice_fixture("challenger-ranked-placing.pbd"));
-		check(parsed.value, parsed.error);
-		const auto& panel = *parsed.value;
+		const auto panel = notice_panel("challenger-ranked-placing.pbd");
 		check(panel.kind == panel_kind::challenger && panel.timer.present && panel.timer.total_ms == 15000 && panel.countdown_row == 0u);
 		check(panel.card.present && panel.card.character == "FIGHTER ALPHA-1" && panel.card.name == "Koi");
 		check(panel.card.shown == plate{plate::kind::rank, 15, 0, 0});
@@ -351,9 +426,8 @@ PBD_TEST(PbdGameOverlay, TheLaunchersNoticesReadAsItWritesThem)
 		check(panel.subtitle == "Koi \xC2\xB7 Fighter Alpha-1");
 	}
 	{
-		const auto parsed = parse(notice_fixture("set-complete-same.pbd"));
-		check(parsed.value, parsed.error);
-		check(parsed.value->rank == rank_result{rank_change::same, 15, 1301, 9} && !parsed.value->placement.present);
+		const auto panel = notice_panel("set-complete-same.pbd");
+		check(panel.rank == rank_result{rank_change::same, 15, 1301, 9} && !panel.placement.present);
 	}
 	// The same panels with CRLF line ends read the same.
 	auto crlf = notice_fixture("set-complete-placing-flip.pbd");
@@ -415,7 +489,7 @@ PBD_TEST(PbdGameOverlay, EachNoticeKeyIsCheckedAndTakenOnce)
 	check(error("pill=placement\n") == "bad_pill" && parse(challenger + "rival=Waiting%20for%20Koi\n").value->rival == "Waiting for Koi");
 	// rank=same, and the selection card draws none of the notices.
 	check(error("rank=same|15|1301|9\n").empty());
-	auto full = *parse(notice_fixture("set-complete-placing-flip.pbd")).value;
+	const auto full = notice_panel("set-complete-placing-flip.pbd");
 	const auto card = selection_card(full);
 	check(!card.placement.present && card.rival.empty() && !card.link.present && !card.countdown_row && !card.card.present && !card.placement_pill);
 }
@@ -639,6 +713,8 @@ PBD_TEST(PbdGameOverlay, TheTimerRoundsSecondsUpAndStopsAtZero)
 	band.total_ms = 600000;
 	band.deadline_ms = 700000;
 	check(countdown_at(band, 100000).seconds == 99);
+	band.deadline_ms = UINT64_MAX;
+	check(countdown_at(band, 0).seconds == 99);
 }
 
 PBD_TEST(PbdGameOverlay, TimerAndStatusUpdatesKeepTheCurrentChoice)
@@ -689,19 +765,34 @@ PBD_TEST(PbdGameOverlay, TheWaitPanelDropsInvalidNamesAndLimitsTheirLength)
 		  modal::clean_name("   ").empty() &&
 		  modal::clean_name("  Koi  ") == "Koi");
 	check(modal::clean_name("A\tB\x7f"
-							"C") == "ABC");
-	check(modal::clean_name(std::string(40, 'x')) == std::string(32, 'x'));
+							"C")
+			.empty());
+	check(modal::clean_name(std::string(32, 'x')) == std::string(32, 'x'));
+	check(modal::clean_name(std::string(40, 'x')) == std::string(29, 'x') + "...");
 	std::string accents;
 	for (int i = 0; i < 33; i++)
 		accents += "\xC3\xA9";
-	check(modal::clean_name(accents) == accents.substr(0, 64) && modal::clean_name("Jos\xC3\xA9") == "Jos\xC3\xA9");
+	check(modal::clean_name(accents) == accents.substr(0, 58) + "..." && modal::clean_name("Jos\xC3\xA9") == "Jos\xC3\xA9");
 	check(modal::clean_name("bad\xC3").empty() &&
 		  modal::clean_name("\xC0\xAF").empty() &&
 		  modal::clean_name("\xED\xA0\x80").empty());
 	check(modal::clean_name("A\xC2\x85\xE2\x80\xA8\xE2\x80\xA9"
-							"B") == "AB",
+							"B")
+			  .empty(),
 		"line ends beyond ASCII");
 	check(modal::clean_name("\xC2\xA0\xF0\x9F\x98\x80") == "\xC2\xA0\xF0\x9F\x98\x80", "other characters stay");
+}
+
+PBD_TEST(PbdGameOverlay, AWaitNeverShowsOnlyTheAsciiLettersOfAName)
+{
+	namespace modal = pbd::session_wait;
+	for (const auto* name : {"Andr\xC3\xA9", "\xE5\xB1\xB1", "bad\xC3", "A\tB", "   "})
+		check(modal::title(modal::clean_name(name), false) == "WAITING FOR YOUR OPPONENT");
+	check(modal::title(" Koi-9 ", false) == "WAITING FOR KOI-9");
+	check(modal::title("Koi", true) == "RECONNECTING");
+	check(modal::title(std::string(33, 'w'), false) == "WAITING FOR " + std::string(29, 'W') + "...");
+	check(modal::title(std::string(33, 'w') + "\t", false) == "WAITING FOR YOUR OPPONENT");
+	check(modal::title(modal::clean_name(std::string(33, 'a')), false) == "WAITING FOR " + std::string(29, 'A') + "...");
 }
 
 PBD_TEST(PbdGameOverlay, LeavingASetRequiresAnotherPressAfterTheWait)
@@ -714,6 +805,7 @@ PBD_TEST(PbdGameOverlay, LeavingASetRequiresAnotherPressAfterTheWait)
 		  modal::elapsed(65) == "1:05" &&
 		  modal::elapsed(720) == "12:00");
 	check(!modal::leave_open(29, modal::leave_kind::set) && modal::leave_open(30, modal::leave_kind::set));
+	check(!modal::leave_open(9, modal::leave_kind::set, 10) && modal::leave_open(10, modal::leave_kind::set, 10));
 	check(!modal::leave_open(300, modal::leave_kind::none));
 
 	// A player holding Circle when Leave appears must release it before the two seconds can start.
@@ -733,6 +825,84 @@ PBD_TEST(PbdGameOverlay, LeavingASetRequiresAnotherPressAfterTheWait)
 	check(read.chosen);
 	check(!modal::read_leave(milliseconds(32020), modal::leave_kind::set, cross_button, read).chosen);
 	check(!modal::read_leave(milliseconds(90000), modal::leave_kind::none, circle, read).chosen);
+}
+
+PBD_TEST(PbdGameOverlay, ASettingsHandoffDuringTheReadKeepsThePressOutOfThePanel)
+{
+	using namespace pbd::settings_menu;
+	claim().store(true);
+	const auto closing = sample_pad([]() noexcept
+		{
+			claim().store(false);
+			return pbd::pad_bits::circle;
+		});
+	const auto opening = sample_pad([]() noexcept
+		{
+			claim().store(true);
+			return pbd::pad_bits::cross;
+		});
+	claim().store(false);
+	for (const auto sample : {closing, opening})
+		check(!pbd::game_overlay::read_claim(false, sample.word, true, false, sample.owned).navigate);
+}
+
+PBD_TEST(PbdGameOverlay, SettingsOwnsNavigationAndTheClosingPress)
+{
+	using namespace pbd::game_overlay;
+	using namespace pbd::pad_bits;
+	auto panel = read_claim(true, 0, true, false);
+	const auto navigate = [&](std::uint16_t pad, bool settings)
+	{
+		panel = read_claim(panel.ignore_until_release, pad, true, false, settings);
+		check(panel.claimed);
+		return panel.navigate;
+	};
+	check(!navigate(up, true) && !navigate(0, true) && !navigate(cross, true));
+	check(!navigate(0, true) && !navigate(circle, true));
+	check(!navigate(circle, false) && !navigate(0, false));
+	check(navigate(cross, false));
+}
+
+PBD_TEST(PbdGameOverlay, AHiddenPanelDoesNotExtendTheSettingsClaim)
+{
+	using namespace pbd::game_overlay;
+	using namespace pbd::pad_bits;
+	const auto open = read_claim(false, circle, false, false, true);
+	const auto closed = read_claim(open.ignore_until_release, circle | left, false, false);
+	check(!closed.claimed && !closed.ignore_until_release);
+	check(hold_buttons(0, circle | left, closed) == 0);
+}
+
+PBD_TEST(PbdGameOverlay, APhysicalMenuButtonIsNeverMaskedAgainAsAMappedAttack)
+{
+	using namespace pbd;
+	const bool active = controllers::settings::active().exchange(false);
+	const auto open = settings_menu::legacy_pad_mask(true);
+	settings_menu::release_pad(pad_bits::circle);
+	const auto closed = settings_menu::legacy_pad_mask();
+	controllers::settings::active().store(true);
+	const auto mapped = settings_menu::legacy_pad_mask();
+	settings_menu::release_pad(0);
+	controllers::settings::active().store(active);
+	check(open == 0xffff && closed == pad_bits::circle && mapped == 0);
+}
+
+PBD_TEST(PbdGameOverlay, ClosingButtonsReleaseIndependentlyBeforeAttackMapping)
+{
+	using namespace pbd;
+	using namespace pbd::pad_bits;
+	settings_menu::claim().store(true);
+	settings_menu::release_pad(circle | up);
+	const auto held = settings_menu::still_down(circle | up | left);
+	controllers::state pad{controllers::bit(controllers::circle) | controllers::bit(controllers::square), {-1.f, -1.f}};
+	controllers::fold_left_stick(pad);
+	controllers::mask_buttons(pad, held);
+	const auto first = settings_menu::still_down(circle | left);
+	const auto again = settings_menu::still_down(circle | left | up);
+	const auto released = settings_menu::still_down(left);
+	check(!settings_menu::claimed() && held == (circle | up));
+	check(controllers::canonical(pad) == (square | left) && pad.sticks[0] == -1.f && pad.sticks[1] == 0.f);
+	check(first == circle && again == circle && !released && !settings_menu::still_down(circle));
 }
 
 PBD_TEST(PbdGameOverlay, TheMenuClaimsTheControllerUntilRelease)
@@ -792,17 +962,17 @@ PBD_TEST(PbdGameOverlay, HeldButtonsStayOutOfLocalPlayUntilRelease)
 		  admitted(0, 0, false, false, false, cross, 0, 0));
 	check(admitted(cross | up, cross | up, false, false, false, cross, up, cross));
 	check(admitted(square, square, false, false, false, 0, square, 0));
-	// The Settings menu keeps buttons it sees down out of play until each one comes up.
+	// Settings owns its own closing mask. Earlier navigation must not add buttons to the panel's hold.
 	const auto in_menu = [](std::uint16_t sample, bool menu, std::uint16_t buttons,
 							 std::uint16_t word, std::uint16_t left)
 	{
 		const auto out = accept_local_sample(sample, sample, false, false, false, buttons, menu);
 		return out.word == word && out.buttons == left;
 	};
-	check(in_menu(square, true, 0, 0, square) &&
+	check(in_menu(square, true, 0, 0, 0) &&
 		  in_menu(square | up, false, square, up, square) &&
 		  in_menu(up, false, square, up, 0));
-	check(in_menu(cross, true, square, 0, square | cross) &&
+	check(in_menu(cross, true, square, 0, square) &&
 		  in_menu(0, false, square | cross, 0, 0) &&
 		  in_menu(cross, false, 0, cross, 0));
 	check(accept_local_sample(up, cross, false, false, true, 0, true).word == up);

@@ -1,4 +1,4 @@
-// One hold played by two PCs over a lossy link: both end in the same state, on the ticks the hold has offline.
+// One hold played by two PCs over a lossy link: both end in the same state, with each escape at its chosen timing.
 #include "throw_break_link.h"
 
 using namespace throw_fixture;
@@ -62,6 +62,7 @@ PBD_TEST(PbdThrowBreakPair, BothPcsAgreeOnAMashFromTheTacklesPunch)
 	const world w = tackle_world(30);
 	pair_case p;
 	p.w = &w;
+	p.delayed = true;
 	p.thrower = {{0, held_mask(one | three), 1, 0xffff, 1, 1}, {6, held_mask(two), 1, 25, 2, 1}};
 	p.ticks = 200;
 	p.lockstep_from = 180;
@@ -84,16 +85,17 @@ PBD_TEST(PbdThrowBreakPair, BothPcsAgreeOnAMashFromTheTacklesPunch)
 		read_ahead += play_pairs(p, &offline);
 		check(offline.size() == 4 && offline[2] == std::pair<u32, int>{71, 2} && offline.back().second == last, "offline: the lock, then the mash");
 	}
-	check(read_ahead, "the thrower's PC corrected words the held fighter read ahead");
+	check(!read_ahead, "mashes need no early words");
 }
 
 PBD_TEST(PbdThrowBreakPair, BothPcsAgreeInAMount)
 {
-	// The mount reads 1, 2 and the stick in frames 30..250, so every turn of the held player's stick there corrects the
+	// The mount reads 1, 2 and the stick in frames 30..250, all at the same delay on the
 	// thrower's PC. The thrower's 1 on tick 71 punches (reads nothing) and returns to the mount's frame 100.
 	const world w = mount_world();
 	pair_case p;
 	p.w = &w;
+	p.delayed = true;
 	p.thrower = {{0, held_mask(one | three), 1, 0xffff, 1, 1}, {1, held_mask(one), 20, 90, 4, 1}};
 	p.ticks = 300;
 	p.lockstep_from = 285;
@@ -119,7 +121,7 @@ PBD_TEST(PbdThrowBreakPair, BothPcsAgreeInAMount)
 		check(offline.size() == 4 && offline[2] == std::pair<u32, int>{84, 1} && offline.back().second == each.last,
 			"offline: the punch, back in the mount, then the escape or the throw");
 	}
-	check(read_ahead > 100, "the thrower's PC corrected the held player's turns all through the windows");
+	check(!read_ahead, "the direction and sequence use ordinary confirmation");
 }
 
 PBD_TEST(PbdThrowBreakPair, BothPcsAgreeOnTheLiftsJustFrameBlock)
@@ -129,6 +131,7 @@ PBD_TEST(PbdThrowBreakPair, BothPcsAgreeOnTheLiftsJustFrameBlock)
 	const world w = lift_world(true);
 	pair_case p;
 	p.w = &w;
+	p.delayed = true;
 	p.thrower = {{0, held_mask(one | three), 1, 0xffff, 1, 1}, {1, held_mask(two), 15, 65, 3, 1}};
 	p.ticks = 160;
 	p.lockstep_from = 140;
@@ -143,25 +146,27 @@ PBD_TEST(PbdThrowBreakPair, BothPcsAgreeOnTheLiftsJustFrameBlock)
 		read_ahead += play_pairs(p, &offline);
 		check(!offline.empty() && offline.back().second == last, "offline: blocked at frame 29, or locked out");
 	}
-	check(read_ahead, "the thrower's PC corrected the stick the held fighter turned in the window");
+	check(!read_ahead, "the stick never needs correction ahead of its normal tick");
 }
 
 PBD_TEST(PbdThrowBreakPair, BothPcsAgreeOnAMashIntoTheArmLock)
 {
-	// The mash begun in the mount reads ahead while the mount can still lead into the arm lock: both PCs agree at every
-	// confirmed tick, and the reversal lands on its offline tick.
+	// The mash begun in the mount uses ordinary history into the arm lock. Both PCs agree at every
+	// confirmed tick, and the reversal keeps the input delay.
 	const world w = mount_chain_world();
 	std::vector<std::pair<u32, int>> offline;
-	const u32 read_ahead = play_pairs(mount_chain_case(w), &offline);
+	auto p = mount_chain_case(w);
+	p.delayed = true;
+	const u32 read_ahead = play_pairs(p, &offline);
 	check(offline == std::vector<std::pair<u32, int>>{{41, 1}, {85, 2}, {91, 6}}, "offline: the mount, the lock, the reversal");
-	check(read_ahead, "the thrower's PC corrected words the held fighter read ahead");
+	check(!read_ahead, "mashes need no early words");
 }
 
 PBD_TEST(PbdThrowBreakPair, TwoPcsNeedReadAheadConfirmation)
 {
 	// Confirming as if no row read ahead, the thrower's PC keeps predicted words of the held player's that it never
 	// corrects, and the two PCs part.
-	const world w = mount_world();
+	const world w = throw_world({{30, 190, 200, break_class::one}});
 	pair_setup s;
 	s.c = base_of(w, 300);
 	s.c.grab = ~0u;
@@ -184,7 +189,7 @@ PBD_TEST(PbdThrowBreakPair, LockstepRowsRunOnFinalWords)
 	// A hold that goes on into the stretch after the fight (a throw that KOs, or one that straddles time-up): a lockstep row
 	// is final once it runs, so it also waits for the word its remote fighter reads ahead. Without that wait a row runs on a
 	// predicted word, which a later correction would run again, or which the segment barrier finds wrong.
-	const world w = mount_world();
+	const world w = throw_world({{30, 190, 200, break_class::one}});
 	pair_setup s;
 	s.c = base_of(w, 300);
 	s.c.grab = ~0u;
@@ -199,7 +204,7 @@ PBD_TEST(PbdThrowBreakPair, LockstepRowsRunOnFinalWords)
 				s.c.port = side;
 				s.c.actor = side ? side_1 : side_0;
 				s.delay = delay;
-				s.samples[side] = words_with(340, {}, 30, 300, 4);
+				s.samples[side] = words_with(340, {{140, one, 1}}, 30, 300, 4);
 				s.samples[1 - side] = words_with(340, {{40 - delay, one | three, 1}});
 				s.link = links[link];
 				s.max_prediction = link >= 2 ? 8 : 5;
@@ -283,7 +288,7 @@ PBD_TEST(PbdThrowBreakPair, AWordReadAheadPastTheOtherPcsExitMustArrive)
 	// whose held fighter read ahead past it ran on a prediction, and the other PC ran its real word: that word must arrive
 	// before the row counts as confirmed. Counted as neutral instead, a row can be confirmed on the wrong word and the PCs
 	// part silently; waiting for it, the barrier finds the wrong word and ends the match.
-	const world w = mount_world();
+	const world w = throw_world({{30, 190, 200, break_class::one}});
 	pair_setup s;
 	s.c = base_of(w, 200);
 	s.c.grab = ~0u;
@@ -300,7 +305,7 @@ PBD_TEST(PbdThrowBreakPair, AWordReadAheadPastTheOtherPcsExitMustArrive)
 					s.c.port = side;
 					s.c.actor = side ? side_1 : side_0;
 					s.delay = delay;
-					s.samples[side] = words_with(260, {{197, pad_back, 40}});
+					s.samples[side] = words_with(260, {{197, one, 40}});
 					s.samples[1 - side] = words_with(260, {{40 - delay, one | three, 1}});
 					s.link = links[link];
 					s.max_prediction = 8;
@@ -316,4 +321,81 @@ PBD_TEST(PbdThrowBreakPair, AWordReadAheadPastTheOtherPcsExitMustArrive)
 						parted += silent;
 				}
 	check(parted, "a word read ahead past the exit counted as neutral parts the PCs");
+}
+
+PBD_TEST(PbdThrowBreakPair, BothSeatsCorrectEachLinkOfTheRopeThrow)
+{
+	// The four escape shapes of the rope holds. Commit a fresh pair at each link, including the kick break.
+	moveset_def set;
+	auto punches = on(0, 0x2003, 5, 59, 69, 70);
+	auto kicks = on(0, 0x200c, 5, 1, 9, 10);
+	punches.extra = kicks.extra = pair_class;
+	set.moves = {{0}, {1, {punches}}, {1, {break_cancel(break_class::one, 5, 1, 9, 10)}},
+		{1, {break_cancel(break_class::two, 5, 1, 7, 8)}}, {1, {kicks, automatic(6, 12)}}, {1, {}, true}, {1, {}, true}};
+	const world w(set);
+	pair_case p;
+	p.w = &w;
+	p.thrower = {{0, one, 1, 100, 1}, {1, 0, 70, 70, 2}, {2, 0, 10, 10, 3}, {3, 0, 8, 8, 4}};
+	p.thrower_words = words_with(210, {{40, one}});
+	p.ticks = 180;
+	p.lockstep_from = 165;
+	const std::array<press, 4> right{{{109, both}, {119, one}, {127, two}, {137, three | four}}};
+	for (const bool shared : {false, true})
+		for (u32 stage = 0; stage < right.size(); ++stage)
+		{
+			p.shared = shared;
+			std::vector<press> inputs;
+			for (u32 earlier = 0; earlier < stage; ++earlier)
+				inputs.push_back({right[earlier].at - 2, earlier == 1 ? two : one});
+			inputs.push_back(right[stage]);
+			p.held_words = words_with(210, inputs, 15, 160, 2);
+			std::vector<std::pair<u32, int>> reference;
+			check(play_pairs(p, &reference), "the remote break was predicted and corrected");
+			check(reference.size() == stage + 2 && reference.back().second == 5, "each stage can break independently");
+		}
+}
+
+PBD_TEST(PbdThrowBreakPair, BothSeatsKeepASequenceSeparateFromThePunchLatch)
+{
+	const world w = mount_chain_world();
+	pair_case p;
+	p.w = &w;
+	p.ticks = 120;
+	p.lockstep_from = 110;
+	p.thrower = {{0, one, 1, 100, 3}};
+	p.thrower_words = words_with(150, {{40, one}});
+	p.held_words = words_with(150, {{41, one}, {43, one}, {51, two}});
+	p.delayed = true;
+	play_pairs(p);
+	p.delayed = false;
+	p.held_words = words_with(150, {{60, one}});
+	check(play_pairs(p), "late punches are corrected in the overlapping window");
+}
+
+PBD_TEST(PbdThrowBreakPair, BothSeatsKeepTheWholeDirectionalCommandAndLandingAtNormalDelay)
+{
+	// The last open tick is 48. The same press escapes offline, but its delayed
+	// copy arrives after the window on every link, even with only one frame of delay.
+	const auto play = [](cancel_def escape, u16 input)
+	{
+		const world w = single_escape(escape, 28);
+		pair_case p;
+		p.w = &w;
+		p.ticks = 90;
+		p.lockstep_from = 80;
+		p.thrower = {{0, one, 1, 80, 1}};
+		p.thrower_words = words_with(100, {{40, one}});
+		p.held_words = words_with(100, {{48, input}});
+		p.delayed = true;
+		std::vector<std::pair<u32, int>> offline;
+		check(!play_pairs(p, &offline), "this command never needs a future word");
+		check(offline.size() == 2 && offline.back() == std::pair<u32, int>{49, 2});
+	};
+	play(on(0x40, 0x2005, 2, 1, 8), forward | one | three);
+	play(on(0x40, 0x200a, 2, 1, 8), forward | two | four);
+	play(on(0x200, 0x2005, 2, 1, 8), pbd::pad_bits::up | forward | one | three);
+	play(on(0x10, 0, 2, 1, 8), pad_back);
+	play(on(0x410, 0, 2, 1, 8), pad_back);
+	play(on(0, 0x2001, 2, 1, 8), one);
+	play(tech_roll(2, 1, 8), four);
 }

@@ -104,7 +104,21 @@ PBD_TEST(PbdPracticePunish, TheLastFrameStillPunishes)
 		"i13 on -13 lands on the dummy's first free frame, before the guard it takes there holds");
 }
 
-// The dummy is free on frame 136: -10, the first gap a jab punishes.
+PBD_TEST(PbdPracticePunish, AHitProvesItCanPunishAShortGap)
+{
+	for (const u32 gap : {8u, 9u})
+	{
+		blocked_attack sample(27 + gap);
+		sample.reaction();
+		sample.at(115);
+		sample.attack(126, 8, contact::hit, high);
+		const auto judged = sample.at(134);
+		check(judged && judged->outcome == punish::verdict::punished && judged->frames == gap - 8);
+		check(!sample.at(135));
+	}
+}
+
+// The dummy is free on frame 136, just in time for an i10.
 PBD_TEST(PbdPracticePunish, AnI10PunishesMinusTen)
 {
 	{
@@ -281,14 +295,14 @@ PBD_TEST(PbdPracticePunish, ConflictingReadingsGiveNoVerdict)
 	check(!sample.at(136) && !sample.watch.waiting(), "an attack blocked while the dummy could not guard yet is no verdict");
 }
 
-PBD_TEST(PbdPracticePunish, SafeAttacksOpenNoGap)
+PBD_TEST(PbdPracticePunish, NoLateAdviceForAShortGap)
 {
 	blocked_attack sample(28);
 	sample.reaction();
 	check(sample.frames.latest[1].advantage == -1, "the dummy is free on frame 127");
-	check(!sample.at(115) && !sample.watch.waiting(), "-1 on block is safe");
+	check(!sample.at(115) && sample.watch.waiting(), "a short gap waits for actual contact");
 	sample.attack(126, 10, contact::hit);
-	check(!sample.at(136), "a hit after a safe attack is no punish");
+	check(!sample.at(136), "a late hit gives no advice for a short gap");
 }
 
 PBD_TEST(PbdPracticePunish, AnUnusedGapExpires)
@@ -313,6 +327,18 @@ PBD_TEST(PbdPracticePunish, TheDummysNextContactEndsTheGap)
 	check(!sample.at(160) && !sample.watch.waiting(), "the dummy hitting the player ends the gap");
 	sample.attack(170, 10, contact::hit);
 	check(!sample.at(180), "the player's hit after that is no punish");
+}
+
+PBD_TEST(PbdPracticePunish, ABlockWithoutItsNumbersYetEndsTheGapBefore)
+{
+	blocked_attack sample;
+	sample.reaction();
+	check(!sample.at(115) && sample.watch.waiting(), "-13 on block is punishable");
+	sample.frames.commit_reading(1, 121, 145, 1, free_on(30), true, 12, 10);
+	sample.frames.applied_contact(1, contact::block, 155);
+	check(!sample.at(155) && !sample.watch.waiting(), "the second block ends the gap of the first");
+	sample.attack(170, 10, contact::hit);
+	check(!sample.at(180), "the player's hit is not judged against the first attack");
 }
 
 PBD_TEST(PbdPracticePunish, ACounterThatWentBackClosesTheGap)
@@ -357,4 +383,14 @@ PBD_TEST(PbdPracticePunish, AnEarlierThrowIsNoAnswer)
 	frames.applied_contact(0, contact::hit, 136);
 	const auto judged = watch.boundary(frames.latest[0], frames.latest[1], 136);
 	check(judged && judged->outcome == punish::verdict::punished && judged->frames == 3, "the punish after it is judged");
+}
+
+PBD_TEST(PbdPracticePunish, ADummyThrowClosesTheOldBlockWithoutImpact)
+{
+	blocked_attack sample;
+	sample.reaction();
+	check(!sample.at(115) && sample.watch.waiting());
+	sample.frames.commit_reading(1, 301, 139, 1, free_on(60), true);
+	sample.frames.throw_connected(1);
+	check(!sample.at(140) && !sample.watch.waiting());
 }

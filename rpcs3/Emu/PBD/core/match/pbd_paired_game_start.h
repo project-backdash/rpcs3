@@ -27,7 +27,7 @@ namespace pbd::paired_start
 	// Where two starts first differ, or nothing when they agree.
 	// Fixed exceptions: host-seeded ambient sound, the asynchronous key-read check, per-boot bone roots and where the
 	// stage's background people stand, which is only drawn and goes apart in two games whose fight agrees. Every other byte
-	// and field must agree, also which people there are.
+	// and field must agree, also which people there are. read() leaves out the placement counts before it asks.
 	std::optional<std::string> difference(const value& left, const value& right, const std::string& path = {});
 
 	struct reading

@@ -6,6 +6,7 @@
 #include "Emu/PBD/emulator/replay/pbd_replay_session.h"
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+#include "Emu/PBD/emulator/session/pbd_session_log.h"
 
 bool pbd::session_runtime::tick_dispatch::tick_record(bool round_reset, const std::array<be_t<u32>, 2>& scene_now,
 	bool soft_mode)
@@ -23,7 +24,9 @@ bool pbd::session_runtime::tick_dispatch::tick_record(bool round_reset, const st
 		tick.session_segment = engine.session.segments.number;
 		tick.look_slots = match.lobby.look_slots;
 		tick.gate_hold = pbd::fn_hook::gate_hold.load(std::memory_order_acquire);
-		read_word(pbd::supported_game::frame_counter, tick.frame_counter);
+		tick.frame_counter = pbd::guest_memory::read<u32>(pbd::supported_game::frame_counter);
+		if (!tick.frame_counter)
+			pbd_session_log.warning("Session: frame counter unreadable at boundary %u.", index);
 		tick.read = true;
 		tick_recorder record{this_tick(), tick};
 		if (record.read_counters(soft_mode))
@@ -42,7 +45,7 @@ bool pbd::session_runtime::tick_dispatch::tick_record(bool round_reset, const st
 		if (record.verify_phase(soft_mode))
 			return true;
 		record.capture_checkpoint();
-		replays().capture_checkpoints(index, tick);
+		replays().capture_checkpoints(index, tick, row);
 	}
 	return false;
 }

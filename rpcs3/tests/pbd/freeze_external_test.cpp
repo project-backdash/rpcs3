@@ -4,6 +4,7 @@
 #include "Emu/PBD/core/session/pbd_requested_snapshot.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -174,13 +175,29 @@ PBD_TEST(PbdFreezeExternal, OwnerPublishedFieldsAreReadWhileTheOwnerStaysBlocked
 	check(outside_graphics_text(capture_graphics(no_fifo, display)).find("command_offset unavailable") != std::string::npos);
 }
 
+PBD_TEST(PbdFreezeExternal, AFailedCaptureLeavesTheRequestPending)
+{
+	pbd::requested_snapshot<unsigned> snapshot;
+	pbd::test::check(snapshot.request());
+	snapshot.publish([]() -> unsigned
+		{
+			throw std::bad_alloc{};
+		});
+	pbd::test::check(!snapshot.take() && !snapshot.request());
+	snapshot.publish([]
+		{
+			return 42u;
+		});
+	pbd::test::check(snapshot.take() == 42u);
+}
+
 PBD_TEST(PbdFreezeExternal, ReadersNeverTouchAValueBeingPublished)
 {
 	// A publisher may stop halfway through capture. No reader touches its value.
 	pbd::requested_snapshot<ppu_snapshot> interrupted;
 	check(!interrupted.take());
 	check(interrupted.request());
-	std::atomic<bool> capturing{false}, finish_capture{false};
+	std::atomic<bool> capturing{false}, finish_capture{false}, returned{false};
 	std::thread slow([&]
 		{
 			interrupted.publish([&]() noexcept
@@ -190,14 +207,18 @@ PBD_TEST(PbdFreezeExternal, ReadersNeverTouchAValueBeingPublished)
 						std::this_thread::yield();
 					return ppu_snapshot{.pc = 99};
 				});
+			returned.store(true, std::memory_order_release);
 		});
-	while (!capturing.load(std::memory_order_acquire))
+	const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!capturing.load(std::memory_order_acquire) && !returned.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < limit)
 		std::this_thread::yield();
+	const bool entered = capturing.load(std::memory_order_acquire);
 	const bool taken_while_writing = interrupted.take().has_value();
 	const bool requested_while_writing = interrupted.request();
 	finish_capture.store(true, std::memory_order_release);
 	slow.join();
 
+	check(entered, "the publisher never entered capture");
 	check(!taken_while_writing);
 	check(!requested_while_writing);
 	const auto finished = interrupted.take();
@@ -228,8 +249,13 @@ PBD_TEST(PbdFreezeExternal, RepeatedTransfersNeverExposeAPartialCopy)
 	{
 		check(moving.request());
 		std::optional<ppu_snapshot> value;
+		const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 		while (!(value = moving.take()))
+		{
+			if (std::chrono::steady_clock::now() >= until)
+				check(false, "snapshot producer stopped making progress");
 			std::this_thread::yield();
+		}
 		check(value->pc == value->lr);
 		for (const auto reg : value->gpr)
 			check(reg == value->pc);

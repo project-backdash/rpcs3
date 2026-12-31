@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 // The VS cards over the stock VS screen in a lobby set: score, length and stake words, and each player's card over a
 // watcher's cover. Composed per boundary and only drawn by the overlay; nothing here touches input or game state.
@@ -48,7 +49,7 @@ namespace pbd::vs_cards
 
 	struct set_view
 	{
-		std::array<std::string, 2> names, characters;
+		std::array<std::string_view, 2> names{}, characters{};
 		std::array<plate, 2> plates{};
 		u32 local = 0, game_number = 0, first_to = 0;
 		std::optional<pbd::rank_stakes::score> games;
@@ -69,6 +70,7 @@ namespace pbd::vs_cards
 	snapshot compose(const set_view& set, u32 scene);
 
 	// The session publishes the cards on the owner thread; the overlay reads them on the render thread.
+	bool publish_view(u64 generation, const set_view& set, u32 scene) noexcept;
 	void publish(u64 generation, snapshot value);
 	void hide(u64 generation);
 	u64 revision();

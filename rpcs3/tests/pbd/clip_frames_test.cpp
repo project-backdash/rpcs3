@@ -2,14 +2,16 @@
 
 #ifdef _WIN32
 #include "Emu/PBD/platform/windows/pbd_clip_frames.h"
+#include "Emu/PBD/core/display/pbd_clip_buffer.h"
 
 #include <d3d10.h>
 #include <algorithm>
 #include <cstdint>
-#include <cwchar>
 #include <new>
 #include <set>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -17,6 +19,21 @@ using pbd::test::check;
 
 namespace
 {
+	bool media_available()
+	{
+		static const auto module = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+		return module != nullptr;
+	}
+
+	void media_unavailable()
+	{
+#ifdef GTEST_SKIP
+		GTEST_SKIP() << "Media Foundation is unavailable";
+#else
+		testing::Test::RecordProperty("not_run", "Media Foundation is unavailable");
+#endif
+	}
+
 	template <class T>
 	using ptr = Microsoft::WRL::ComPtr<T>;
 	constexpr UINT32 width = 1280, height = 720;
@@ -128,19 +145,138 @@ namespace
 		}
 	};
 
-	std::wstring vendor_of(ID3D11Device* device)
+	DXGI_ADAPTER_DESC adapter_of(ID3D11Device* device)
 	{
 		ptr<IDXGIDevice> graphics;
 		ptr<IDXGIAdapter> card;
 		DXGI_ADAPTER_DESC desc{};
 		check(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&graphics))) && SUCCEEDED(graphics->GetAdapter(&card)) && SUCCEEDED(card->GetDesc(&desc)),
 			"the device names its card");
-		wchar_t text[16]{};
-		swprintf_s(text, L"VEN_%04X", desc.VendorId);
-		return text;
+		return desc;
 	}
 
+	using vendors = std::vector<std::wstring>;
+
+	// The machine list can contain another card from the same maker. Ask Windows for this adapter alone.
+	vendors encoders_on(LUID id)
+	{
+		using enumerate = HRESULT(STDAPICALLTYPE*)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO*, const MFT_REGISTER_TYPE_INFO*,
+			IMFAttributes*, IMFActivate***, UINT32*);
+		const auto platform = GetModuleHandleW(L"mfplat.dll");
+		const auto query = platform ? reinterpret_cast<enumerate>(GetProcAddress(platform, "MFTEnum2")) : nullptr;
+		if (!query)
+			return {};
+		ptr<IMFAttributes> attributes;
+		check(SUCCEEDED(MFCreateAttributes(&attributes, 1)));
+		static constexpr GUID adapter_luid{0x1d39518c, 0xe220, 0x4da8, {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1}};
+		check(SUCCEEDED(attributes->SetBlob(adapter_luid, reinterpret_cast<const BYTE*>(&id), sizeof(id))));
+		const MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
+		encoder_list found;
+		if (FAILED(query(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, nullptr, &output,
+				attributes.Get(), &found.items, &found.count)))
+			return {};
+		return found.vendors();
+	}
+
+	bool matches_card(const DXGI_ADAPTER_DESC& card, const auto& query, const vendors& every, bool on_card, const vendors& listed)
+	{
+		const auto local = query(card.AdapterLuid);
+		return local.empty() ? !on_card && listed == every : on_card && listed == local;
+	}
 } // namespace
+
+namespace
+{
+	// Keep the WARP device and real attribute store. Substitute only the card description and the OS enumeration.
+	struct card_query
+	{
+		DXGI_ADAPTER_DESC card{};
+		LUID asked{};
+		unsigned calls = 0;
+	};
+	thread_local card_query* probing = nullptr;
+
+	struct adapter_pointer : ptr<IDXGIAdapter>
+	{
+		adapter_pointer* operator->() { return this; }
+		HRESULT GetDesc(DXGI_ADAPTER_DESC* out)
+		{
+			if (!probing)
+				return Get()->GetDesc(out);
+			*out = probing->card;
+			return S_OK;
+		}
+	};
+
+	HRESULT STDAPICALLTYPE enumerate_card(GUID, UINT32, const MFT_REGISTER_TYPE_INFO*, const MFT_REGISTER_TYPE_INFO*,
+		IMFAttributes* attributes, IMFActivate***, UINT32* count)
+	{
+		static constexpr GUID adapter_luid{0x1d39518c, 0xe220, 0x4da8, {0xa0, 0x7f, 0xba, 0x17, 0x25, 0x52, 0xd6, 0xb1}};
+		UINT32 bytes = 0;
+		check(SUCCEEDED(attributes->GetBlob(adapter_luid, reinterpret_cast<UINT8*>(&probing->asked), sizeof(LUID), &bytes)) && bytes == sizeof(LUID));
+		++probing->calls;
+		*count = 1;
+		return S_OK;
+	}
+
+	FARPROC encoder_proc(HMODULE module, LPCSTR name)
+	{
+		return probing && std::string_view(name) == "MFTEnum2" ? reinterpret_cast<FARPROC>(&enumerate_card) : GetProcAddress(module, name);
+	}
+} // namespace
+
+// Compile the recorder's selector here in place of its library object. Outside the probe both calls go to Windows.
+namespace pbd::clips::Microsoft::WRL
+{
+	template <class T>
+	using ComPtr = std::conditional_t<std::is_same_v<T, IDXGIAdapter>, adapter_pointer, ::Microsoft::WRL::ComPtr<T>>;
+} // namespace pbd::clips::Microsoft::WRL
+
+#define GetProcAddress encoder_proc
+#include "Emu/PBD/platform/windows/pbd_clip_frames.cpp"
+#undef GetProcAddress
+
+PBD_TEST(PbdClipFrames, TwoCardsFromOneMakerDoNotShareAnEncoder)
+{
+	if (!media_available())
+	{
+#ifdef GTEST_SKIP
+		GTEST_SKIP() << "Media Foundation is unavailable";
+#else
+		FAIL() << "Media Foundation is required for the adapter query";
+#endif
+	}
+	struct media_session
+	{
+		const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		const HRESULT started = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+		~media_session()
+		{
+			probing = nullptr;
+			if (SUCCEEDED(started))
+				MFShutdown();
+			if (SUCCEEDED(com))
+				CoUninitialize();
+		}
+	} media;
+	check(SUCCEEDED(media.started));
+	ptr<ID3D11Device> software;
+	check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &software, nullptr, nullptr)));
+	for (const LUID id : {LUID{1, 7}, LUID{1, 8}, LUID{2, 8}})
+	{
+		card_query query;
+		query.card.VendorId = 0x1002;
+		query.card.AdapterLuid = id;
+		probing = &query;
+		IMFActivate** items = nullptr;
+		UINT32 count = 0;
+		bool local = false;
+		check(SUCCEEDED(pbd::clips::h264_encoders(software.Get(), &items, &count, local)));
+		probing = nullptr;
+		check(local && count == 1 && query.calls == 1);
+		check(query.asked.HighPart == id.HighPart && query.asked.LowPart == id.LowPart);
+	}
+}
 
 PBD_TEST(PbdClipFrames, AChangingEncoderCannotKeepTheRecorderInOneRead)
 {
@@ -161,21 +297,58 @@ PBD_TEST(PbdClipFrames, AChangingEncoderCannotKeepTheRecorderInOneRead)
 		}
 	} encoder;
 
+	bool changed = true;
 	const auto read = [&](unsigned changes)
 	{
 		encoder.changes = 0;
-		return pbd::clips::read_video_frame(encoder, [&]
+		return pbd::clips::read_video_frame(encoder, changed, [&]
 			{
 				return encoder.changes < changes ? MF_E_TRANSFORM_STREAM_CHANGE : S_OK;
 			});
 	};
-	check(read(0) == S_OK && encoder.changes == 0);
-	check(read(2) == S_OK && encoder.changes == 2);
+	check(read(0) == S_OK && !changed && encoder.changes == 0);
+	check(read(2) == S_OK && changed && encoder.changes == 2);
 	encoder.response = E_INVALIDARG;
 	check(read(2) == E_INVALIDARG && encoder.changes == 1);
 	encoder.response = S_OK;
 	check(read(128) == MF_E_TRANSFORM_STREAM_CHANGE && encoder.changes < 128,
 		"format negotiation must give the recorder a chance to stop");
+}
+
+PBD_TEST(PbdClipFrames, ANewSequenceStartsItsOwnRecordingAndHistory)
+{
+	using namespace pbd::clips;
+	struct part
+	{
+		unsigned header;
+		void append(const packet_ptr& value) { check(value->bytes.front() == header); }
+	};
+	buffer recent;
+	live_recording<part> recording;
+	recording.start();
+	std::vector<std::uint8_t> header;
+	std::vector<unsigned> opened, finished;
+	const auto send = [&](std::uint8_t configuration, bool key)
+	{
+		video_header(header, {configuration}, recent, recording, 0, [&](auto file) { finished.push_back(file->header); });
+		auto value = std::make_shared<packet>();
+		value->keyframe = key;
+		value->bytes = {configuration};
+		recent.push(value);
+		recording.append(value, [&](auto)
+			{
+				opened.push_back(header.front());
+				return std::make_unique<part>(part{header.front()});
+			}, [](auto) { check(false); });
+	};
+	send(1, true);
+	send(1, false);
+	check(finished.empty() && recent.snapshot().size() == 2);
+	send(2, false);
+	check(finished == std::vector<unsigned>{1} && recent.snapshot().empty() && recording.active());
+	send(2, true);
+	check(opened == std::vector<unsigned>{1, 2} && recording.stop()->header == 2);
+	check(recent.snapshot().back()->bytes == header);
 }
 
 PBD_TEST(PbdClipFrames, AFailedPacketCopyUnlocksTheVideoBuffer)
@@ -228,6 +401,9 @@ PBD_TEST(PbdClipFrames, AFailedPacketCopyUnlocksTheVideoBuffer)
 
 PBD_TEST(PbdClipFrames, EncoderFramesComeFromAFixedPool)
 {
+	if (!media_available())
+		return media_unavailable();
+
 	const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	check(SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE)), "Media Foundation starts");
 	{
@@ -307,12 +483,11 @@ PBD_TEST(PbdClipFrames, EncoderFramesComeFromAFixedPool)
 		check(textures.size() == most, "a steady stream creates no new textures");
 
 		ptr<IMFSample> failed;
-		check(frames.next(failed, [](std::uint8_t*, std::uint8_t*, std::size_t)
-				  {
-					  return false;
-				  }) == E_FAIL &&
-				  !failed,
-			"a failed write hands out no frame");
+		const auto refuse = [](std::uint8_t*, std::uint8_t*, std::size_t)
+		{
+			return false;
+		};
+		check(next_soon(frames, failed, refuse) == E_FAIL && !failed, "a failed write hands out no frame");
 		frames.close();
 	}
 	MFShutdown();
@@ -322,6 +497,9 @@ PBD_TEST(PbdClipFrames, EncoderFramesComeFromAFixedPool)
 
 PBD_TEST(PbdClipFrames, EncoderSitsOnTheRecordersCard)
 {
+	if (!media_available())
+		return media_unavailable();
+
 	const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	check(SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE)), "Media Foundation starts");
 	{
@@ -345,16 +523,10 @@ PBD_TEST(PbdClipFrames, EncoderSitsOnTheRecordersCard)
 		if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
 				D3D11_SDK_VERSION, &hardware, nullptr, nullptr)))
 		{
-			const std::wstring vendor = vendor_of(hardware.Get());
-			const auto makers = every.vendors();
 			encoder_list mine;
 			check(SUCCEEDED(pbd::clips::h264_encoders(hardware.Get(), &mine.items, &mine.count, on_card)), "a card lists encoders");
-			if (std::find(makers.begin(), makers.end(), vendor) != makers.end())
-			{
-				check(on_card && mine.count, "the card's own encoder is found");
-				for (const auto& maker : mine.vendors())
-					check(maker == vendor, "only the card's encoders are listed");
-			}
+			check(matches_card(adapter_of(hardware.Get()), encoders_on, every.vendors(), on_card, mine.vendors()),
+				"the list matches this adapter's encoders or falls back to every encoder when it has none");
 		}
 	}
 	MFShutdown();

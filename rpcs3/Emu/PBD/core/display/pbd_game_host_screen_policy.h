@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace pbd::game_host
@@ -69,6 +70,10 @@ namespace pbd::game_host
 
 	// Brighter than the launcher's dark page and near black: a colour that tells the game's picture apart.
 	bool colour_distinct(std::uint32_t colour);
+
+	// What one sample found, as the log tells it: numbers of points, never a colour, since a covered point can hold what
+	// another program shows. `launcher` is the screen read just before the show, when it could be read.
+	std::string describe_sample(const screen_sample& sample, const screen_sample* launcher);
 
 	// The screen shows the game's frame at enough points whose colour the launcher's own view did not already have there; a
 	// scaled sample in either of its readings.

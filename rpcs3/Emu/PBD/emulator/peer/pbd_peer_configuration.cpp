@@ -7,6 +7,7 @@
 #include "Emu/PBD/core/peer/pbd_peer_message.h"
 #include "Emu/PBD/core/session/pbd_stop_request.h"
 #include "Emu/PBD/core/util/pbd_json.h"
+#include "Emu/PBD/emulator/session/pbd_launcher_files.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
 #include "Emu/PBD/emulator/session/pbd_setup_checks.h"
 #include "Emu/Cell/Modules/pbd_input_script_runtime.h"
@@ -16,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 
 #if defined(_WIN32) || defined(__linux__)
 using namespace pbd::session_runtime;
@@ -42,14 +44,22 @@ namespace
 		require(switch_is(switches.find_native("PBD_PEER_AUTH_REQUIRED"), "1") && pbd::peer_key_pipe::inherited_descriptor(), "match_standby_auth_required");
 		const std::filesystem::path directory(root);
 		const auto stop = switches.find_native("PBD_STOP_FILE");
-		require(directory.is_absolute() && std::filesystem::is_directory(directory) &&
-					!std::filesystem::exists(directory / "match-bind.json") && !std::filesystem::exists(directory / "match-standby.json"),
-			"match_standby_directory_invalid");
+		const auto unused = [&](std::error_code& error)
+		{
+			return std::filesystem::is_directory(directory, error) &&
+			       !std::filesystem::exists(directory / "match-bind.json", error) && !error &&
+			       !std::filesystem::exists(directory / "match-standby.json", error);
+		};
+		const auto wait = []
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+		};
+		require(directory.is_absolute() && pbd::launcher_files::known_status(unused, wait), "match_standby_directory_invalid");
 		require(stop && *stop && std::filesystem::path(stop).is_absolute(), "match_standby_stop_file_required");
 		match.lobby.match_standby = directory;
 		engine.correction.enabled = true;
 		engine.rows.session_continuous = engine.rows.session_history_rolling = true;
-		engine.trace = std::make_unique<trace_buffer>();
+		engine.prepare_trace();
 		engine.rows.extend(playback.match_replay.requested);
 	}
 
@@ -66,8 +76,8 @@ namespace
 		engine.rows.session_continuous = !diagnostic_hooks::peer_window_end(engine);
 		require(!engine.rows.session_continuous || engine.session.enabled, "continuous_peer_requires_session");
 		engine.rows.session_history_rolling = engine.session.enabled && (engine.rows.session_continuous || engine.rows.extent() > max_updates);
-		if (engine.rows.session_continuous && !engine.trace)
-			engine.trace = std::make_unique<trace_buffer>();
+		if (engine.rows.session_continuous)
+			engine.prepare_trace();
 		require(engine.session.enabled || engine.rows.extent() <= max_updates, "long_history_requires_session");
 		if (engine.rows.session_history_rolling)
 			engine.rows.extend(playback.match_replay.requested);
@@ -89,37 +99,35 @@ namespace
 		// This seat's agreed delay. A fixed delay below opening_delay opens at that and takes this value at the opening apply.
 		const u32 own_delay = from.input_delay.value_or(0);
 		const bool opens_higher = from.input_delay && own_delay < opening_delay;
-		peer.delay.automatic = from.automatic_delay || opens_higher;
-		peer.delay.input_delay = peer.delay.automatic ? opening_delay : own_delay;
+		const bool automatic = from.automatic_delay || opens_higher;
+		peer.delay.opening = automatic ? delay_opening::deciding : delay_opening::configured;
+		peer.delay.input_delay = automatic ? opening_delay : own_delay;
 		if (opens_higher)
 			peer.delay.forced = static_cast<s32>(own_delay);
 		peer.delay.allow_auto_zero = from.allow_auto_zero;
-		peer.delay.locked = peer.delay.choice.locked = from.delay_locked;
+		if (from.live)
+			peer.delay.samples.policy = from.auto_delay;
+		peer.delay.choice.locked = from.delay_locked;
 		if (from.opponent_delay)
 		{
-			peer.delay.per_seat = true;
-			peer.delay.opponent_delay = *from.opponent_delay;
+			peer.delay.opponent_delay = from.opponent_delay;
 			peer.delay.floor = from.delay_floor;
 		}
 		// The throw break rule needs the phase delay and needs a received word to count once it arrives (use_arrived), or a
 		// lockstep boundary would wait for itself.
 		using pbd::throw_break::setting;
-		throw_break.configure_peer(from.throw_break ? setting::on : setting::off, from.tech_rolls ? setting::on : setting::off,
-			peer.phase.delay_on && peer.prediction.use_arrived,
-			peer.delay.automatic || peer.delay.per_seat ? std::nullopt : std::optional<u32>{peer.delay.input_delay});
+		throw_break.configure_peer(from.throw_break ? setting::on : setting::off,
+			peer.live.enabled && peer.prediction.use_arrived,
+			automatic || peer.delay.opponent_delay ? std::nullopt : std::optional<u32>{peer.delay.input_delay});
 		// Both seats' delays are known here from the handshake, so both PCs set the same pair before any match starts,
 		// whichever seat opens through the announcement.
-		if (peer.delay.per_seat)
-			throw_break.apply_delays(peer.role, own_delay, peer.delay.opponent_delay);
+		if (peer.delay.opponent_delay)
+			throw_break.apply_delays(peer.role, own_delay, *peer.delay.opponent_delay);
 	}
 
-	void open_transport_records(rollback_engine& engine, peer_state& peer)
+	bool open_transport_records(rollback_engine& engine, peer_state& peer)
+	try
 	{
-		engine.rows.peer_remote_arrival.fill(-1);
-		if (!peer.file.open(pbd::env::to_utf8(engine.checkpoint.capture_directory / "peer-transport.jsonl")))
-			pbd_session_log.error("Peer transport diagnostics unavailable; the set continues.");
-		if (!engine.correction.open_journal(engine.checkpoint.capture_directory))
-			pbd_session_log.error("Correction diagnostics unavailable; the set continues.");
 		// The send target by its private label and scope, never its address.
 		const auto target = peer.link.target.load();
 		const auto header = pbd::json::object_writer{}
@@ -135,18 +143,22 @@ namespace
 		                        .string("scope", pbd::peer_endpoint::scope(target))
 		                        .boolean("live", peer.live.enabled)
 		                        .integer("input_delay", peer.delay.input_delay)
-		                        .boolean("learn_endpoint", peer.link.learn_endpoint)
+		                        .boolean("learn_endpoint", peer.link.auth.can_learn())
 		                        .boolean("use_arrived", peer.prediction.use_arrived)
 		                        .integer("wait_ms", static_cast<u32>(peer.prediction.wait_ns / 1000000))
 		                        .integer("message_version", pbd::peer_message::input_version)
-		                        .boolean("input_delay_auto", peer.delay.automatic)
-		                        .boolean("phase_delay", peer.phase.delay_on)
-		                        .boolean("bootstrap_sample", peer.live.bootstrap_sample)
+		                        .boolean("input_delay_auto", peer.delay.opening != delay_opening::configured)
+		                        .boolean("phase_delay", peer.live.enabled)
+		                        .boolean("bootstrap_sample", peer.live.enabled)
 		                        .integer("fight_start", peer.phase.fight_start)
-		                        .integer("fight_mode", peer.phase.fight_policy_number())
+		                        .integer("fight_mode", peer.fight_policy_number())
 		                        .line();
-		peer.file.write(header.data(), header.size());
-		peer.file.start(pbd::diagnostics::cancel_write);
+		return peer.file.open(pbd::env::to_utf8(engine.checkpoint.capture_directory / "peer-transport.jsonl")) &&
+		       peer.file.write(header.data(), header.size()) == header.size() && peer.file.start(pbd::diagnostics::cancel_write);
+	}
+	catch (...)
+	{
+		return false;
 	}
 } // namespace
 
@@ -175,21 +187,17 @@ void pbd::session_runtime::apply_match_settings(rollback_engine& engine, peer_st
 	peer.link.remote_port = from.remote_port;
 	// The transport is the same for either route: the relay is a loopback port on this PC that forwards to the other PC's.
 	peer.link.route = from.route;
-	// Without an authentication key the first endpoint is pinned, even when the caller asked for NAT endpoint learning.
-	peer.link.learn_endpoint = from.learn_endpoint && peer.link.auth.can_learn();
 
 	peer.prediction.use_arrived = from.use_arrived;
 	peer.prediction.wait_ns = from.wait_ns;
 	// Live controller input. The phase delay places its entry sample; a scripted owned port has neither.
 	peer.live.enabled = from.live;
-	peer.phase.delay_on = peer.live.bootstrap_sample = from.live;
 	peer.live.pad_script = from.live && from.scripted_pad;
 	// The ordinary input ring, sampling and transport remain authoritative; the diagnostic input script supplies only
 	// the local pad read. A missing, malformed or foreign-port input script cannot silently become device input.
 	if (peer.live.pad_script)
 		require(pbd::get_input_script().supplies_only_port(peer.role), "peer_local_pad_tape_invalid");
 	peer.phase.fight_start = from.fight_start;
-	peer.phase.predict_fight_start = peer.phase.delay_on && peer.phase.fight_start;
 	engine.correction.check = from.read_back_restores ? restore_check::first_four : restore_check::none;
 	configure_delay(engine.throw_break, peer, from);
 }
@@ -197,11 +205,12 @@ void pbd::session_runtime::apply_match_settings(rollback_engine& engine, peer_st
 void pbd::session_runtime::configure_peer(rollback_engine& engine, peer_match& match, const replay_playback& playback,
 	const practice_state& practice, const pbd::match_bind::configuration* bound)
 {
-	// Nothing of a previous set's delay stays in the menu or the status line, in this run or a held game's next.
-	pbd::set_delay::reset();
+	// A held game boots into standby before each bind. Both clear the previous board and unaccepted presses.
+	const auto root = engine.configuration.find_native("PBD_MATCH_STANDBY_CHANNEL");
+	pbd::set_delay::reset(bound || (root && *root));
 	if (!bound)
 	{
-		if (const auto root = engine.configuration.find_native("PBD_MATCH_STANDBY_CHANNEL"); root && *root)
+		if (root && *root)
 			return hold_for_match(engine, match, playback, practice, root);
 		if (const auto role = engine.configuration.find_native("PBD_PEER_ROLE"); !role || !*role)
 			return;
@@ -210,6 +219,9 @@ void pbd::session_runtime::configure_peer(rollback_engine& engine, peer_match& m
 	require(settings.value.has_value(), settings.error);
 	apply_match_settings(engine, match.peer, playback, practice, *settings.value);
 	refresh_delay_floor(match.peer.delay, match.peer.role, engine.throw_break);
+	// Small openings temporarily run at four. Queue the hand choice against the negotiated value.
+	if (bound && match.peer.live.enabled)
+		match.peer.delay.choice.bind(settings.value->input_delay);
 	publish_delay_board(match);
 	// From here this session's readers answer the launcher's STOP: the controller wait at setup, then the boundaries.
 	if (auto stop = pbd::stop_request::session_path(); !stop.empty())
@@ -218,9 +230,14 @@ void pbd::session_runtime::configure_peer(rollback_engine& engine, peer_match& m
 		engine.stop_file.name(std::move(stop));
 	}
 	open_peer_socket(engine.configuration, match.peer.link);
-	open_transport_records(engine, match.peer);
+	engine.rows.peer_remote_arrival.fill(-1);
+	if (!open_transport_records(engine, match.peer))
+		pbd_session_log.error("Peer transport diagnostics unavailable; the set continues.");
+	if (!engine.correction.open_journal(engine.checkpoint.capture_directory))
+		pbd_session_log.error("Correction diagnostics unavailable; the set continues.");
 	engine.correction.enabled = true;
-	engine.session.combat_history.prepare();
+	if (!engine.session.combat_history.prepare())
+		pbd_session_log.error("No memory for the mismatch history; the set continues without it.");
 	match.peer.enabled = true;
 }
 

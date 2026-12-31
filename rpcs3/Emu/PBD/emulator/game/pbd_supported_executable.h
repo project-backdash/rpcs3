@@ -1,15 +1,15 @@
 #pragma once
 
-#include "Emu/PBD/core/game/pbd_supported_game.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/System.h"
 
-// Whether the game that is running is the supported executable itself. Ask this before reading, writing or calling at a
-// fixed address in it. What only concerns the title asks supported_title::running() (pbd_supported_title.h), which holds
-// for another version of the game too.
+// The loader selects the revision before laying out memory. Native readers must also wait until RPCS3 has
+// mapped the image and published its executable hash, as they did before profile selection.
 namespace pbd::supported_executable
 {
 	inline bool running() noexcept
 	{
-		return Emu.GetTitleID() == supported_game::title_id && Emu.GetExecutableHash() == supported_game::executable_hash;
+		const auto* profile = supported_title::loaded();
+		return executables::native_driver(profile) && Emu.GetExecutableHash() == profile->ppu_hash;
 	}
 } // namespace pbd::supported_executable

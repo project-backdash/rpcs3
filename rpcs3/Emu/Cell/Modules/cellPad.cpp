@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-24.
 #include "stdafx.h"
 #include "Emu/IdManager.h"
 #include "Emu/system_config.h"

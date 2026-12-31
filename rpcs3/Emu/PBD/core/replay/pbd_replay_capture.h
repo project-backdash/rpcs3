@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Emu/PBD/core/game/pbd_game_addresses.h"
+#include "Emu/PBD/core/rollback/pbd_rewind_ranges.h"
 
 #include <array>
 #include <cstdint>

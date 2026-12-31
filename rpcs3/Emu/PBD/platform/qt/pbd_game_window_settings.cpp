@@ -1,10 +1,14 @@
 #include "stdafx.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+#include "Emu/PBD/platform/display/pbd_clip_controls.h"
+#include "Emu/PBD/platform/display/pbd_settings_input.h"
 #include "rpcs3qt/pbd_game_window_settings.h"
 #include "rpcs3qt/pbd_game_window.h"
 #include "rpcs3qt/pbd_clips_controller.h"
 #include "rpcs3qt/pbd_game_host.h"
 #include "rpcs3qt/pbd_settings_devices.h"
 #include "rpcs3qt/gs_frame.h"
+#include "Emu/PBD/core/display/pbd_overlay_fit.h"
 #include "Emu/PBD/core/display/pbd_settings_run.h"
 #include "Emu/PBD/core/display/pbd_settings_signals.h"
 #include "Emu/PBD/core/display/pbd_settings_view.h"
@@ -59,6 +63,10 @@ namespace pbd::game_window
 		constexpr int settings_open_interval_ms = 8, settings_idle_interval_ms = 50;
 		// Longer than the launcher's own 10 s close deadline (it polls for a navigate request every 250 ms): the launcher acts first.
 		constexpr u64 settings_leave_grace_ms = 15000;
+		bool settled_rows(u64 changed, u64 now)
+		{
+			return pbd::settings_menu::rows_settled(changed, pbd::settings_menu::composed_ms().load(std::memory_order_relaxed), now);
+		}
 
 		// Written whole and renamed into place, so the launcher never reads half a file. The error when it could not be, taken
 		// before the temporary file is removed.
@@ -92,6 +100,15 @@ namespace pbd::game_window
 	settings_menu::settings_menu(gs_frame& frame)
 		: m_frame(frame)
 	{
+		// Start with the launcher's choices even when Settings is never opened.
+		const auto* json = pbd::configuration::current().find("PBD_GAME_SETTINGS_JSON");
+		if (json)
+			pbd::try_optional([&]
+				{
+					m_state.model.current.indicators = pbd::settings_menu::saved_indicators(json);
+				});
+		pbd::match_indicators::output.clear();
+		pbd::match_indicators::output.choose(m_state.model.current.indicators);
 		QObject::connect(&m_timer, &QTimer::timeout, &m_frame, [this]()
 			{
 				tick();
@@ -116,7 +133,7 @@ namespace pbd::game_window
 			pbd::settings_menu::note_watch_view(m_state.model, pbd::watch_view::name(pbd::watch_view::current()));
 		write_changes();
 		pbd::settings_menu::showing().store(false, std::memory_order_release);
-		pbd::settings_menu::claim().store(false, std::memory_order_release);
+		pbd::settings_menu::release_pad(0);
 		pbd::settings_menu::pointer_captured().store(false, std::memory_order_release);
 		pbd::settings_menu::publish({});
 	}
@@ -156,8 +173,8 @@ namespace pbd::game_window
 			write_changes();
 			publish();
 		}
-		s.releasing = false;
-		menu::claim().store(false, std::memory_order_release);
+		s.releasing = 0;
+		menu::release_pad(0);
 	}
 
 	bool settings_menu::suppress_for_broadcast()
@@ -213,12 +230,12 @@ namespace pbd::game_window
 			publish();
 			return;
 		}
-		// The game gets the controller back once every button that was down when the menu closed is up.
-		if (s.releasing && held && !*held)
+		// A busy pad lock says nothing about releases. Never add a button to the closing read.
+		if (s.releasing && held)
 		{
-			s.releasing = false;
-			menu::claim().store(false, std::memory_order_release);
-			m_timer.setInterval(settings_idle_interval_ms);
+			s.releasing = menu::still_down(*held);
+			if (!s.releasing)
+				m_timer.setInterval(settings_idle_interval_ms);
 		}
 	}
 
@@ -238,19 +255,23 @@ namespace pbd::game_window
 			s.model.controllers = input.devices;
 			++s.menu.revision;
 		}
+		const auto rows = menu::shown_entries(s.model);
 		// A recording that ends at its 60-minute limit, or an encoder that stops, changes the recording row while the menu is open.
-		if (m_frame.m_clips && menu::set_clips(s.model, m_frame.m_clips->available(), m_frame.m_clips->recording()))
+		const bool clips_changed = m_frame.m_clips && pbd::clips::refresh_row(s.menu, s.model, m_frame.m_clips->available(), m_frame.m_clips->recording());
+		if (clips_changed)
 			++s.menu.revision;
 		// The delay a change is heading to, and whether the set still allows one, follow the game while the menu is open.
 		if (menu::set_delay_board(s.model, pbd::set_delay::load(), pbd::set_delay::request_waiting()))
 			++s.menu.revision;
+		if (clips_changed || rows != menu::shown_entries(s.model))
+			s.rows_changed_ms = steady_ms();
 	}
 
 	void settings_menu::list_outputs()
 	{
 		namespace menu = pbd::settings_menu;
 		auto& s = m_state;
-		if (!s.menu.open || s.menu.level != menu::page::settings || s.outputs_listed)
+		if (!s.menu.open || s.menu.level != menu::page::settings || s.model.online || s.outputs_listed)
 			return;
 		s.outputs_listed = true;
 		s.model.audio_outputs = pbd::settings_devices::audio_outputs();
@@ -354,7 +375,7 @@ namespace pbd::game_window
 		const u64 now = steady_ms();
 		refresh_inputs();
 		list_outputs();
-		result(s.menu.poll(s.model, *held, now));
+		result(menu::poll_rows(s.menu, s.model, *held, now, settled_rows(s.rows_changed_ms, now)), *held);
 		list_outputs();
 		publish();
 		// About 30 times a second.
@@ -388,6 +409,7 @@ namespace pbd::game_window
 		auto& m = s.model;
 		const auto displays = pbd::settings_devices::game_displays(m_frame.winId());
 		menu::values now;
+		now.indicators = m.current.indicators;
 		const auto audio = pbd::player_volume::read();
 		now.volume = std::clamp(audio.volume, 0, 100);
 		m.audio_muted = audio.muted;
@@ -443,7 +465,7 @@ namespace pbd::game_window
 				rsx::overlays::message_pin_location::top_left, {}, true, true);
 		if (menu)
 		{
-			menu->m_state.model.current.volume = menu->m_state.model.applied.volume = volume;
+			menu->m_state.menu.volume_key(menu->m_state.model, volume);
 			menu->write_changes();
 		}
 	}
@@ -470,18 +492,12 @@ namespace pbd::game_window
 			m.audio_outputs = {{std::string(menu::default_audio_output), std::string(menu::default_audio_label)}};
 		// The press that opened the menu (Cross on Practice's row) waits for its release; a busy pad lock counts as held. Esc opens
 		// on the top level where the launcher can be asked to end this run; Practice's Settings row opens the settings page.
-		// An online set where this seat's delay can change, or is locked, opens on its own top level: Input Delay, Return to
-		// Game and Controls. Without one it opens on Controls alone.
+		// The online top level keeps Controls and the three local indicators available with or without a delay row.
 		menu::set_delay_board(m, pbd::set_delay::load(), pbd::set_delay::request_waiting());
-		const bool online_top = m.online && m.delay.shown;
-		s.menu.show(pbd_menu_pad_word_try().value_or(0xffff), online_top || (from_escape && s.navigate_file.has_value()));
-		s.menu.controls_only = m.online && !online_top;
-		if (s.menu.controls_only)
-		{
-			s.menu.has_top = false;
-			s.menu.level = menu::page::controls;
-			s.menu.controls_focus = 0;
-		}
+		s.menu.show(pbd_menu_pad_word_try().value_or(0xffff), m.online || (from_escape && s.navigate_file.has_value()));
+		s.menu.controls_only = false;
+		if (s.menu.focus >= menu::settings_rows(m).size())
+			s.menu.focus = 0;
 		menu::claim().store(true, std::memory_order_release);
 		menu::showing().store(true, std::memory_order_release);
 		// Over Practice's fight, Practice pauses as START does and opens its menu under this one. A Return to Game left from an
@@ -489,7 +505,7 @@ namespace pbd::game_window
 		menu::take_practice_resume();
 		if (from_escape && pbd::practice::requested())
 			menu::request_practice_pause();
-		s.releasing = false;
+		s.releasing = 0;
 		m_timer.setInterval(settings_open_interval_ms);
 		show_pointer();
 		publish();
@@ -513,19 +529,24 @@ namespace pbd::game_window
 		publish();
 	}
 
-	void settings_menu::result(pbd::settings_menu::effect effect)
+	void settings_menu::result(pbd::settings_menu::effect effect, std::optional<u16> held)
 	{
 		auto& s = m_state;
 		switch (effect)
 		{
 		case pbd::settings_menu::effect::controls:
-			if (pbd::controllers::settings::submit(s.model.current.input))
+			if (pbd::settings_menu::submit_controls(s.model))
 				write_changes();
 			else
 			{
 				s.menu.notice = "That controller is unavailable. Choose a connected controller.";
 				++s.menu.revision;
 			}
+			break;
+		case pbd::settings_menu::effect::indicators:
+			s.model.applied.indicators = s.model.current.indicators;
+			pbd::match_indicators::output.choose(s.model.current.indicators);
+			write_changes();
 			break;
 		case pbd::settings_menu::effect::strip:
 			write_changes();
@@ -541,7 +562,7 @@ namespace pbd::game_window
 			write_changes();
 			break;
 		case pbd::settings_menu::effect::close:
-			close();
+			close(held);
 			break;
 		case pbd::settings_menu::effect::navigate:
 			navigate();
@@ -551,9 +572,9 @@ namespace pbd::game_window
 			break;
 		case pbd::settings_menu::effect::record:
 			// The menu closes first, so a new recording starts on the game rather than on the menu.
-			close();
+			close(held);
 			if (m_frame.m_clips)
-				m_frame.m_clips->record();
+				m_frame.m_clips->set_recording(!m_state.model.recording);
 			break;
 		case pbd::settings_menu::effect::none:
 			break;
@@ -575,7 +596,7 @@ namespace pbd::game_window
 			g_cfg.video.vsync.set(m.current.vsync ? vsync_mode::full : vsync_mode::off);
 			gui_log.notice("PBD settings: VSync %s", m.current.vsync ? "on" : "off");
 		}
-		if (m.current.fullscreen != fullscreen())
+		if (pbd::settings_menu::toggle_window_on_close(m, fullscreen()))
 		{
 			m_frame.toggle_fullscreen();
 			gui_log.notice("PBD settings: %s", m.current.fullscreen ? "fullscreen" : "windowed");
@@ -585,10 +606,14 @@ namespace pbd::game_window
 		m.applied.fullscreen = m.current.fullscreen;
 	}
 
-	void settings_menu::close()
+	void settings_menu::close(std::optional<u16> held)
 	{
 		namespace menu = pbd::settings_menu;
 		auto& s = m_state;
+		// Pad closes use the exact read that triggered the action. Esc and pointer closes take a fresh reading.
+		if (!held)
+			held = pbd_menu_pad_word_try();
+		s.releasing = held.value_or(s.menu.previous);
 		if (s.menu.open)
 			s.menu.hide();
 		apply_video();
@@ -596,8 +621,9 @@ namespace pbd::game_window
 		if (s.menu.has_top && pbd::practice::requested())
 			menu::request_practice_resume();
 		menu::showing().store(false, std::memory_order_release);
-		// The controller stays claimed until the closing press is released (tick).
-		s.releasing = true;
+		menu::release_pad(s.releasing);
+		if (!s.releasing)
+			m_timer.setInterval(settings_idle_interval_ms);
 		write_changes();
 		publish();
 		m_frame.handle_cursor(m_frame.visibility(), false, false, true);
@@ -701,15 +727,14 @@ namespace pbd::game_window
 	{
 		const auto game = hooks::area(m_frame);
 		const auto& viewport = game.viewport;
-		if (!viewport.width() || !viewport.height())
-			return std::nullopt;
-		// The menu is drawn in physical pixels inside the aspect-correct game area, on the 1280x720 canvas.
+		// The menu is drawn in physical pixels over the game's picture.
 		const auto [px, py] = hooks::pixels(m_frame, game, position);
-		const float x = px - static_cast<float>(viewport.x1);
-		const float y = py - static_cast<float>(viewport.y1);
-		if (!std::isfinite(x) || !std::isfinite(y))
+		const auto at = pbd::overlay_canvas::under_pointer(pbd::display_shape::requested(),
+			{static_cast<float>(viewport.x1), static_cast<float>(viewport.y1), static_cast<float>(viewport.width()), static_cast<float>(viewport.height())},
+			px, py);
+		if (!at)
 			return std::nullopt;
-		return std::pair{x * 1280.f / static_cast<float>(viewport.width()), y * 720.f / static_cast<float>(viewport.height())};
+		return std::pair{at->x, at->y};
 	}
 
 	// The pointer moved over the open menu, or a button went down on it.
@@ -717,7 +742,7 @@ namespace pbd::game_window
 	{
 		auto& s = m_state;
 		const auto type = ev->type();
-		if (type == QEvent::MouseButtonRelease)
+		if (type == QEvent::MouseButtonRelease || type == QEvent::MouseButtonDblClick)
 			return;
 		const auto* mouse = type == QEvent::Enter ? nullptr : static_cast<QMouseEvent*>(ev);
 		if (hooks::clicks(*ev, Qt::RightButton))
@@ -727,7 +752,11 @@ namespace pbd::game_window
 			return;
 		}
 		if (const auto point = canvas_point(mouse ? mouse->position() : static_cast<QEnterEvent*>(ev)->position()))
-			result(s.menu.pointer(s.model, point->first, point->second, hooks::clicks(*ev, Qt::LeftButton)));
+		{
+			// A click aimed at a row that has just moved or changed would press what took its place, which may leave the game.
+			if (settled_rows(s.rows_changed_ms, steady_ms()))
+				result(s.menu.pointer(s.model, point->first, point->second, hooks::clicks(*ev, Qt::LeftButton)));
+		}
 	}
 
 	bool settings_menu::pointer_event(QEvent* ev)
@@ -768,7 +797,7 @@ namespace pbd::game_window
 			if (s.menu.open)
 			{
 				const auto delta = static_cast<QWheelEvent*>(ev)->angleDelta().y();
-				if (delta)
+				if (delta && settled_rows(s.rows_changed_ms, steady_ms()))
 					result(s.menu.wheel(s.model, delta > 0));
 				publish();
 			}

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "File.h"
 #include "mutex.h"
 #include "StrFmt.h"
@@ -572,6 +573,14 @@ namespace fs
 
 		u64 read(void* buffer, u64 count) override
 		{
+			return read_impl(buffer, count, false);
+		}
+		u64 read_checked(void* buffer, u64 count) override
+		{
+			return read_impl(buffer, count, true);
+		}
+		u64 read_impl(void* buffer, u64 count, bool checked)
+		{
 			u64 nread_sum = 0;
 
 			for (char* data = static_cast<char*>(buffer); count;)
@@ -583,7 +592,13 @@ namespace fs
 				const u64 pos = m_pos;
 				ovl.Offset = DWORD(pos);
 				ovl.OffsetHigh = DWORD(pos >> 32);
-				ensure(ReadFile(m_handle, data, size, &nread, &ovl) || GetLastError() == ERROR_HANDLE_EOF); // "file::read"
+				const bool ok = ReadFile(m_handle, data, size, &nread, &ovl) || GetLastError() == ERROR_HANDLE_EOF;
+				if (checked && !ok)
+				{
+					g_tls_error = to_error(GetLastError());
+					return umax;
+				}
+				ensure(ok); // "file::read"
 				nread_sum += nread;
 				m_pos += nread;
 
@@ -701,12 +716,20 @@ namespace fs
 
 		u64 size() override
 		{
+			const auto bytes = size_checked();
+			ensure(bytes != umax); // "file::size"
+			return bytes;
+		}
+
+		u64 size_checked() override
+		{
 			if (!m_raw_device_size)
 			{
 				// NOTE: this can fail if we access a mounted empty drive (e.g. after unmounting an iso).
 				LARGE_INTEGER size;
 
-				ensure(GetFileSizeEx(m_handle, &size)); // "file::size"
+				if (!GetFileSizeEx(m_handle, &size))
+					return umax;
 				return size.QuadPart;
 			}
 
@@ -803,11 +826,26 @@ namespace fs
 
 		u64 read(void* buffer, u64 count) override
 		{
+			return read_impl(buffer, count, false);
+		}
+		u64 read_checked(void* buffer, u64 count) override
+		{
+			return read_impl(buffer, count, true);
+		}
+		u64 read_impl(void* buffer, u64 count, bool checked)
+		{
 			u64 result = 0;
 
 			// Loop because (huge?) read can be processed partially
 			while (auto r = ::read(m_fd, buffer, count))
 			{
+				if (checked && r < 0)
+				{
+					if (errno == EINTR)
+						continue;
+					g_tls_error = to_error(errno);
+					return umax;
+				}
 				ensure(r > 0); // "file::read"
 				count -= r;
 				result += r;
@@ -902,10 +940,18 @@ namespace fs
 
 		u64 size() override
 		{
+			const auto bytes = size_checked();
+			ensure(bytes != umax); // "file::size"
+			return bytes;
+		}
+
+		u64 size_checked() override
+		{
 			if (!m_raw_device_size)
 			{
 				struct ::stat file_info;
-				ensure(::fstat(m_fd, &file_info) == 0); // "file::size"
+				if (::fstat(m_fd, &file_info) != 0)
+					return umax;
 
 				return file_info.st_size;
 			}
@@ -1766,8 +1812,12 @@ bool fs::copy_file(const std::string& from, const std::string& to, bool overwrit
 	{
 		for (off_t bytes_copied = 0; bytes_copied < fileinfo.st_size; /* Do nothing, bytes_copied is increased by sendfile. */)
 		{
-			if (::sendfile(output, input, &bytes_copied, fileinfo.st_size - bytes_copied) == -1)
+			const auto sent = ::sendfile(output, input, &bytes_copied, fileinfo.st_size - bytes_copied);
+			if (sent <= 0)
 			{
+				// Nothing left to send before the size read above: the file was cut short meanwhile.
+				if (sent == 0)
+					errno = EIO;
 				result = false;
 				break;
 			}
@@ -1787,7 +1837,12 @@ bool fs::copy_file(const std::string& from, const std::string& to, bool overwrit
 	}
 
 	::close(input);
-	::close(output);
+	if (::close(output) != 0)
+	{
+		// The disk may report a failed write only here.
+		g_tls_error = to_error(errno);
+		return false;
+	}
 	return true;
 #else // fallback
 	{
@@ -2300,6 +2355,28 @@ fs::native_handle fs::file::get_handle() const
 #endif
 }
 
+bool fs::file::close_checked()
+{
+	const auto handle = get_handle();
+#ifdef _WIN32
+	if (handle == INVALID_HANDLE_VALUE)
+		return false;
+	release_handle();
+	if (CloseHandle(handle))
+		return true;
+	g_tls_error = to_error(GetLastError());
+#else
+	if (handle < 0)
+		return false;
+	// Even on failure the descriptor may already be reused. Never close it a second time.
+	release_handle();
+	if (::close(handle) == 0)
+		return true;
+	g_tls_error = to_error(errno);
+#endif
+	return false;
+}
+
 bool fs::set_sparse([[maybe_unused]] const fs::file& file)
 {
 #ifdef _WIN32
@@ -2386,7 +2463,7 @@ bool fs::dir::open(const std::string& path)
 				add_entry(found);
 			}
 
-			ensure(ERROR_NO_MORE_FILES == GetLastError()); // "dir::read"
+			incomplete = GetLastError() != ERROR_NO_MORE_FILES;
 			FindClose(handle);
 		}
 
@@ -2438,9 +2515,11 @@ bool fs::dir::open(const std::string& path)
 
 		bool read(dir_entry& info) override
 		{
+			errno = 0;
 			const auto found = ::readdir(m_dd);
 			if (!found)
 			{
+				incomplete |= errno != 0;
 				return false;
 			}
 
@@ -2448,7 +2527,8 @@ bool fs::dir::open(const std::string& path)
 
 			if (::fstatat(::dirfd(m_dd), found->d_name, &file_info, 0) != 0)
 			{
-				//failed metadata (broken symlink?), ignore and skip to next file
+				// Keep listing other entries for callers that accept a partial result.
+				incomplete = true;
 				return read(info);
 			}
 
@@ -2469,6 +2549,7 @@ bool fs::dir::open(const std::string& path)
 		void rewind() override
 		{
 			::rewinddir(m_dd);
+			incomplete = false;
 		}
 	};
 
@@ -2687,6 +2768,12 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
 	{
 		std::string dir;
 
+#ifdef __linux__
+		// PBD: a launcher that names a folder for its game gets that one, also beside a portable folder.
+		if (const std::string& isolated = pbd_isolated_dir(); !isolated.empty())
+			return isolated;
+#endif
+
 		// Check if a portable directory exists.
 		std::string portable_dir = get_executable_dir() + "/portable/";
 		if (is_dir(portable_dir))
@@ -2739,11 +2826,6 @@ const std::string& fs::get_config_dir([[maybe_unused]] bool get_config_subdirect
 
 		dir.resize(dir.rfind('/') + 1);
 #else
-#ifdef __linux__
-		if (const std::string& isolated = pbd_isolated_dir(); !isolated.empty())
-			return isolated;
-#endif
-
 #ifdef __APPLE__
 		if (const char* home = ::getenv("HOME"))
 			dir = home + "/Library/Application Support"s;
@@ -2913,6 +2995,13 @@ bool fs::remove_all(const std::string& path, bool remove_root, bool is_no_dir_ok
 					return false;
 				}
 			}
+		}
+
+		// An entry the listing missed is still there. With the root kept, no failed remove_dir would show it.
+		if (root_dir.incomplete())
+		{
+			g_tls_error = fs::error::unknown;
+			return false;
 		}
 	}
 	else
@@ -3176,7 +3265,7 @@ fs::pending_file::~pending_file()
 	}
 }
 
-bool fs::pending_file::commit(bool overwrite, bool checked)
+bool fs::pending_file::commit(bool overwrite, bool checked, const std::function<bool()>& publish)
 {
 	if (m_path.empty())
 	{
@@ -3287,11 +3376,22 @@ bool fs::pending_file::commit(bool overwrite, bool checked)
 	}
 #endif
 
-	file.close();
+	if (checked && file)
+	{
+		// The disk may report a failed write only here.
+		if (!file.close_checked())
+			return false;
+	}
+	else
+		file.close();
 
 #ifdef _WIN32
 	const auto wdest = to_wchar(m_dest);
+#endif
+	if (publish && !publish())
+		return false;
 
+#ifdef _WIN32
 	bool ok = false;
 
 	if (hardlink_paths.empty())

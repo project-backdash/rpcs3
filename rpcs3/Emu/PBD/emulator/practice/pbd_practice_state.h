@@ -4,7 +4,6 @@
 
 #include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
 #include "Emu/PBD/emulator/session/pbd_session_samples.h"
-#include "Emu/PBD/core/practice/pbd_practice_lesson_channel.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_pause.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_start.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_input_capture.h"
@@ -18,13 +17,12 @@
 #include "Emu/PBD/emulator/customs/pbd_costume_select.h"
 #include "Emu/PBD/core/customs/pbd_custom_files.h"
 #include "Emu/PBD/core/practice/pbd_movement_observation.h"
+#include "Emu/PBD/core/practice/pbd_movement_sequence.h"
 #include "Emu/PBD/core/practice/pbd_practice_button_map.h"
 #include "Emu/PBD/core/practice/pbd_practice_chords.h"
 #include "Emu/PBD/core/practice/pbd_practice_game_pause.h"
 #include "Emu/PBD/core/practice/pbd_practice_menu.h"
 #include "Emu/PBD/core/practice/pbd_practice_mouse.h"
-#include "Emu/PBD/core/practice/pbd_practice_pad.h"
-#include "Emu/PBD/core/practice/pbd_practice_precision.h"
 #include "Emu/PBD/core/practice/pbd_practice_streak.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_commands.h"
 #include "Emu/PBD/emulator/game/pbd_fighter_side.h"
@@ -124,13 +122,17 @@ namespace pbd::session_runtime
 		pbd::practice::history_tracker history{};
 		// Each attacker's latest combo for Attack Info (P1's attacks, then P2's).
 		std::array<pbd::practice::combo_tracker, 2> combos{};
+		// The contact each attacker's latest damage belonged to.
+		std::array<std::optional<s64>, 2> combo_impacts{};
 		std::array<u32, 2> health_previous{};
 		bool health_valid = false;
+		// The life each attacker took on this frame, without the wall's part.
+		std::array<u32, 2> dealt{};
 		// P1's wavedashes and backdash cancels, for the movement streak pop-up.
 		pbd::practice::streak::tracker streak{};
-		pbd::practice::precision::tracker precision{};
 		// The gap after a blocked attack of the dummy's, for the punish pop-up.
 		pbd::practice::punish::watch punish{};
+		std::optional<pbd::practice::native::punish_owner> punish_word;
 		// The readings the frame log has: it gets each one once in a session.
 		std::array<std::array<u32, 2>, 2> reported_revisions{};
 
@@ -193,6 +195,8 @@ namespace pbd::session_runtime
 		u32 return_slot = umax;
 		u32 dropdown_focus = 0;
 		u32 page = 0, row = 0;
+		// The first row of the page in view.
+		u32 first_row = 0;
 		// START held through a pending Restart (or under the restart chord's SELECT) until the menu can take it.
 		pbd::practice::controls::menu_start start{};
 		u64 generation = 0;
@@ -210,8 +214,12 @@ namespace pbd::session_runtime
 		struct fight_display
 		{
 			std::array<pbd::practice::combo_tracker, 2> combos{};
+			std::array<std::optional<s64>, 2> combo_impacts{};
 			std::array<u32, 2> health_previous{};
 			bool health_valid = false;
+			// Practice's own part of Dummy Action and Counter Hit. The game's part goes back with the checkpoint.
+			pbd::practice::guard_option guard = pbd::practice::guard_option::game;
+			bool counter_hit_random = false;
 		} remembered;
 
 		friend struct practice_state;
@@ -254,6 +262,7 @@ namespace pbd::session_runtime
 		bool paused = true, pause_valid = false;
 		// The game's pause flag and its menu word as read at this boundary, and whether the frame before it ran.
 		bool flag = true, menu_word = false, ran = false;
+		pbd::practice::controls::unread_pause unread;
 		practice_native_screen screen = screen_none;
 		pbd::practice::stage::load_watch load;
 		pbd::practice::native::guard_owner guards;
@@ -264,7 +273,6 @@ namespace pbd::session_runtime
 
 	struct practice_steps;
 	struct practice_control_steps;
-	struct lesson_steps;
 
 	// Practice: its menus, sides, restarts and the player's input. Its private part belongs to the session and Practice's
 	// own steps.
@@ -273,11 +281,9 @@ namespace pbd::session_runtime
 		friend class pbd::rollback_session;
 		friend struct practice_steps;
 		friend struct practice_control_steps;
-		friend struct lesson_steps;
 		friend struct pbd::test::local_fight_fixture;
 
 		pbd::practice::start::state opening;
-		pbd::practice::lesson::channel lessons;
 		pbd::practice::dummy_move::session_bank move_bank;
 		practice_sides sides;
 		std::array<pbd::costume_select::row, 2> costume_rows;
@@ -285,11 +291,8 @@ namespace pbd::session_runtime
 		// This session is Practice (PBD_PRACTICE_REWIND=1). It goes back to the remembered moment through the checkpoint and the
 		// journal of a replay's takeover.
 		bool enabled = false;
-		// No update trace and none of the records that only it needs (PBD_PRACTICE_REWIND_QUIET=1).
-		bool quiet = false;
 		// SELECT+Circle as the take's stop chord, in either order.
 		pbd::practice::controls::record_stop record_stop{};
-		u16 host_pad_prev = 0;
 		// The frame before this boundary really ran (set by the Practice controls); counts those frames for the capture.
 		bool frame_advanced = false;
 		u64 input_frame = 0;
@@ -339,6 +342,8 @@ namespace pbd::session_runtime
 
 		void completed_input(u32 index, bool in_match, const std::array<u16, 2>& words)
 		{
+			if (!in_match || native.screen != screen_none)
+				input_delay.clear();
 			completed = {in_match && native.pause_valid, index, words, {sides.of(0), sides.of(1)}};
 		}
 
@@ -361,8 +366,6 @@ namespace pbd::session_runtime
 		// SELECT as a modifier: the player's injected word (port 0) and the recording word (the live controller drives P2).
 		pbd::practice::controls::select_modifier select_modifier{}, record_select{};
 		pbd::practice::controls::chord_window chord_window{};
-		u32 input_leaks = 0;
-		session_clock::time_point health_next{};
 
 	private:
 		practice_menu_state menu;
@@ -387,6 +390,20 @@ namespace pbd::session_runtime
 			// host random state their draws come from (pbd::practice::guard_state, guard_frame).
 			pbd::practice::guard_state guard;
 			pbd::practice::counter_hit_draw counter_hit;
+			void option_accepted(const pbd::practice::native::request& command)
+			{
+				using pbd::practice::native::option;
+				if (command.choice == option::counter)
+					counter_hit.choose(command.menu_choice == 2);
+				else if (command.choice == option::action)
+					guard.choose(pbd::practice::dummy_action_choices[command.menu_choice].guard);
+			}
+			// The game's options are at their defaults again, and so are the choices drawn over them.
+			void options_restored()
+			{
+				guard.choose(pbd::practice::guard_option::game);
+				counter_hit.choose(false);
+			}
 			u32 guard_rng = 0x9e3779b9u;
 			// The throw the dummy is breaking now.
 			pbd::practice::throw_escape_control throw_escape_control;
@@ -447,8 +464,11 @@ namespace pbd::session_runtime
 		void restore_moment_display()
 		{
 			found.combos = restart.remembered.combos;
+			found.combo_impacts = restart.remembered.combo_impacts;
 			found.health_previous = restart.remembered.health_previous;
 			found.health_valid = restart.remembered.health_valid;
+			reactions.guard.choose(restart.remembered.guard);
+			reactions.counter_hit.choose(restart.remembered.counter_hit_random);
 		}
 
 		// The game's pause as Practice asks for it and resumes from it.
@@ -468,6 +488,7 @@ namespace pbd::session_runtime
 				return paused && resume_watch.in_flight();
 			}
 		} pause;
+
 	private:
 		practice_native_state native;
 
@@ -477,14 +498,11 @@ namespace pbd::session_runtime
 		{
 			return native;
 		}
-		bool menu_open() const noexcept
-		{
-			return menu.open;
-		}
 		void capture_moment(practice_route_snapshot& saved) noexcept
 		{
 			saved = native.route;
-			restart.remembered = {found.combos, found.health_previous, found.health_valid};
+			restart.remembered = {found.combos, found.combo_impacts, found.health_previous, found.health_valid, reactions.guard.option,
+				reactions.counter_hit.random};
 		}
 		void restore_route_for_bridge(practice_route_snapshot saved) noexcept
 		{
@@ -532,7 +550,7 @@ namespace pbd::session_runtime
 		u16 select_word(u16 raw, bool ignore_takeover) const noexcept;
 		bool press_start(u32 index);
 
-		// Lesson and move playback take the guest route but supply their own words later.
+		// Move playback takes the guest route but supplies its own words later.
 		bool uses_generated_word(u32 port) const noexcept
 		{
 			if (!native.pause_valid || !dummy.enabled)

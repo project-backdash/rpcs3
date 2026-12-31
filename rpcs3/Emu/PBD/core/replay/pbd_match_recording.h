@@ -83,7 +83,7 @@ namespace pbd::match_recording
 	};
 	struct observation
 	{
-		// The exact first-dispatch boundary; the caller classifies the phase from verified native fields.
+		// The exact first-dispatch boundary. A battle sample keeps its native words until confirmation.
 		u32 boundary = 0;
 		phase native_phase = phase::loading;
 		bool phase_verified = false;
@@ -91,6 +91,17 @@ namespace pbd::match_recording
 		bool result_verified = false;
 		u32 score_left = 0, score_right = 0;
 		winner outcome = winner::none;
+		std::uint8_t battle_scene = 0, pending = 0;
+
+		// The winner bytes can be absent even though both score words were read.
+		bool score_only = false;
+		void missing_winner() noexcept
+		{
+			score_only = result_verified;
+			result_verified = false;
+		}
+
+		void battle(u32 scene, u32 word) noexcept;
 	};
 
 	class lifecycle
@@ -158,6 +169,7 @@ namespace pbd::match_recording
 		}
 
 		events begin(u32 match, u32 boundary, u32 counter, u32 rounds_to_win, bool clean_loaded) noexcept;
+		observation resolve(observation o) const noexcept;
 		events observe(const observation& o) noexcept;
 	};
 } // namespace pbd::match_recording

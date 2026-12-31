@@ -1,4 +1,6 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "GLOverlays.h"
+#include "Emu/RSX/Overlays/overlay_frame.h"
 
 #include "Utilities/StrUtil.h"
 #include "Utilities/stereo_config.h"
@@ -412,7 +414,7 @@ namespace gl
 		    static_cast<u16>(std::min<u32>(viewport.width(), std::numeric_limits<u16>::max())),
 		    static_cast<u16>(std::min<u32>(viewport.height(), std::numeric_limits<u16>::max()))
 		);
-		const auto ui_scale = color4f(static_cast<f32>(ui.virtual_width), static_cast<f32>(ui.virtual_height), 1.f, 1.f);
+		const auto ui_scale = color4f(static_cast<f32>(ui.get_virtual_width()), static_cast<f32>(ui.get_virtual_height()), 1.f, 1.f);
 		const auto ui_viewport = color4f(static_cast<f32>(viewport.width()), static_cast<f32>(viewport.height()), static_cast<f32>(viewport.x1), static_cast<f32>(viewport.y1));
 
 		program_handle.uniforms["viewport"] = ui_viewport;
@@ -486,7 +488,7 @@ namespace gl
 			if (cmd.config.sdf_config.func != rsx::overlays::sdf_function::none)
 			{
 				auto sdf_config = cmd.config.sdf_config;
-				sdf_config.transform(static_cast<areaf>(viewport).flipped_vertical(), {ui_scale.x, ui_scale.y});
+				sdf_config.transform(rsx::overlays::gl_sdf_viewport(static_cast<areaf>(viewport), flip_vertically), {ui_scale.x, ui_scale.y});
 
 				program_handle.uniforms["sdf_params"] = color4f(sdf_config.hx, sdf_config.hy, sdf_config.br, sdf_config.bw);
 				program_handle.uniforms["sdf_origin"] = color4f(sdf_config.cx, sdf_config.cy, sdf_config.ca, 0.f);
@@ -496,7 +498,7 @@ namespace gl
 			overlay_pass::run(cmd_, viewport, target, gl::image_aspect::color, true);
 		}
 
-		ui.update(get_system_time());
+		rsx::overlays::finish_pass(ui, capture, [] { return get_system_time(); });
 	}
 
 	video_out_calibration_pass::video_out_calibration_pass()

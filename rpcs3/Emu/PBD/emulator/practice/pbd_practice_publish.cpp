@@ -52,7 +52,7 @@ void pbd::session_runtime::practice_control_steps::publish_menu_identity()
 	practice.view.native_menu = (practice.menu.open || practice.dummy.state == dummy_state::confirm) &&
 	                            practice.native.pause_valid && practice.native.paused && !practice.resume_settling();
 	// Each visible visit gets an identity of its own, so a click queued for an earlier visit is not carried out in this one.
-	if (practice.view.native_menu && (!previous_menu || previous_context != cursor().pointer_context()))
+	if (practice.view.native_menu && (!previous_menu || ((previous_context ^ cursor().pointer_context()) & pbd::practice::mouse::scope::page_mask)))
 		++practice.menu.mouse_revision;
 	if (practice.view.native_menu && !practice.menu.generation)
 		++practice.menu.generation;
@@ -60,7 +60,8 @@ void pbd::session_runtime::practice_control_steps::publish_menu_identity()
 	practice.view.mouse_context = cursor().pointer_context();
 	practice.view.mouse_emulation = static_cast<u64>(Emu.GetEmulationIdentifier());
 	practice.view.mouse_revision = practice.menu.mouse_revision;
-	practice.view.mouse_row_base = 0;
+	if (!practice.view.native_menu)
+		practice.view.mouse_row_base = 0;
 	practice.view.mouse_pages = practice.menu.open && practice.dummy.state != dummy_state::confirm &&
 	                            !practice.menu.dropdown_open && !practice.menu.move_list.open &&
 	                            practice.menu.confirm == pbd::practice::confirm_kind::none;
@@ -91,10 +92,10 @@ u32 pbd::session_runtime::practice_control_steps::publish_dummy_state()
 	// The dummy's state for the top-centre band; the player-facing slot names follow the menu ("Dummy Action N").
 	practice.view.dummy = practice.dummy.state;
 	practice.view.dummy_frames = timer_frames;
-	// Playback of the movement alone (no action chosen) shows the movement's name.
-	practice.view.dummy_slot = practice.dummy.state == dummy_state::playing ?
-	                               (practice.dummy.have_play_slot ? dummy_slot_name(practice.dummy.play_slot) : std::string(options().movement_label())) :
-	                               practice.dummy.record_name();
+	if (practice.dummy.state == dummy_state::recording || practice.dummy.state == dummy_state::ready)
+		practice.view.dummy_slot = practice.dummy.record_name();
+	else
+		practice.view.dummy_slot.clear();
 	return timer_frames;
 }
 
@@ -146,7 +147,7 @@ void pbd::session_runtime::practice_control_steps::publish_control_hints(bool si
 	}
 	if (situation_ready)
 	{
-		bar.add("{select}+{cross}", "Restart");
+		bar.add("{select}+{cross}", "Centre Restart");
 		if (r3_remembers)
 			bar.add("{r3}", "Remember this moment");
 	}
@@ -162,7 +163,6 @@ void pbd::session_runtime::practice_control_steps::publish_control_hints(bool si
 
 void pbd::session_runtime::practice_control_steps::publish()
 {
-	log_health();
 	if (!restored)
 		native_route().route_dummy(index);
 	practice.view.expire_notice(session_clock::now());
@@ -175,7 +175,15 @@ void pbd::session_runtime::practice_control_steps::publish()
 	}
 	publish_menu_identity();
 	const u32 timer_frames = publish_dummy_state();
-	publish_categories(practice.menu, practice.view, practice.dummy.state);
+	if (practice.view.native_menu)
+		publish_categories(practice.menu, practice.view, practice.dummy.state);
+	else
+	{
+		practice.view.pages = {};
+		practice.view.section.clear();
+		practice.view.rail_help.clear();
+		practice.view.rail_focus = false;
+	}
 	const bool situation_ready = pbd::game_lifecycle::requested() && can_change_situation();
 	const bool moment_ready = refresh_remembered_moment();
 	const bool remembered_ready = situation_ready && (moment_ready || pbd::game_lifecycle::placement_available(pbd::game_lifecycle::placement::remembered,
@@ -209,6 +217,7 @@ void pbd::session_runtime::practice_state::position_remembered()
 
 void pbd::session_runtime::practice_state::end_presentation()
 {
+	found.punish_word.reset();
 	invalidate_input();
 	pbd::practice::publish({});
 	pbd::practice::input_claim().store(false, std::memory_order_release);

@@ -25,20 +25,20 @@ namespace pbd::session_runtime
 
 	bool lobby_command_steps::accept_continuation()
 	{
-		sealed = match.lobby.set->sealed_game();
 		const auto previous = match.lobby.set->rematch_state();
 		repick = command.rematch && command.rematch->repick;
 		// Only an in-game repick steers the kept fighter and stage.
 		tables = repick ? pbd::hidden_selection::read_native_tables() : std::nullopt;
-		if (sealed->end_boundary < engine.next_index && engine.rows.tick_at(sealed->end_boundary).read)
-			counter = engine.rows.tick_at(sealed->end_boundary).frame_counter;
-		else if (!read_word(pbd::supported_game::frame_counter, counter))
+		const auto* recorded = sealed.end_boundary < engine.next_index ? &engine.rows.tick_at(sealed.end_boundary) : nullptr;
+		if (recorded && recorded->read && recorded->frame_counter)
+			counter = *recorded->frame_counter;
+		else if (!pbd::guest_memory::read_word(pbd::supported_game::frame_counter, counter))
 		{
 			fail("continuation_counter_unreadable");
 			return true;
 		}
 		const char* fault = nullptr;
-		if (sealed->terminal != next_set)
+		if (sealed.terminal != next_set)
 			fault = "continuation_set_end_mismatch";
 		else if (repick && !tables)
 			fault = "repick_tables_unreadable";
@@ -57,7 +57,7 @@ namespace pbd::session_runtime
 			if (!pbd::peer_key_pipe::install(match.peer.link.auth, *match.peer.link.key_pipe, match.peer.role, match.peer.session, command.next_set_id))
 			{
 				match.lobby.set->refuse("peer_auth_key_unavailable", "The next set's private authentication is unavailable.");
-				finish(guard_failed);
+				end_at_guard("peer_auth_key_unavailable", guard_record::detail);
 				return true;
 			}
 			match.peer.link.auth_set_id = command.next_set_id;
@@ -71,10 +71,11 @@ namespace pbd::session_runtime
 #endif
 		// The stock Ranked screens in the game this command starts, planned before the driver writes its start.
 		const auto rank_screens = profiles().plan_rank_screens(command, next_set);
-		if (!(next_set ? match.lobby.set->next_set(command, sealed->end_boundary, counter) :
-						 match.lobby.set->continue_game(command, sealed->end_boundary, counter)))
+		const u32 segment = recorded && recorded->read ? recorded->session_segment : engine.session.segments.number;
+		if (!(next_set ? match.lobby.set->next_set(command, sealed.end_boundary, counter, segment) :
+						 match.lobby.set->continue_game(command, sealed.end_boundary, counter, segment)))
 		{
-			finish(guard_failed);
+			end_at_guard("lobby_next_game_refused", guard_record::detail);
 			return true;
 		}
 		if (next_set)
@@ -84,9 +85,10 @@ namespace pbd::session_runtime
 			match.lobby.rank_stakes.reset();
 			match.lobby.agreed_stakes.reset();
 			match.lobby.placements = {};
-			match.peer.link.terminal_idle.store(false, std::memory_order_release);
+			match.peer.delay.samples.next_set();
+			match.peer.link.terminal_epoch.store(~u64{0}, std::memory_order_release);
 			pbd_session_log.notice("Lobby set: the next set %s (first to %u) starts at game 1 from boundary %u.", manifest.set_id,
-				manifest.first_to_games, sealed->end_boundary);
+				manifest.first_to_games, sealed.end_boundary);
 		}
 		profiles().arm_rank_screens(rank_screens);
 
@@ -109,10 +111,7 @@ namespace pbd::session_runtime
 			if (engine.session.enabled && match.peer.enabled && engine.session.gate.enabled &&
 				engine.session.segments.scene == pbd::supported_game::scene::mode_init && engine.session.gate.seg != engine.session.segments.number)
 			{
-				engine.session.gate.seg = engine.session.segments.number;
-				engine.session.gate.ready = 0;
-				engine.session.gate.opened = false;
-				engine.session.gate.waiting = false;
+				engine.session.gate.arm(engine.session.segments.number, false);
 				pbd::fn_hook::gate_ready_tick.store(0);
 				pbd::fn_hook::gate_hold.store(1);
 				pbd::fn_hook::rematch_vs_init_gate.store(true, std::memory_order_release);
@@ -124,7 +123,7 @@ namespace pbd::session_runtime
 					 match.peer.role, command.random_stage, command.random_stage ? host_random_word() : 0))
 		{
 			match.lobby.set->refuse("selection_timer_unavailable", "The in-game selection countdowns could not be armed.");
-			finish(guard_failed);
+			end_at_guard("selection_timer_unavailable", guard_record::detail);
 			return true;
 		}
 		else if (command.random_stage)
@@ -145,20 +144,20 @@ namespace pbd::session_runtime
 				std::move(*tables), engine.next_index))
 		{
 			match.lobby.set->refuse(match.lobby.selection->error(), "The kept fighter or the stage is unavailable in this game.");
-			finish(guard_failed);
+			end_at_guard("lobby_repick_refused", guard_record::detail);
 			return true;
 		}
 		if (engine.session.mask_start && match.lobby.selection->owns_input() && (match.lobby.selection->confirm_button() & pad_bits::start))
 		{
 			match.lobby.set->refuse("selection_costume_masked", "This costume needs a selection button disabled by the session settings.");
-			finish(guard_failed);
+			end_at_guard("selection_costume_masked", guard_record::detail);
 			return true;
 		}
 		match.lobby.select_timer.emplace();
 		if (!match.lobby.select_timer->begin_repick(manifest.selection.character_seconds, match.peer.role, chooser))
 		{
 			match.lobby.set->refuse("selection_timer_unavailable", "The in-game selection countdowns could not be armed.");
-			finish(guard_failed);
+			end_at_guard("selection_timer_unavailable", guard_record::detail);
 			return true;
 		}
 		pbd_session_log.notice("Lobby set: game %u: the %s side changes character; the other fighter and the stage stay.",
@@ -170,7 +169,7 @@ namespace pbd::session_runtime
 	{
 		// The exclusive end callback may already have executed while its confirmed result was published.
 		// Its real neutral input belongs to the next game's presentation, so preserve that row instead of inventing one.
-		for (u32 boundary = sealed->end_boundary; boundary < engine.next_index; ++boundary)
+		for (u32 boundary = sealed.end_boundary; boundary < engine.next_index; ++boundary)
 		{
 			const auto& tick = engine.rows.tick_at(boundary);
 			if (!engine.rows.sample_at(boundary).completed || !tick.read)
@@ -185,7 +184,7 @@ namespace pbd::session_runtime
 			observed.phase_verified = classified.verified;
 			if (!match.lobby.set->record(observed, {}))
 			{
-				finish(guard_failed);
+				end_at_guard("continuation_record_refused", guard_record::detail);
 				return true;
 			}
 		}

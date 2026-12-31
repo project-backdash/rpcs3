@@ -90,8 +90,7 @@ namespace
 		// Match dumps and snapshots.
 		void configure_diagnostic_session()
 		{
-			if (on("PBD_SESSION_DUMP_MATCH"))
-				engine.diagnostic.dump_matches = true;
+			engine.diagnostic.dump_matches = engine.configuration.dump_match();
 			configure_match_snapshots();
 		}
 

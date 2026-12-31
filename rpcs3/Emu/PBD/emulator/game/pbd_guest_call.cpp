@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "pbd_guest_call.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/Cell/PPUThread.h"
@@ -138,7 +139,7 @@ namespace pbd::guest_call
 			explicit saved_thread(ppu_thread& value)
 				: ppu(value), context(value), stack_address(static_cast<u32>(stack_top(value) - stack_bytes))
 			{
-				armed = vm::try_access(stack_address, stack.data(), stack_bytes, false);
+				armed = pbd::guest_memory::access(stack_address, stack.data(), stack_bytes, false);
 			}
 			~saved_thread()
 			{
@@ -148,15 +149,15 @@ namespace pbd::guest_call
 			bool guard_unchanged() const
 			{
 				std::array<u8, guard_bytes> guard{};
-				return vm::try_access(stack_address, guard.data(), guard_bytes, false) && !std::memcmp(guard.data(), stack.data(), guard_bytes);
+				return pbd::guest_memory::access(stack_address, guard.data(), guard_bytes, false) && !std::memcmp(guard.data(), stack.data(), guard_bytes);
 			}
 			// Whether everything holds its saved value again.
 			bool restore() noexcept
 			{
 				restored = true;
 				std::array<u8, stack_bytes> readback{};
-				const bool stack_restored = armed && vm::try_access(stack_address, stack.data(), stack_bytes, true) &&
-				                            vm::try_access(stack_address, readback.data(), stack_bytes, false) && readback == stack;
+				const bool stack_restored = armed && pbd::guest_memory::access(stack_address, stack.data(), stack_bytes, true) &&
+				                            pbd::guest_memory::access(stack_address, readback.data(), stack_bytes, false) && readback == stack;
 				context.restore(ppu);
 				return stack_restored && context.registers_match(ppu);
 			}

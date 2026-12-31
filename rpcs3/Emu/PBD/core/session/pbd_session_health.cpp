@@ -6,11 +6,9 @@ namespace pbd::session_health
 {
 	namespace
 	{
-		constexpr std::uint64_t stall_ns = 10'000'000'000;
-
-		// While the renderer builds shaders the game waits on it; no quiet stretch outlasts this bound, so this PC ends the
-		// set before the other PC's 90 s lease.
-		constexpr std::uint64_t building_stall_ns = 60'000'000'000;
+		// Long enough for a game that was only held up to come back, and before the other PC's 90 s lease. The other player
+		// can leave the wait long before this.
+		constexpr std::uint64_t stall_ns = 60'000'000'000;
 	} // namespace
 
 	std::string_view activity::observe(std::uint32_t through, std::uint64_t now, bool battle, bool paused, bool recovering) noexcept
@@ -38,20 +36,21 @@ namespace pbd::session_health
 	{
 		if (paused || parked || menu)
 			m_held = true;
-		else if (m_held)
+		// Each observer normally samples every 5 ms. After missing a whole health pulse it cannot
+		// distinguish a frozen owner from a suspended process whose receiver resumed first.
+		else if (m_held || (now > m_observed && now - m_observed > pulse_ns))
 		{
 			m_held = false;
 			m_from = now;
 		}
+		m_observed = now;
 	}
 
 	bool stalled(const stall_facts& facts) noexcept
 	{
 		const bool heard = facts.peer_heard_us && (facts.now_us <= facts.peer_heard_us || facts.now_us - facts.peer_heard_us < peer_silence_us);
-		if (!facts.idle || !facts.battle || facts.held || !facts.boundary_seen || !heard || facts.now_ns < facts.quiet_from_ns)
-			return false;
-		const std::uint64_t built = std::min(std::max(facts.quiet_from_ns, facts.renderer_built_ns), facts.now_ns);
-		return facts.now_ns - facts.quiet_from_ns >= building_stall_ns || (!facts.renderer_building && facts.now_ns - built >= stall_ns);
+		return facts.idle && facts.battle && !facts.held && facts.boundary_seen && heard && facts.now_ns >= facts.quiet_from_ns &&
+		       facts.now_ns - facts.quiet_from_ns >= stall_ns;
 	}
 
 	bool valid(const progress& value) noexcept

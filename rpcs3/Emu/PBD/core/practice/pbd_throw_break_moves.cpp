@@ -19,12 +19,12 @@ namespace pbd::throw_break
 		return held_field << 16 | (changed_field & 0xffff);
 	}
 
-	escape_view escapes_at(const actor_view& fighter, const move_span& span, bool tech_rolls, bool continues, u32 ahead) noexcept
+	escape_view recording_v2::escapes_at(const actor_view& fighter, const move_span& span, bool tech_rolls, hold_status hold, u32 ahead) noexcept
 	{
 		escape_view view;
 		if (!fighter.human || !span.readable)
 			return view;
-		const bool held = fighter.move_moveset != fighter.moveset;
+		const bool held = hold != hold_status::none && fighter.move_moveset != fighter.moveset;
 		u32 landing = 0x10000;
 		for (u32 at = 0; at < span.count; ++at)
 		{
@@ -39,7 +39,7 @@ namespace pbd::throw_break
 				view.timed = static_cast<u16>(view.timed | buttons);
 			view.directions = view.directions || (window.directions && fighter.facing <= 1);
 		}
-		if (held && continues && fighter.frame + ahead < landing)
+		if (held && hold == hold_status::continuing && fighter.frame + ahead < landing)
 		{
 			view.buttons = static_cast<u16>(view.buttons | escape_buttons);
 			view.continuing = true;

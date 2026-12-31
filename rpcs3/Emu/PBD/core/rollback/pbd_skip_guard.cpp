@@ -44,7 +44,6 @@ namespace pbd::fn_hook
 			{
 				t.calls.clear();
 				t.tag = tick;
-				t.sealed = false;
 			}
 			t.sealed = false;
 		}

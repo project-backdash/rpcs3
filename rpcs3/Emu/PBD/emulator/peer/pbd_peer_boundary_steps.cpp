@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/core/peer/pbd_peer_inputs.h"
 #include "Emu/PBD/emulator/peer/pbd_peer_boundary_steps.h"
 #include "Emu/PBD/emulator/rollback/pbd_rollback_tick_dispatch.h"
 #include "Emu/PBD/emulator/session/pbd_memory_wait.h"
@@ -7,7 +8,7 @@
 #include "Emu/PBD/emulator/session/pbd_emulation_stop.h"
 
 pbd::session_runtime::peer_boundary_steps::peer_boundary_steps(tick_dispatch& call, bool& trigger)
-	: tick_call(call.this_tick()), peer(call.peer()), confirmed(call.confirmed()), replay_vblank(call.playback.replay.vblank), roll_trigger(trigger)
+	: tick_call(call.this_tick()), match_view(call.match_view), peer(call.peer()), confirmed(call.confirmed()), replay_vblank(call.playback.replay.vblank), roll_trigger(trigger)
 {
 }
 
@@ -20,7 +21,9 @@ bool pbd::session_runtime::peer_boundary_steps::run()
 	// Send the owned inputs, receive, hold (lockstep outside the window; backpressure inside it so a
 	// correction never needs more than ring - 1 ticks), then correct from the earliest newly usable mismatch.
 	lockstep = readiness().lockstep(index);
-	peer.assign_phase_delay(index, row, lockstep);
+	if (engine.session.in_match && !engine.throw_break.on)
+		peer.round_delay(index, lockstep, match_view);
+	peer.assign_phase_delay(index, row, lockstep, match_view);
 	peer.send(index);
 	if (lockstep && index < engine.rows.lockstep_ticks.size())
 		engine.rows.lockstep_ticks.claim(index) = 1;
@@ -39,19 +42,21 @@ void pbd::session_runtime::peer_boundary_steps::align_opening()
 {
 	// Opening alignment uses the filtered symmetric error once per boundary.
 	align_until = hold_from;
-	if (lockstep && index < match.peer.window_begin && index >= time_sync::align_first && match.peer.sync.remote_adv_valid &&
+	if (lockstep && index < match.peer.window_begin && index >= time_sync::align_first && match.peer.sync.remote_adv_milli &&
 		match.peer.rtt.ring_count >= match.peer.rtt.needed && sync_error > time_sync::align_error &&
 		(!match.peer.sync.last_align || index >= match.peer.sync.last_align + time_sync::align_gap))
 	{
 		align_until = hold_from + std::chrono::microseconds(time_sync::align_wait_us);
 		match.peer.sync.last_align = index;
 		match.peer.sync.align_holds++;
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "align_hold")
-		                      .integer("boundary", index)
-		                      .integer("error_milliticks", static_cast<s32>(sync_error * 1000))
-		                      .line();
-		match.peer.file.write(text.data(), text.size());
+		match.peer.file.write_line([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "align_hold")
+			        .integer("boundary", index)
+			        .integer("error_milliticks", static_cast<s32>(sync_error * 1000))
+			        .line();
+			});
 	}
 }
 
@@ -60,40 +65,53 @@ void pbd::session_runtime::peer_boundary_steps::wait_inputs()
 	pbd::stall_metrics::scope measure_wait("peer_input_wait", index, lockstep, true, 200'000);
 	last_send = hold_from;
 	// The session's first ticks (the long first hold below) can wait for the other PC to finish loading; later holds
-	// are pacing and draw nothing. Leave is offered there after 30 s, as at every other sync point.
+	// are pacing and draw nothing.
 	session_wait_modal waiting{peer.lobby.session_wait_leave()};
-	// A PC that sends one input at a time restarts each hold, but not the panel's clock or a Leave being held.
+	// A PC that sends one input at a time restarts each hold, but not the panel's clock.
 	waiting.from = hold_from - match.peer.prediction.stall.enter(index);
 	waiting.leave_read = match.peer.prediction.stall.leave;
 	const u32 limit = prediction_limit();
-	for (;;)
+	const auto poll = [&]() -> std::optional<peer_inputs::sample>
 	{
-		peer.poll(index);
+		// At expiry run the same readiness checks once against the whole queued snapshot.
+		if (hold_timeout)
+			peer.poll_before_timeout(index);
+		else
+			peer.poll(index);
 		if (match.peer.fault)
-			break;
-		// Confirmation includes every word an earlier row read ahead. A lockstep row also waits for all possible
-		// lookahead sources because its battle update may open a new window after this boundary.
+			return {};
+		const bool delay_due = awaits_opening_delay();
+		if (delay_due && match.peer.sync.remote_boundary >= opening_delay_due)
+		{
+			match.peer.fault = "peer_delay_announce_missing";
+			return {};
+		}
+		// Confirmation includes every word an earlier row read ahead.
 		const u32 u = readiness().first_unconfirmed(index);
 		observe_prediction(u);
 		const bool want_current = wait_for_fresh_input();
 		const bool aligning = session_clock::now() < align_until;
-		// The segment barrier drained earlier player inputs. Loading phases inject zero on both ports, so
-		// their physical button words cannot change execution and need not stall the guest before arriving.
 		const bool neutral = engine.session.enabled && engine.rows.neutral_at(index);
-		const bool blocked = lockstep ? ((!neutral && !(u >= index && (engine.rows.peer_remote_arrival[index] >= 0 || readiness().remote_left(index)) &&
-														  readiness().lookahead_arrived(index))) ||
-											aligning) :
-		                                (index - u >= limit || want_current);
-		if (!blocked)
-			break;
-		if (!lockstep && index - u >= limit)
-			match.peer.prediction.limit_waited = true;
-		if (hold_and_poll(waiting))
-			break;
-	}
-	match.peer.prediction.stall.leave = waiting.leave_read;
-	if (held)
-		match.peer.prediction.stall.add(session_clock::now() - hold_from);
+		return peer_inputs::sample{u, neutral, aligning, want_current, delay_due};
+	};
+	const auto ready = [&]
+	{
+		return (engine.rows.peer_remote_arrival[index] >= 0 || readiness().remote_left(index)) && readiness().lookahead_arrived(index);
+	};
+	const auto full = [&](u32 u) { return match.lobby.set && match.lobby.set->needs_confirmation(u); };
+	peer_inputs::wait(index, lockstep, limit, poll, ready, full, [&](bool at_limit)
+		{
+			if (hold_timeout)
+			{
+				match.peer.fault = hold_timeout;
+				return true;
+			}
+			if (at_limit)
+				match.peer.prediction.limit_waited = true;
+			return hold_and_poll(waiting);
+		});
+	match.peer.prediction.stall.add(held ? session_clock::now() - hold_from : session_clock::duration::zero(),
+		waiting.next_read == session_clock::time_point{} ? pbd::session_wait::leave_read{} : waiting.leave_read);
 	waiting.end();
 }
 
@@ -108,19 +126,21 @@ u32 pbd::session_runtime::peer_boundary_steps::prediction_limit()
 		const bool nearer = match.peer.prediction.limit.nearer;
 		// The link's one-way transit in frames; with no estimate yet, the nearer limit is the bound itself.
 		const u32 link = one_way_us < 0 ? match.peer.prediction.max_prediction : static_cast<u32>(std::ceil(one_way_us / frame_period_us));
-		match.peer.prediction.limit_now = pbd::prediction_limit::step(match.peer.prediction.limit, match.peer.sync.adv_valid, match.peer.sync.adv_ewma,
+		match.peer.prediction.limit_now = pbd::prediction_limit::step(match.peer.prediction.limit, match.peer.sync.adv_sampled_at.has_value(), match.peer.sync.adv_ewma,
 			match.peer.prediction.limit_waited, match.peer.prediction.arrival_delay, link, match.peer.prediction.max_prediction);
 		match.peer.prediction.limit_at = index;
 		match.peer.prediction.limit_waited = false;
 		if (match.peer.prediction.limit.nearer != nearer)
 		{
-			const auto text = pbd::json::object_writer{}
-			                      .string("type", "prediction_limit")
-			                      .integer("boundary", index)
-			                      .integer("limit", match.peer.prediction.limit_now)
-			                      .integer("lead_milliticks", static_cast<s32>(match.peer.sync.adv_ewma * 1000))
-			                      .line();
-			match.peer.file.write(text.data(), text.size());
+			match.peer.file.write_line([&]
+				{
+					return pbd::json::object_writer{}
+				        .string("type", "prediction_limit")
+				        .integer("boundary", index)
+				        .integer("limit", match.peer.prediction.limit_now)
+				        .integer("lead_milliticks", static_cast<s32>(match.peer.sync.adv_ewma * 1000))
+				        .line();
+				});
 		}
 	}
 	return match.peer.prediction.limit_now;
@@ -143,7 +163,7 @@ void pbd::session_runtime::peer_boundary_steps::observe_prediction(u32 u)
 // a lead short on two boundaries in a row counts. Counted only; the first is logged.
 void pbd::session_runtime::peer_boundary_steps::check_locked_lead()
 {
-	if (!match.peer.delay.locked || lockstep || (match.peer.delay.automatic && !match.peer.delay.applied) || match.peer.confirmation.remote_newest < 0 ||
+	if (!match.peer.delay.choice.locked || lockstep || match.peer.delay.opening == delay_opening::deciding || match.peer.confirmation.remote_newest < 0 ||
 		!match.peer.sync.remote_boundary_us || match.peer.delay.lead_checked == index)
 		return;
 	match.peer.delay.lead_checked = index;
@@ -157,13 +177,15 @@ void pbd::session_runtime::peer_boundary_steps::check_locked_lead()
 		return;
 	if (!match.peer.delay.lead_short++)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "peer_lead_short")
-		                      .integer("boundary", index)
-		                      .integer("agreed", match.peer.delay.input_delay)
-		                      .integer("lead", static_cast<s32>(lead))
-		                      .line();
-		match.peer.file.write(text.data(), text.size());
+		match.peer.file.write_line([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "peer_lead_short")
+			        .integer("boundary", index)
+			        .integer("agreed", match.peer.delay.input_delay)
+			        .integer("lead", static_cast<s32>(lead))
+			        .line();
+			});
 	}
 }
 
@@ -171,9 +193,9 @@ bool pbd::session_runtime::peer_boundary_steps::wait_for_fresh_input()
 {
 	// With no input delay on the other seat its word belongs to this same boundary. Predict instead of spending its
 	// frame budget waiting. With one shared delay that is this seat's; per seat it is the other's latest report.
-	const u32 other = !match.peer.delay.per_seat       ? match.peer.delay.input_delay :
+	const u32 other = !match.peer.delay.opponent_delay ? match.peer.delay.input_delay :
 	                  match.peer.delay.remote_reported ? match.peer.delay.remote_reported - 1 :
-	                                                     match.peer.delay.opponent_delay;
+	                                                     *match.peer.delay.opponent_delay;
 	if (other == 0)
 		return false;
 	bool want_current = match.peer.prediction.wait_ns && engine.rows.peer_remote_arrival[index] < 0 &&
@@ -235,19 +257,20 @@ bool pbd::session_runtime::peer_boundary_steps::hold_and_poll(session_wait_modal
 	const auto now = session_clock::now();
 	const auto frame = now - hold_from;
 	const bool away = index <= match.peer.window_begin || match.peer.link.recovery.traffic().recovering;
+	waiting.open_leave_after(away ? pbd::session_wait::leave_after : pbd::session_wait::fight_leave_after);
 	const bool shown = (away && frame >= pbd::session_wait::show_after) || pbd::session_wait::input_stall::shows(frame, now - waiting.from);
-	if (shown && waiting.poll())
+	// Even a frame that will show Leave spends its first 100 ms hidden. Watch a carried press
+	// through that interval so a release and another press cannot complete the old hold.
+	if ((shown || waiting.leave_read.held_from) && waiting.poll(shown))
 	{
 		left_waiting = true;
 		return true;
 	}
 	// Authenticated sets use the absolute 90 s blocked-wait lease instead of these limits.
-	if (peer.wait_expired(hold_from, index <= match.peer.window_begin ? peer_hold::opening_limit_s : peer_hold::limit_s, pause_credit))
-	{
-		if (!match.peer.fault)
-			match.peer.fault = "peer_hold_timeout";
-		return true;
-	}
+	hold_timeout = peer.wait_timeout(hold_from, index <= match.peer.window_begin ? peer_recovery::opening_input : peer_recovery::input_hold,
+		pause_credit, "peer_hold_timeout");
+	if (hold_timeout)
+		return false;
 	// Graceful player stop while holding (the other peer stopped first and sends nothing more): the session ends exactly
 	// as the row-completed stop check ends it.
 	if (engine.stop_file.written())
@@ -284,8 +307,10 @@ bool pbd::session_runtime::peer_boundary_steps::finish_peer_hold()
 		if (!lockstep)
 			engine.match_summary.hold(held_ns);
 		// This only puts five numbers into a text in memory. The log's own thread writes it to the disk.
-		const auto text = pbd::transport_rows::hold(index, lockstep, held_ns, ahead0);
-		match.peer.file.write(text.data(), text.size());
+		match.peer.file.write_line([&]
+			{
+				return pbd::transport_rows::hold(index, lockstep, held_ns, ahead0);
+			});
 	}
 	if (lobby_ended)
 	{
@@ -326,32 +351,39 @@ bool pbd::session_runtime::peer_boundary_steps::resolve_peer_inputs()
 	const u32 m = readiness().first_mispredicted(index, index, [this](u32 t)
 		{
 			return keep_neutral_word(engine.rows, engine.session, match.peer.role, t);
-		});
-	if (m < index)
+		},
+		u);
+	const auto correct = [&](u32 first)
 	{
-		if (index - m >= engine.checkpoint.ring.size())
-		{
-			fail("peer_correction_beyond_ring");
-			return true;
-		}
 		roll_trigger = true;
-		engine.correction.window.aim(index, index - m, readiness().phase_lockstep(index));
+		engine.correction.window.aim(index, index - first, readiness().phase_lockstep(index));
 		match.peer.prediction.corrections++;
 		match.peer.prediction.wait_corrected_at = index;
-		// A row below m kept its words, but it is final only where it is confirmed: its own word or a word read ahead may
-		// still be predicted.
-		confirmed.publish_through(std::min(m, u));
-	}
-	else
+	};
+	const auto confirm = [&](u32 end)
 	{
-		// Every usable tick executed with its received remote value: confirm and publish them.
-		match.peer.confirmation.scan_from = u;
-		if (u > 0)
-			match.peer.confirmation.confirmed = static_cast<s32>(u - 1);
-		confirmed.publish_through(u);
+		match.peer.confirmation.scan_from = end;
+		if (end > 0)
+			match.peer.confirmation.confirmed = static_cast<s32>(end - 1);
+	};
+	if (const auto fault = peer_inputs::resolve(index, u, m, engine.checkpoint.ring.size(), correct, confirm,
+			[&](u32 end) { confirmed.publish_through(end); }))
+	{
+		fail(fault);
+		return true;
+	}
+	if (m >= index)
+	{
 		if (check_confirmed_hashes())
 			return true;
-		row.raw[1 - match.peer.role] = readiness().remote_word(index, index);
+		row.raw[1 - match.peer.role] = readiness().remote_row_word(index, index);
+		if (engine.session.enabled && engine.rows.neutral_at(index))
+		{
+			auto& run = match.peer.confirmation;
+			if (index != run.neutral_end)
+				run.neutral_from = index;
+			run.neutral_end = index + 1;
+		}
 	}
 
 	return false;

@@ -1,6 +1,7 @@
 #include "Emu/PBD/core/practice/pbd_practice_mouse.h"
 
-#include <cmath>
+#include "Emu/PBD/core/display/pbd_overlay_fit.h"
+
 #include <cstddef>
 
 namespace pbd::practice::mouse
@@ -42,7 +43,7 @@ namespace pbd::practice::mouse
 	{
 		auto& shared = state();
 		std::lock_guard lock(shared.mutex);
-		if (!next.active || !(next.owner == shared.current.owner))
+		if (!next.active || !next.owner.same_page(shared.current.owner))
 		{
 			shared.pending.clear();
 			shared.hovered_page = -1;
@@ -57,15 +58,14 @@ namespace pbd::practice::mouse
 		std::lock_guard lock(shared.mutex);
 		shared.hovered_page = -1;
 		shared.hovered_prompt = -1;
-		if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) || !std::isfinite(height) ||
-			!std::isfinite(left) || !std::isfinite(top) ||
-			width <= 0 || height <= 0 || x < left || y < top || x >= left + width || y >= top + height)
+		const overlay_canvas::picture_area picture{left, top, width, height};
+		const auto at = overlay_canvas::under_pointer(display_shape::requested(), picture, x, y);
+		if (!at || !overlay_canvas::in_picture(picture, x, y))
 			return false;
 		const auto& view = shared.current;
-		if (!view.active || !view.owner.generation || !std::isfinite(view.width) || !std::isfinite(view.height) ||
-			view.width <= 0 || view.height <= 0)
+		if (!view.active || !view.owner.generation)
 			return false;
-		const float px = (x - left) * view.width / width, py = (y - top) * view.height / height;
+		const float px = at->x, py = at->y;
 		// The control bar sits below every panel and dropdown, so it is checked first and answers in every state.
 		for (std::uint32_t i = 0; i < view.prompt_count && i < view.prompts.size(); ++i)
 		{
@@ -146,7 +146,8 @@ namespace pbd::practice::mouse
 		{
 			const auto next = shared.pending.front();
 			shared.pending.pop_front();
-			if (next.owner == owner && owner.generation)
+			const bool focused = next.kind == action::frequency || next.kind == action::prompt;
+			if (owner.generation && (focused ? next.owner == owner : next.owner.same_page(owner)))
 				return next;
 		}
 		return {};

@@ -2,12 +2,14 @@
 
 #include "Emu/PBD/core/input/pbd_controller_takeover.h"
 #include "Emu/Io/pad_types.h"
+#include "Emu/system_config_types.h"
 #include "Emu/Io/pad_config_types.h"
 #include "util/types.hpp"
 
 #include <array>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -17,6 +19,22 @@ class PadHandlerBase;
 
 namespace pbd::pads
 {
+	// Takeover reads the mapper's internal buttons before publication. Keep the mapper
+	// on the polling thread while that reader exists, including after a settings change.
+	constexpr pad_handler_mode handler_mode(bool takeover, pad_handler_mode selected)
+	{
+		return takeover ? pad_handler_mode::single_threaded : selected;
+	}
+
+	// Guest reads must not see the copy before the takeover press has been removed.
+	template <typename Mutex, typename Copy, typename Filter>
+	void publish_reports(Mutex& mutex, Copy copy, Filter filter)
+	{
+		std::lock_guard lock(mutex);
+		copy();
+		filter();
+	}
+
 	// The handlers of the controllers a player is likely to hold. The multimedia joystick handler is left out: it lists
 	// XInput pads a second time and reports off-centre resting axes.
 	inline constexpr std::array player_handlers{

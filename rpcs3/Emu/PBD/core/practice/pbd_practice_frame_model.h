@@ -17,12 +17,6 @@ namespace pbd::practice::frames
 		block,
 		hit
 	};
-	struct event
-	{
-		tick counter = 0;
-		std::uint32_t pc = 0, side = 0, move = 0, cursor = 0, queued = 0, state = 0, flags = 0;
-		std::uint32_t window_start = 0, window_end = 0, target = 0;
-	};
 	// A move is an attack exactly when its inclusive attack window exists within its length. The hit level is no test,
 	// since jumps, dashes, sways, rolls and plain crouches carry one too.
 	inline constexpr bool attack_window(std::uint32_t first, std::uint32_t last, std::uint32_t length) noexcept
@@ -31,6 +25,7 @@ namespace pbd::practice::frames
 	}
 	// The hit level of the thrower's half of a connected throw (every throw, throw escape and parry has one), whose
 	// reaction is the thrown fighter's half. It has no attack window, so the level is read whatever the window says.
+	// A few moves a fighter makes alone carry it too: move_list::holds_opponent tells them apart.
 	inline constexpr std::uint32_t throw_level = 0x0a00;
 	inline constexpr bool throw_hold(std::uint32_t level) noexcept
 	{
@@ -60,7 +55,7 @@ namespace pbd::practice::frames
 	{
 		std::uint32_t free = 0;
 		ready_state state = ready_state::stand;
-		// The fastest escape (origin + escape is its first free frame) and the move it starts with; routes has every escape.
+		// The fastest escape (origin + escape is its first free frame) and its move. The routes keep up to four fastest distinct targets.
 		std::optional<std::uint32_t> escape;
 		std::uint32_t escape_target = 0;
 		std::array<escape_route, 4> routes{};
@@ -71,6 +66,9 @@ namespace pbd::practice::frames
 		// For a committed non-attack that is no reaction (a sway, a sidestep, a stance): the earlier offset of the frame on
 		// which its own inputs free the fighter, in that stance.
 		std::optional<std::uint32_t> own;
+		// For a reaction that lets the fighter guard before it can do anything else: the offset of the first frame on which
+		// a contact can be blocked.
+		std::optional<std::uint32_t> guard;
 		bool operator==(const readiness_reading&) const = default;
 	};
 	// Which way a fighter with a choice went: not known yet, the plain branch (no input) or its alternative (the escape).
@@ -114,8 +112,33 @@ namespace pbd::practice::frames
 		constexpr std::uint32_t both = 0x2000 | falling_flag;
 		return (flags & both) == both;
 	}
+	// Whether the fighter lies on the floor, from where it can move or get up. A slump against a wall is not lying.
+	inline constexpr bool lies_down(std::uint32_t flags) noexcept
+	{
+		return knocked_down(flags) && (flags & lying_flag);
+	}
+	// The low bits of a fighter's live flags are its pose: crouching, standing or lying. One that has slid down a wall keeps
+	// the wall reaction's own flags and lies on the floor by its pose alone.
+	inline constexpr std::uint32_t pose_flags = 0x7;
+	inline constexpr bool on_floor(std::uint32_t move_flags, std::uint32_t live_flags) noexcept
+	{
+		return lies_down(move_flags) || (live_flags & pose_flags) == lying_flag;
+	}
 	// A contact is blocked when the hit level shares a bit with the defender's guard bits.
 	inline constexpr std::uint32_t hit_level_guards = 0x18;
+	// A standing or crouching guard can lose to the other height without the stagger property ever being set.
+	inline constexpr bool guarding(std::uint32_t flags) noexcept
+	{
+		return (flags & guarding_flag) && (flags & hit_level_guards) && !(flags & (falling_flag | airborne_flag | lying_flag | wall_flag));
+	}
+
+	// A reaction can use either bank. A fresh motion can be a dash, step or jump as well as an attack.
+	inline constexpr bool own_motion(bool reacting, std::uint32_t cursor, std::uint32_t direction, bool holding,
+		bool own, std::uint32_t state, std::uint32_t flags) noexcept
+	{
+		return !reacting && cursor == 1 && direction == 1 && !holding && own && !state &&
+		       !(flags & (falling_flag | lying_flag | wall_flag));
+	}
 	inline constexpr std::string_view hit_level_text(std::uint32_t level) noexcept
 	{
 		switch (level & 0xffff)
@@ -159,6 +182,16 @@ namespace pbd::practice::frames
 		// What the latest contact led to (classify); the panel shows it when there is no advantage. A wall reaction later in
 		// the same reaction makes it Wall and clears the advantage.
 		outcome_label label = outcome_label::none;
+		// The latest contact hit a fighter still in a reaction that already let it guard: the hit was no part of a combo.
+		bool blockable = false;
+		// The previous reaction already offered a way out, even if the fighter never took it or has since changed moves.
+		bool escapable = false;
+		// The latest contact hit a fighter lying on the floor. It takes life but belongs to no combo.
+		bool grounded = false;
+		bool starts_combo() const noexcept
+		{
+			return blockable || escapable;
+		}
 		// The hit level of the latest contact as the contact check read it (hit_level_text), or throw_level once a throw caught.
 		std::uint32_t level = 0;
 		std::optional<std::int64_t> attacker_ready{}, defender_ready{};
@@ -175,6 +208,10 @@ namespace pbd::practice::frames
 		// The advantage through the alternative of the fighter with the choice: the defender's when it is stunned or down,
 		// otherwise the attacker's when it is down. taken is the branch that fighter took; the primary advantage stays.
 		std::optional<std::int32_t> alternative{}, whiff_alternative{};
+		// The last frame on which the defender still cannot guard, when its reaction lets it guard before it is free, and the
+		// advantage up to it: an attack whose startup is at most that number cannot be blocked.
+		std::optional<std::int64_t> defender_guard{};
+		std::optional<std::int32_t> guard_advantage{};
 		bool defender_chooses = false;
 		branch taken = branch::none;
 	};
@@ -182,7 +219,7 @@ namespace pbd::practice::frames
 	// Allocation +44/+46 are the inclusive attack window, not animation length or recovery.
 	std::optional<std::uint32_t> startup(std::uint32_t first, std::uint32_t last, std::uint32_t length, bool attack);
 
-	// The Frame Advantage value, e.g. "+16 Crumple (-14)", at most advantage_text_limit characters, with the taken
+	// The Frame Advantage value, e.g. "+16 Crumple (-14)" or "+18 (block +12)", at most advantage_text_limit characters, with the taken
 	// branch marked.
 	struct advantage_display
 	{
@@ -191,7 +228,8 @@ namespace pbd::practice::frames
 	};
 	inline constexpr std::size_t advantage_text_limit = 18;
 	std::string signed_frames(std::int32_t value);
-	advantage_display advantage_text(std::int32_t primary, std::string_view tag, std::optional<std::int32_t> alternative, branch taken);
+	advantage_display advantage_text(std::int32_t primary, std::string_view tag, std::optional<std::int32_t> alternative, branch taken,
+		std::string_view alternative_word = {});
 	// A contact's result. A `label` for what the contact led to (a launch, a knockdown, a juggle) replaces the word only;
 	// both numbers stay.
 	advantage_display advantage_text(const calculated& out, std::string_view label = {});

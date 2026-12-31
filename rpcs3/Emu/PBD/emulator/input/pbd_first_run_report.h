@@ -10,6 +10,9 @@ namespace pbd::first_run_report
 	// record goes to the verification report only; the input script alone decides what is pressed.
 	void observe(const pbd::input_script_output& scripted);
 
+	// A required report must be committed even when it records a refused capture.
+	bool publish(const pbd::env::native_char* path, std::string_view text, u64 poll, bool capture_valid);
+
 	// Bind a first-run save request to values read from guest memory at the exact final scripted poll. This record
 	// deliberately does not claim that the asynchronous savestate write has completed, nor does it hash the resulting host
 	// file: the launcher's setup adds both after RPCS3 reports "Saved savestate!". Absent, unreadable or wrong values leave

@@ -1,7 +1,12 @@
 #include "pbd_test.h"
+#include <memory>
+#include "release_on_exit.h"
+#include "pbd_test_directory.h"
 #include "Emu/PBD/core/peer/pbd_peer_log.h"
+#include "Emu/PBD/core/peer/pbd_confirmed_hash.h"
 #include "Emu/PBD/core/session/pbd_session_health.h"
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <fstream>
@@ -17,12 +22,19 @@ namespace
 	struct disk
 	{
 		std::string text;
-		bool fail_open = false, short_write = false, throws = false, stall = false;
+		bool fail_open = false, short_write = false, throws = false;
+		std::atomic<bool> stall{false};
 		std::binary_semaphore entered{0}, release{0}, closed{0};
 	};
 	struct file
 	{
+		std::shared_ptr<disk> owner;
 		disk* target = nullptr;
+		bool open(std::shared_ptr<disk> value)
+		{
+			owner = std::move(value);
+			return open(owner.get());
+		}
 		bool open(disk* value)
 		{
 			target = value;
@@ -68,35 +80,67 @@ PBD_TEST(PbdPeerLog, PreservesBytesAcrossWrapAndFinalDrain)
 	check(output.text == "header\nsample\nterminal\n");
 }
 
+namespace
+{
+	struct launch_refused
+	{
+	};
+
+	void blocked_write(bool refuse)
+	{
+		using namespace std::chrono_literals;
+		disk output;
+		pbd::peer_log::buffered_file<file, 16384> log;
+		check(log.open(&output));
+		check(log.write("header\n", 7) == 7);
+		output.stall = true;
+		std::future<bool> producer;
+		std::jthread reader([&]
+			{
+				log.drain();
+			});
+		pbd::test::release_on_exit unblock([&]
+			{
+				output.release.release();
+			});
+		check(output.entered.try_acquire_for(1s));
+		if (refuse)
+			throw launch_refused{};
+		producer = std::async(std::launch::async, [&]
+			{
+				for (unsigned i = 0; i < 1000; ++i)
+					if (log.write("sample\n", 7) != 7)
+						return false;
+				return true;
+			});
+		const bool finished_before_disk = producer.wait_for(1s) == std::future_status::ready;
+		unblock.finish();
+		reader.join();
+		const bool produced = producer.get();
+		output.stall = false;
+		check(finished_before_disk && produced);
+		check(log.drain());
+		check(output.text.size() == 7007);
+		check(output.text.starts_with("header\nsample\n"));
+	}
+} // namespace
+
 PBD_TEST(PbdPeerLog, BoundaryContinuesWhileDiskWriteIsBlocked)
 {
-	using namespace std::chrono_literals;
-	disk output;
-	pbd::peer_log::buffered_file<file, 16384> log;
-	check(log.open(&output));
-	check(log.write("header\n", 7) == 7);
-	output.stall = true;
-	std::jthread reader([&]
-		{
-			log.drain();
-		});
-	const bool disk_entered = output.entered.try_acquire_for(1s);
-	auto producer = std::async(std::launch::async, [&]
-		{
-			for (unsigned i = 0; i < 1000; ++i)
-				if (log.write("sample\n", 7) != 7)
-					return false;
-			return true;
-		});
-	const bool finished_before_disk = producer.wait_for(1s) == std::future_status::ready;
-	output.release.release();
-	reader.join();
-	const bool produced = producer.get();
-	output.stall = false;
-	check(disk_entered && finished_before_disk && produced);
-	check(log.drain());
-	check(output.text.size() == 7007);
-	check(output.text.starts_with("header\nsample\n"));
+	blocked_write(false);
+}
+
+PBD_TEST(PbdPeerLog, ARefusedProducerReleasesTheReader)
+{
+	try
+	{
+		blocked_write(true);
+	}
+	catch (const launch_refused&)
+	{
+		return;
+	}
+	check(false, "producer launch did not throw");
 }
 
 PBD_TEST(PbdPeerLog, FullQueueWithholdsTerminalAndMarksIncomplete)
@@ -115,15 +159,40 @@ PBD_TEST(PbdPeerLog, FullQueueWithholdsTerminalAndMarksIncomplete)
 	check(output.text == "12345678\n{\"type\":\"peer_log_incomplete\"}\n");
 }
 
+PBD_TEST(PbdPeerLog, AWorkerOwnsDrainUntilTheFileIsReopened)
+{
+	disk output;
+	pbd::peer_log::buffered_file<file, 8> log;
+	check(log.open(&output) && log.start());
+	check(!log.drain());
+	log.stop();
+	check(!log.drain());
+	check(log.open(&output) && log.drain());
+}
+
+PBD_TEST(PbdPeerLog, OverflowDuringAWriteLeavesTheAcceptedPrefixBeforeTheMarker)
+{
+	disk output;
+	pbd::peer_log::buffered_file<file, 8> log;
+	check(log.open(&output) && log.write("head", 4) == 4);
+	output.stall = true;
+	check(log.start());
+	output.entered.acquire();
+	const bool accepted = log.write("tail", 4) == 4 && !log.write("x", 1);
+	output.stall = false;
+	output.release.release();
+	log.stop();
+	check(accepted && !log && output.text == "headtail\n{\"type\":\"peer_log_incomplete\"}\n");
+}
+
 PBD_TEST(PbdPeerLog, ConcurrentDrainRetainsEveryPublishedByte)
 {
 	disk output;
 	pbd::peer_log::buffered_file<file, 1048576> log;
 	check(log.open(&output));
-	std::atomic<bool> done{false};
-	std::jthread reader([&]
+	std::jthread reader([&](std::stop_token stop)
 		{
-			while (!done.load(std::memory_order_acquire))
+			while (!stop.stop_requested())
 				log.drain();
 			log.drain();
 		});
@@ -135,7 +204,7 @@ PBD_TEST(PbdPeerLog, ConcurrentDrainRetainsEveryPublishedByte)
 		expected += row;
 		accepted &= log.write(row.data(), row.size()) == row.size();
 	}
-	done.store(true, std::memory_order_release);
+	reader.request_stop();
 	reader.join();
 	check(accepted);
 	check(output.text == expected);
@@ -167,17 +236,97 @@ PBD_TEST(PbdPeerLog, FailedDiskNeverThrowsOnOrRetriesTheBoundary)
 	check(unopened.drain());
 }
 
+PBD_TEST(PbdPeerLog, DisabledLogsSkipSampleFormatting)
+{
+	disk output;
+	pbd::peer_log::buffered_file<file, 8> log;
+	unsigned calls = 0;
+	const auto sample = [&]
+	{
+		++calls;
+		return std::string("sample\n");
+	};
+	log.write_line(sample);
+	check(!calls);
+	check(log.open(&output));
+	log.write_line(sample);
+	check(calls == 1 && log.drain() && output.text == "sample\n");
+	check(!log.write("overflow\n", 9));
+	log.write_line(sample);
+	check(calls == 1);
+}
+
+PBD_TEST(PbdPeerLog, DisabledLogsSkipImmediateHashesAndDeferredSamplingStillApplies)
+{
+	using namespace pbd::confirmed_hash;
+	disk output;
+	pbd::peer_log::buffered_file<file, 128> log;
+	comparison proof{101, 98, 7, arrival::immediate, {1, 2, 3}, {1, 2, 3}, true};
+	unsigned calls = 0;
+	const auto format = [&]
+	{
+		++calls;
+		return hash_row(proof, 99);
+	};
+	check(!log.write_line(format) && !calls);
+	check(log.open(&output));
+	check(log.write_line(format) && calls == 1);
+	proof.path = arrival::deferred;
+	check(log.write_line(format) && calls == 2 && log.drain());
+	check(output.text == "{\"type\":\"hash\",\"boundary\":101,\"tick\":98,\"equal\":true}\n");
+}
+
+PBD_TEST(PbdPeerLog, AFailedFormatterLeavesTheSampleAndStopsOnlyTheLog)
+{
+	disk output;
+	pbd::peer_log::buffered_file<file, 64> log;
+	check(log.open(&output));
+	unsigned frozen = 0;
+	for (const auto sample : {13u, 29u})
+	{
+		frozen = sample;
+		check(!log.write_line([&]() -> std::string
+			{
+				if (frozen == 13)
+					throw std::bad_alloc{};
+				return std::to_string(frozen);
+			}));
+		check(!log && frozen == sample);
+	}
+	check(!log.drain() && output.text.find("peer_log_incomplete") != std::string::npos);
+}
+
+PBD_TEST(PbdPeerLog, NoWorkerForAnUnopenedFileAndNoQueueAfterLaunchFails)
+{
+	disk output;
+	pbd::peer_log::buffered_file<file, 16> log;
+	unsigned attempts = 0;
+	const auto unavailable = [&](auto) -> std::thread
+	{
+		++attempts;
+		throw std::runtime_error("no worker");
+	};
+	output.fail_open = true;
+	check(!log.open(&output) && !log.start({}, unavailable) && !attempts);
+	output.fail_open = false;
+	check(log.open(&output) && log.write("header", 6) == 6);
+	check(!log.start({}, unavailable) && attempts == 1);
+	check(!log && !log.write("x", 1) && !log.drain() && output.text.empty());
+}
+
 PBD_TEST(PbdPeerLog, BlockedDiagnosticWorkerCannotStopAdvancingHealth)
 {
 	using namespace std::chrono_literals;
-	disk output;
+	const auto storage = std::make_shared<disk>();
+	auto& output = *storage;
 	pbd::peer_log::buffered_file<file, 32768> log;
-	check(log.open(&output));
+	check(log.open(storage));
 	check(log.write("header\n", 7) == 7);
 	output.stall = true;
-	log.start([&](std::thread&)
+	log.start([storage](std::thread&)
 		{
-			output.release.release();
+			if (storage->stall.exchange(false))
+				storage->release.release();
 		});
 	const bool blocked = output.entered.try_acquire_for(1s);
 	pbd::session_health::activity health;
@@ -211,7 +360,12 @@ PBD_TEST(PbdPeerLog, StopLeavesAWorkerBehindThatTheDiskNeverGivesBack)
 		check(log.open(&output));
 		check(log.write("header\n", 7) == 7);
 		output.stall = true;
-		log.start();
+		pbd::test::release_on_exit unblock([&]
+			{
+				output.stall = false;
+				output.release.release();
+			});
+		check(log.start());
 		blocked = output.entered.try_acquire_for(1s);
 		stopped = std::async(std::launch::async, [&]
 			{
@@ -219,13 +373,49 @@ PBD_TEST(PbdPeerLog, StopLeavesAWorkerBehindThatTheDiskNeverGivesBack)
 			});
 		bounded = stopped.wait_for(5s) == std::future_status::ready;
 		complete = static_cast<bool>(log);
-		output.stall = false;
-		output.release.release();
+		unblock.finish();
 		stopped.wait();
 	}
 	check(blocked && bounded, "closing a log waited for a stalled disk");
 	check(!complete, "a log whose writer was left behind counts as complete");
 	check(output.closed.try_acquire_for(5s), "the writer left behind never closed its file");
+}
+
+PBD_TEST(PbdPeerLog, ATraceReportsItsOwnGapOnceWithoutWritingAPeerMarker)
+{
+	static std::atomic<unsigned> failures{0};
+	for (const bool short_write : {false, true})
+	{
+		disk output;
+		output.short_write = short_write;
+		pbd::peer_log::buffered_file<file, 16> trace;
+		check(trace.open(&output));
+		failures = 0;
+		std::promise<void> release;
+		check(trace.start({}, [&](auto work)
+			{
+				return std::thread([ready = release.get_future(), work = std::move(work)]() mutable
+					{
+						ready.wait();
+						work();
+					});
+			},
+			[]() noexcept
+			{
+				++failures;
+			}));
+		pbd::test::release_on_exit unblock([&]
+			{
+				release.set_value();
+			});
+		check(trace.write("first", 5) == 5 && trace.write("second", 6) == 6);
+		if (!short_write)
+			check(!trace.write("overflow", 8));
+		check(output.text.empty());
+		unblock.finish();
+		trace.stop();
+		check(!trace && failures == 1 && output.text == (short_write ? "firstsecon" : "firstsecond"));
+	}
 }
 
 PBD_TEST(PbdPeerLog, WorkerDrainsFinalRowsBeforeItsFileIsDestroyed)
@@ -255,17 +445,9 @@ PBD_TEST(PbdPeerLog, WorkerDrainsFinalRowsBeforeItsFileIsDestroyed)
 
 PBD_TEST(PbdPeerLog, RealDiagnosticFileIsExclusiveAndPreservesUtf8Paths)
 {
-	struct temporary_file
-	{
-		std::filesystem::path path;
-		~temporary_file()
-		{
-			std::error_code ignored;
-			std::filesystem::remove(path, ignored);
-		}
-	} temporary{std::filesystem::temp_directory_path() / std::filesystem::path(u8"pbd-peer-log-\u00e9-")};
-	temporary.path += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".jsonl";
-	const auto name = pbd::env::to_utf8(temporary.path);
+	const pbd::test::temporary_directory directory;
+	const auto path = directory.path / std::filesystem::path(u8"pbd-peer-log-\u00e9.jsonl");
+	const auto name = pbd::env::to_utf8(path);
 	{
 		pbd::peer_log::buffered_file<pbd::peer_log::diagnostic_file, 128> log;
 		check(log.open(name));
@@ -276,7 +458,7 @@ PBD_TEST(PbdPeerLog, RealDiagnosticFileIsExclusiveAndPreservesUtf8Paths)
 		pbd::peer_log::diagnostic_file duplicate;
 		check(!duplicate.open(name), "an existing peer log was truncated");
 	}
-	std::ifstream input(temporary.path, std::ios::binary);
+	std::ifstream input(path, std::ios::binary);
 	const std::string text{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 	check(text == "header\nterminal\n", "the real file lost queued bytes at shutdown");
 }

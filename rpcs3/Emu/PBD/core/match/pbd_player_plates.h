@@ -13,7 +13,8 @@ namespace pbd::player_plates
 
 	struct plan
 	{
-		std::array<std::string, 2> names;
+		// Both plans borrow from the session's immutable friend document.
+		std::array<std::string_view, 2> names;
 		std::array<std::uint32_t, 2> ranks{};
 		bool operator==(const plan&) const = default;
 	};

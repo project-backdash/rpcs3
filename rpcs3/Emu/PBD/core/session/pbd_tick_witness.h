@@ -12,6 +12,7 @@ namespace pbd::tick_witness
 		u32 fight_count;
 	};
 
+	// caught_up::fight means at least one step in the gap fought. It does not identify the last step.
 	// The first step whose counters are read again after `unread` steps without them: each of those steps and this one may
 	// have run one battle frame, and the battle's count of used inputs says how many did. None for a count that moved in
 	// any other way.

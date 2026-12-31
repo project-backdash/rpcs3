@@ -14,10 +14,13 @@ namespace pbd::controllers
 		std::string button_type;
 		// This controller's clip button as the prompts name it ("Share", "{l3}"; pbd::clips::prompt_name), empty without one.
 		std::string clip_button;
+		bool operator==(const display&) const = default;
 	};
 	display device_display(std::string device, bool active);
 	void publish(display value);
 	display read_display();
+	bool display_active() noexcept;
+	std::uint64_t display_revision() noexcept;
 	// Offline play's two players, each as its own controller shows its buttons (inactive without one), so Versus prompts
 	// each player in the glyphs or keys of the controller that player holds.
 	void publish_players(std::array<display, 2> value);

@@ -4,7 +4,7 @@ Code: `correction_steps::resume_clock()` in
 [`pbd_correction_execution.cpp`](../../rpcs3/Emu/PBD/emulator/rollback/pbd_correction_execution.cpp).
 The battle clock is the logical time the game reads during a session: 1/60 second for each tick.
 
-## Why
+## Resuming a corrected tick
 
 A correction at boundary T restores the entry of tick m = T - depth and resumes inside that tick.
 Leaving the clock at tick T would give the re-executed tick the discarded future's logical time.
@@ -25,11 +25,11 @@ Source: [`pbd_boundary_completion.cpp`](../../rpcs3/Emu/PBD/emulator/rollback/pb
 [`pbd_peer_boundary_steps.cpp`](../../rpcs3/Emu/PBD/emulator/peer/pbd_peer_boundary_steps.cpp) and
 [`pbd_confirmed_rows.cpp`](../../rpcs3/Emu/PBD/emulator/rollback/pbd_confirmed_rows.cpp).
 
-`complete_live_row()` does not publish a row that ran with a predicted input. Every other row calls
-`publish_through(index + 1)`. The corrected execution replaces the provisional rows before they are published.
+`complete_live_row()` calls `publish_through(index + 1)` only when `final_at_once(index)` holds.
+Rows inside the peer prediction window await confirmation even if the remote input has arrived.
+A correction replaces provisional rows before publication.
 Measured sessions also record `predicted_update` and `corrected_update` in `tick-correction.jsonl`.
-The launcher sets `PBD_MEASUREMENT=0` for players. Their games keep the same publication
-order, live timing and correction rows, and write neither of those two per-frame records.
+The launcher's default `PBD_MEASUREMENT=0` omits those records without changing the publication rule.
 
 When a correction between two peers has finished, rows are published up to m + 1 or up to the first row that is not yet
 confirmed, whichever comes first. A row is confirmed once the other player's input for it has arrived, with any input that

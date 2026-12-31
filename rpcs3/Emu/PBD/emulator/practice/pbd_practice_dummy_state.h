@@ -169,6 +169,8 @@ namespace pbd::session_runtime
 		void restart_gap();
 		void restart_action(const pbd::practice::movement::flow_plan& plan = {});
 		// Reads a slot's next move from the loaded move list; all of them again once another list is loaded.
+		// What this slot plays was changed: an action of it that is under way starts again, as its frames are numbered anew.
+		void slot_changed(u32 slot_index);
 		void pick_slot_move(u32 slot_index, pbd::practice::dummy_move::session_bank& move_bank);
 		void slot_moves_refresh(pbd::practice::dummy_move::session_bank& move_bank, u32& loaded_epoch);
 		// Playback and the take of the slot that chose Record.

@@ -17,9 +17,11 @@ extern "C"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using pbd::test::check;
@@ -84,6 +86,22 @@ PBD_TEST(PbdClipWriter, AFinishedRecordingTakesItsName)
 	check(files_in(directory.path) == 1, "no partial file is left behind");
 }
 
+PBD_TEST(PbdClipWriter, OnlyShortClipsMoveTheIndexAheadOfTheMedia)
+{
+	for (const bool recording : {false, true})
+	{
+		const pbd::test::temporary_directory directory;
+		pbd::clips::options config;
+		config.folder = pbd::env::to_utf8(directory.path);
+		const auto file = pbd::clips::open_file(config, recording, {1280, 720}, h264, {}, 0);
+		write_second(*file);
+		const auto contents = bytes(file->finish().path);
+		const auto index = contents.find("moov"), media = contents.find("mdat");
+		check(index != std::string::npos && media != std::string::npos);
+		check((media < index) == recording);
+	}
+}
+
 PBD_TEST(PbdClipWriter, AFileNamesTheColoursOfItsPictures)
 {
 	const pbd::test::temporary_directory directory;
@@ -126,6 +144,34 @@ PBD_TEST(PbdClipWriter, PicturesAreConvertedToTheColoursOfTheFile)
 	}
 }
 
+PBD_TEST(PbdClipWriter, AnotherRecordersPartSurvivesAnOpenAttempt)
+{
+	const pbd::test::temporary_directory directory;
+	const auto part = directory.path / "match.mp4.part";
+	std::ofstream(part, std::ios::binary) << "recording";
+	bool refused = false;
+	try
+	{
+		mp4 second(directory.path / "match.mp4", {1280, 720}, h264, {}, 0, true);
+	}
+	catch (const std::runtime_error&)
+	{
+		refused = true;
+	}
+	check(refused && bytes(part) == "recording");
+}
+
+PBD_TEST(PbdClipWriter, AFileCreatedDuringRecordingKeepsItsContents)
+{
+	const pbd::test::temporary_directory directory;
+	const auto file = open_recording(directory);
+	write_second(*file);
+	std::ofstream(file->destination, std::ios::binary) << "earlier clip";
+	const auto written = file->finish();
+	check(bytes(file->destination) == "earlier clip");
+	check(written.complete && written.path != file->destination && bytes(written.path).find("moov") != std::string::npos);
+}
+
 PBD_TEST(PbdClipWriter, ARecordingWhoseNameIsTakenIsKeptUnderAnother)
 {
 	const pbd::test::temporary_directory directory;
@@ -161,6 +207,29 @@ PBD_TEST(PbdClipWriter, ARecordingWithoutAPictureLeavesNoFile)
 	check(!written.complete && written.path.empty() && files_in(directory.path) == 0);
 }
 
+PBD_TEST(PbdClipWriter, ClosingDoesNotWaitForAParkedRecorderWorker)
+{
+	using namespace std::chrono_literals;
+	std::promise<void> release;
+	auto parked = std::make_shared<std::promise<void>>();
+	auto entered = parked->get_future();
+	auto closed = std::async(std::launch::async, [parked, resume = release.get_future().share()]
+		{
+			recorder capture({}, [parked, resume, first = true](status) mutable
+				{
+					if (std::exchange(first, false))
+						parked->set_value();
+					resume.wait();
+				});
+			capture.stop();
+		});
+	const bool stalled = entered.wait_for(10s) == std::future_status::ready;
+	const bool returned = closed.wait_for(3s) == std::future_status::ready;
+	release.set_value();
+	closed.get();
+	check(stalled && returned, "stop and destruction must return with the worker still parked");
+}
+
 // The game closes while a clip is being written: the clip is finished and the player still learns its name.
 PBD_TEST(PbdClipWriter, AClipUnderWayAtTheEndIsReported)
 {
@@ -182,6 +251,7 @@ PBD_TEST(PbdClipWriter, AClipUnderWayAtTheEndIsReported)
 	check(reported == 1 && clip && clip->error.empty() && files_in(directory.path) == 1);
 	check(std::filesystem::exists(pbd::env::from_utf8(clip->saved)));
 	check(!saver.take(), "a result is told once");
+	check(!saver.add({config, one_second(), h264}), "a stopped writer cannot promise another file");
 }
 
 PBD_TEST(PbdClipWriter, EachOfTwoClipsWrittenAtTheEndIsReported)
@@ -207,6 +277,32 @@ PBD_TEST(PbdClipWriter, EachOfTwoClipsWrittenAtTheEndIsReported)
 	check(!saver.take());
 }
 
+PBD_TEST(PbdClipWriter, AClipKeepsEarlierPicturesWhenTheNextPacketFails)
+{
+	const pbd::test::temporary_directory directory;
+	clip_saver saver([&](const clip_saver::job&)
+		{
+			auto file = open_recording(directory);
+			write_second(*file);
+			avio_flush(file->format->pb);
+			file->format->pb->error = AVERROR(ENOSPC);
+			return file;
+		},
+		[] {});
+	auto next = std::make_shared<packet>();
+	next->time_us = 1'000'000;
+	next->duration_us = 16'667;
+	next->bytes.resize(128 * 1024);
+	check(saver.add({options{}, {next}, h264}));
+	saver.finish();
+	const auto clip = saver.take();
+	check(clip && clip->saved.empty() && !clip->error.empty());
+	check(files_in(directory.path) == 1);
+	const auto file = std::filesystem::directory_iterator(directory.path)->path();
+	check(pbd::env::to_utf8(file.stem()).ends_with("(unfinished)"));
+	check(bytes(file).find(std::string(100, '\x3b')) != std::string::npos);
+}
+
 PBD_TEST(PbdClipWriter, AClipThatCannotBeWrittenIsReportedToo)
 {
 	clip_saver saver([](const clip_saver::job&) -> std::unique_ptr<mp4>
@@ -218,4 +314,14 @@ PBD_TEST(PbdClipWriter, AClipThatCannotBeWrittenIsReportedToo)
 	saver.finish();
 	const auto clip = saver.take();
 	check(clip && clip->saved.empty() && !clip->error.empty());
+}
+
+PBD_TEST(PbdClipWriter, AFailedCompletionNoticeLeavesTheSaverRunning)
+{
+	unsigned calls = 0;
+	clip_saver saver([](const clip_saver::job&) -> std::unique_ptr<mp4> { throw std::runtime_error("no folder"); },
+		[&] { if (++calls == 1) throw std::bad_alloc{}; });
+	check(saver.add({}) && saver.add({}));
+	saver.finish();
+	check(calls == 2 && saver.take() && saver.take());
 }

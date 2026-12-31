@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/rollback/pbd_match_observation.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_playback.h"
 #include "Emu/PBD/core/game/pbd_actor_layout.h"
@@ -7,6 +8,7 @@
 #include "Emu/PBD/core/util/pbd_fnv1a.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
+#include "Emu/PBD/emulator/session/pbd_memory_wait.h"
 
 namespace
 {
@@ -30,19 +32,26 @@ namespace pbd::session_runtime
 	}
 
 	// The rounds each player has won, from the game's two player records.
-	static void read_score(pbd::match_recording::observation& observed)
+	void match_pass::read_score(pbd::match_recording::observation& observed) const noexcept
 	{
-		u32 player_left = 0, player_right = 0;
-		std::array<be_t<s16>, 2> left_result{}, right_result{};
-		observed.result_verified = read_word(game_address::actor_pointers[0], player_left) && read_word(game_address::actor_pointers[1], player_right) &&
-		                           player_left == game_address::actor(0) && player_right == game_address::actor(1) &&
-		                           vm::try_access(player_left + actor_field::result, left_result.data(), sizeof(left_result), false) &&
-		                           vm::try_access(player_right + actor_field::result, right_result.data(), sizeof(right_result), false) &&
-		                           s16{left_result[0]} >= 0 && s16{right_result[0]} >= 0 && s16{left_result[0]} <= 5 && s16{right_result[0]} <= 5;
-		if (observed.result_verified)
+		refresh_after_wait();
+		if (!wins)
 		{
-			observed.score_left = static_cast<u32>(s16{left_result[0]});
-			observed.score_right = static_cast<u32>(s16{right_result[0]});
+			std::array<be_t<u32>, 2> players{};
+			std::array<be_t<s16>, 2> left{}, right{};
+			static_assert(game_address::actor_pointers[1] == game_address::actor_pointers[0] + sizeof(u32));
+			if (pbd::guest_memory::read_array(game_address::actor_pointers[0], players) &&
+				players[0] == game_address::actor(0) && players[1] == game_address::actor(1) &&
+				pbd::guest_memory::read_array(game_address::actor(0) + actor_field::result, left) &&
+				pbd::guest_memory::read_array(game_address::actor(1) + actor_field::result, right) &&
+				s16{left[0]} >= 0 && s16{right[0]} >= 0 && s16{left[0]} <= 5 && s16{right[0]} <= 5)
+				wins = std::array{static_cast<u32>(s16{left[0]}), static_cast<u32>(s16{right[0]})};
+		}
+		observed.result_verified = wins.has_value();
+		if (wins)
+		{
+			observed.score_left = (*wins)[0];
+			observed.score_right = (*wins)[1];
 		}
 	}
 
@@ -52,14 +61,14 @@ namespace pbd::session_runtime
 	{
 		using namespace pbd::match_recording;
 		std::array<u8, 3> bytes{};
-		const bool read = vm::try_access(pbd::game_profile::winner_bytes, bytes.data(), bytes.size(), false);
+		const bool read = pbd::guest_memory::access(pbd::game_profile::winner_bytes, bytes.data(), bytes.size(), false);
 		const auto side = read ? pbd::rank_stakes::winner_side(bytes) : std::nullopt;
 		if (side)
 			observed.outcome = *side == 0 ? winner::left : winner::right;
 		else if (read && observed.score_left == rounds_to_win && observed.score_right == rounds_to_win)
 			observed.outcome = winner::draw;
 		else
-			observed.result_verified = false;
+			observed.missing_winner();
 		observed.native_phase = phase::match_end;
 		observed.phase_verified = true;
 		return read ? std::optional(bytes) : std::nullopt;
@@ -69,8 +78,8 @@ namespace pbd::session_runtime
 	{
 		be_t<u16> left{}, right{};
 		if (!read_word(game_address::round_ordinal, ordinal) || ordinal > 8 ||
-			!vm::try_access(game_address::actor(0) + actor_field::round_random, &left, sizeof(left), false) ||
-			!vm::try_access(game_address::actor(1) + actor_field::round_random, &right, sizeof(right), false))
+			!pbd::guest_memory::access(game_address::actor(0) + actor_field::round_random, &left, sizeof(left), false) ||
+			!pbd::guest_memory::access(game_address::actor(1) + actor_field::round_random, &right, sizeof(right), false))
 			return false;
 		random = {u16{left}, u16{right}};
 		return true;
@@ -92,15 +101,14 @@ void pbd::session_runtime::match_observation::follow_scene()
 				engine.session.pending_end = left_vs_mode;
 				pbd_session_log.warning("Scene 0 since boundary %u (%u boundaries): the game left VS mode; the session ends.", engine.session.scene0_since,
 					index - engine.session.scene0_since);
-				if (match.peer.file)
-				{
-					const auto text = pbd::json::object_writer{}
-					                      .string("type", "left_vs_mode")
-					                      .integer("boundary", index)
-					                      .integer("since", engine.session.scene0_since)
-					                      .line();
-					match.peer.file.write(text.data(), text.size());
-				}
+				match.peer.file.write_line([&]
+					{
+						return pbd::json::object_writer{}
+					        .string("type", "left_vs_mode")
+					        .integer("boundary", index)
+					        .integer("since", engine.session.scene0_since)
+					        .line();
+					});
 			}
 		}
 		else
@@ -133,10 +141,10 @@ void pbd::session_runtime::match_observation::follow_scene()
 
 void pbd::session_runtime::match_observation::record_transition(bool battle)
 {
-	u32 counter = 0;
-	read_word(pbd::supported_game::frame_counter, counter);
-	pbd_session_log.warning("Session: %s %u at boundary %u (scene %u/%u, frame counter %u)", battle ? "match start" : "match end",
-		engine.session.matches, index, u32{scene_now[0]}, u32{scene_now[1]}, counter);
+	const auto counter = pbd::guest_memory::read<u32>(pbd::supported_game::frame_counter);
+	if (counter)
+		pbd_session_log.warning("Session: %s %u at boundary %u (scene %u/%u, frame counter %u)", battle ? "match start" : "match end",
+			engine.session.matches, index, u32{scene_now[0]}, u32{scene_now[1]}, *counter);
 	// The stage id and each player's character-table row (character, costume variant, name index) chosen for this match.
 	u32 stage_id = ~0u, p1_row = ~0u, p2_row = ~0u;
 	read_word(pbd::supported_game::stage_address, stage_id);
@@ -150,30 +158,35 @@ void pbd::session_runtime::match_observation::record_transition(bool battle)
 			engine.match_summary.start(engine.session.matches, stage_id, p1_row, p2_row);
 		}
 		else
+		{
+			match.peer.delay.samples.end_game();
 			finish_match_summary(engine, match.peer, true);
+		}
 	}
 	if (battle)
 		pbd_session_log.warning("Session: match %u picks: stage 0x%x, P1 row 0x%x, P2 row 0x%x", engine.session.matches, stage_id, p1_row, p2_row);
 	if (match.peer.enabled)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", battle ? "session_match_start" : "session_match_end")
-		                      .integer("boundary", index)
-		                      .integer("match", engine.session.matches)
-		                      .integer_array("scene", std::array{u32{scene_now[0]}, u32{scene_now[1]}})
-		                      .integer("frame_counter", counter)
-		                      .integer("stage", static_cast<s32>(stage_id))
-		                      .integer("p1_row", static_cast<s32>(p1_row))
-		                      .integer("p2_row", static_cast<s32>(p2_row))
-		                      .line();
-		match.peer.file.write(text.data(), text.size());
+		match.peer.file.write_line([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", battle ? "session_match_start" : "session_match_end")
+			        .integer("boundary", index)
+			        .integer("match", engine.session.matches)
+			        .integer_array("scene", std::array{u32{scene_now[0]}, u32{scene_now[1]}})
+			        .integer("frame_counter", counter)
+			        .integer("stage", static_cast<s32>(stage_id))
+			        .integer("p1_row", static_cast<s32>(p1_row))
+			        .integer("p2_row", static_cast<s32>(p2_row))
+			        .line();
+			});
 	}
 }
 
 void pbd::session_runtime::match_observation::record_stage_digest()
 {
 	pbd::fnv1a32 hash;
-	bool complete = true;
+	bool complete = !std::exchange(pbd::fn_hook::running.controllers_incomplete, false);
 	hash.add_little_endian(static_cast<u32>(pbd::fn_hook::stage_controllers.size()));
 	for (const u32 controller : pbd::fn_hook::stage_controllers)
 	{
@@ -195,14 +208,17 @@ void pbd::session_runtime::match_observation::record_stage_digest()
 		complete ? compared_text(digests.stage) : " (not compared: unreadable)");
 	if (match.peer.enabled)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "session_stage_digest")
-		                      .integer("boundary", index)
-		                      .integer("match", engine.session.matches)
-		                      .integer("controllers", controllers)
-		                      .integer("digest", digest)
-		                      .line();
-		match.peer.file.write(text.data(), text.size());
+		match.peer.file.write_line([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "session_stage_digest")
+			        .integer("boundary", index)
+			        .integer("match", engine.session.matches)
+			        .integer("controllers", controllers)
+			        .boolean("complete", complete)
+			        .integer("digest", digest)
+			        .line();
+			});
 	}
 }
 
@@ -212,20 +228,14 @@ void pbd::session_runtime::match_observation::record_options_digest()
 	// (record_start_digest) covers what the menus begin with instead: the save's options, the cursors and the handicaps, but
 	// not rounds_to_win and rounds_at_most, which the game takes from the round options only at round init.
 	pbd::fnv1a32 hash;
-	std::string listing;
 	bool complete = true;
 	const auto add = [&](u32 address, u32 size)
 	{
 		std::array<u8, 64> bytes{};
-		const bool ok = address && size <= bytes.size() && vm::try_access(address, bytes.data(), size, false);
+		const bool ok = address && size <= bytes.size() && pbd::guest_memory::access(address, bytes.data(), size, false);
 		complete = complete && (ok || !address); // no address: a player that is not there, the same on both PCs
-		fmt::append(listing, "%s0x%x:", listing.empty() ? "" : " ", address);
 		for (u32 i = 0; i < size; i++)
-		{
-			const u8 b = ok ? bytes[i] : 0xee;
-			hash.add_byte(b);
-			fmt::append(listing, "%02x", b);
-		}
+			hash.add_byte(ok ? bytes[i] : u8{0xee});
 	};
 	add(pbd::supported_game::game_mode_address, 4);
 	add(game_address::round_options, 13);
@@ -242,15 +252,29 @@ void pbd::session_runtime::match_observation::record_options_digest()
 	add(game_address::controller_mappings, 64);
 	// The throw break rule's L, while some port has one: both PCs must put the same words ahead into the slots.
 	const u32 digest = engine.throw_break.options_digest(hash.value());
-	if (digest != hash.value())
-		fmt::append(listing, " throw_break_lookahead:%u,%u%s", engine.throw_break.peer_lookahead[0], engine.throw_break.peer_lookahead[1],
-			engine.throw_break.tech_rolls ? " throw_break_tech_rolls" : "");
 	auto& options = engine.session.digests.options;
 	// Options that could not be read say nothing about the two games; the next match reads them again.
 	if (complete)
 		options.take(engine.session.matches, digest);
-	pbd_session_log.warning("Session: options digest %08x at match %u%s (%s)", digest, engine.session.matches,
-		complete ? compared_text(options) : " (not compared: unreadable)", listing);
+	pbd_session_log.warning("Session: options digest %08x at match %u%s", digest, engine.session.matches,
+		complete ? compared_text(options) : " (not compared: unreadable)");
+}
+
+void pbd::session_runtime::match_pass::refresh_after_wait() const noexcept
+{
+	if (generation == memory_wait::generation())
+		return;
+	generation = memory_wait::generation();
+	pending.reset();
+	wins.reset();
+}
+
+std::optional<u32> pbd::session_runtime::match_pass::pending_phase() const noexcept
+{
+	refresh_after_wait();
+	if (!pending)
+		pending = pbd::guest_memory::read<u32>(game_address::pending_phase);
+	return pending;
 }
 
 bool pbd::session_runtime::match_observation::observe_set()
@@ -262,7 +286,7 @@ bool pbd::session_runtime::match_observation::observe_set()
 		observed.boundary = index;
 		pbd::lobby_set::context context;
 		const bool battle = pbd::supported_game::battle_scene(scene_now[0]);
-		read_score(observed);
+		match_view.read_score(observed);
 		if (battle)
 		{
 			read_set_battle(observed, context);
@@ -283,16 +307,16 @@ bool pbd::session_runtime::match_observation::observe_set()
 			observed.phase_verified = classified.verified;
 		}
 		// Replacement is per boundary, including reexecution. Only publish_through consumes the confirmed observation.
-		fight_frame = observed.phase_verified && observed.native_phase == phase::fight;
+		fight_frame = battle && context.pending_phase == pbd::supported_game::battle_phase::fight;
 		const bool recorded = match.lobby.set->record(observed, context);
 		if (recorded)
 			confirmed().publish_through(engine.rows.published.load(std::memory_order_acquire));
-		if (!recorded || !match.lobby.set->healthy())
+		if (!recorded || !match.lobby.set->can_continue())
 		{
 			pbd_session_log.warning("Lobby native lifecycle refused at boundary %u: reason=%u, phase=%u, result_verified=%u, score=%u/%u, outcome=%u",
 				index, static_cast<u32>(match.lobby.set->result_refusal()), static_cast<u32>(observed.native_phase),
 				observed.result_verified, observed.score_left, observed.score_right, static_cast<u32>(observed.outcome));
-			finish(guard_failed);
+			end_at_guard("lobby_lifecycle_refused", guard_record::detail);
 			return true;
 		}
 	}
@@ -301,25 +325,25 @@ bool pbd::session_runtime::match_observation::observe_set()
 
 void pbd::session_runtime::match_observation::read_set_battle(pbd::match_recording::observation& observed, pbd::lobby_set::context& context)
 {
-	using namespace pbd::match_recording;
 	match.lobby.battle_seen = true;
 	u32 pending = ~0u, time_index = ~0u, timer_frames = 0;
+	const bool pending_read = match_view.read_pending_phase(pending);
+	context.pending_phase = pending;
+	if (pending_read)
+		observed.battle(u32{scene_now[0]}, pending);
+	if (!match.lobby.set->can_start_at(observed))
+		return;
 	// Each side's two big-endian halves: its VS wins, then the applied handicap percent that feeds the stock vitality.
 	std::array<be_t<u16>, 2> handicap_left{}, handicap_right{};
 	context.verified = read_word(pbd::supported_game::stage_address, context.stage) && read_word(game_address::selected_rows[0], context.left_row) &&
 	                   read_word(game_address::selected_rows[1], context.right_row) && read_word(game_address::rounds_to_win, context.rounds) &&
 	                   read_round_time(time_index, timer_frames) &&
-	                   vm::try_access(pbd::replay_memory::left_wins, handicap_left.data(), sizeof(handicap_left), false) &&
-	                   vm::try_access(pbd::replay_memory::right_wins, handicap_right.data(), sizeof(handicap_right), false);
+	                   pbd::guest_memory::access(pbd::replay_memory::left_wins, handicap_left.data(), sizeof(handicap_left), false) &&
+	                   pbd::guest_memory::access(pbd::replay_memory::right_wins, handicap_right.data(), sizeof(handicap_right), false);
 	context.handicap = {u16{handicap_left[1]}, u16{handicap_right[1]}};
 	context.time_index = time_index;
-	const bool pending_read = read_word(game_address::pending_phase, pending);
-	context.pending_phase = pending;
 	context.round_verified =
 		pending_read && pending == pbd::supported_game::battle_phase::round_call && read_round_identity(context.round_ordinal, context.round_random);
-	const auto classified = classify(u32{scene_now[0]}, pending, match.lobby.set->round_closed(), match.lobby.set->may_be_decided());
-	observed.native_phase = classified.value;
-	observed.phase_verified = pending_read && classified.verified;
 }
 
 void pbd::session_runtime::match_observation::observe_recording()
@@ -334,17 +358,14 @@ void pbd::session_runtime::match_observation::observe_recording()
 		{
 			observation observed{};
 			observed.boundary = index;
-			read_score(observed);
+			match_view.read_score(observed);
 			if (battle)
 			{
 				playback.match_replay.battle_seen = true;
 				read_recording_context();
 				u32 pending = ~0u;
-				const bool pending_read = read_word(game_address::pending_phase, pending);
-				const auto classified =
-					classify(u32{scene_now[0]}, pending, playback.match_replay.lifecycle.round_closed(), playback.match_replay.lifecycle.may_be_decided());
-				observed.native_phase = classified.value;
-				observed.phase_verified = pending_read && classified.verified;
+				if (match_view.read_pending_phase(pending))
+					observed.battle(u32{scene_now[0]}, pending);
 			}
 			else if (playback.match_replay.battle_seen)
 			{
@@ -387,17 +408,19 @@ void pbd::session_runtime::match_observation::read_recording_context()
 			confirmed().replay_refuse(index, "native_match_context_unverified");
 		else
 		{
-			const auto text = pbd::json::object_writer{}
-			                      .string("type", "replay_match_context")
-			                      .integer("match", 1)
-			                      .integer("boundary", index)
-			                      .integer("p1_row", p1)
-			                      .integer("p2_row", p2)
-			                      .integer("stage", stage)
-			                      .integer("rounds_to_win", rounds)
-			                      .integer("round_time", timer_frames / 60)
-			                      .line();
-			if (match.peer.file.write(text.data(), text.size()) != text.size())
+			if (!match.peer.file.write_line([&]
+					{
+						return pbd::json::object_writer{}
+				            .string("type", "replay_match_context")
+				            .integer("match", 1)
+				            .integer("boundary", index)
+				            .integer("p1_row", p1)
+				            .integer("p2_row", p2)
+				            .integer("stage", stage)
+				            .integer("rounds_to_win", rounds)
+				            .integer("round_time", timer_frames / 60)
+				            .line();
+					}))
 				confirmed().replay_refuse(index, "marker_write_failed");
 			else
 				playback.match_replay.context = true;

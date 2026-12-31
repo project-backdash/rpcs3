@@ -19,11 +19,14 @@ namespace pbd::frame_presentation
 				return;
 			if (!open_rows(requested))
 				return;
+			allowance = diagnostics::run_budget(directory);
+			max_bytes = std::min<u64>(512 * diagnostics::mib, allowance->remaining(4));
 			const auto text = pbd::json::object_writer{}
 			                      .string("type", "header")
 			                      .integer("schema", 2)
 			                      .string("source", "vulkan_guest_present_source")
-			                      .integer("max_frames", max_frames)
+			                      .integer("max_frames", frame_limit())
+			                      .integer("max_frame_bytes", diagnostics::file::binary_room(*allowance))
 			                      .integer("max_bytes", max_bytes)
 			                      .boolean("overlays_included", false)
 			                      .boolean("timing_perturbed_by_readback", true)
@@ -39,7 +42,9 @@ namespace pbd::frame_presentation
 
 	void capture::append(const std::vector<u8>& pixels, u32 width, u32 height, bool bgra, u32 buffer, u64 flip) noexcept
 	{
-		if (!wants_frame())
+		// A competing writer can use the remaining space during readback. Remember even a refused extent.
+		previous_size = pixels.size();
+		if (!wants_frame(previous_size))
 			return;
 		try
 		{

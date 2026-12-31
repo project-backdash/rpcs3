@@ -6,7 +6,7 @@
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Utilities/File.h"
 
 #include <algorithm>
@@ -96,7 +96,7 @@ namespace pbd::custom_catalogue
 		{
 			const auto pack = builder::loaded_pack([](u32 address, std::span<u8> out)
 				{
-					return vm::try_access(address, out.data(), ::size32(out), false);
+					return pbd::guest_memory::access(address, out.data(), ::size32(out), false);
 				});
 			const auto file = builder::build(pack);
 			if (!file)

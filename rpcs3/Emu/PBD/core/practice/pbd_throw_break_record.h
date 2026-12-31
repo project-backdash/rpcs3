@@ -6,8 +6,8 @@
 #include <optional>
 #include <string_view>
 
-// The throw break setting a recording or stream carries, written only while some L is above 0; a reader refuses any
-// other version, so a recording never plays under a rule it was not made with.
+// The throw break setting a recording or stream carries, written only while some L is above 0; the version travels
+// with the delays so a reader can run the rule that produced the inputs.
 namespace pbd::throw_break
 {
 	inline constexpr std::string_view record_key = "throwBreakLookahead";
@@ -30,7 +30,7 @@ namespace pbd::throw_break
 	inline pbd::json::json_value record_json(const lookahead_setting& value)
 	{
 		using json = pbd::json::json_value;
-		auto out = json::object({{"version", json::number(record_version)}, {"left", json::number(value.lookahead[0])},
+		auto out = json::object({{"version", json::number(value.version)}, {"left", json::number(value.lookahead[0])},
 			{"right", json::number(value.lookahead[1])}});
 		if (value.tech_rolls)
 			out.fields.emplace_back("techRolls", json::boolean(true));
@@ -46,6 +46,6 @@ namespace pbd::throw_break
 	}
 
 	// The setting a record names: none for an absent field (L 0 on both sides), nothing for any other form, including a field
-	// that names no L or another version, which no writer of this rule produces.
+	// that names no L or an unsupported version, which no writer of this rule produces.
 	std::optional<lookahead_setting> read_record(const pbd::json::json_value* field);
 } // namespace pbd::throw_break

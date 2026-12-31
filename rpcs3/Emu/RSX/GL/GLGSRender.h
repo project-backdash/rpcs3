@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-27.
 #pragma once
 #include "Emu/RSX/Core/RSXRenderBackend.h"
 #include "Emu/RSX/GSFrameBase.h"
@@ -134,6 +135,7 @@ class GLGSRender : public rsx::render_backend, public ::rsx::reports::occlusion_
 	gl::ui_overlay_renderer m_ui_renderer;
 	gl::video_out_calibration_pass m_video_output_pass;
 
+	atomic_t<bool> m_flush_pending{false};
 	shared_mutex queue_guard;
 	std::list<gl::work_item> work_queue;
 

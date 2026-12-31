@@ -274,3 +274,62 @@ PBD_TEST(PbdPracticeAdvantage, AReactionsReadingNamesTheContact)
 	check(classify(contact::hit, thrown) == outcome_label::throw_hit, "the thrower's half of a throw makes it a throw");
 	check(classify(contact::hit, contact_reading{}) == outcome_label::none, "an unread reaction has no label");
 }
+
+namespace
+{
+	using namespace pbd::practice::frames;
+	using pbd::test::check;
+
+	readiness_reading ready_on(std::uint32_t cursor, ready_state state = ready_state::stand)
+	{
+		readiness_reading out;
+		out.free = cursor;
+		out.state = state;
+		return out;
+	}
+} // namespace
+
+// The dummy's attack is blocked at -14; the player answers with a throw, which has no contact of its own. The dummy enters
+// the thrown half before its attack would have recovered.
+PBD_TEST(PbdPracticeStruck, AThrowPunishKeepsTheBlockedAttacksNumber)
+{
+	calculator sample;
+	sample.commit_reading(1, 120, 100, 1, ready_on(45), true, 16, 15);
+	sample.applied_contact(1, contact::block, 114);
+	sample.commit_reading(0, 220, 115, 1, ready_on(16), false);
+	check(sample.latest[1].advantage == -14, "the block reads -14");
+	sample.commit_reading(0, 300, 131, 1, ready_on(20), true, 12, 12);
+	sample.commit_reading(0, 301, 143, 1, ready_on(100), true);
+	sample.throw_connected(0);
+	sample.commit_reading(1, 302, 143, 1, ready_on(120, ready_state::down), false);
+	check(sample.displayed()[1].advantage == -14, "the throw does not change what the blocked attack was");
+}
+
+// The dummy whiffs a slow attack, is jabbed, and stands again before the attack would have recovered.
+PBD_TEST(PbdPracticeStruck, AWhiffPunishKeepsTheWhiffsNumber)
+{
+	calculator sample;
+	sample.commit_reading(1, 130, 100, 1, ready_on(70), true, 20, 18);
+	sample.commit_reading(0, 100, 112, 1, ready_on(27), true, 11, 10);
+	sample.boundary(120);
+	check(sample.latest[1].whiff == -51, "the whiff reads -51");
+	sample.applied_contact(0, contact::hit, 121);
+	sample.commit_reading(1, 230, 122, 1, ready_on(25), false);
+	check(sample.latest[1].whiff == -51, "the reaction itself changes nothing");
+	sample.commit_reading(1, 1, 147, 1, ready_on(1), false);
+	check(sample.displayed()[1].whiff == -51, "standing up from the jab is no cancel of the whiffed attack");
+}
+
+// The same whiff, hit while the dummy reads as airborne: the contact kind is unavailable.
+PBD_TEST(PbdPracticeStruck, AnAirborneHitKeepsTheWhiffsNumber)
+{
+	calculator sample;
+	sample.commit_reading(1, 130, 100, 1, ready_on(50), true, 20, 18);
+	sample.commit_reading(0, 100, 115, 1, ready_on(27), true, 11, 10);
+	sample.boundary(121);
+	const auto shown = sample.latest[1].whiff;
+	check(shown.has_value());
+	sample.applied_contact(0, contact::unavailable, 124, outcome_label::juggle);
+	sample.commit_reading(1, 231, 125, 1, ready_on(110, ready_state::down), false);
+	check(sample.displayed()[1].whiff == shown, "the fall is not the attack's recovery");
+}

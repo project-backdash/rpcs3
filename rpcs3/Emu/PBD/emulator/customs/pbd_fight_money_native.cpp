@@ -44,11 +44,11 @@ namespace pbd::fight_money
 				return;
 			const auto read = [](u32 address, std::span<u8> bytes)
 			{
-				return vm::try_access(address, bytes.data(), bytes.size(), false);
+				return pbd::guest_memory::access(address, bytes.data(), bytes.size(), false);
 			};
 			const auto write = [](u32 address, std::span<const u8> bytes)
 			{
-				return vm::try_access(address, const_cast<u8*>(bytes.data()), bytes.size(), true);
+				return pbd::guest_memory::access(address, const_cast<u8*>(bytes.data()), bytes.size(), true);
 			};
 			const auto result = write_balances(checked || hidden_selection::pinned_binary(), read, [](u32 address, u32 bytes)
 				{
@@ -60,7 +60,7 @@ namespace pbd::fight_money
 			if (result.state != status::applied)
 			{
 				left_generation = generation;
-				pbd_balance_log.error("Profile balance words not written: unexpected or unreadable initialized save.");
+				pbd_balance_log.error("Profile balance update refused. Words without verified restoration: %u.", result.writes);
 				return;
 			}
 			checked_generation = generation;

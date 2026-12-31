@@ -1,4 +1,8 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
+#include "pbd_test_directory.h"
+#include "test_switches.h"
+#include <fstream>
 
 #include "stdafx.h"
 #include "Emu/RSX/Overlays/pbd/pbd_overlays.h"
@@ -90,6 +94,41 @@ PBD_TEST(PbdWatchView, ThePlayersPressIsAChangeAndAStartAfterItKeepsIt)
 	check(revision(hidden) == 2);
 }
 
+PBD_TEST(PbdWatchView, ANewWatchTakesTheSavedViewUnlessTheBindSuppliesAnother)
+{
+	const pbd::test::temporary_directory dir;
+	const pbd::test::test_switches switches{{"PBD_GAME_SETTINGS_JSON", R"({"game":{"watchView":"clean"}})"}};
+	state initial;
+	bind_view(dir.path, initial);
+	check(current(initial) == view::clean);
+	// A held game bound with no view handed keeps what it started with.
+	state kept;
+	start(view::controls, kept);
+	bind_view(dir.path, kept);
+	check(current(kept) == view::controls && !changed(kept));
+	std::ofstream(dir.path / file_name) << R"({"schema":"pbd-watch-view-1","view":"controls"})";
+	state fresh;
+	bind_view(dir.path, fresh);
+	check(current(fresh) == view::controls && !changed(fresh));
+}
+
+PBD_TEST(PbdWatchView, OnlyTheNextGameMayReplaceThePlayersView)
+{
+	const pbd::test::temporary_directory dir;
+	state kept;
+	cycle(kept);
+	std::ofstream(dir.path / file_name) << R"({"schema":"pbd-watch-view-1","view":"clean"})";
+	bind_view(dir.path, kept);
+	check(current(kept) == view::overlay && changed(kept));
+	next_game(kept);
+	check(current(kept) == view::overlay && !changed(kept) && revision(kept) == 1);
+	bind_view(dir.path, kept);
+	check(current(kept) == view::clean && !changed(kept) && revision(kept) == 2);
+	show_all(kept);
+	bind_view(dir.path, kept);
+	check(current(kept) == view::full && changed(kept));
+}
+
 PBD_TEST(PbdWatchView, AHeldGameTakesTheHandedViewOnlyFromAnExactFile)
 {
 	check(handed(R"({"schema":"pbd-watch-view-1","view":"clean"})") == view::clean);
@@ -105,10 +144,6 @@ PBD_TEST(PbdWatchView, AHeldGameTakesTheHandedViewOnlyFromAnExactFile)
 	start(view::overlay, s);
 	hand(view::clean, s);
 	check(current(s) == view::clean && !changed(s));
-	// A held game bound with no view handed keeps what it started with.
-	state kept;
-	start(view::controls, kept);
-	check(current(kept) == view::controls);
 }
 
 PBD_TEST(PbdWatchView, StripDataWithNamesOnlyDrawsWithoutAScore)
@@ -166,7 +201,7 @@ PBD_TEST(PbdWatchView, ScoreStripCoversBothGameLabels)
 	for (const auto v : {view::full, view::overlay, view::controls, view::clean})
 	{
 		hud::layer layer;
-		const bool visible = pbd::replay_viewer::parts(replay, v, false).strip;
+		const bool visible = pbd::replay_viewer::parts(replay, pbd::replay_viewer::menu_layout(replay), v, false).strip;
 		check(pbd::spectator_ui::parts(watch, v, false, false).strip == visible);
 		// Isolate the backing from the text, which needs the running game's font manager.
 		if (visible)
@@ -207,4 +242,19 @@ PBD_TEST(PbdWatchView, ScoreStripCoversBothGameLabels)
 		for (usz i = 3; i < band.pixels.size(); i += 4)
 			check(band.pixels[i] == 255, "Translucent backing");
 	}
+}
+
+PBD_TEST(PbdWatchView, MissingSettingsStoragePreservesAnExistingChoice)
+{
+	const pbd::test::test_switches switches{{"PBD_GAME_SETTINGS_JSON", R"({"game":{"watchView":"clean"}})"}};
+	const pbd::test::temporary_directory dir;
+	state fresh, chosen, bound;
+	hand(view::controls, chosen);
+	{
+		pbd::test::failing_allocations fail;
+		start_from_environment(fresh);
+		start_from_environment(chosen);
+		bind_view(dir.path, bound);
+	}
+	check(current(fresh) == view::full && current(chosen) == view::controls && current(bound) == view::full);
 }

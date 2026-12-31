@@ -8,13 +8,18 @@
 #ifdef _WIN32
 #include <shellapi.h>
 
-PBD_TEST(PbdOwnedProcess, IdleChild)
+static constexpr wchar_t idle_child_arguments[] = L" --gtest_also_run_disabled_tests --gtest_filter=PbdOwnedProcess.DISABLED_IdleChild --pbd-owned-child";
+
+// These two entry points are selected explicitly by the subprocesses below. A normal run only counts
+// the tests which inspect the lifetime of a process.
+PBD_TEST(PbdOwnedProcess, DISABLED_IdleChild)
 {
-	if (std::wstring_view(GetCommandLineW()).find(L"--pbd-owned-child") != std::wstring_view::npos)
-		Sleep(INFINITE);
+	if (std::wstring_view(GetCommandLineW()).find(L"--pbd-owned-child") == std::wstring_view::npos)
+		return;
+	Sleep(INFINITE);
 }
 
-PBD_TEST(PbdOwnedProcess, HoldingOwner)
+PBD_TEST(PbdOwnedProcess, DISABLED_HoldingOwner)
 {
 	int count = 0;
 	auto arguments = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -32,8 +37,7 @@ PBD_TEST(PbdOwnedProcess, HoldingOwner)
 	wchar_t executable[32768]{};
 	pbd::test::check(GetModuleFileNameW(nullptr, executable, 32768));
 	pbd::process::owned_child reporter;
-	pbd::test::check(reporter.start(executable, pbd::process::quote_argument(executable) +
-													L" --gtest_filter=PbdOwnedProcess.IdleChild --pbd-owned-child"));
+	pbd::test::check(reporter.start(executable, pbd::process::quote_argument(executable) + idle_child_arguments));
 	std::ofstream(file) << GetProcessId(reporter.handle());
 	Sleep(INFINITE);
 }
@@ -62,7 +66,7 @@ PBD_TEST(PbdOwnedProcess, KillingOwnerAlsoEndsItsReporterWithoutRunningDestructo
 	const auto file = directory / L"reporter-中文.pid";
 	wchar_t executable[32768]{};
 	pbd::test::check(GetModuleFileNameW(nullptr, executable, 32768));
-	auto command = pbd::process::quote_argument(executable) + L" --gtest_filter=PbdOwnedProcess.HoldingOwner " +
+	auto command = pbd::process::quote_argument(executable) + L" --gtest_also_run_disabled_tests --gtest_filter=PbdOwnedProcess.DISABLED_HoldingOwner " +
 	               pbd::process::quote_argument(L"--pbd-owner-file=" + file.wstring());
 	STARTUPINFOW startup{};
 	startup.cb = sizeof(startup);
@@ -96,8 +100,7 @@ PBD_TEST(PbdOwnedProcess, ErrorReporterEndsWhenItsOwnerDisappears)
 		pbd::process::owned_child child;
 		pbd::test::check(!child.start(L"", L""));
 		pbd::test::check(!child.handle(), "failed creation must not publish a reporter process");
-		pbd::test::check(child.start(executable, pbd::process::quote_argument(executable) +
-													 L" --gtest_filter=PbdOwnedProcess.IdleChild --pbd-owned-child"));
+		pbd::test::check(child.start(executable, pbd::process::quote_argument(executable) + idle_child_arguments));
 		const HANDLE original = child.handle();
 		pbd::test::check(!child.start(executable, pbd::process::quote_argument(executable)),
 			"an active reporter cannot be replaced by another process");

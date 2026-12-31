@@ -26,10 +26,11 @@ bool pbd::session_runtime::boundary::open_original_stages()
 {
 	if (!fresh_boundary() || pbd::stage_rule::applied(engine.generation))
 		return false;
-	if (pbd::stage_rule::apply(ppu, engine.generation))
+	const auto* reason = pbd::stage_rule::apply(ppu, engine.generation);
+	if (!reason)
 		return false;
-	pbd_session_log.error("The original stages could not be made available: the game's save is not the one expected.");
-	finish(guard_failed);
+	pbd_session_log.error("The original stages could not be made available (%s).", reason);
+	end_at_guard("original_stages_unavailable", guard_record::detail);
 	return true;
 }
 
@@ -39,8 +40,11 @@ bool pbd::session_runtime::boundary::apply_sound_options()
 {
 	if (!engine.sound_options.pending() || !fresh_boundary())
 		return false;
-	const auto result = engine.sound_options.apply_at_owner_boundary(ppu, pc,
-		engine.next_index == 0 && !engine.session.start_synced);
+	return finish_sound_options(engine.sound_options.apply_at_owner_boundary(ppu, pc, engine.next_index == 0 && !engine.session.start_synced));
+}
+
+bool pbd::session_runtime::boundary::finish_sound_options(const pbd::sound_options::application_result& result)
+{
 	if (result.status == pbd::sound_options::application_status::waiting)
 		return false;
 	const bool applied = result.status == pbd::sound_options::application_status::applied;
@@ -50,19 +54,22 @@ bool pbd::session_runtime::boundary::apply_sound_options()
 		return read_word(address, value) ? std::optional<u32>(value) : std::nullopt;
 	};
 	const auto scene = word(pbd::supported_game::scene_address), subscene = word(pbd::supported_game::subscene_address);
-	const auto text = pbd::json::object_writer{}
-	                      .string("type", "sound_options")
-	                      .boolean("applied", applied)
-	                      .string("reason", result.reason)
-	                      .boolean("context_preserved", result.context_preserved)
-	                      .integer("setters", result.setters_completed)
-	                      .integer("scene", scene)
-	                      .integer("subscene", subscene)
-	                      .line();
-	if (match.peer.file)
-		match.peer.file.write(text.data(), text.size());
-	else
-		pbd_session_log.notice("Sound option result: %s", text);
+	pbd::try_optional([&]
+		{
+			const auto text = pbd::json::object_writer{}
+		                          .string("type", "sound_options")
+		                          .boolean("applied", applied)
+		                          .string("reason", result.reason)
+		                          .boolean("context_preserved", result.context_preserved)
+		                          .integer("setters", result.setters_completed)
+		                          .integer("scene", scene)
+		                          .integer("subscene", subscene)
+		                          .line();
+			if (match.peer.file)
+				match.peer.file.write(text.data(), text.size());
+			else
+				pbd_session_log.notice("Sound option result: %s", text);
+		});
 	if (applied)
 	{
 		pbd_session_log.notice("Sound settings applied.");
@@ -70,12 +77,12 @@ bool pbd::session_runtime::boundary::apply_sound_options()
 	}
 	if (pbd::sound_options::play_continues(result))
 	{
-		pbd_session_log.warning("Sound settings were not applied (%s, scene %s/%s); the game keeps its own.", result.reason,
+		pbd_session_log.warning("%s (%s, scene %s/%s).", pbd::sound_options::refusal_summary(result), result.reason,
 			scene ? std::to_string(*scene) : "null", subscene ? std::to_string(*subscene) : "null");
 		return false;
 	}
 	pbd_session_log.error("Sound settings left the game's main thread in an unknown state (%s).", result.reason);
-	finish(guard_failed);
+	end_at_guard("guest_call_thread_not_restored", guard_record::detail);
 	return true;
 }
 
@@ -119,22 +126,21 @@ void pbd::session_runtime::boundary::run_steps()
 	}
 	if (prepare_live_boundary())
 		return;
-	if (fresh_boundary() && (segments().start_sync() || watcher().run_boundary()))
+	if (fresh_boundary() && (segments().start_sync() || watcher().run_boundary(match_view)))
 		return;
 	// Play begins and the output fades in at the first live boundary past the start sync; a replay's sound waits for
 	// its recorded game to begin.
-	if (open_boundary_presentation())
-		return;
+	open_boundary_presentation();
 	start_match_recording();
 	if (fresh_boundary() && lobby().selection_waits_for_menu() && hold_game_overlay(engine.next_index))
 		return;
 	if (fresh_boundary() && lobby().start_set())
 		return;
-	// Session alignment barrier (see session_state::segments_state::number): at the first callback of a LIVE dispatch, a scene change outside a match
-	// (or into / out of one) starts a new segment; peers align its first boundary to the same index before anything of the tick is set.
-	if (fresh_boundary() && segments().barrier())
+	// Loading can take a different number of ticks on each PC. Agree on the new segment's first index before
+	// assigning inputs to it. A correction stays in its original segment.
+	if (fresh_boundary() && segments().barrier(match_view))
 		return;
-	// The verification re-execution of tick N runs as a repeat row and is never published.
+	// A correction repeats earlier ticks while next_index stays at the boundary that triggered it.
 	const u32 index = engine.reexecution.active() ? engine.reexecution.index() : engine.next_index;
 	if (reclaim_session_history(index))
 		return;
@@ -148,6 +154,8 @@ void pbd::session_runtime::boundary::run_steps()
 			std::memory_order_release);
 	if (fresh_boundary() && segments().exit_gate(index))
 		return;
+	if (engine.reexecution.active())
+		segments().repeat_exit_gate(index);
 	// Publish the boundary so generic function probes can attribute their events to a tick and a pass.
 	if (pbd::fn_hook::requested())
 		pbd::fn_hook::note_boundary(index, engine.reexecution.active());
@@ -166,6 +174,10 @@ void pbd::session_runtime::boundary::run_steps()
 		return;
 	if (run_practice_controls(index))
 		return;
+	// Practice can restart or place fighters without leaving this callback. A restore above
+	// redispatches instead, with a new boundary and no observations carried over.
+	if (practice.enabled)
+		match_view = {};
 	const auto start = session_clock::now();
 	// Correction repeats overwrite the unpublished provisional row in place; a diagnostic repeat uses its own row.
 	update_sample* const repeat = diagnostic_hooks::repeat_sample(engine);
@@ -211,10 +223,10 @@ bool pbd::session_runtime::boundary::hold_game_overlay(u32 index)
 			if (!match.peer.fault)
 				return true;
 			pbd_session_log.error("Guard '%s' failed while the in-game menu held boundary %u.", match.peer.fault, index);
-			finish(guard_failed);
+			end_at_guard(match.peer.fault);
 			return false;
 		};
-		const auto result = overlay_controls{engine, match, practice, ppu, lobby(), confirmed(), index}.run(keep_peer);
+		const auto result = overlay_controls{engine, match, practice, ppu, lobby(), confirmed(), index, playback.replay.leave}.run(keep_peer);
 		engine.callback.menu_closed();
 		if (result == replay_control_result::stopped)
 		{

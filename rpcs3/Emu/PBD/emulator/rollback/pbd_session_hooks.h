@@ -7,8 +7,8 @@
 class ppu_thread;
 
 // What upstream files and the hooks ask of the session and tell it: the stores that go round page protection, the fault
-// handler, memory maps, syscalls, the timebase and the pads. A hot path reads one flag with one load. The upstream files
-// include only this header, so a hook and its caller cannot disagree.
+// handler, memory maps, syscalls, the timebase and the pads. A hot path reads one flag with one load. Keep these
+// declarations independent of the session's state so the fault handler need not include the whole engine.
 
 extern std::atomic<bool> g_pbd_tick_undo_enabled;
 // Reports a store that bypasses page protection (reservation stores and dcbz write through the sudo alias).

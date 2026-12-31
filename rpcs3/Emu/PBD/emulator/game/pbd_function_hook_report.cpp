@@ -1,7 +1,8 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/session/pbd_diagnostic_output.h"
-#include "pbd_function_hook_experiments.h"
+#include "Emu/PBD/emulator/diagnostics/pbd_function_hook_experiments.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/core/util/pbd_json.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
 #include "Emu/PBD/emulator/display/pbd_frame_presentation.h"
@@ -127,10 +128,10 @@ namespace pbd::fn_hook
 
 	void write_report(const std::filesystem::path& given) noexcept
 	{
-		const auto& c = cfg();
-		auto& probe = recorded.probe;
-		if (!requested())
+		const auto* settings = recorded.settings.load(std::memory_order_acquire);
+		if (!settings || !supported_title::running() || !settings->configured().requested())
 			return;
+		auto& probe = recorded.probe;
 		if (!probe.begin_report())
 			return;
 		// Reports are attempted once after execution. Failure is retained and logged, without retrying guest work.
@@ -139,14 +140,14 @@ namespace pbd::fn_hook
 			const auto directory = given.empty() ? pbd::configuration::current().path("PBD_ORDINARY_OUTPUT") : given;
 			if (!directory.is_absolute())
 				throw std::runtime_error("probe report requires an absolute output directory");
-			hook_report report{c, directory};
+			hook_report report{*settings, directory};
 			report.events();
 			report.base_summary();
 			report.voice_summary();
 			report.render_summary();
-			hook_experiments::write_summary(c, report.summary);
+			hook_experiments::write_summary(*settings, report.summary);
 			report.publish("fn-probe-summary.json", report.summary.line());
-			for (const auto& [file, text] : hook_experiments::reports())
+			for (const auto& [file, text] : hook_experiments::reports(*settings))
 				report.publish(file, text);
 			probe.finish_report(true);
 		}

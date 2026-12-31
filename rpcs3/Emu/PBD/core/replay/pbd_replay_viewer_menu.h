@@ -51,10 +51,10 @@ namespace pbd::replay_viewer
 				items[count++] = {std::move(keys), std::move(label), pointer};
 		}
 	};
-	prompt_list prompts(const snapshot& s);
+	prompt_list prompts(const snapshot& s, const menu_view& view);
 
 	// The help line above the control bar: the focused row's description, or what to do while control is armed.
-	std::string help_line(const snapshot& s);
+	std::string help_line(const snapshot& s, const menu_view& view);
 
 	// The bottom-right readout while the replay runs ("1x, Round 2, 0:34" with dot separators, led by "Paused" while paused).
 	std::string status_line(const snapshot& s);
@@ -72,7 +72,7 @@ namespace pbd::replay_viewer
 		bool leave = false;   // the leave countdown alone
 		bool operator==(const hud_parts&) const = default;
 	};
-	hud_parts parts(const snapshot& s, pbd::watch_view::view v, bool leaving);
+	hud_parts parts(const snapshot& s, const menu_view& menu, pbd::watch_view::view v, bool leaving);
 
 	// The take-control tag beside the controlled side's history column. Empty when no side is controlled.
 	std::string badge_text(const snapshot& s);

@@ -1,10 +1,113 @@
 // The throw break rule's own parts: what each probe reads and leaves alone, the escape windows of a move, the words a tick must have
 // and the settings two PCs agree on.
 #include "throw_break_cases.h"
+#include "Emu/PBD/core/peer/pbd_peer_announcements.h"
+#include "Emu/PBD/core/practice/pbd_throw_break_record.h"
+#include "Emu/PBD/emulator/rollback/pbd_throw_break_view.h"
 
 #include <map>
 
 using namespace throw_fixture;
+
+PBD_TEST(PbdThrowBreakRule, TheDirectionViewRestoresTheWholeConfirmedWord)
+{
+	port_record record{};
+	constexpr u32 forward = 0x00400001;
+	u32 fields = forward;
+	const auto read = [&]
+	{
+		return std::optional{fields};
+	};
+	const auto write = [&](u32 value)
+	{
+		fields = value;
+		return true;
+	};
+	const auto unavailable = []
+	{
+		return std::optional<u32>{};
+	};
+	check(direction_view(record, true, unavailable, write) && !record.view_written && fields == forward);
+	check(!direction_view(record, true, read, write) && record.view_written && fields == 0);
+	check(std::string_view(direction_view(record, false, unavailable, write)) == "throw_break_view_unreadable");
+	fields = 1;
+	check(std::string_view(direction_view(record, false, [&]
+			  {
+				  return std::optional{fields};
+			  },
+			  write)) == "throw_break_view_changed");
+	check(record.view_written && fields == 1);
+	fields = 0;
+	check(!direction_view(record, false, read, write) && !record.view_written && fields == forward);
+}
+
+PBD_TEST(PbdThrowBreakRule, AWatchedGameLetsGoOfTheLastGamesPressesOutsideABattle)
+{
+	// The next game's select names no L yet, while a break button of the last battle is still held.
+	std::array<port_record, 2> last{};
+	last[1].stepped = true;
+	last[1].lookahead = 2;
+	last[1].escape.used_held = 2;
+	for (const bool battle : {false, true})
+	{
+		std::array<port_record, 2> row{};
+		for (u32 port = 0; port < 2; ++port)
+			carry(row[port], &last[port], 500, history_start(true, battle, 500, 0));
+		check((take_recorded(row, &last, {}, true) != nullptr) == battle);
+	}
+	check(history_start(false, false, 500, 480) == 480 && history_start(false, true, 500, 480) == 480, "the players keep their barrier");
+}
+
+PBD_TEST(PbdThrowBreakRule, ARecordedRuleChangeCannotSplitAPendingPress)
+{
+	using json = pbd::json::json_value;
+	const auto old = json::object({{"version", json::number(2)}, {"left", json::number(3)}, {"right", json::number(0)}});
+	const auto legacy = read_record(&old);
+	check(legacy.has_value());
+	std::array<port_record, 2> last{}, row{};
+	check(!take_recorded(last, nullptr, *legacy, true));
+	last[0].escape.used_held = 1;
+	carry(row[0], &last[0], 500);
+	check(!take_recorded(row, &last, *legacy, true));
+	check(says(take_recorded(row, &last, {{3, 0}}, true), "throw_break_lookahead_change_pending"));
+}
+
+PBD_TEST(PbdThrowBreakRule, TheNextSegmentNeedsNoInputFromTheLastBattle)
+{
+	port_record last;
+	last.stepped = last.gate_open = true;
+	last.held = last.stock = one;
+	last.ahead = 3;
+	for (const u32 first : {5001u, 5040u})
+	{
+		check(lookahead_arrived(last, first, 3, [&](u32 tick)
+			{
+				return tick == first + 3;
+			},
+			first));
+		check(!lookahead_arrived(last, first, 3, [](u32)
+			{
+				return false;
+			},
+			first));
+		port_record menu;
+		carry(menu, &last, first, first);
+		check(!menu.previous_known && !menu.previous_held);
+		const u32 late = first + 65536;
+		check(lookahead_arrived(menu, late, 3, [&](u32 tick)
+			{
+				return tick == late + 3;
+			}));
+		// A pause inside a segment still needs the word from its last step.
+		port_record paused;
+		carry(paused, &last, first + 1, first);
+		check(paused.previous_known && paused.previous_held == one);
+		check(!lookahead_arrived(paused, first + 2, 3, [&](u32 tick)
+			{
+				return tick == first + 5;
+			}));
+	}
+}
 
 PBD_TEST(PbdThrowBreakRule, OnlyTheInputUpdatesProbesBelongToTheRule)
 {
@@ -26,36 +129,16 @@ PBD_TEST(PbdThrowBreakRule, TemporaryActorsKeepStockTiming)
 {
 	// Actor initialization reaches the same latch routine for objects outside the live fighter records.
 	for (const u32 address : {0x425db740u, 0x425da650u, side_0 + 4, side_1 + pbd::replay_memory::actor_stride, 0u, 0xfffffff0u})
-		for (u32 delay = 0; delay <= max_lookahead; ++delay)
+	{
+		u32 reads = 0;
+		const auto byte = [&](u32, auto&)
 		{
-			u32 reads = 0;
-			const auto byte = [&](u32) -> u8
-			{
-				++reads;
-				return 0;
-			};
-			const auto no_span = [&](u32, u32)
-			{
-				check(false, "a temporary object has no fighter move to decode");
-				return move_span{};
-			};
-			const auto no_word = [&](u16, u32) -> std::optional<u16>
-			{
-				check(false, "a temporary object must not read either port ahead");
-				return std::nullopt;
-			};
-			std::array<port_record, 2> row{};
-			row[0].escape.early[0][0] = 3;
-			row[1].escape.used_held = 2;
-			const auto before = row;
-			check(!read_actor_checked(byte, address), "only a live fighter can own a rule probe");
-			const auto plan = at_word_load(byte, address, 0, 12927, {delay, delay}, row, false, no_span, no_word);
-			check(!plan.needed(), "the stock input timing passes through unchanged");
-			check(!check_latch_entry(byte, address, 12927, row, false, {both, one}, no_span), "the latch never refuses the object");
-			check(reads == 0, "unrecognized addresses are rejected before any memory access");
-			for (u32 port = 0; port < 2; ++port)
-				check(row[port].escape == before[port].escape && !row[port].loaded && !row[port].stepped, "neither fighter's history changes");
-		}
+			++reads;
+			return false;
+		};
+		check(!read_actor_checked(byte, address), "only a live fighter can own a rule probe");
+		check(reads == 0, "unrecognized addresses are rejected before any memory access");
+	}
 }
 
 PBD_TEST(PbdThrowBreakRule, UnknownPortsKeepStockTiming)
@@ -66,17 +149,6 @@ PBD_TEST(PbdThrowBreakRule, UnknownPortsKeepStockTiming)
 		{
 			g.put16(address + actor_field::port, port);
 			check(!read_actor_checked(g, address), "an unknown port cannot select a fighter's rule history");
-			std::array<port_record, 2> row{};
-			const auto no_span = [](u32, u32)
-			{
-				return move_span{};
-			};
-			const auto no_word = [](u16, u32) -> std::optional<u16>
-			{
-				return std::nullopt;
-			};
-			check(!at_word_load(g, address, port, 100, {3, 3}, row, false, no_span, no_word).needed(), "unknown ports keep stock input");
-			check(!check_latch_entry(g, address, 100, row, false, {both, both}, no_span), "unknown ports cannot stop the game");
 		}
 }
 
@@ -101,16 +173,12 @@ PBD_TEST(PbdThrowBreakRule, UnlistedMovesKeepStockTimingInEverySession)
 				record.previous_known = record.previous_gate_open = true;
 				record.previous_ahead = static_cast<u8>(delay);
 				record.previous_step = 99;
-				record.escape.base = 99;
-				record.escape.early[0][0] = 1;
-				record.escape.used_held = 2;
-				record.escape.queued = 4;
 				session_state session;
 				if (mode == 0)
-					session.configure_peer(setting::on, setting::off, true, delay);
+					session.configure_peer(setting::on, true, delay);
 				else if (mode == 1)
 				{
-					session.configure_practice(setting::on, setting::off);
+					session.configure_practice(setting::on);
 					row[0].practice_delay = static_cast<u8>(delay);
 				}
 				else
@@ -128,20 +196,95 @@ PBD_TEST(PbdThrowBreakRule, UnlistedMovesKeepStockTimingInEverySession)
 					return std::nullopt;
 				};
 				const auto ahead = session.lookahead_of(row);
-				const auto plan = at_word_load(g, address, port, 100, ahead, row, false, no_span, no_word);
+				const auto plan = at_word_load(g, address, *read_actor_checked(g, address), port, 100, ahead, row, false, no_span, no_word);
 				check(!plan.needed() && plan.stock == (both | pad_back) && plan.escape.empty(),
 					"an unknown move keeps the stock word without carrying escape guesses");
 				take_plan(record, plan);
 				note_step(record, *read_actor_checked(g, address), both | pad_back);
 				check(!check_latch_entry(
-						  g, address, 100, row, false, {both | pad_back, two | pad_back}, no_span),
+						  g, address, *read_actor_checked(g, address), record, {both | pad_back, two | pad_back}),
 					"the stock latch continues");
 				check(g.checksum() == checksum, "the rule makes no guest writes");
+				auto pending = row;
+				pending[port].escape.base = 99;
+				pending[port].escape.early[0][0] = 1;
+				const auto copy = at_word_load(g, address, *read_actor_checked(g, address), port, 100, ahead, pending, false, no_span, no_word);
+				if (ahead[port])
+					check(copy.masked == one && copy.slot == (two | pad_back) && !copy.use.reads(), "an unreadable recovery cannot repeat a known break");
+				pending[port].bank_rule = true;
+				pending[port].escape.used_held = 2;
+				pending[port].escape.queued = 4;
+				const auto old = at_word_load(g, address, *read_actor_checked(g, address), port, 100, ahead, pending, false, no_span, no_word);
+				check(!old.needed() && old.escape.empty(), "version 2 clears pending guesses at an unknown move");
 				port_record next;
 				carry(next, &record, 101);
 				check(next.previous_known && next.previous_stock == (both | pad_back) && next.escape.empty(),
 					"the next step starts from the actual stock input");
 			}
+}
+
+PBD_TEST(PbdThrowBreakRule, EachHookReadsItsFighterOnce)
+{
+	memory guest;
+	guest.put16(side_1 + actor_field::port, 1);
+	guest.put32(slot_of(1), pad_back);
+	guest.put32(side_1 + actor_field::life, 1);
+	unsigned reads = 0;
+	const auto read = [&](u32 at, auto& value)
+	{
+		++reads;
+		return guest(at, value);
+	};
+	const auto spans = [](u32, u32)
+	{
+		return move_span{};
+	};
+	const auto words = [](u16, u32)
+	{
+		return std::optional<u16>{};
+	};
+	std::array<port_record, 2> row{};
+	const auto load = read_actor_checked(read, side_1);
+	check(load && reads == 8);
+	const auto plan = at_word_load(read, side_1, *load, 1, 8, {}, row, false, spans, words);
+	check(reads == 10 && plan.stock == pad_back && !plan.needed());
+	take_plan(row[1], plan);
+	guest.put32(side_1 + actor_field::life, 0);
+	const auto latch = read_actor_checked(read, side_1);
+	check(latch && reads == 18);
+	note_step(row[1], *latch, 0);
+	check(!check_latch_entry(read, side_1, *latch, row[1], {0, 0}));
+	check(reads == 18 && !row[1].gate_open && row[1].stock == pad_back);
+}
+
+PBD_TEST(PbdThrowBreakRule, AScanRestoresThePortOfTheOriginalLoad)
+{
+	memory guest;
+	guest.put16(side_0 + actor_field::port, 1);
+	std::array<port_record, 2> row{};
+	const auto fighter = read_actor_checked(guest, side_0);
+	check(fighter && fighter->port == 1);
+	const auto plan = at_word_load(guest, side_0, *fighter, 1, 8, {}, row, false, [](u32, u32)
+		{
+			return move_span{};
+		},
+		[](u16, u32)
+		{
+			return std::optional<u16>{};
+		});
+	take_plan(row[1], plan);
+	guest.put16(side_0 + actor_field::port, 0);
+	const auto entry = loaded_port(row, side_0);
+	check(entry == 1u && !loaded_port(row, side_1) && !loaded_port(row, 0));
+	check(row[1].can_latch(side_0) && !row[1].can_latch(side_1) && row[0].can_latch(side_1),
+		"an actor that bypassed the load cannot claim the other actor's plan");
+	row[*entry].saved_buttons = 0x4567;
+	guest.put16(side_0 + actor_field::port, 0xffff);
+	const auto exit = loaded_port(row, side_0);
+	check(exit == 1u && row[*exit].saved_buttons == u16{0x4567} && !row[0].saved_buttons);
+	std::array<port_record, 2> next{};
+	carry(next[1], &row[1], 9);
+	check(!loaded_port(next, side_0));
 }
 
 PBD_TEST(PbdThrowBreakRule, AFightersFieldsAreReadInTheirOwnWidth)
@@ -156,13 +299,13 @@ PBD_TEST(PbdThrowBreakRule, AFightersFieldsAreReadInTheirOwnWidth)
 	guest.put32(side_1 + actor_field::move_moveset, 0x2162df00);
 	guest.put32(side_1 + actor_field::life, 0x008f8ccc);
 	guest.put8(side_1 + actor_field::input_facing, 1);
-	actor_view view = read_actor(guest, side_1);
+	actor_view view = *read_actor_checked(guest, side_1);
 	check(view.human && view.port == 1 && view.frame == 12 && view.move == 0x2170f0b4, "u8 controller, u16 port and frame, u32 move");
 	check(view.moveset == 0x216aa4c0 && view.move_moveset == 0x2162df00 && view.gate_open && view.facing == 1, "both movesets; life; facing");
 	guest.put8(side_1 + actor_field::controller, 1);
-	check(!read_actor(guest, side_1).human, "a computer fighter never arms");
+	check(!read_actor_checked(guest, side_1)->human, "a computer fighter never arms");
 	guest.put32(side_1 + actor_field::life, 0);
-	check(!read_actor(guest, side_1).gate_open, "life 0 closes the gate");
+	check(!read_actor_checked(guest, side_1)->gate_open, "life 0 closes the gate");
 }
 
 PBD_TEST(PbdThrowBreakRule, TheFieldsNameTheHeldAndTheChangedDirection)
@@ -185,7 +328,7 @@ PBD_TEST(PbdThrowBreakRule, TheFieldsNameTheHeldAndTheChangedDirection)
 		"facing left, the left stick is forward");
 }
 
-PBD_TEST(PbdThrowBreakRule, AMovesWindowsComeFromItsCancels)
+PBD_TEST(PbdThrowBreakVersionTwo, AMovesWindowsComeFromItsCancels)
 {
 	moveset_def set;
 	set.sequences = {{59, {2, 2, 2, 3}}, {30, {1, 1, 2}}};
@@ -215,7 +358,7 @@ PBD_TEST(PbdThrowBreakRule, AMovesWindowsComeFromItsCancels)
 	const layout lay = lay_out(set);
 	const auto span = [&](u32 move)
 	{
-		return span_of_move(lay.banks, lay.moves[1][move], layout::base[1]);
+		return recording_v2::span_of_move(lay.banks, lay.moves[1][move], layout::base[1]);
 	};
 	const auto window_at = [](const move_span& s, u32 at)
 	{
@@ -266,7 +409,7 @@ PBD_TEST(PbdThrowBreakRule, AMovesWindowsComeFromItsCancels)
 		skipped_pair.option = moves::option_skipped;
 		late.moves = {{1, {follow_up(1, 20, 45), automatic_pair, skipped_pair, on(0x8007, 0, -1, 70, 80)}}};
 		const layout laid = lay_out(late);
-		const move_span later = span_of_move(laid.banks, laid.moves[1][0], layout::base[1]);
+		const move_span later = recording_v2::span_of_move(laid.banks, laid.moves[1][0], layout::base[1]);
 		check(later.follow_up == 44, "or up to the frame before its target commits; an automatic pair counts, a skipped one not");
 		check(later.count == 2 && later.windows[1].sequence && later.windows[1].first == 12, "a sequence in 70..80 with 59 frames reads from 12");
 	}
@@ -274,7 +417,7 @@ PBD_TEST(PbdThrowBreakRule, AMovesWindowsComeFromItsCancels)
 		moveset_def open;
 		open.moves = {{1, {on(0, 0x2, -1, 1, 15)}}};
 		const layout unterminated = lay_out(open, false);
-		check(!span_of_move(unterminated.banks, unterminated.moves[1][0], layout::base[1]).readable, "a requirement list without its end");
+		check(!recording_v2::span_of_move(unterminated.banks, unterminated.moves[1][0], layout::base[1]).readable, "a requirement list without its end");
 	}
 	{
 		memory banks;
@@ -282,7 +425,7 @@ PBD_TEST(PbdThrowBreakRule, AMovesWindowsComeFromItsCancels)
 		for (u32 at = 0; at <= moves::max_cancels; ++at)
 			banks.put32(0x21100000 + at * cancel_field::bytes + cancel_field::requirements, 0x21200000);
 		banks.put16(0x21200000, moves::requirement_end);
-		check(!span_of_move(banks, 0x21000000, 0x21000000).readable, "a cancel list without its end");
+		check(!recording_v2::span_of_move(banks, 0x21000000, 0x21000000).readable, "a cancel list without its end");
 	}
 	{
 		moveset_def many;
@@ -291,10 +434,41 @@ PBD_TEST(PbdThrowBreakRule, AMovesWindowsComeFromItsCancels)
 			move.cancels.push_back(on(0, 0x1, -1, at, at));
 		many.moves = {move};
 		const layout crowded = lay_out(many);
-		check(!span_of_move(crowded.banks, crowded.moves[1][0], layout::base[1]).readable, "more windows than a span keeps");
+		check(!recording_v2::span_of_move(crowded.banks, crowded.moves[1][0], layout::base[1]).readable, "more windows than a span keeps");
 	}
 	check(moves::code_buttons(0) == 0 && moves::code_buttons(0x2003) == 0x3 && moves::code_buttons(0x0050) == 0x5 && moves::code_buttons(0x4001) == 0xf,
 		"a code's buttons: fresh, held and released nibbles, or all four");
+}
+
+PBD_TEST(PbdThrowBreakRule, AnIncompleteMoveDoesNotReplaceItsEscapeWindows)
+{
+	auto escape = on(0, 0x2003, -1, 3, 11, 12);
+	escape.extra = pair_class;
+	moveset_def set;
+	set.moves = {{1, {escape}}};
+	const auto lay = lay_out(set);
+	const u32 move = lay.moves[1][0], bank = layout::base[1];
+	const u32 buttons = read32(lay.banks, move + move_field::cancels) + cancel_field::buttons;
+	for (const bool legacy : {false, true})
+	{
+		span_cache cache;
+		bool missing = true;
+		const auto read = [&](u32 at, auto& value)
+		{
+			if (at == buttons && missing)
+			{
+				check(sizeof(value) == 2);
+				missing = false;
+				return false;
+			}
+			return lay.banks(at, value);
+		};
+		check(!cache.get(read, move, bank, legacy).readable && !missing);
+		const auto span = cache.get(read, move, bank, legacy);
+		check(span.readable && span.count == 1 && span.windows[0].buttons == 3);
+		if (!legacy)
+			check(break_at(span, 11, false).buttons == both);
+	}
 }
 
 PBD_TEST(PbdThrowBreakRule, AMovesWindowsAreReadOncePerGame)
@@ -304,17 +478,19 @@ PBD_TEST(PbdThrowBreakRule, AMovesWindowsAreReadOncePerGame)
 	layout lay = lay_out(set);
 	span_cache spans;
 	const u32 first = lay.moves[1][0], second = lay.moves[1][1];
-	check(spans.get(lay.banks, first, layout::base[1]).windows[0].first == 50 && spans.get(lay.banks, second, layout::base[1]).windows[0].first == 10,
+	check(spans.get(lay.banks, first, layout::base[1], true).windows[0].first == 50 && spans.get(lay.banks, second, layout::base[1]).windows[0].first == 10,
 		"each move's own span");
+	check(spans.get(lay.banks, first, layout::base[1]).count == 0, "a version change cannot reuse the old landing window");
+	check(spans.get(lay.banks, first, layout::base[1], true).count == 1);
 	// The cache answers from what it read while the game lasts, and reads again after a match start or end.
 	lay.banks.put16(layout::base[1] + 0x10000 + cancel_field::first, 45);
-	check(spans.get(lay.banks, first, layout::base[1]).windows[0].first == 50, "kept within the game");
+	check(spans.get(lay.banks, first, layout::base[1], true).windows[0].first == 50, "kept within the game");
 	spans.clear();
-	check(spans.get(lay.banks, first, layout::base[1]).windows[0].first == 45, "read again after a match change");
+	check(spans.get(lay.banks, first, layout::base[1], true).windows[0].first == 45, "read again after a match change");
 	check(!spans.get(lay.banks, 0, layout::base[1]).readable && !spans.get(lay.banks, first, 0).readable, "no move or no moveset, no span");
 }
 
-PBD_TEST(PbdThrowBreakRule, OnlyAHeldPlayersEscapeWindowsReadAhead)
+PBD_TEST(PbdThrowBreakVersionTwo, OnlyAHeldPlayersEscapeWindowsReadAhead)
 {
 	move_span span;
 	span.readable = true;
@@ -324,68 +500,68 @@ PBD_TEST(PbdThrowBreakRule, OnlyAHeldPlayersEscapeWindowsReadAhead)
 	span.windows[2] = {10, 23, 0x3, false, true, false};
 	span.windows[3] = {43, 52, 0xf, false, false, true};
 	actor_view held{.human = true, .frame = 3, .move = 0x21401000, .moveset = 0x21000000, .move_moveset = 0x21400000, .gate_open = true};
-	check(escapes_at(held, span, false, false, 0).buttons == two && !escapes_at(held, span, false, false, 0).directions, "frame 3: the tackle's 2");
+	check(recording_v2::escapes_at(held, span, false, recording_v2::hold_status::held, 0).buttons == two && !recording_v2::escapes_at(held, span, false, recording_v2::hold_status::held, 0).directions, "frame 3: the tackle's 2");
 	held.frame = 5;
-	check(!escapes_at(held, span, false, false, 0).any(), "between windows nothing");
+	check(!recording_v2::escapes_at(held, span, false, recording_v2::hold_status::held, 0).any(), "between windows nothing");
 	held.frame = 18;
-	check(escapes_at(held, span, false, false, 0).buttons == both, "two windows at once");
+	check(recording_v2::escapes_at(held, span, false, recording_v2::hold_status::held, 0).buttons == both, "two windows at once");
 	held.frame = 45;
-	check(!escapes_at(held, span, false, false, 0).any() && escapes_at(held, span, true, false, 0).buttons == escape_buttons,
+	check(!recording_v2::escapes_at(held, span, false, recording_v2::hold_status::held, 0).any() && recording_v2::escapes_at(held, span, true, recording_v2::hold_status::held, 0).buttons == escape_buttons,
 		"a tech roll keeps the delay, unless the developer switch counts it");
 	actor_view own = held;
 	own.move_moveset = own.moveset;
 	own.frame = 3;
-	check(!escapes_at(own, span, false, false, 0).any(), "the fighter's own moves never move an input");
+	check(!recording_v2::escapes_at(own, span, false, recording_v2::hold_status::held, 0).any(), "the fighter's own moves never move an input");
 	own.frame = 12;
-	check(escapes_at(own, span, false, false, 0).buttons == both, "but a break window does, for a mirror match that may share one moveset");
+	check(recording_v2::escapes_at(own, span, false, recording_v2::hold_status::held, 0).buttons == both, "but a break window does, for a mirror match that may share one moveset");
 	actor_view computer = held;
 	computer.human = false;
 	computer.frame = 3;
-	check(!escapes_at(computer, span, false, false, 0).any(), "computer fighters never");
+	check(!recording_v2::escapes_at(computer, span, false, recording_v2::hold_status::held, 0).any(), "computer fighters never");
 	move_span chicken;
 	chicken.readable = true;
 	chicken.count = 1;
 	chicken.windows[0] = {1, 10, 0x5, true, false, false};
 	held.frame = 4;
-	check(escapes_at(held, chicken, false, false, 0).buttons == (one | three) && escapes_at(held, chicken, false, false, 0).directions,
+	check(recording_v2::escapes_at(held, chicken, false, recording_v2::hold_status::held, 0).buttons == (one | three) && recording_v2::escapes_at(held, chicken, false, recording_v2::hold_status::held, 0).directions,
 		"a chicken reads directions");
 	held.facing = 2;
-	check(!escapes_at(held, chicken, false, false, 0).directions, "a facing the step's table does not cover moves no direction");
-	check(!escapes_at(held, move_span{}, false, false, 0).any(), "an unreadable move moves nothing");
+	check(!recording_v2::escapes_at(held, chicken, false, recording_v2::hold_status::held, 0).directions, "a facing the step's table does not cover moves no direction");
+	check(!recording_v2::escapes_at(held, move_span{}, false, recording_v2::hold_status::held, 0).any(), "an unreadable move moves nothing");
 
 	// A press that arrives late misses where a window other than a sequence reads its button; a sequence counts it from the
 	// command history.
 	held.facing = 0;
 	held.frame = 18;
-	check(escapes_at(held, span, false, false, 0).timed == both, "the reversal's 1+2 and the break read their buttons now");
+	check(recording_v2::escapes_at(held, span, false, recording_v2::hold_status::held, 0).timed == both, "the reversal's 1+2 and the break read their buttons now");
 	move_span lock;
 	lock.readable = true;
 	lock.count = 2;
 	lock.windows[0] = {1, 60, 0x3, false, false, false, true};
 	lock.windows[1] = {50, 52, 0x4, false, false, false, false};
-	check(escapes_at(held, lock, false, false, 0).buttons == both && !escapes_at(held, lock, false, false, 0).timed, "a sequence alone");
+	check(recording_v2::escapes_at(held, lock, false, recording_v2::hold_status::held, 0).buttons == both && !recording_v2::escapes_at(held, lock, false, recording_v2::hold_status::held, 0).timed, "a sequence alone");
 	held.frame = 51;
-	check(escapes_at(held, lock, false, false, 0).timed == three, "beside a button window");
+	check(recording_v2::escapes_at(held, lock, false, recording_v2::hold_status::held, 0).timed == three, "beside a button window");
 	// While the hold can go on, all four buttons, but for the L frames before a landing option.
 	held.frame = 30;
-	check(escapes_at(held, span, false, true, 6).buttons == escape_buttons && !escapes_at(held, span, false, true, 6).timed &&
-			  escapes_at(held, span, false, true, 6).continuing && !escapes_at(held, span, false, false, 6).any(),
+	check(recording_v2::escapes_at(held, span, false, recording_v2::hold_status::continuing, 6).buttons == escape_buttons && !recording_v2::escapes_at(held, span, false, recording_v2::hold_status::continuing, 6).timed &&
+			  recording_v2::escapes_at(held, span, false, recording_v2::hold_status::continuing, 6).continuing && !recording_v2::escapes_at(held, span, false, recording_v2::hold_status::held, 6).any(),
 		"between windows, while the holder can start another pair");
 	held.frame = 18;
-	check(escapes_at(held, span, false, true, 6).continuing && !escapes_at(held, span, false, false, 6).continuing, "in a window too");
+	check(recording_v2::escapes_at(held, span, false, recording_v2::hold_status::continuing, 6).continuing && !recording_v2::escapes_at(held, span, false, recording_v2::hold_status::held, 6).continuing, "in a window too");
 	held.frame = 30;
 	held.frame = 36;
-	check(escapes_at(held, span, false, true, 6).buttons == escape_buttons && !escapes_at(held, span, false, true, 7).any() &&
-			  !escapes_at(held, span, false, true, 7).continuing,
+	check(recording_v2::escapes_at(held, span, false, recording_v2::hold_status::continuing, 6).buttons == escape_buttons && !recording_v2::escapes_at(held, span, false, recording_v2::hold_status::continuing, 7).any() &&
+			  !recording_v2::escapes_at(held, span, false, recording_v2::hold_status::continuing, 7).continuing,
 		"a press must not reach the landing option at 43 by its copy");
 	held.frame = 45;
-	check(escapes_at(held, span, true, true, 6).buttons == escape_buttons && !escapes_at(held, span, false, true, 6).any(),
+	check(recording_v2::escapes_at(held, span, true, recording_v2::hold_status::continuing, 6).buttons == escape_buttons && !recording_v2::escapes_at(held, span, false, recording_v2::hold_status::continuing, 6).any(),
 		"nor after it, unless the developer switch counts tech rolls");
 	own.frame = 30;
-	check(!escapes_at(own, span, false, true, 6).any(), "never in the fighter's own moves");
+	check(!recording_v2::escapes_at(own, span, false, recording_v2::hold_status::continuing, 6).any(), "never in the fighter's own moves");
 }
 
-PBD_TEST(PbdThrowBreakRule, AHoldContinuesWhileTheThrowerCanStartAPair)
+PBD_TEST(PbdThrowBreakVersionTwo, AHoldContinuesWhileTheThrowerCanStartAPair)
 {
 	// Side 0 held in the mount, which the thrower's pair gave it; side 1 the thrower, in the mount that started the pair,
 	// which can start another pair in frames 1..44.
@@ -405,11 +581,11 @@ PBD_TEST(PbdThrowBreakRule, AHoldContinuesWhileTheThrowerCanStartAPair)
 	span_cache spans;
 	const auto span_of = [&](u32 move, u32 moveset)
 	{
-		return spans.get(g, move, moveset);
+		return spans.get(g, move, moveset, true);
 	};
 	const auto continues = [&](u32 address = side_0)
 	{
-		return hold_continues(g, address, read_actor(g, address), span_of);
+		return recording_v2::hold_continues(g, address, *read_actor_checked(g, address), span_of);
 	};
 	check(span_of(w.lay.moves[1][9], layout::base[1]).follow_up == 44 && span_of(w.lay.moves[1][10], layout::base[1]).follow_up == 17,
 		"a pair's last frame, or the frame before its target commits");
@@ -442,7 +618,8 @@ PBD_TEST(PbdThrowBreakRule, AHoldContinuesWhileTheThrowerCanStartAPair)
 	m.put32(side_0 + actor_field::move_moveset, layout::base[0]);
 	check(!continues(), "a fighter in its own moves");
 	m.put32(side_0 + actor_field::move_moveset, layout::base[1]);
-	check(continues() && !continues(side_0 + 4), "no other address is a fighter");
+	const auto held = read_actor_checked(g, side_0);
+	check(held && continues() && !recording_v2::hold_continues(g, side_0 + 4, *held, span_of), "no other address is a fighter");
 	// Side 1 held by side 0 reads side 0's move.
 	check(!continues(side_1), "the thrower is not held");
 }
@@ -494,15 +671,158 @@ PBD_TEST(PbdThrowBreakRule, CalibrationGuardReactionsAreNotEscapeWindows)
 			for (u16 frame = 1; frame <= 30; ++frame)
 			{
 				g.state.put16(side_0 + actor_field::frame, frame);
-				check(!hold_continues(g, side_0, read_actor(g, side_0), span_of), "class 0x2400 is not the pair's 0x1f57 reaction");
-				const step_plan plan = at_word_load(g, side_0, 0, 100, {delay, delay}, row, false, span_of, no_source);
+				check(!recording_v2::hold_continues(g, side_0, *read_actor_checked(g, side_0), span_of), "class 0x2400 is not the pair's 0x1f57 reaction");
+				const step_plan plan = at_word_load(g, side_0, *read_actor_checked(g, side_0), 0, 100, {delay, delay}, row, false, span_of, no_source);
 				check(!plan.refusal && !plan.use.reads() && !plan.writes() && !plan.view, "ordinary guarding keeps its delayed input");
 			}
 		}
 	}
 }
 
-PBD_TEST(PbdThrowBreakRule, CalibrationTargetMovesHaveEscapeWindows)
+PBD_TEST(PbdThrowBreakRule, ReactionsWithCommandsKeepTheDelayExceptInOldRecordings)
+{
+	// A recovery that sets the guard, a group that also lends its direction to the fallback stance scan,
+	// and a hit reaction with a button command. The opponent's bank owns all three.
+	auto guard = on(0x0002, 0, -1, 1, 255);
+	guard.requirements = {{0x8073, 0x3029}};
+	guard.extra = 0x2400;
+	auto down = on(0x000e, 0, -1, 9, 255);
+	down.requirements = {{78, 0}};
+	down.extra = 0x0080;
+	moveset_def set;
+	set.groups = {{down}};
+	set.moves = {{1, {guard}}, {1, {group_jump(0)}}, {1, {on(0, 0x100f, -1, 1, 17)}}};
+	const layout lay = lay_out(set);
+	guest g;
+	g.banks = &lay.banks;
+	auto& m = g.state;
+	m.put32(side_0 + actor_field::moveset, layout::base[0]);
+	m.put32(side_0 + actor_field::move_moveset, layout::base[1]);
+	m.put32(side_0 + actor_field::life, 0x00910000);
+	m.put16(side_0 + actor_field::queued_class, reaction_class);
+	m.put16(side_1 + actor_field::move_class, pair_class);
+	m.put32(side_1 + actor_field::move_moveset, layout::base[1]);
+	span_cache cache;
+	bool old_rule = false;
+	const auto spans = [&](u32 move, u32 bank)
+	{
+		return cache.get(g, move, bank, old_rule);
+	};
+	for (u32 delay = 1; delay <= max_lookahead; ++delay)
+	{
+		using json = pbd::json::json_value;
+		const auto old = json::object({{"version", json::number(2)}, {"left", json::number(delay)}, {"right", json::number(0)}});
+		const auto recorded = read_record(&old);
+		check(recorded && record_json(*recorded).find("version")->text == "2");
+		session_state peer;
+		peer.configure_peer(setting::on, true, delay);
+		for (u32 index = 0; index < 3; ++index)
+		{
+			const bool button = index == 2;
+			const u16 stock = index == 1 ? held_mask(pad_back) : 0;
+			const u16 later = button ? two : held_mask(index ? pad_back : pad_back | pad_down);
+			m.put32(slot_of(0), stock);
+			m.put32(side_0 + actor_field::move, lay.moves[1][index]);
+			m.put16(side_0 + actor_field::move_class, index == 0 ? 0x0401 : index == 1 ? 0x0058 :
+																						 0x00dc);
+			m.put16(side_0 + actor_field::frame, index == 1 ? 54 : 11);
+			for (const bool legacy : {true, false})
+			{
+				std::array<port_record, 2> row{};
+				old_rule = legacy;
+				check(!take_recorded(row, nullptr, legacy ? *recorded : peer.recorded(), false));
+				row[0].previous_known = row[0].previous_gate_open = true;
+				row[0].previous_ahead = static_cast<u8>(delay);
+				row[0].previous_step = 99;
+				u32 reads = 0;
+				const auto words = [&](u16 port, u32 tick) -> std::optional<u16>
+				{
+					check(!port && (tick == 100 + delay || tick == 99 + delay));
+					++reads;
+					return tick == 100 + delay ? later : stock;
+				};
+				const auto plan = at_word_load(g, side_0, *read_actor_checked(g, side_0), 0, 100, {delay, 0}, row, false, spans, words);
+				const auto absent = [](u16, u32) -> std::optional<u16>
+				{
+					return std::nullopt;
+				};
+				const auto tail = at_word_load(g, side_0, *read_actor_checked(g, side_0), 0, 100, {delay, 0}, row, false, spans, absent);
+				if (legacy)
+				{
+					check(says(tail.refusal, "throw_break_source_missing"));
+					check(!plan.refusal && reads == 2 && plan.use.reads());
+					if (button)
+						check(plan.slot == two && plan.early == two);
+					else
+						check(plan.view == (index ? 0x00100001u : 0x00020002u), "held back instead of fresh back, or early down-back");
+				}
+				else
+					check(!reads && !plan.needed() && !plan.held_move && !tail.refusal, "an ordinary command must never borrow input from a later step");
+			}
+		}
+		check(record_json(peer.recorded()).find("version")->text == "3");
+	}
+}
+
+PBD_TEST(PbdThrowBreakRule, AHoldCanRestartOrContinueButCannotLendItsTimingToRecovery)
+{
+	// A paired reaction ends in a mount. The mount can restart or switch guards without another pair commit.
+	// A landing command and a return to stance are exits, even if a later reaction uses this bank again.
+	auto restart = on(0, 0x2003, 1, 1, 255);
+	restart.extra = 0x0401;
+	moveset_def set;
+	set.moves = {{1}, {1, {restart, on(0, 0x2001, 2, 1, 255), tech_roll(3, 60, 68)}}, {1, {on(0, 0x2002, 1, 1, 255)}},
+		{1, {on(0x0010, 0, -1, 1, 255)}}};
+	layout lay = lay_out(set);
+	const auto& moves = lay.moves[1];
+	const u32 end = read32(lay.banks, moves[0] + move_field::cancels);
+	lay.banks.put16(end + cancel_field::target, 1);
+	lay.banks.put32(end + cancel_field::extra, read32(lay.banks, end + 2 * cancel_field::bytes + cancel_field::extra));
+	guest g;
+	g.banks = &lay.banks;
+	auto& m = g.state;
+	m.put32(side_0 + actor_field::moveset, layout::base[0]);
+	m.put32(side_0 + actor_field::move_moveset, layout::base[1]);
+	m.put32(side_0 + actor_field::life, 0x00910000);
+	m.put16(side_0 + actor_field::frame, 5);
+	span_cache cache;
+	const auto spans = [&](u32 move, u32 bank)
+	{
+		return cache.get(g, move, bank);
+	};
+	const auto words = [](u16, u32) -> std::optional<u16>
+	{
+		return 0;
+	};
+	const auto step = [&](const port_record& before, u32 index, u16 entry, u32 tick)
+	{
+		m.put32(side_0 + actor_field::move, moves[index]);
+		m.put16(side_0 + actor_field::move_class, entry);
+		std::array<port_record, 2> row{};
+		carry(row[0], &before, tick);
+		const auto plan = at_word_load(g, side_0, *read_actor_checked(g, side_0), 0, tick, {3, 0}, row, false, spans, words);
+		check(!plan.refusal);
+		take_plan(row[0], plan);
+		note_step(row[0], *read_actor_checked(g, side_0), 0);
+		return row[0];
+	};
+	const auto given = step({}, 0, reaction_class, 50);
+	const auto mount = step(given, 1, 0x0080, 51);
+	check(!given.use.reads() && mount.held_move && !mount.use.reads(), "the list end led into the mount guard");
+	const auto again = step(mount, 1, 0x0401, 52);
+	check(again.held_move && !again.use.reads(), "a restart preserves the hold without advancing guard");
+	port_record pause;
+	carry(pause, &again, 53);
+	const auto shifted = step(pause, 2, 0x0080, 54);
+	check(shifted.held_move && !shifted.use.reads() && !step(shifted, 2, 0x0080, 55).use.reads(), "a switch of mount guard after a skipped step");
+	check(!step(given, 3, 0x0080, 51).use.reads(), "the old hold has no link to this move");
+	check(!step(mount, 3, 0x0090, 52).use.reads(), "a landing ends the hold");
+	check(!step(mount, 3, 0x0401, 52).use.reads(), "a crouch recovery and a hold restart have the same class");
+	check(!step(mount, 2, 0x00dc, 52).use.reads(), "a hit is not a switch of guard");
+	check(!step(step(mount, 3, 0x0058, 52), 2, 0x0080, 53).use.reads(), "no hold remains after a block");
+}
+
+PBD_TEST(PbdThrowBreakVersionTwo, CalibrationTargetMovesHaveEscapeWindows)
 {
 	// The intended targets: one fighter's follow-up hold (move 494) and another's hold with break and direction windows
 	// (move 1099). A wrong button in the follow-up hold restarts the same foreign move with class 0x0401; its windows still
@@ -513,21 +833,21 @@ PBD_TEST(PbdThrowBreakRule, CalibrationTargetMovesHaveEscapeWindows)
 		{1, {}, true}};
 	const layout lay = lay_out(set);
 	actor_view held{.human = true, .frame = 11, .move = lay.moves[1][0], .moveset = layout::base[0], .move_moveset = layout::base[1], .gate_open = true};
-	const move_span follow_up = span_of_move(lay.banks, held.move, held.move_moveset);
-	check(follow_up.readable && escapes_at(held, follow_up, false, false, 3).buttons == escape_buttons,
+	const move_span follow_up = recording_v2::span_of_move(lay.banks, held.move, held.move_moveset);
+	check(follow_up.readable && recording_v2::escapes_at(held, follow_up, false, recording_v2::hold_status::held, 3).buttons == escape_buttons,
 		"the follow-up hold reads the right and lockout buttons");
 	held.frame = 12;
-	check(!escapes_at(held, follow_up, false, false, 3).any(), "the follow-up hold's window closes after frame 11");
+	check(!recording_v2::escapes_at(held, follow_up, false, recording_v2::hold_status::held, 3).any(), "the follow-up hold's window closes after frame 11");
 	held.move = lay.moves[1][1];
-	const move_span break_hold = span_of_move(lay.banks, held.move, held.move_moveset);
-	check(break_hold.readable && escapes_at(held, break_hold, false, false, 3).buttons == both &&
-			  escapes_at(held, break_hold, false, false, 3).directions,
+	const move_span break_hold = recording_v2::span_of_move(lay.banks, held.move, held.move_moveset);
+	check(break_hold.readable && recording_v2::escapes_at(held, break_hold, false, recording_v2::hold_status::held, 3).buttons == both &&
+			  recording_v2::escapes_at(held, break_hold, false, recording_v2::hold_status::held, 3).directions,
 		"the second hold's break and direction windows are recognized");
 	held.frame = 30;
-	check(!escapes_at(held, break_hold, false, false, 3).buttons && escapes_at(held, break_hold, false, false, 3).directions,
+	check(!recording_v2::escapes_at(held, break_hold, false, recording_v2::hold_status::held, 3).buttons && recording_v2::escapes_at(held, break_hold, false, recording_v2::hold_status::held, 3).directions,
 		"the held-down window outlasts the break window");
 	held.frame = 31;
-	check(!escapes_at(held, break_hold, false, false, 3).any(), "ordinary directions after frame 30 keep their delay");
+	check(!recording_v2::escapes_at(held, break_hold, false, recording_v2::hold_status::held, 3).any(), "ordinary directions after frame 30 keep their delay");
 }
 
 PBD_TEST(PbdThrowBreakRule, APortReadsAheadByItsAppliedDelay)
@@ -540,7 +860,7 @@ PBD_TEST(PbdThrowBreakRule, APortReadsAheadByItsAppliedDelay)
 
 	std::array<port_record, 2> row{};
 	session_state peer;
-	peer.configure_peer(setting::on, setting::unset, true, std::nullopt);
+	peer.configure_peer(setting::on, true, std::nullopt);
 	check(peer.on && !peer.applied && peer.lookahead_of(row) == std::array<u32, 2>{0, 0},
 		"an automatic delay, or a fixed one below 4: 0 until input_delay_applied");
 	peer.apply_delay(2);
@@ -548,29 +868,26 @@ PBD_TEST(PbdThrowBreakRule, APortReadsAheadByItsAppliedDelay)
 	peer.apply_delay(1);
 	check(peer.lookahead_of(row) == std::array<u32, 2>{1, 1}, "a later application is followed, down as well");
 	session_state fixed;
-	fixed.configure_peer(setting::on, setting::unset, true, 4u);
+	fixed.configure_peer(setting::on, true, 4u);
 	check(fixed.applied && fixed.lookahead_of(row) == std::array<u32, 2>{4, 4}, "a delay fixed at configure applies at once");
 	session_state no_phase;
-	no_phase.configure_peer(setting::on, setting::unset, false, 4u);
+	no_phase.configure_peer(setting::on, false, 4u);
 	check(no_phase.lookahead_of(row) == std::array<u32, 2>{0, 0}, "without the phase delay and the entry sample, nothing");
 	session_state peer_default;
-	peer_default.configure_peer(setting::unset, setting::unset, true, 3u);
+	peer_default.configure_peer(setting::unset, true, 3u);
 	check(!peer_default.on && peer_default.lookahead_of(row) == std::array<u32, 2>{0, 0}, "a peer session runs it only when asked");
 	check(peer.on && !peer.tech_rolls && !peer_default.on, "asked for, it runs; tech rolls keep the delay");
 
 	session_state practice;
-	practice.configure_practice(setting::unset, setting::unset);
+	practice.configure_practice(setting::unset);
 	check(!practice.on && !practice.tech_rolls, "Practice runs it only when asked");
-	practice.configure_practice(setting::on, setting::unset);
-	session_state feel_test;
-	feel_test.configure_practice(setting::on, setting::on);
-	check(feel_test.on && feel_test.tech_rolls, "the developer switch for tech rolls");
+	practice.configure_practice(setting::on);
 	row[0].practice_delay = 3;
 	row[1].practice_delay = 3;
 	check(practice.lookahead_of(row) == std::array<u32, 2>{3, 0}, "Practice: the player's port by its delay, never the dummy's");
 	row[0].practice_delay = 0;
 	check(practice.lookahead_of(row) == std::array<u32, 2>{0, 0}, "a Practice word that did not wait");
-	practice.configure_practice(setting::off, setting::unset);
+	practice.configure_practice(setting::off);
 	row[0].practice_delay = 3;
 	check(practice.lookahead_of(row) == std::array<u32, 2>{0, 0}, "switched off");
 
@@ -584,25 +901,22 @@ PBD_TEST(PbdThrowBreakRule, AbsentSwitchKeepsTheRuleOff)
 	constexpr u32 basis = 0x811c9dc5;
 	for (const char* text : {static_cast<const char*>(nullptr), ""})
 	{
-		for (const setting tech : {setting::unset, setting::on})
+		for (u8 delay = 0; delay <= 6; ++delay)
 		{
-			for (u8 delay = 0; delay <= 6; ++delay)
-			{
-				std::array<port_record, 2> row{};
-				row[0].practice_delay = row[1].practice_delay = delay;
-				row[0].lookahead = row[1].lookahead = delay;
-				session_state peer;
-				peer.configure_peer(read_setting(text), tech, true, std::nullopt);
-				peer.apply_delay(delay);
-				check(!peer.on && peer.lookahead_of(row) == std::array<u32, 2>{},
-					"an absent switch leaves peer input at its ordinary delay, even with tech rolls requested");
-				check(!peer.recorded().any() && peer.options_digest(basis) == basis && !peer.match_changed(true),
-					"an absent switch adds no recording rule, digest change or match-start refusal");
-				session_state practice;
-				practice.configure_practice(read_setting(text), tech);
-				check(!practice.on && practice.lookahead_of(row) == std::array<u32, 2>{},
-					"an absent switch leaves Practice input at its ordinary delay, even with tech rolls requested");
-			}
+			std::array<port_record, 2> row{};
+			row[0].practice_delay = row[1].practice_delay = delay;
+			row[0].lookahead = row[1].lookahead = delay;
+			session_state peer;
+			peer.configure_peer(read_setting(text), true, std::nullopt);
+			peer.apply_delay(delay);
+			check(!peer.on && peer.lookahead_of(row) == std::array<u32, 2>{},
+				"an absent switch leaves peer input at its ordinary delay");
+			check(!peer.recorded().any() && peer.options_digest(basis) == basis && !peer.match_changed(true),
+				"an absent switch adds no recording rule, digest change or match-start refusal");
+			session_state practice;
+			practice.configure_practice(read_setting(text));
+			check(!practice.on && practice.lookahead_of(row) == std::array<u32, 2>{},
+				"an absent switch leaves Practice input at its ordinary delay");
 		}
 	}
 }
@@ -610,7 +924,7 @@ PBD_TEST(PbdThrowBreakRule, AbsentSwitchKeepsTheRuleOff)
 PBD_TEST(PbdThrowBreakRule, AMatchNeverStartsBeforeTheDelayIsApplied)
 {
 	session_state peer;
-	peer.configure_peer(setting::on, setting::unset, true, std::nullopt);
+	peer.configure_peer(setting::on, true, std::nullopt);
 	check(says(peer.match_changed(true), "throw_break_lookahead_unset"), "a match before the delay is applied");
 	check(!peer.match_changed(false), "leaving a match is no start");
 	peer.apply_delay(3);
@@ -621,28 +935,35 @@ PBD_TEST(PbdThrowBreakRule, AMatchNeverStartsBeforeTheDelayIsApplied)
 PBD_TEST(PbdThrowBreakRule, BothPcsMustPlayTheSameRule)
 {
 	session_state peer;
-	peer.configure_peer(setting::on, setting::unset, true, std::nullopt);
+	peer.configure_peer(setting::on, true, std::nullopt);
 	peer.apply_delay(3);
 	constexpr u32 basis = 0x811c9dc5u;
-	check(peer.options_digest(basis) == 0x1fd928f9u, "L is in the digest both peers compare");
+	check(peer.options_digest(basis) == 0xc30150feu, "version 3 at three frames on both sides");
+	// A legacy playback flag cannot add a landing rule to a live game's record or digest.
+	peer.tech_rolls = true;
+	check(peer.options_digest(basis) == 0xc30150feu && peer.recorded() == lookahead_setting{{3, 3}});
+	pbd::peer_announcements::session_digests current, legacy;
+	current.options.take(1, peer.options_digest(basis));
+	legacy.options.take(1, 0x1fd928f9u);
+	current.receive(legacy.message());
+	legacy.receive(current.message());
+	check(says(current.mismatch(), "session_options_mismatch") && says(legacy.mismatch(), "session_options_mismatch"),
+		"both peers refuse different rules even at the same delay");
 	u32 version_1 = basis;
 	for (const u32 byte : {0x54u, 0x42u, 3u, 3u})
 		version_1 = (version_1 ^ byte) * 0x01000193u;
 	check(peer.options_digest(basis) != version_1, "and the rule's version, so a build of the whole-word rule refuses at the start");
 	session_state other;
-	other.configure_peer(setting::on, setting::unset, true, 2u);
+	other.configure_peer(setting::on, true, 2u);
 	check(other.options_digest(basis) != peer.options_digest(basis), "another L hashes differently");
-	session_state rolls;
-	rolls.configure_peer(setting::on, setting::on, true, 3u);
-	check(rolls.options_digest(basis) == 0xcedb06c4u, "and so does the developer switch for tech rolls");
 	session_state off;
-	off.configure_peer(setting::off, setting::on, true, 3u);
+	off.configure_peer(setting::off, true, 3u);
 	session_state zero;
-	zero.configure_peer(setting::on, setting::on, true, 0u);
+	zero.configure_peer(setting::on, true, 0u);
 	check(off.options_digest(basis) == basis && zero.options_digest(basis) == basis && !off.match_changed(true),
 		"rule off and L = 0 play as stock and hash as stock");
 	session_state practice;
-	practice.configure_practice(setting::on, setting::unset);
+	practice.configure_practice(setting::on);
 	check(!practice.match_changed(true) && practice.options_digest(basis) == basis, "Practice has no other peer");
 }
 
@@ -666,7 +987,7 @@ PBD_TEST(PbdThrowBreakRule, AStepComparesWithTheLastStepThatRan)
 	first.stock = held_mask(two | pad_back);
 	first.ahead = 3;
 	first.use.mask = both;
-	first.in_hold = true;
+	first.held_move = 0x21401000;
 	first.escape.base = 10;
 	first.escape.early[1] = {0x03, 0, 0, 0};
 	note_step(first, {true, 0, 1, 0, 0, 0, false, 0}, one);
@@ -677,7 +998,7 @@ PBD_TEST(PbdThrowBreakRule, AStepComparesWithTheLastStepThatRan)
 			  second.previous_stock == held_mask(two | pad_back) && second.previous_ahead == 3 &&
 			  second.previous_read,
 		"the tick before, with its gate, held mask, Practice word, stock word, L and whether it read ahead");
-	check(second.in_hold && second.escape == first.escape && !settled(second), "the hold and the presses the rule tracks");
+	check(second.held_move == first.held_move && second.escape == first.escape && !settled(second), "the hold and the presses the rule tracks");
 	// Tick 11 does not step (a paused simulation); tick 12 still compares with tick 10.
 	carry(third, &second, 12);
 	check(third.previous_known && third.previous_step == 10 &&
@@ -691,7 +1012,7 @@ PBD_TEST(PbdThrowBreakRule, AStepComparesWithTheLastStepThatRan)
 	check(fourth.previous_step == 12 && fourth.previous_gate_open && fourth.previous_held == both && fourth.previous_stock == held_mask(forward) &&
 			  !fourth.previous_read && settled(fourth) && settled_after(third, 12),
 		"the newest step; with nothing tracked, settled");
-	check(fourth.in_hold, "the hold survives a skipped input step");
+	check(fourth.held_move == first.held_move, "the hold survives a skipped input step");
 
 	port_record record{};
 	record.practice_word = one;
@@ -705,7 +1026,7 @@ PBD_TEST(PbdThrowBreakRule, AStepComparesWithTheLastStepThatRan)
 PBD_TEST(PbdThrowBreakRule, TheLatchEntryFindsWhatTheWordLoadPlanned)
 {
 	moveset_def set;
-	set.moves = {{0, {on(0, 0x2, -1, 1, 10)}}, {1, {on(0, 0x3, -1, 1, 10)}}};
+	set.moves = {{0, {on(0, 0x2, -1, 1, 10)}}, {1, {break_cancel(break_class::both, 2, 1, 10, 1)}}};
 	const layout lay = lay_out(set);
 	guest g;
 	g.banks = &lay.banks;
@@ -716,6 +1037,7 @@ PBD_TEST(PbdThrowBreakRule, TheLatchEntryFindsWhatTheWordLoadPlanned)
 	m.put32(side_1 + actor_field::moveset, layout::base[0]);
 	m.put32(side_1 + actor_field::move_moveset, layout::base[1]);
 	m.put32(side_1 + actor_field::move, lay.moves[1][1]);
+	m.put16(side_1 + actor_field::move_class, reaction_class);
 	m.put16(side_1 + actor_field::frame, 5);
 	m.put32(side_1 + actor_field::life, 0x00910000);
 	std::array<port_record, 2> row{};
@@ -745,7 +1067,7 @@ PBD_TEST(PbdThrowBreakRule, TheLatchEntryFindsWhatTheWordLoadPlanned)
 	};
 	const auto plan_at = [&](u32 tick)
 	{
-		return at_word_load(g, side_1, 1, tick, ahead, row, false, span_of, held_at);
+		return at_word_load(g, side_1, *read_actor_checked(g, side_1), 1, tick, ahead, row, false, span_of, held_at);
 	};
 	// The step loads what the plan left, and the latch entry checks it.
 	const auto step_and_check = [&](const step_plan& p, std::optional<step_registers> registers = std::nullopt)
@@ -757,16 +1079,33 @@ PBD_TEST(PbdThrowBreakRule, TheLatchEntryFindsWhatTheWordLoadPlanned)
 			m.put32(side_1 + actor_field::previous_held, *p.previous_held);
 		const u16 held = static_cast<u16>(read32(g, slot_of(1)));
 		const step_registers loaded = registers.value_or(step_registers{held, static_cast<u16>(held & ~read32(g, side_1 + actor_field::previous_held))});
-		note_step(record, read_actor(g, side_1), loaded.held);
-		return check_latch_entry(g, side_1, 100, row, false, loaded, span_of);
+		note_step(record, *read_actor_checked(g, side_1), loaded.held);
+		return check_latch_entry(g, side_1, *read_actor_checked(g, side_1), record, loaded);
 	};
+
+	// Neither a missing direction in the stock slot nor an unknown previous word permits a substitution.
+	prepare(pad_back, 0, 0);
+	words = {{102, 0}, {103, one}};
+	for (const u32 missing : {slot_of(1), side_1 + actor_field::previous_held})
+	{
+		const auto read = [&](u32 at, auto& value)
+		{
+			return at != missing && g(at, value);
+		};
+		const auto failed = at_word_load(read, side_1, *read_actor_checked(read, side_1), 1, 100, ahead, row, false, span_of, held_at);
+		take_plan(record, failed);
+		check(!failed.actor && !failed.needed() && !record.loaded() && read32(g, slot_of(1)) == pad_back);
+	}
+	const auto intact = plan_at(100);
+	check(intact.actor == side_1 && intact.stock == pad_back && intact.slot == (pad_back | one));
+	check(!step_and_check(intact) && record.stock == pad_back);
 
 	// 2 pressed now (in the word 3 ticks ahead): it fires, and is noted for its copy at word 103.
 	words = {{102, held_mask(pad_down)}, {103, held_mask(two | pad_down)}};
 	const u16 stock = held_mask(start_button | forward);
 	prepare(stock, stock, stock);
 	step_plan plan = plan_at(100);
-	check(!plan.refusal && plan.port == 1 && plan.stock == stock && plan.in_hold && plan.early == two, "the press counts from the word ahead");
+	check(!plan.refusal && plan.port == 1 && plan.stock == stock && plan.held_move && plan.early == two, "the press counts from the word ahead");
 	check(plan.use.mask == both && plan.use.source == 103 && plan.use.word == two && plan.use.uses_previous && plan.use.previous_source == 102 &&
 			  plan.use.previous_word == 0,
 		"the step used buttons 1 and 2 of words 103 and 102, not their directions");
@@ -787,8 +1126,8 @@ PBD_TEST(PbdThrowBreakRule, TheLatchEntryFindsWhatTheWordLoadPlanned)
 		take_plan(record, moved);
 		m.put32(side_1 + actor_field::previous_held, held_mask(two));
 		const u16 held = static_cast<u16>(*moved.slot);
-		note_step(record, read_actor(g, side_1), held);
-		check(says(check_latch_entry(g, side_1, 100, row, false, {held, 0}, span_of), "throw_break_model_mismatch"),
+		note_step(record, *read_actor_checked(g, side_1), held);
+		check(says(check_latch_entry(g, side_1, *read_actor_checked(g, side_1), record, {held, 0}), "throw_break_model_mismatch"),
 			"+0x6c4 set by something else (input mode 0)");
 	}
 
@@ -806,10 +1145,11 @@ PBD_TEST(PbdThrowBreakRule, TheLatchEntryFindsWhatTheWordLoadPlanned)
 	// Outside every window the copy is masked all the same.
 	m.put32(side_1 + actor_field::move, lay.moves[0][0]);
 	m.put32(side_1 + actor_field::move_moveset, layout::base[0]);
+	m.put16(side_1 + actor_field::move_class, 0x80);
 	prepare(held_mask(two), 0, 0, used);
 	record.previous_step = 102;
 	plan = plan_at(103);
-	check(plan.masked == two && !plan.use.reads() && plan.previous_held == u32{two} && !plan.in_hold, "a copy reaching the fighter's own move");
+	check(plan.masked == two && !plan.use.reads() && plan.slot == u16{0} && !plan.held_move, "a copy reaching the fighter's own move");
 	// Another press, which did not fire ahead, fires as it arrives in the fighter's own move.
 	prepare(held_mask(two), 0, 0);
 	record.previous_step = 102;
@@ -818,6 +1158,7 @@ PBD_TEST(PbdThrowBreakRule, TheLatchEntryFindsWhatTheWordLoadPlanned)
 	// In a window it was made before the window opened: too early, it misses, held as A holds it and never fresh.
 	m.put32(side_1 + actor_field::move, lay.moves[1][1]);
 	m.put32(side_1 + actor_field::move_moveset, layout::base[1]);
+	m.put16(side_1 + actor_field::move_class, reaction_class);
 	prepare(held_mask(two), 0, 0);
 	record.previous_step = 102;
 	words = {{105, held_mask(two)}, {106, held_mask(two)}};
@@ -850,18 +1191,18 @@ PBD_TEST(PbdThrowBreakRule, TheLatchEntryFindsWhatTheWordLoadPlanned)
 	record.previous_ahead = 2;
 	check(!plan_at(100).use.reads() && !plan_at(100).refusal, "the first step with a new L tracks from there");
 	prepare(0, 0, 0);
-	check(!at_word_load(g, side_1, 0, 100, ahead, row, false, span_of, held_at).needed(), "another port's slot keeps stock timing");
-	check(!at_word_load(g, side_1, 0, 100, std::array<u32, 2>{0, 0}, row, false, span_of, held_at).refusal, "without L nothing is read");
-	check(!at_word_load(g, side_1, 1, 100, std::array<u32, 2>{3, 0}, row, false, span_of, held_at).use.reads(), "L of the other port");
+	check(!at_word_load(g, side_1, *read_actor_checked(g, side_1), 0, 100, ahead, row, false, span_of, held_at).needed(), "another port's slot keeps stock timing");
+	check(!at_word_load(g, side_1, *read_actor_checked(g, side_1), 0, 100, std::array<u32, 2>{0, 0}, row, false, span_of, held_at).refusal, "without L nothing is read");
+	check(!at_word_load(g, side_1, *read_actor_checked(g, side_1), 1, 100, std::array<u32, 2>{3, 0}, row, false, span_of, held_at).use.reads(), "L of the other port");
 
 	// A step the word load did not see.
 	prepare(0, 0, 0);
-	check(!check_latch_entry(g, side_1, 100, row, false, {0, 0}, span_of) && !record.use.reads() && record.escape.empty() && record.ahead == 0,
+	check(!check_latch_entry(g, side_1, *read_actor_checked(g, side_1), record, {0, 0}) && !record.use.reads() && record.escape.empty() && record.ahead == 0,
 		"a window step from another source keeps stock timing and starts a fresh history");
 	m.put32(side_1 + actor_field::move, lay.moves[0][0]);
 	m.put32(side_1 + actor_field::move_moveset, layout::base[0]);
 	prepare(held_mask(forward), 0, 0);
-	check(!check_latch_entry(g, side_1, 100, row, false, {held_mask(forward), 0}, span_of) && record.stock == held_mask(forward),
+	check(!check_latch_entry(g, side_1, *read_actor_checked(g, side_1), record, {held_mask(forward), 0}) && record.stock == held_mask(forward),
 		"a step that needed nothing still leaves its stock word for the next");
 }
 
@@ -899,8 +1240,8 @@ PBD_TEST(PbdThrowBreakRule, TheThrowersInputIsNeverReadAhead)
 		m.put32(slot_of(0), held_mask(frame % 2 ? two : 0));
 		row[0].previous_step = 99 + frame;
 		row[0].previous_stock = held_mask(frame % 2 ? 0 : two);
-		const step_plan plan = at_word_load(g, side_0, 0, 100 + frame, std::array<u32, 2>{6, 6}, row, false, span_of, held_at);
-		check(!plan.refusal && !plan.use.reads() && !plan.writes() && !plan.view && !plan.early && !plan.in_hold && plan.escape.empty(),
+		const step_plan plan = at_word_load(g, side_0, *read_actor_checked(g, side_0), 0, 100 + frame, std::array<u32, 2>{6, 6}, row, false, span_of, held_at);
+		check(!plan.refusal && !plan.use.reads() && !plan.writes() && !plan.view && !plan.early && !plan.held_move && plan.escape.empty(),
 			"the thrower's own moves are never moved");
 	}
 }
@@ -916,7 +1257,7 @@ PBD_TEST(PbdThrowBreakRule, LockstepWaitsForBothWordsAhead)
 	};
 	port_record before;
 	before.stepped = true;
-	before.in_hold = true;
+	before.held_move = 0x21401000;
 	check(!lookahead_arrived(before, 20, 3, arrived), "row 20 reads words 23 and 22; 22 has not arrived");
 	in.push_back(22);
 	check(lookahead_arrived(before, 20, 3, arrived), "both in");
@@ -934,6 +1275,48 @@ PBD_TEST(PbdThrowBreakRule, LockstepWaitsForBothWordsAhead)
 				  return false;
 			  }),
 		"L 0 waits for nothing");
+}
+
+PBD_TEST(PbdThrowBreakRule, OnlyFinalWordsSurviveUntilTheNextStepOfTheSameHistory)
+{
+	port_record last;
+	last.stepped = true;
+	last.ahead = 2;
+	for (u32 tick = 16; tick < 100; ++tick)
+	{
+		port_record row;
+		carry(row, &last, tick);
+		retain_comparison(row, tick, [&](u32 source) -> std::optional<u16>
+			{
+				check(source == 17 && tick >= 17 && tick <= 19);
+				return tick == 19 ? std::optional<u16>{one} : std::nullopt;
+			});
+		check(row.previous_comparison.has_value() == (tick >= 19));
+		last = row;
+	}
+	const auto arrived = [](u32 source)
+	{
+		return source == 102 || source == 103;
+	};
+	check(lookahead_arrived(last, 100, 2, arrived));
+	check(!lookahead_arrived(last, 100, 3, arrived));
+	lookahead_use use;
+	const auto next = read_word_ahead(use, escape_view{both}, last, 0, 100, 2,
+		[](u16, u32 source) -> std::optional<u16>
+		{
+			check(source == 102);
+			return both;
+		});
+	check(next && next->pressed == two && sources_usable(use, arrived));
+	last.stepped = true;
+	last.ahead = 3;
+	port_record changed;
+	carry(changed, &last, 101);
+	check(changed.previous_step == 100 && !changed.previous_comparison);
+	port_record reset;
+	last.stepped = false;
+	carry(reset, &last, 101, 101);
+	check(!reset.previous_known && !reset.previous_comparison);
 }
 
 PBD_TEST(PbdThrowBreakRule, OnlyTheInputAStepUsedIsCompared)
@@ -1065,15 +1448,15 @@ PBD_TEST(PbdThrowBreakRule, PlaybackFollowsTheRecordedRule)
 PBD_TEST(PbdThrowBreakRule, OnlyAnAppliedDelayIsRecorded)
 {
 	session_state peer;
-	peer.configure_peer(setting::on, setting::unset, true, std::nullopt);
+	peer.configure_peer(setting::on, true, std::nullopt);
 	check(peer.recorded() == lookahead_setting{}, "before the delay is applied nothing is recorded");
 	peer.apply_delay(4);
 	check(peer.recorded() == lookahead_setting{{4, 4}}, "the applied delay, both sides");
 	peer.apply_delay(0);
 	check(!peer.recorded().any(), "L 0 records as before the rule");
 	session_state off;
-	off.configure_peer(setting::off, setting::on, true, 3);
-	check(!off.recorded().any(), "the rule off records nothing, whatever the tech-roll switch");
+	off.configure_peer(setting::off, true, 3);
+	check(!off.recorded().any(), "the rule off records nothing");
 }
 
 PBD_TEST(PbdThrowBreakRule, AFixedDelayIsTheLookaheadOfBothSides)
@@ -1082,7 +1465,62 @@ PBD_TEST(PbdThrowBreakRule, AFixedDelayIsTheLookaheadOfBothSides)
 		for (const bool fixed_ahead : {false, true})
 		{
 			session_state state;
-			state.configure_peer(setting::on, setting::off, fixed_ahead, delay);
+			state.configure_peer(setting::on, fixed_ahead, delay);
 			check(state.peer_lookahead == std::array<u32, 2>{lookahead(true, fixed_ahead, delay), lookahead(true, fixed_ahead, delay)});
 		}
+}
+
+PBD_TEST(PbdThrowBreakRule, OrdinaryDirectionsAndButtonsNeverNeedAFutureWord)
+{
+	moveset_def set;
+	set.moves = {{0, {on(0, 0x2002, 2, 1, 255)}}, {1, {break_cancel(break_class::one, 2, 1, 15, 1), on(0xe, 0, 2, 1, 30)}}, {0}};
+	const world w(set);
+	const auto no_word = [](u16, u32) -> std::optional<u16>
+	{
+		return std::nullopt;
+	};
+	for (const bool shared : {false, true})
+		for (u32 delay = 1; delay <= max_lookahead; ++delay)
+			for (const u16 entry : std::initializer_list<u16>{0x58, 0x80, 0x5b, 0xdc, 0xde, 0xdf, 0x401, 0x1ad6})
+			{
+				auto c = base_of(w);
+				c.shared = shared;
+				auto f = start(c);
+				const bool own = entry == pair_class;
+				commit(c, f, own ? 0 : 1, 4, entry);
+				span_cache cache;
+				const auto spans = [&](u32 move, u32 bank)
+				{
+					return cache.get(f.g, move, bank);
+				};
+				std::array<port_record, 2> rows{};
+				auto& row = rows[0];
+				row.previous_known = row.previous_gate_open = true;
+				row.previous_ahead = static_cast<u8>(delay);
+				row.previous_step = 41;
+				for (const u16 old : numpad_table[0])
+					for (const u16 way : numpad_table[0])
+					{
+						row.previous_stock = held_mask(old);
+						f.g.state.put32(slot_of(0), held_mask(way | both | three));
+						// A different previous_held can be legitimate even with no press in flight.
+						f.g.state.put32(side_0 + actor_field::previous_held, held_mask(old | one));
+						const auto plan = at_word_load(f.g, side_0, *read_actor_checked(f.g, side_0), 0, 42, {delay, 0}, rows, true, spans, no_word);
+						check(!plan.needed() && !plan.held_move && plan.escape.empty(), "no writes or missing source on movement, block or hit");
+					}
+			}
+}
+
+PBD_TEST(PbdThrowBreakRule, ADelayedHeldButtonCannotRiseAgainAfterTheWindow)
+{
+	// In the last step of the window a button held at the ordinary delay is already up
+	// at the player's pad. Its return to the ordinary word must not create a new edge.
+	const world w = throw_world({{1, 4, 4, break_class::two}});
+	for (u32 delay = 2; delay <= max_lookahead; ++delay)
+	{
+		auto c = base_of(w, 30);
+		c.samples = timeline({{0, one, c.grab + 3}});
+		const auto result = run(online(c, delay, delay));
+		check(result.fired()[0] == 1 && !result.committed(2), "one held punch, no second rising edge");
+	}
 }

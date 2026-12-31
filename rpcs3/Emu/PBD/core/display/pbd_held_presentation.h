@@ -37,7 +37,8 @@ namespace pbd::held_presentation
 		std::atomic<bool> m_mixed{false};
 		std::atomic<std::uint64_t> m_swaps{0};
 		std::atomic<bool> m_parked{false};
-		std::atomic<bool> m_wait_vs{true};
+		std::atomic<bool> m_wait_vs{true}, m_watching{false};
+		std::atomic<bool> m_given{false};
 		const std::chrono::steady_clock::time_point m_origin = std::chrono::steady_clock::now();
 
 		std::uint64_t elapsed() const noexcept;
@@ -65,12 +66,32 @@ namespace pbd::held_presentation
 			return m_parked.load(std::memory_order_acquire);
 		}
 		bool can_show() const noexcept;
+		// Whether the game has been given what it was held for. A standby watcher's output is never held, so its bind says so.
+		bool given() const noexcept
+		{
+			return m_given.load(std::memory_order_acquire);
+		}
+		void give() noexcept
+		{
+			m_given.store(true, std::memory_order_release);
+		}
 		// The held game was given its replay or match; false when it is held for something else.
 		bool bound(purpose use = purpose::replay, bool wait_for_vs = true) noexcept;
 		// Fixed picks conceal the checkpoint select; a lobby with in-game picks must show it.
 		bool bound_match(bool fixed_picks) noexcept
 		{
 			return bound(purpose::match, fixed_picks);
+		}
+		bool bound_watch() noexcept
+		{
+			if (!bound(purpose::match, false))
+				return false;
+			m_watching.store(true, std::memory_order_release);
+			return true;
+		}
+		bool watching() const noexcept
+		{
+			return m_watching.load(std::memory_order_acquire);
 		}
 		void play(std::uint64_t boundary) noexcept;
 		// A presented picture; `image`: it came from the game and not from an overlay alone.
@@ -111,4 +132,7 @@ namespace pbd::held_presentation
 	};
 
 	lifecycle& output() noexcept;
+
+	// The launcher runs this game out of sight and has given it nothing yet: nobody is there to answer a window.
+	bool standing_by(const lifecycle& held) noexcept;
 } // namespace pbd::held_presentation

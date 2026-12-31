@@ -19,6 +19,11 @@ class EncodedTwice(unittest.TestCase):
             with self.subTest(text=ascii(text)):
                 self.assertEqual(checker.encoded_twice(text), [])
 
+    def test_added_double_plus_is_source_text(self):
+        bad = twice("\u00e9")
+        diff = f"+++ b/file.h\n@@ -0,0 +1,2 @@\n+++ {bad}\n+{bad}\n"
+        self.assertEqual(checker.findings(diff), [("file.h", 1, "\u00e9"), ("file.h", 2, "\u00e9")])
+
     def test_only_added_lines_are_read_and_numbered(self):
         bad = twice("—")
         diff = f"--- a/one.h\n+++ b/one.h\n@@ -4,1 +7,2 @@ void f()\n-{bad}\n+fine\n+// {bad}\n--- /dev/null\n+++ b/two.md\n@@ -0,0 +1 @@\n+{bad}\n"

@@ -1,5 +1,7 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-29.
 #include "stdafx.h"
 #include "swapchain.h"
+#include "../pbd_surface.h"
 #include "Emu/system_config.h"
 #include "Emu/PBD/platform/display/pbd_presentation_journal.h"
 #include "Emu/PBD/core/display/pbd_swapchain_rebuild.h"
@@ -90,24 +92,20 @@ namespace vk
 	// WSI implementation
 	void swapchain_WSI::init_swapchain_images(render_device& dev, u32 /*preferred_count*/)
 	{
-		u32 nb_swap_images = 0;
-		_vkGetSwapchainImagesKHR(dev, m_vk_swapchain, &nb_swap_images, nullptr);
-
-		if (!nb_swap_images) fmt::throw_exception("Driver returned 0 images for swapchain");
-
-		std::vector<VkImage> vk_images;
-		vk_images.resize(nb_swap_images);
-		_vkGetSwapchainImagesKHR(dev, m_vk_swapchain, &nb_swap_images, vk_images.data());
-
-		swapchain_images.resize(nb_swap_images);
-		for (u32 i = 0; i < nb_swap_images; ++i)
+		const auto vk_images = pbd::swapchain_rebuild::images<VkImage>([&](u32* count, VkImage* values)
+			{
+				m_last_create_result = _vkGetSwapchainImagesKHR(dev, m_vk_swapchain, count, values);
+				return m_last_create_result == VK_SUCCESS;
+			});
+		swapchain_images.resize(vk_images.size());
+		for (usz i = 0; i < vk_images.size(); ++i)
 		{
 			swapchain_images[i].value = vk_images[i];
 		}
 	}
 
-	swapchain_WSI::swapchain_WSI(vk::physical_device& gpu, u32 present_queue, u32 graphics_queue, u32 transfer_queue, VkFormat format, VkSurfaceKHR surface, VkColorSpaceKHR color_space, bool force_wm_reporting_off)
-		: WSI_swapchain_base(gpu, present_queue, graphics_queue, transfer_queue, format)
+	swapchain_WSI::swapchain_WSI(vk::physical_device& gpu, u32 present_queue, u32 graphics_queue, u32 transfer_queue, VkSurfaceKHR surface, bool force_wm_reporting_off)
+		: WSI_swapchain_base(gpu, present_queue, graphics_queue, transfer_queue)
 	{
 		_vkCreateSwapchainKHR = reinterpret_cast<PFN_vkCreateSwapchainKHR>(vkGetDeviceProcAddr(dev, "vkCreateSwapchainKHR"));
 		_vkDestroySwapchainKHR = reinterpret_cast<PFN_vkDestroySwapchainKHR>(vkGetDeviceProcAddr(dev, "vkDestroySwapchainKHR"));
@@ -116,7 +114,6 @@ namespace vk
 		_vkQueuePresentKHR = reinterpret_cast<PFN_vkQueuePresentKHR>(vkGetDeviceProcAddr(dev, "vkQueuePresentKHR"));
 
 		m_surface = surface;
-		m_color_space = color_space;
 
 		if (!force_wm_reporting_off)
 		{
@@ -168,17 +165,19 @@ namespace vk
 		return supported != VK_FALSE;
 	}
 
+	static bool surface_lost(VkResult result, VkResult& last)
+	{
+		return pbd::swapchain_rebuild::surface_lost(result, VK_ERROR_SURFACE_LOST_KHR, last, [](VkResult asked)
+			{
+				CHECK_RESULT(asked);
+			});
+	}
+
 	std::optional<std::pair<VkSurfaceCapabilitiesKHR, bool>> swapchain_WSI::init_surface_capabilities()
 	{
 		const auto lost = [this](VkResult asked)
 		{
-			if (asked != VK_ERROR_SURFACE_LOST_KHR)
-			{
-				CHECK_RESULT(asked);
-				return false;
-			}
-			m_last_create_result = asked;
-			return true;
+			return surface_lost(asked, m_last_create_result);
 		};
 #ifdef _WIN32
 		// PBD: the full-screen exclusive structures are valid only with VK_EXT_full_screen_exclusive enabled, which the device
@@ -268,11 +267,36 @@ namespace vk
 			m_height = surface_descriptors.currentExtent.height;
 		}
 
-		u32 nb_available_modes = 0;
-		CHECK_RESULT(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, m_surface, &nb_available_modes, nullptr));
+		const auto listed = [this](VkResult result)
+		{
+			if (result == VK_INCOMPLETE)
+			{
+				m_last_create_result = result;
+				return false;
+			}
+			return !surface_lost(result, m_last_create_result) && result == VK_SUCCESS;
+		};
+		const auto present_modes = pbd::surface::offered<VkPresentModeKHR>([&](u32* count, VkPresentModeKHR* modes)
+			{
+				return listed(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, m_surface, count, modes));
+			});
+		if (present_modes.empty())
+			return false;
 
-		std::vector<VkPresentModeKHR> present_modes(nb_available_modes);
-		CHECK_RESULT(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, m_surface, &nb_available_modes, present_modes.data()));
+		// PBD: asked for each swapchain, since a new surface or another monitor can offer other pairs.
+		const auto formats = pbd::surface::offered<VkSurfaceFormatKHR>([&](u32* count, VkSurfaceFormatKHR* pairs)
+			{
+				return listed(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, m_surface, count, pairs));
+			});
+		if (formats.empty())
+		{
+			rsx_log.error("Swapchain: The window surface offers no format");
+			return false;
+		}
+		// Prefer BGRA8_UNORM to avoid sRGB compression (RADV)
+		const auto surface_format = pbd::surface::choose_format(formats, VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}, VK_FORMAT_UNDEFINED);
+		m_surface_format = surface_format.format;
+		m_color_space = surface_format.colorSpace;
 
 		VkPresentModeKHR swapchain_present_mode = VK_PRESENT_MODE_FIFO_KHR;
 		std::vector<VkPresentModeKHR> preferred_modes;
@@ -424,8 +448,13 @@ namespace vk
 			return false;
 
 		m_vk_swapchain = made;
-		pbd::presentation::journal::get().swapchain(false, static_cast<s32>(swapchain_present_mode));
 		init_swapchain_images(dev);
+		if (swapchain_images.empty())
+		{
+			destroy(std::exchange(m_vk_swapchain, VK_NULL_HANDLE));
+			return false;
+		}
+		pbd::presentation::journal::get().swapchain(false, static_cast<s32>(swapchain_present_mode));
 		return true;
 	}
 

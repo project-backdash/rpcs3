@@ -36,7 +36,7 @@ namespace pbd::replay_native
 		versus = pbd::supported_game::versus_mode,
 		practice = pbd::supported_game::practice_mode
 	};
-	bool apply_handicap_options(ppu_thread& owner, u64 generation, u32 left_percent, u32 right_percent) noexcept;
+	bool apply_handicap_options(ppu_thread& owner, u64 generation, u32 left_percent, u32 right_percent, bool* write_started = nullptr) noexcept;
 	bool can_prepare_resources(ppu_thread& owner, u64 generation, const choices& selected, const char** refusal = nullptr,
 		resource_mode mode = resource_mode::versus) noexcept;
 	bool prepare_resources(ppu_thread& owner, u64 generation, const choices& selected, const char** refusal = nullptr,

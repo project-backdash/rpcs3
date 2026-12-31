@@ -49,6 +49,9 @@ namespace pbd::set_notices::layout
 	inline constexpr float controller_headline_y = 324.f, controller_line_y = 368.f;
 	// The connection line during a fight and the leave chord's line: bottom centre.
 	inline constexpr float net_y = 699.f, leave_y = 690.f;
+	// The way out of a wait has its own row: a game that stands still mid-fight keeps its connection line.
+	inline constexpr float wait_prompt_y = 662.f;
+	static_assert(wait_prompt_y + 15.f < net_y - 10.f);
 	// A NEW CHALLENGER: the title picture, the challenger's card, the rows, the pill under them.
 	inline constexpr float challenger_art_x = 226.5f, challenger_art_y = 150.f, challenger_art_w = 827.f, challenger_art_h = 112.f;
 	inline constexpr float challenger_caption_y = 307.f, challenger_name_y = 333.f, challenger_plate_top = 343.f;
@@ -90,11 +93,52 @@ namespace pbd::set_notices::layout
 			return right - left;
 		}
 	};
-	inline constexpr picture_layout wide_picture{0.f, 1280.f, life_plate_left, life_plate_right, life_plate_top, margin, right_edge, band_w,
-		band_top, hud_plate_top, hud_stake_edge, 1280.f - hud_stake_edge, hud_stake_top};
-	inline constexpr picture_layout standard_picture{160.f, 1120.f, 241.f, 1034.f, 121.f, 241.f, 1032.f, 267.f, 92.f, 116.f, 250.f, 1025.f, 184.f};
+	inline constexpr picture_layout wide_picture{
+		.left = 0.f,
+		.right = 1280.f,
+		.plate_left = life_plate_left,
+		.plate_right = life_plate_right,
+		.plate_top = life_plate_top,
+		.band_left = margin,
+		.band_right = right_edge,
+		.band_w = band_w,
+		.band_top = band_top,
+		.hud_plate_top = hud_plate_top,
+		.stake_left = hud_stake_edge,
+		.stake_right = 1280.f - hud_stake_edge,
+		.stake_top = hud_stake_top,
+	};
+	inline constexpr picture_layout standard_picture{
+		.left = 160.f,
+		.right = 1120.f,
+		.plate_left = 241.f,
+		.plate_right = 1034.f,
+		.plate_top = 121.f,
+		.band_left = 241.f,
+		.band_right = 1032.f,
+		.band_w = 267.f,
+		.band_top = 92.f,
+		.hud_plate_top = 116.f,
+		.stake_left = 250.f,
+		.stake_right = 1025.f,
+		.stake_top = 184.f,
+	};
 	// The arcade view's HUD is wider and higher up (arcade_hud, pbd_display_shape.h); each place moves with its element.
-	inline constexpr picture_layout arcade_picture{160.f, 1120.f, 174.f, 1110.f, 107.f, 170.f, 1108.f, 311.f, 78.f, 102.f, 183.f, 1101.f, 170.f};
+	inline constexpr picture_layout arcade_picture{
+		.left = 160.f,
+		.right = 1120.f,
+		.plate_left = 174.f,
+		.plate_right = 1110.f,
+		.plate_top = 107.f,
+		.band_left = 170.f,
+		.band_right = 1108.f,
+		.band_w = 311.f,
+		.band_top = 78.f,
+		.hud_plate_top = 102.f,
+		.stake_left = 183.f,
+		.stake_right = 1101.f,
+		.stake_top = 170.f,
+	};
 	constexpr const picture_layout& picture(display_shape::shape shown, display_shape::view view) noexcept
 	{
 		if (shown == display_shape::shape::wide)

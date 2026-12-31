@@ -20,6 +20,7 @@ namespace pbd::host_pace
 		return kept ? kept : current();
 	}
 
+	// Only the pacing owner may change the rate. Saving the player's rate and updating the live and published rates form one transition.
 	inline void run_at(replay_pacing::channel& pacing, u32 rate) noexcept
 	{
 		const u32 own = player(pacing);

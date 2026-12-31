@@ -1,5 +1,7 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "overlay_manager.h"
+#include "overlay_frame.h"
 #include "overlay_perf_metrics.h"
 #include "pbd/pbd_overlays.h"
 #include "Emu/RSX/RSXThread.h"
@@ -534,24 +536,25 @@ namespace rsx
 					}
 					case detail_level::medium:
 					{
-						m_ppus = idm::select<named_thread<ppu_thread>>([this](u32, named_thread<ppu_thread>& ppu)
+						u64 ppu_cycles = 0, spu_cycles = 0;
+						m_ppus = idm::select<named_thread<ppu_thread>>([&ppu_cycles](u32, named_thread<ppu_thread>& ppu)
 						{
-							m_ppu_cycles += thread_ctrl::get_cycles(ppu);
+							ppu_cycles += thread_ctrl::get_cycles(ppu);
 						});
 
-						m_spus = idm::select<named_thread<spu_thread>>([this](u32, named_thread<spu_thread>& spu)
+						m_spus = idm::select<named_thread<spu_thread>>([&spu_cycles](u32, named_thread<spu_thread>& spu)
 						{
-							m_spu_cycles += thread_ctrl::get_cycles(spu);
+							spu_cycles += thread_ctrl::get_cycles(spu);
 						});
 
-						m_rsx_cycles += rsx_thread.get_cycles();
+						const u64 rsx_cycles = rsx_thread.get_cycles();
 
-						m_total_cycles = std::max<u64>(1, m_ppu_cycles + m_spu_cycles + m_rsx_cycles);
+						const u64 total_cycles = std::max<u64>(1, ppu_cycles + spu_cycles + rsx_cycles);
 						m_cpu_usage    = static_cast<f32>(m_cpu_stats.get_usage());
 
-						m_ppu_usage = std::clamp(m_cpu_usage * m_ppu_cycles / m_total_cycles, 0.f, 100.f);
-						m_spu_usage = std::clamp(m_cpu_usage * m_spu_cycles / m_total_cycles, 0.f, 100.f);
-						m_rsx_usage = std::clamp(m_cpu_usage * m_rsx_cycles / m_total_cycles, 0.f, 100.f);
+						m_ppu_usage = std::clamp(m_cpu_usage * ppu_cycles / total_cycles, 0.f, 100.f);
+						m_spu_usage = std::clamp(m_cpu_usage * spu_cycles / total_cycles, 0.f, 100.f);
+						m_rsx_usage = std::clamp(m_cpu_usage * rsx_cycles / total_cycles, 0.f, 100.f);
 
 						[[fallthrough]];
 					}
@@ -828,8 +831,8 @@ namespace rsx
 			if (m_show_1p_avg && !valid_datapoints.empty())
 			{
 				// Sort datapoints (we are only interested in the lowest/highest 1%)
-				const usz i_1p = valid_datapoints.size() / 100;
-				const usz n_1p = i_1p + 1;
+				const usz n_1p = one_percent_count(valid_datapoints.size());
+				const usz i_1p = n_1p - 1;
 
 				if (m_1p_sort_high)
 					std::nth_element(valid_datapoints.begin(), valid_datapoints.begin() + i_1p, valid_datapoints.end(), std::greater<f32>());

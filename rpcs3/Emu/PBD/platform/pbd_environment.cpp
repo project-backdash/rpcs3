@@ -1,5 +1,7 @@
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+
 #include <algorithm>
 
 namespace pbd::env
@@ -22,8 +24,10 @@ namespace pbd::env
 	{
 		if (!store_wide(name, value))
 			return false;
-		configuration::capture();
-		return true;
+		return try_optional([]
+			{
+				configuration::capture();
+			});
 	}
 #endif
 
@@ -33,12 +37,15 @@ namespace pbd::env
 		return value ? std::optional(to_utf8(std::filesystem::path(value))) : std::nullopt;
 	}
 
+	static bool valid_entry(std::string_view name, std::string_view value)
+	{
+		return name.starts_with(detail::prefix) && name.size() < detail::key_capacity &&
+		       name.find('\0') == name.npos && name.find('=') == name.npos && value.find('\0') == value.npos;
+	}
+
 	// Changes the process environment only; the published snapshot stays as it is.
 	static bool store_utf8(std::string_view name, std::string_view value)
 	{
-		if (!name.starts_with(detail::prefix) || name.size() >= detail::key_capacity ||
-			name.find('\0') != std::string_view::npos || value.find('\0') != std::string_view::npos)
-			return false;
 #ifdef _WIN32
 		return store_wide(name, from_utf8(value).c_str());
 #else
@@ -49,7 +56,7 @@ namespace pbd::env
 
 	bool set_utf8(std::string_view name, std::string_view value)
 	{
-		if (!store_utf8(name, value))
+		if (!valid_entry(name, value) || !store_utf8(name, value))
 			return false;
 		configuration::capture();
 		return true;
@@ -57,6 +64,12 @@ namespace pbd::env
 
 	bool set_utf8(const std::map<std::string, std::string>& values)
 	{
+		if (!std::ranges::all_of(values, [](const auto& entry)
+				{
+					return valid_entry(entry.first, entry.second);
+				}))
+			return false;
+		// A later OS failure can still leave a prefix installed. Publish what the process actually has.
 		const bool stored = std::ranges::all_of(values, [](const auto& entry)
 			{
 				return store_utf8(entry.first, entry.second);

@@ -1,7 +1,7 @@
 # The set channel
 
-The launcher and a player's game run a set through a folder of small JSON files. `PBD_SET_CHANNEL` names the folder. The launcher says what the
-set is and what comes next. The game says what was played. The launcher belongs to another repository.
+`PBD_SET_CHANNEL` names the set folder. The launcher supplies the manifest and commands.
+The emulator publishes events. Network path commands use a separate series.
 
 | File | Writer | Meaning |
 | --- | --- | --- |
@@ -17,16 +17,17 @@ and in the [spectator channel](spectator-wire.md).
 ## Rules for every file
 
 - Serials count from 1, separately for commands and events. The emulator looks for the next command only, every 8 ms.
-- A file is written under another name and moved into place, so nobody reads half a file. A written file never changes.
+- Publish each numbered file by moving a complete temporary file into place. Never replace an existing serial.
 - A file is at most 262,144 bytes and 8,192 JSON values. A `game_started` event with a game-start capsule may hold 32,768 values.
 - A name that appears twice in one object refuses the file.
 - An identifier is 1 to 64 visible ASCII characters without spaces. Other text has no control characters. Lengths count bytes of UTF-8.
-- A command that cannot be read or breaks a rule ends the set: the event `contract_error` with the code `invalid_command`, then the end of the
-  session. While a game is still to be played to its result, it waits, and the set ends once that result is confirmed.
-- A `show_post_set` or `choice_rejected` that comes before the result is acknowledged and does nothing.
-- Fields marked "display only" are the exception. A wrong one counts as left out and is named once in the log.
-- An event that cannot be written is tried again for 60 seconds while the game plays on, the ones behind it waiting in order. After that, the
-  emulator writes no further ones and the session ends.
+- A missing or temporarily inaccessible command is retried. A malformed command can wait for the game's result
+  before the emulator reports `invalid_command` in `contract_error`.
+- Correctly addressed display and stream commands with unusable content can be skipped and acknowledged.
+  Invalid optional fields are ignored. The emulator logs the first group of bad fields separately for records and other display data.
+- The writer retries a blocked serial in order for as long as it lives. A final flush waits up to 250 ms.
+  A failed flush leaves the queue intact. Process exit loses any bytes still unwritten.
+  Spectator data can be replaced or dropped without stopping the fight.
 
 ## Manifest
 
@@ -85,31 +86,31 @@ Every command carries `schema`, `sessionId`, `setId`, `serial` and `type`.
 | `end_set` | Any time | `reason`: `completed`, `left`, `service_lost` or `result_disputed` |
 | `chat_overlay` | Any time | `visible`, `additions`: up to 20 messages |
 | `stream_status` | Any time | `status`: `active`, `paused_slow`, `suspended` or `ended`; optional `reason` |
-| `vs_cards` | Any time | `visible`; `left` and `right` with `language` and `region`; optional `mode` and `character` |
+| `vs_cards` | Any time | `visible`, optional `mode` and optional `character` inside each side |
 | `rank_stakes` | Any time | `left` and `right`, below |
 
 - `continue_game` may only come after the result of the last game. It names the next game and the score the last one made. After a draw it
   carries `"replay":"draw"` with the same number and score.
-- `stage` in `continue_game` may be the text `random` in a set with in-game picks: the stage countdown then starts at zero. Everything else that a
-  command repeats from the manifest must be unchanged, otherwise `changed_set_values`.
+- With in-game picks, a non-draw continuation can set `stage` to `random`. Invalid random requests give `bad_random_stage`.
+  Repeated member IDs, fighter picks, stage and checked rules must match the set (`changed_set_values`).
 - `next_set` gives the set another `nextSetId` and `matchId`. The players may get a new `rank`, `ranks`, `record` or `records`. A player without
   one keeps the old values, with the games of the finished set added to the record.
 - `allowedActions` has 1 to 8 different entries: `rematch_same`, `leave_seat`, `watch`, `leave_queue`, `join_battle`, and for the loser also
   `random_other` and `change_fighter`.
 - A chat message has `messageId`, and optionally `text` (up to 1,120 bytes) and `authorName` (up to 16 bytes). One that cannot be shown is left
-  out. The launcher also writes the time, `at`, which nothing reads.
+  out. The emulator ignores `at`.
 - `stream_status` stops or resumes `confirmed_inputs` only. It never touches the game.
-- `vs_cards`: `language` up to 16 bytes, `region` up to 32, `mode` `ranked` or `quick`, `character` 1 to 24 printable ASCII characters. The last
-  two are display only.
+- `vs_cards` accepts `ranked` or `quick` for `mode` and 1–24 printable ASCII bytes for `character`. It ignores language and region.
 
-The emulator answers a command with the event `command_applied` once its effect is there:
+The emulator reports `command_applied` as follows.
 
 | Command | Acknowledged |
 | --- | --- |
-| `continue_game`, `next_set` | When it is read. The next game then begins at once. |
-| `show_post_set`, `choice_rejected`, `end_set` | When the panel that names the same command number is on screen, see [launcher-menus.md](launcher-menus.md) |
+| `continue_game`, `next_set` | During application after the previous result is sealed and the command passes the set checks |
+| `show_post_set`, `choice_rejected` | With the matching visible [panel](launcher-menus.md). Before a result, acknowledged and skipped |
+| `end_set` | With the matching hidden `set_ended` panel |
 | `end_set` while the two games wait for each other | At once, because nothing can be drawn there. The session ends as `lobby_set_ended`. |
-| All others | When it is read |
+| Display and stream commands | After handling or skipping the command. An acknowledgment can be retried |
 
 While the game waits for the other player it still takes `chat_overlay`, `vs_cards`, `rank_stakes`, `stream_status` and `end_set`, in order.
 
@@ -128,8 +129,28 @@ While the game waits for the other player it still takes `chat_overlay`, `vs_car
 | `randomStage` | | true or false |
 | `repick` | | Optional, `left` or `right`: the loser picks a fighter again. Only with in-game picks, never after a draw. |
 
-A field that is missing, unknown or different refuses the command, and so does a `continue_game` with both `load` and `stage`:
-`bad_rematch_load`. A set that started without the select needs a `load` for every further game.
+A malformed `load` or a continuation with both `load` and `stage` gives `bad_rematch_load`.
+A valid record can still fail the check against the sealed game (`rematch_load_refused`).
+A direct start requires a load for every further game.
+
+## The states of a set
+
+The game's side of a set (`lobby_set::driver`) is in one of these states:
+
+| State | Left for | When |
+| --- | --- | --- |
+| Not begun | Before the fight | The set starts at its first boundary |
+| Before the fight | Fighting | `game_started` at the round intro. With `any_intro`, a character intro or an already running fight also qualifies |
+| Fighting | Game decided | The local game confirms the outcome and captures the rematch state (`game_result`) |
+| Game decided, set open | Before the fight | `continue_game`: the next game, or the replay of a draw |
+| Set decided | Before the fight | `next_set`: game 1 of another set |
+
+The fight can run while the start waits for output. The emulator holds a verified ending locally until
+both the result and its following event are on disk. The next game still requires the launcher's matching
+command. Neither a blocked serial nor a local seal establishes agreement between the players.
+A refusal during a fight can also wait for confirmed play to leave battle before reporting `contract_error`.
+
+Each game has its own [spectator stream](spectator-wire.md). Losing the stream leaves the match running.
 
 ## Events
 
@@ -139,21 +160,23 @@ Every event carries `schema`, `sessionId`, `setId`, `serial`, `at` (UTC, with mi
 | --- | --- | --- |
 | `game_preparing` | When a game may be watched from its select on | `gameNumber`, `cleanStart`, `start` |
 | `game_started` | At the first round | `gameNumber`, `stageId`, both character rows, `cleanStart`, `start`; optional `gameStartCapsule` |
-| `confirmed_inputs` | Every 15 frames | This player's inputs, see [spectator-wire.md](spectator-wire.md) |
-| `game_result` | When both games agree on the end | The picks, `winner`, `roundWins`, `finalFrame`, `rematchState`; optional `performance` |
+| `confirmed_inputs` | Up to 15 frames per event while streaming | This player's inputs, see [spectator-wire.md](spectator-wire.md) |
+| `game_result` | At the local result above | The picks, `winner`, `roundWins`, `finalFrame`, `rematchState`; optional `performance` |
 | `between_games_ready` | After a result that does not decide the set | `gameNumber` |
 | `set_ended` | After a result that decides the set | `winner`, `score`, `reason` `completed` |
 | `command_applied` | After each command | `commandSerial` |
 | `leave` | When this player gives up | `action` `leave_seat` with `cause`, or `peer_wait` |
-| `contract_error` | When the set cannot go on | `code`, and `detail` of up to 1,024 bytes |
+| `contract_error` | When the set cannot go on; for a refusal in a running fight, once that fight is left | `code`, and `detail` of up to 1,024 bytes |
 
 - The character rows are `leftCharacterRow` and `rightCharacterRow`. A fixed set reports the agreed ones; anything else the game did refuses the
   set. A set with in-game picks reports what the players took, and the result must repeat it.
 - A draw has `winner` null and `outcome` `draw`. Both fighters then have three rounds.
-- `leave_seat` is written only while the other game still sends: its last packet is less than a second old. A lost opponent never counts as
-  leaving. `cause` is
-  `start_select`, `stop_request` or `window_closed`.
+- For a watched peer, `leave_seat` requires a valid packet less than a second old and no observed peer end.
+  Unwatched peers skip this check. Causes are `start_select`, `stop_request` and `window_closed`.
 - `performance` (`pbd-fight-timing-1`) has `fightFrames` and `onTimeFrames`.
+- The record of the set's results can refuse what the game shows during a fight. The set then publishes no result, successor or
+  `leave`, but the fight is played to its end under rollback. `contract_error` is written, and the session ends as
+  `lobby_lifecycle_refused` when confirmed updates leave battle or the session ends earlier.
 - The names of all `contract_error` codes stand at the calls of `refuse` in `pbd_lobby_set_driver.h` and `.cpp` and under `emulator/`. Why a command
   could not be read, such as `changed_set_values`, is in the log only.
 - What the player chooses after a set goes through the menu files, not through an event.
@@ -166,15 +189,15 @@ Every event carries `schema`, `sessionId`, `setId`, `serial`, `at` (UTC, with mi
 | --- | --- | --- |
 | `win`, `loss` | `none`, `promote`, `demote` or `place` | What happens to the rank |
 | `winRank`, `lossRank` | 0 to 34 | The rank after it |
-| `placement` | `done` and `total` 1 to 10, optional | Sets played towards the first rank |
+| `placement` | Optional. `total` 1–10, `done` 0 through `total` | Sets played towards the first rank |
 | `record` | `wins`, `losses`, optional | As in the manifest |
 
 Each command replaces the last one. `next_set` clears it.
 
 With `PBD_RANK_SCREENS=1` the game shows its own promotion banners, life-bar marks and rank-up screen from these values:
 
-- Both players receive `rank_stakes` from their own launcher, at different times. Each game sends its values with every scene change
-  (`rank_stakes` in the [input message](native-network-recovery.md#packets)). A game uses them only when both sent the same.
+- At a scene barrier the peers exchange `rank_stakes` in the [input message](native-network-recovery.md#packets).
+  They use matching values only.
 - The values of a game are fixed when its `continue_game` is applied. The first game of a set has none.
 - They are recorded as `start.rankScreens` and in the replay as `capsule.rankScreens`: `stakeLeft` and `stakeRight` 0 to 2, `promoteLeft` and
   `promoteRight` -1 to 34. Watchers and replays show the same screens from them.
@@ -183,5 +206,6 @@ With `PBD_RANK_SCREENS=1` the game shows its own promotion banners, life-bar mar
 
 ## Tests
 
-`rpcs3/tests/pbd/`: `set_channel_test.cpp`, `set_records_test.cpp`, `set_command_test.cpp`, `lobby_set_driver_test.cpp`,
-`lobby_next_set_test.cpp`, `lobby_rank_screens_test.cpp`, `rematch_test.cpp` and `rematch_json_test.cpp`.
+Use the [native test commands](../../BUILDING.md#tests) with `--gtest_filter=PbdSetCommand.*:PbdLobbySetDriver.*`.
+[Command tests](../../rpcs3/tests/pbd/set_command_test.cpp) cover rejected input.
+[Driver tests](../../rpcs3/tests/pbd/lobby_set_driver_test.cpp) follow confirmed rounds and events.

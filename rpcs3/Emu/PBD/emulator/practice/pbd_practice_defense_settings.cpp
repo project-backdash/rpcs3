@@ -5,6 +5,8 @@
 #include "Emu/PBD/emulator/practice/pbd_dummy_move_runtime.h"
 #include "Emu/PBD/core/practice/pbd_practice_takes.h"
 
+#include <utility>
+
 namespace dummy_rows = pbd::practice::dummy_rows;
 namespace menu = pbd::practice::menu;
 
@@ -112,6 +114,7 @@ bool pbd::session_runtime::dummy_settings::clear_action_slot(u32 at)
 	slot.stop_chord_frames = 0;
 	slot.side.reset();
 	slot.frequency = 1;
+	offense.reaction.slot_emptied(at);
 	const bool playback = dummy.state == dummy_state::playing;
 	// A cleared slot that is playing ends its turn; the scheduler then picks among the slots still filled, and
 	// a take cut off in the middle (or in the lead-in before it) waits for the dummy to recover.
@@ -256,8 +259,11 @@ auto pbd::session_runtime::defense_page::trim_choices() -> choice_list
 
 void pbd::session_runtime::defense_page::choose_trim(u32 option)
 {
-	for (auto& slot : settings.dummy.slots)
-		slot.trim_neutral = option == 0;
+	auto& slots = settings.dummy.slots;
+	const bool trim = option == 0;
+	for (u32 i = 0; i < slots.size(); ++i)
+		if (std::exchange(slots[i].trim_neutral, trim) != trim)
+			settings.dummy.slot_changed(i);
 	settings.log_playback_settings(settings.dummy.slot_index);
 }
 

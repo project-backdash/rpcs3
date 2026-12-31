@@ -52,7 +52,7 @@ namespace pbd::clips
 		clip_saver(const clip_saver&) = delete;
 		clip_saver& operator=(const clip_saver&) = delete;
 
-		// False while two clips wait already.
+		// False while two clips wait already or once finish() has closed the queue.
 		bool add(job clip);
 		// What became of the next clip written, in order; nothing once every one was told.
 		std::optional<result> take();

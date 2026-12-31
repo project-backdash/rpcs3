@@ -5,6 +5,8 @@
 
 namespace rsx::overlays::pbd_ui::costume
 {
+	// Returns null for a missing or undecodable picture, including a cached failure.
+	const image_info* thumbnail(const pbd::costume_select::card& card);
 	// Makes the panel's gradients and packs its caption font, so the first open panel does not.
 	void prepare();
 	// The costume panel of the character select, and the prompts under it.

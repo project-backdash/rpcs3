@@ -70,15 +70,17 @@ auto pbd::session_runtime::practice_control_steps::read_requests(u16 pressed, bo
 	asked.start = practice.menu.start.update(start, (pressed & pad_bits::start) != 0, select,
 		practice.restart.modifier_held && practice.chord_select_held, can_open,
 		!practice.restart.reset_request && practice.native.pause_valid);
-	// Esc opened Settings over the fight: pause as START does. A request this boundary cannot act on is dropped, so the
-	// game never pauses after Settings closed.
-	asked.settings_opened = pbd::settings_menu::take_practice_pause() && pbd::settings_menu::shown() &&
+	// Esc opened Settings over the fight: pause as START does. While the pause cannot be read, or a Restart is pending, the
+	// request waits; it is dropped once Settings closes, so the game never pauses after that.
+	const bool can_pause = practice.native.pause_valid && !practice.restart.reset_request;
+	const bool settings_shown = pbd::settings_menu::shown();
+	asked.settings_opened = (can_pause || !settings_shown) && pbd::settings_menu::take_practice_pause() && settings_shown &&
 	                        practice.dummy.state != dummy_state::recording &&
 	                        practice.dummy.state != dummy_state::confirm &&
 	                        practice.dummy.state != dummy_state::ready;
-	// Return to Game in that menu's top level. Left waiting while the pause Esc asked for has not opened its menu yet,
-	// so a quick Esc then Return to Game still resumes; acted on below only for a pause menu Esc opened.
-	asked.settings_left = (!practice.pause.requested || practice.menu.open) && pbd::settings_menu::take_practice_resume();
+	// Discard a close with no Practice pause to answer. Otherwise leave it for the menu after the release gate.
+	if (!asked.settings_opened && !practice.menu.open && !practice.pause.requested)
+		pbd::settings_menu::take_practice_resume();
 	// A game pause that nothing in Practice opened, shows or is leaving is answered below as a START press would
 	// be: the game's pause menu is never left to the player.
 	asked.game_paused = practice.pause.takeover.update(!practice.restart.reset_request &&
@@ -192,7 +194,7 @@ void pbd::session_runtime::take_actions::stop_unreadable_dummy(u16 pad, session_
 	dummy.ignore_until_release = pad != 0;
 	dummy.mask_ui = pause_menu.menu.open || keep_take || dummy.ignore_until_release;
 	pause_menu.view.show_notice_until(was_recording ? "Recording stopped\tThe game's practice data can't be read" :
-											   "Playback stopped\tThe game's practice data can't be read",
+													  "Playback stopped\tThe game's practice data can't be read",
 		now + std::chrono::seconds(4));
 	dummy.log(practice_row("dummy_reader_stop", index)
 			.boolean("recording", was_recording)
@@ -238,10 +240,14 @@ bool pbd::session_runtime::practice_control_steps::release_practice_input(u16 pa
 
 // Without the game's pause state the menu cannot rely on the fight standing still: what is left of it is leaving, Settings
 // and the answer to a take. True when that state is unreadable, whatever was pressed.
-bool pbd::session_runtime::practice_control_steps::read_without_pause(u16 pressed)
+bool pbd::session_runtime::practice_control_steps::read_without_pause(u16& pressed)
 {
+	const u16 resume = practice.menu.open ? pad_bits::start | (practice.menu.rail_focus ? pad_bits::circle : 0) : 0;
+	const bool lasts = practice.native.unread.lasts(practice.native.pause_valid, pressed, resume);
 	if (practice.native.pause_valid)
 		return false;
+	if (!lasts)
+		return true;
 	if (practice.dummy.state == dummy_state::confirm)
 		take().answer_take_without_pause(pressed);
 	else if (practice.menu.open)
@@ -269,23 +275,25 @@ void pbd::session_runtime::take_actions::answer_take_without_pause(u16 pressed)
 	pause_menu.close_panel();
 }
 
-// Only navigation, Settings and Exit work; open lists and questions close, and leaving the menu (Circle on the rail, or
-// START) exits Practice.
+// Only navigation, Settings and an explicit Exit work; open lists and questions close. A press made at a question answers it.
 void pbd::session_runtime::practice_control_steps::navigate_without_pause(u16 pressed)
 {
+	const bool answered = practice.menu.dropdown_open || practice.menu.confirm != pbd::practice::confirm_kind::none;
+	const bool leaving = practice.menu.confirm == pbd::practice::confirm_kind::exit_practice &&
+	                     practice.menu.confirm_choice == pbd::practice::answer_yes && (pressed & pad_bits::cross);
 	practice.menu.dropdown_open = false;
 	practice.menu.confirm = pbd::practice::confirm_kind::none;
 	if (practice_memory)
 		practice_memory->set_editor.reset();
-	if (pressed & pad_bits::start)
+	if (leaving)
 		leave();
-	else if (practice.menu.rail_focus)
+	if (answered)
+		return;
+	if (practice.menu.rail_focus)
 	{
 		pbd::practice::column_focus focus{true, practice.menu.page, practice.menu.row};
 		const auto step = pbd::practice::rail_step(focus, pressed, category::count, practice.menu.page != category::move_list);
-		if (step == pbd::practice::rail_action::resume)
-			leave();
-		else if (step != pbd::practice::rail_action::none)
+		if (step != pbd::practice::rail_action::none)
 		{
 			practice.menu.page = focus.page;
 			practice.menu.row = focus.row;
@@ -315,7 +323,7 @@ void pbd::session_runtime::practice_control_steps::select_circle_chord(session_c
 		if (practice.offense_off && practice.dummy.state == dummy_state::playing)
 			practice.dummy.stop_playback(index, "chord", practice.chosen);
 		practice.view.show_notice_until(fmt::format("Dummy %s %s\t{select}+{circle} turns it %s", offense_reaction ? "reaction" : "movement",
-									   practice.offense_off ? "off" : "on", practice.offense_off ? "back on" : "off"),
+											practice.offense_off ? "off" : "on", practice.offense_off ? "back on" : "off"),
 			now + std::chrono::seconds(3));
 		practice.dummy.ignore_until_release = true;
 		practice.dummy.log(practice_row("dummy_offense_movement", index)

@@ -1,5 +1,7 @@
 #include "Emu/PBD/core/display/pbd_settings_signals.h"
 
+#include "Emu/PBD/core/input/pbd_controller_settings.h"
+
 #include <utility>
 
 namespace pbd::settings_menu
@@ -29,6 +31,30 @@ namespace pbd::settings_menu
 		return detail::shared.claim.load(std::memory_order_acquire);
 	}
 
+	void release_pad(pad_bits::word held) noexcept
+	{
+		detail::shared.closing.store(held, std::memory_order_release);
+		claim().store(false, std::memory_order_release);
+	}
+
+	pad_bits::word closing_buttons() noexcept
+	{
+		return detail::shared.closing.load(std::memory_order_acquire);
+	}
+
+	pad_bits::word legacy_pad_mask(bool menu_open) noexcept
+	{
+		// The controller backend already removed physical buttons before applying the player's layout.
+		const pad_bits::word mask = menu_open ? 0xffff : closing_buttons();
+		return mask && !controllers::settings::active().load(std::memory_order_acquire) ? mask : 0;
+	}
+
+	pad_bits::word still_down(pad_bits::word held) noexcept
+	{
+		// A fresh press cannot join the mask, even while another closing button is still down.
+		return static_cast<pad_bits::word>(detail::shared.closing.fetch_and(held, std::memory_order_acq_rel) & held);
+	}
+
 	bool blanks_port(bool claimed, bool practice, std::uint32_t port, bool dummy_playing) noexcept
 	{
 		return claimed && practice && (port == 0 || !dummy_playing);
@@ -56,7 +82,8 @@ namespace pbd::settings_menu
 
 	void request_top_open() noexcept
 	{
-		detail::shared.top_open_requested.store(true, std::memory_order_release);
+		if (!claimed())
+			detail::shared.top_open_requested.store(true, std::memory_order_release);
 	}
 
 	bool take_top_open_request() noexcept
@@ -71,25 +98,20 @@ namespace pbd::settings_menu
 		if (customize && pressed && !claimed())
 		{
 			detail::shared.claim.store(true, std::memory_order_release);
-			request_top_open();
+			detail::shared.top_open_requested.store(true, std::memory_order_release);
 		}
 	}
 
 	void request_controls_open(std::string device)
 	{
-		{
-			std::lock_guard lock(detail::shared.controls_mutex);
-			detail::shared.controls_device = std::move(device);
-		}
-		detail::shared.controls_open_requested.store(true, std::memory_order_release);
+		std::lock_guard lock(detail::shared.controls_mutex);
+		detail::shared.controls_device = std::move(device);
 	}
 
 	std::optional<std::string> take_controls_open_request()
 	{
-		if (!detail::shared.controls_open_requested.exchange(false, std::memory_order_acq_rel))
-			return std::nullopt;
 		std::lock_guard lock(detail::shared.controls_mutex);
-		return detail::shared.controls_device;
+		return std::exchange(detail::shared.controls_device, std::nullopt);
 	}
 
 	void request_practice_pause() noexcept

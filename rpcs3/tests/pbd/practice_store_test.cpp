@@ -1,15 +1,17 @@
 #include "pbd_test_directory.h"
+#include "release_on_exit.h"
 
 #include "Emu/PBD/core/practice/pbd_practice_store.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_memory.h"
-#include "practice_store_model.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <fstream>
 #include <future>
+#include <latch>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -20,13 +22,6 @@ namespace
 	using namespace pbd::practice_store;
 	using pbd::practice::movement::preset;
 
-	std::vector<u16> expand(const store_model::take& take)
-	{
-		std::vector<u16> words;
-		for (const auto& step : take.steps)
-			words.insert(words.end(), step.frames, step.word);
-		return words;
-	}
 	profile full_profile()
 	{
 		profile value;
@@ -58,6 +53,21 @@ namespace
 		return found;
 	}
 } // namespace
+
+PBD_TEST(PbdPracticeStore, PracticeFaultIsReadyAtExitInTheMenuChannel)
+{
+	const pbd::test::temporary_directory dir;
+	const auto file = dir.path / "practice-ended.json";
+	check(!commit_fault({}, "reset_failed") && !commit_fault(dir.path, "") && !std::filesystem::exists(file));
+	for (const std::string reason : {"stage_load_failed", "stage_load_partial", "reset_failed"})
+	{
+		check(commit_fault(dir.path, reason));
+		const auto text = pbd::json::read_text(file);
+		check(text.value && *text.value == "{\"schema\":\"pbd-practice-ended-1\",\"reason\":\"" + reason + "\"}\n");
+		check(!std::filesystem::exists(dir.path / "practice-ended.json.tmp"));
+	}
+	check(!commit_fault(file, "reset_failed"));
+}
 
 PBD_TEST(PbdPracticeStore, RecordedWordsReadBackAsWritten)
 {
@@ -239,6 +249,31 @@ PBD_TEST(PbdPracticeStore, AProfileValueOutOfRangeBecomesAnAllowedOne)
 	check(parse_profile(changed(text, "\"schema\":", "\"schema\":1,\"x\":")).error == "bad_schema");
 }
 
+PBD_TEST(PbdPracticeStore, ANewDummyCannotSaveDefaultsOverThePlayersOptions)
+{
+	memory store;
+	store.saved.options = game_options{10, 1, 0, 1, 1};
+	std::optional<game_options> live;
+	unsigned reads = 0;
+	const auto save = [&]
+	{
+		return store.options_to_save(2, [&] { ++reads; return live; });
+	};
+	store.applied_match = 1;
+	check(save() == store.saved.options && !reads);
+	store.applied_match = 2;
+	store.restore = 0;
+	check(save() == store.saved.options && !reads);
+	store.finish_restore(false);
+	check(save() == store.saved.options && reads == 1u);
+	live = game_options{0, 0, 0, 1, 0};
+	check(save() == store.saved.options && save() == store.saved.options);
+	(*live)[0] = 1;
+	check(save() == live);
+	(*live)[0] = 0;
+	check(save() == live, "the player chose the default again");
+}
+
 PBD_TEST(PbdPracticeStore, LiveOptionsStaySafeAcrossSelections)
 {
 	const game_options initial{10, 1, 0, 0, 1};
@@ -265,12 +300,15 @@ PBD_TEST(PbdPracticeStore, RecordingsReadBackAsWritten)
 	value.interval = 1;
 	for (u32 i = 0; i < slot_count; ++i)
 	{
-		const auto& take = store_model::takes[i];
+		// Synthetic takes: vary the neutral runs and alternate directions by slot.
 		auto& out = value.slots[i];
-		out.words = expand(take);
-		out.leading_neutral = take.leading;
-		out.trailing_neutral = take.trailing;
-		out.stop_chord = take.stop_chord;
+		out.leading_neutral = i + 1;
+		out.trailing_neutral = i % 3;
+		out.words.assign(out.leading_neutral, 0);
+		out.words.insert(out.words.end(), i + 2, i % 2 ? pbd::pad_bits::down : pbd::pad_bits::up);
+		out.words.push_back(0);
+		out.words.insert(out.words.end(), 2 * i + 1, pbd::pad_bits::left | pbd::pad_bits::cross);
+		out.words.insert(out.words.end(), out.trailing_neutral, 0);
 		out.frequency = i + 1;
 		out.name = "Take " + std::to_string(i + 1);
 	}
@@ -416,6 +454,37 @@ PBD_TEST(PbdPracticeStore, ASlotKeepsItsMovesBesideItsRecording)
 	check(rows.reaction == pbd::practice::contact_reaction{after_contact::action, 1}, "a slot with moves is not empty");
 }
 
+PBD_TEST(PbdPracticeStore, BusyFilesAreRetriedAndNeverMovedAsCorrupt)
+{
+	const pbd::test::temporary_directory dir;
+	const auto file = dir.path / "profile.json";
+	std::ofstream(file) << "saved";
+	const auto parse = [](const std::string& text)
+	{
+		return pbd::json::result<std::string>{text, {}};
+	};
+	for (const bool locked : {false, true})
+	{
+		unsigned reads = 0;
+		bool moved = false;
+		const auto result = load_file(file, parse, std::string{}, [&](const auto&)
+			{
+				return moved = true;
+			},
+			[&](const auto& path, auto limit)
+			{
+				if (++reads < 4 || locked)
+					return pbd::json::result<std::string>{{}, "read_failed"};
+				return pbd::json::read_text(path, limit);
+			});
+		check(reads == (locked ? 6u : 4u) && !moved);
+		if (locked)
+			check(result.state == load_state::left_in_place && result.error == "read_failed");
+		else
+			check(result.state == load_state::loaded && result.value == "saved");
+	}
+}
+
 PBD_TEST(PbdPracticeStore, FilesAreSetAsideWhenUnreadable)
 {
 	const pbd::test::temporary_directory dir;
@@ -505,34 +574,76 @@ PBD_TEST(PbdPracticeStore, AutosaveRetriesFailedSettingsAndThePreviousDummy)
 		"reopening restores both successful retries");
 }
 
+PBD_TEST(PbdPracticeStore, TheMoveHeartbeatDoesNotFlushPlayerSaves)
+{
+	using namespace pbd::practice_store;
+	unsigned saves = 0, messages = 0;
+	writer files([&](const std::filesystem::path&, const std::string&)
+		{
+			++saves;
+			return true;
+		});
+	const auto text = []
+	{
+		return "current";
+	};
+	check(files.submit("status.json", text, [&](const std::filesystem::path&, const std::string&)
+				   {
+					   ++messages;
+					   return true;
+				   })
+			.get());
+	check(files.submit("profile.json", text).get());
+	check(saves == 1 && messages == 1);
+}
+
+PBD_TEST(PbdPracticeStore, NativeOptionsNeverCommitUnsetAttackData)
+{
+	for (const unsigned attack : {0u, 1u, 2u})
+	{
+		std::array<std::uint32_t, 7> options{2, 1, 0, attack, 0, 19, 21};
+		auto expected = options;
+		expected[3] = attack ? attack : 1;
+		pbd::practice::prepare_game_options(options);
+		check(options == expected);
+	}
+}
+
+PBD_TEST(PbdPracticeStore, EmptyingOnlyTheSelectedSlotDisablesTheReaction)
+{
+	using namespace pbd::practice;
+	contact_reaction choice{after_contact::action, 3};
+	choice.slot_emptied(2);
+	check(choice.kind == after_contact::action && choice.slot == 3);
+	choice.slot_emptied(3);
+	check(choice == contact_reaction{});
+	choice = {after_contact::movement};
+	choice.slot_emptied(0);
+	check(choice.kind == after_contact::movement);
+}
+
 PBD_TEST(PbdPracticeStore, WriterKeepsTheLatestText)
 {
-	std::promise<void> started, release;
-	auto release_future = release.get_future().share();
-	std::mutex mutex;
+	std::latch started{1}, release{1};
 	std::vector<std::string> committed;
-	bool first = true;
 	{
 		writer files([&](const std::filesystem::path&, const std::string& text)
 			{
-				bool wait = false;
-				{
-					std::lock_guard lock(mutex);
-					committed.push_back(text);
-					wait = std::exchange(first, false);
-				}
-				if (wait)
-				{
-					started.set_value();
-					release_future.wait();
-				}
+				committed.push_back(text);
 				return text != "fail";
 			});
-		auto initial = files.submit("profile.json", []
+		pbd::test::release_on_exit unblock([&]
 			{
+				release.count_down();
+			});
+		// The writer owns the first job here, before either the text or its commit can fail to allocate.
+		auto initial = files.submit("profile.json", [&]
+			{
+				started.count_down();
+				release.wait();
 				return std::string("first");
 			});
-		started.get_future().wait();
+		started.wait();
 		// While the first write runs, three more texts for one file leave only the newest.
 		std::vector<std::future<bool>> updates;
 		for (const auto* text : {"second", "third", "fourth"})
@@ -544,7 +655,7 @@ PBD_TEST(PbdPracticeStore, WriterKeepsTheLatestText)
 			{
 				return std::string("fail");
 			});
-		release.set_value();
+		unblock.finish();
 		files.wait_idle();
 		check(initial.get() && !updates[0].get() && !updates[1].get() && updates[2].get() && !failed.get(),
 			"only committed texts succeed; superseded texts and failed commits report failure");
@@ -600,12 +711,20 @@ PBD_TEST(PbdPracticeStore, RecordingsAreFoundWhenTheirFolderCannotBeListed)
 	using std::filesystem::perms;
 	std::filesystem::permissions(folder, perms::owner_read, std::filesystem::perm_options::remove);
 #endif
+	std::error_code listing;
+	std::filesystem::directory_iterator(folder, listing);
+	const bool readable = std::ifstream(recordings_path(dir.path, 3), std::ios::binary).good();
 	const auto found = load_library(dir.path);
 #if defined(_WIN32)
 	check(icacls("/remove:d *S-1-1-0"));
 #else
 	std::filesystem::permissions(folder, perms::owner_read, std::filesystem::perm_options::add);
 #endif
+#ifdef GTEST_SKIP
+	if (!listing)
+		GTEST_SKIP() << "This account can still list the recordings folder";
+#endif
+	check(listing == std::errc::permission_denied && readable, "the folder must deny listing and allow reading a known file");
 	check(found.dummies.contains(3) && found.dummies.at(3) == saved);
 }
 

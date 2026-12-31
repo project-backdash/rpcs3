@@ -17,7 +17,7 @@ namespace pbd::practice::commands
 		{
 			const u32 model = word(actor + actor_field::model);
 			std::array<u8, 0x20> header{};
-			return model && model != ~0u && vm::try_access(model, header.data(), header.size(), false);
+			return model && model != ~0u && pbd::guest_memory::access(model, header.data(), header.size(), false);
 		}
 		pbd::practice::native::result sound(ppu_thread& ppu, u32 value, bindings calls)
 		{

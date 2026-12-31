@@ -22,9 +22,16 @@ namespace throw_fixture
 		std::optional<fighter> kept;
 	};
 
+	// A continuing watcher reaches the next battle from a select tick with no input step.
+	struct watch_start
+	{
+		u32 tick = 0;
+		std::array<port_record, 2> before{};
+	};
+
 	template <typename AtHand>
 	playback play_back(const scenario& c, const std::vector<std::array<u16, 2>>& words, const lookahead_rounds& rounds, AtHand&& at_hand,
-		const fighter* from = nullptr, u32 first = 0, u32 keep_at = ~0u, bool capture_proofs = false)
+		const fighter* from = nullptr, u32 first = 0, u32 keep_at = ~0u, bool capture_proofs = false, const watch_start* watch = nullptr)
 	{
 		playback out;
 		session_state state;
@@ -38,9 +45,12 @@ namespace throw_fixture
 			if (t == keep_at)
 				out.kept = f;
 			auto& row = out.rows[t];
-			const std::array<port_record, 2>* before = t > first ? &out.rows[t - 1] : nullptr;
+			const auto* before = t > first ? &out.rows[t - 1] : watch ? &watch->before :
+			                                                            nullptr;
+			// Rebase step indices to the current game after carrying the last select row.
+			const u32 index = !t && watch ? watch->tick : t;
 			for (u32 port = 0; port < 2; ++port)
-				carry(row[port], before ? &(*before)[port] : nullptr, t);
+				carry(row[port], before ? &(*before)[port] : nullptr, index, history_start(true, true, index, 0));
 			const lookahead_setting value = rounds.at(t);
 			if ((out.refusal = take_recorded(row, before, value, true)))
 				break;

@@ -55,6 +55,8 @@ namespace pbd::custom_catalogue
 		detail::installed.table_pointer.store(nullptr, std::memory_order_release);
 	}
 
+	// Readers keep the pointer until exit. Only install a table with static storage.
+	void install(const table&&) = delete;
 	inline void install(const table& value) noexcept
 	{
 		const table* empty = nullptr;

@@ -73,7 +73,7 @@ namespace
 // The replay keys of the focused game window (playback_keyboard) as one controller word.
 std::uint16_t pbd::replay_controls::keyboard_word() noexcept
 {
-	if (pbd::controllers::read_display().active || !focused())
+	if (pbd::controllers::display_active() || !focused())
 		return 0;
 	static const auto keys = []
 	{

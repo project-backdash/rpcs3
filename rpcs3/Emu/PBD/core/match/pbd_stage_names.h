@@ -8,7 +8,7 @@
 namespace pbd::stage_names
 {
 	// The game's number of each stage and its display name, in the order of the numbers. The launcher's stage-names-v1.json
-	// has the same names, so the game and the lobby show the same one: change both together.
+	// has the same names, so the game and the lobby show the same one: change both together. The asset test checks the versioned copy in tools/testdata.
 	inline constexpr std::array<std::pair<std::uint32_t, std::string_view>, 34> names{{
 		{0, "Dragon's Nest"},
 		{1, "Burning Temple"},

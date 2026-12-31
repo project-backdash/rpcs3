@@ -4,20 +4,19 @@ This page lists names and magics that other files or programs compare byte for b
 the launcher. A new spelling in the source does not change a file that is already on a disk. So these stay as they are, also the ones with an older
 project name in them. New names use `pbd` or `PBD`.
 
-Paths that start with `core/` or `emulator/` are under `rpcs3/Emu/PBD/`. The launcher, its set-up scripts and the test scripts belong to other
-repositories.
+Paths starting with `core/` or `emulator/` are under `rpcs3/Emu/PBD/`.
 
 ## Input files
 
-| Header | Read by | Written by |
-|---|---|---|
-| `DR2026-PAD-TAPE 1` | `core/input/pbd_input_script.h` | Ready files of the launcher's package, and test scripts |
-| `DR2026-LIVE-CMD 1` | `core/input/pbd_input_command_parser.h`, used by `emulator/input/pbd_input_live.h` | The set-up scripts |
-| `DR2026_UPDATE_TAPE 1` | `core/rollback/pbd_update_script.cpp` | The launcher for a set, Practice and spectating, and test scripts |
-| `pbd-tape-1` | `core/input/pbd_input_script_format.h` | Test scripts only |
-| `DR2026_SESSION_REPLAY 1` | The same reader: an older name of `pbd-tape-1` | Older test scripts only |
+| Header | Read by |
+|---|---|
+| `DR2026-PAD-TAPE 1` | `core/input/pbd_input_script.h` |
+| `DR2026-LIVE-CMD 1` | `core/input/pbd_input_command_parser.h`, used by `emulator/input/pbd_input_live.h` |
+| `DR2026_UPDATE_TAPE 1` | `core/rollback/pbd_update_script.cpp` |
+| `pbd-tape-1` | `core/input/pbd_input_script_format.h` |
+| `DR2026_SESSION_REPLAY 1` | The same reader: an older name of `pbd-tape-1` |
 
-Each is a text file that begins with its header line. `#` starts a comment.
+The header is the first required record. `#` starts a comment. The live command and session readers allow comments before the header.
 
 | File | Rows | Limits |
 |---|---|---|
@@ -40,7 +39,7 @@ Each is a text file that begins with its header line. `#` starts a comment.
 | `PBD-END!` | End of the session | 1 |
 | `PBD-AUTH` | The signed form around either one | 1 |
 
-The first two are in `core/peer/pbd_peer_message.h`, the third in `core/peer/pbd_peer_auth.h`. No other spelling is accepted.
+The first two are in `core/peer/pbd_peer_message.h`, the third in `core/peer/pbd_peer_auth.cpp`. No other spelling is accepted.
 [Network recovery](design/native-network-recovery.md#packets) has their fields.
 
 ## Replay schemas
@@ -67,8 +66,8 @@ The recorder and the readers of whole games use these:
 | `pbd-round-start-capsule-draft-1`, `-draft-2` | The start of a later round |
 | `dr-native-keyread-clock-draft-1` | `carryOver.nativeInputContext`: the clock of the key reads, never copied into the game |
 
-[Game starts](design/game-start-capsule.md) and [rounds](design/replay-round-capsules.md) list their fields. "draft" in a stored name says nothing
-about its use: these files play. [Custom costumes](custom-costume-compatibility.md) has the rules for recorded looks.
+[Game starts](design/game-start-capsule.md) and [rounds](design/replay-round-capsules.md) list their fields.
+See [custom costumes](custom-costume-compatibility.md) for recorded looks.
 
 ## Memory and mismatch files
 
@@ -76,10 +75,10 @@ about its use: these files play. [Custom costumes](custom-costume-compatibility.
 |---|---|---|---|
 | `DRMD001` and a NUL | A snapshot of guest memory | `core/game/pbd_memory_dump.h` | `emulator/game/pbd_memory_dump_native.h`, `pbd_anchor_dump.cpp` |
 | `PBDCC001` | What each costume may wear | `core/customs/pbd_catalogue_builder.h` | `core/customs/pbd_custom_catalogue_format.h` |
-| `DRTWS001` | The pages of a checkpoint, when they are not the fixed ones of a set | A ready file of the launcher's package for Practice, and test scripts | `emulator/rollback/pbd_checkpoint_setup.cpp` |
-| `DRTPB001` | The copied pages and the registers of the owner thread | `emulator/rollback/pbd_diagnostic_session.cpp` | Test scripts only |
+| `DRTWS001` | The pages of a checkpoint, when they are not the fixed ones of a set | Practice page map | `emulator/rollback/pbd_checkpoint_setup.cpp` |
+| `DRTPB001` | The copied pages and the registers of the owner thread | `emulator/diagnostics/pbd_diagnostic_session.cpp` | Diagnostic tools |
 | `DRMM0002` | The last ticks before a mismatch | `core/session/pbd_mismatch_bundle.h` | The launcher's problem reports |
-| `DRMM0001` | The same without the observation. Older emulators wrote it | Nothing here | The launcher's problem reports |
+| `DRMM0001` | The same without the observation | Nothing here | The launcher's problem reports |
 
 Numbers are little-endian, except in the costume file.
 

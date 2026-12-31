@@ -4,14 +4,14 @@
 
 namespace pbd::replay
 {
-	bool journal::sync() const noexcept
+	bool journal::output::sync() const noexcept
 	{
 		if (!file || std::fflush(file.get()) != 0)
 			return false;
 		return pbd::file_host::sync(file.get());
 	}
 
-	const char* journal::write(const operation& value)
+	const char* journal::output::write(const operation& value)
 	{
 		if (value.type == kind::open)
 		{
@@ -36,8 +36,24 @@ namespace pbd::replay
 		return nullptr;
 	}
 
-	void journal::run(std::uint64_t serial, const operation& value) noexcept
+	void journal::output::report_failure(std::uint32_t number, const char* reason) const noexcept
 	{
+		try
+		{
+			if (report)
+				report(number, reason);
+		}
+		catch (...)
+		{
+			// The journal retains its own failure even if the log cannot accept it.
+		}
+	}
+
+	void journal::output::run(std::uint64_t serial, const operation& value) noexcept
+	{
+		// An earlier failure closed this file. Its queued suffix cannot replace the original error.
+		if (value.type != kind::open && !file)
+			return;
 		const char* error = nullptr;
 		try
 		{
@@ -52,13 +68,17 @@ namespace pbd::replay
 		file.reset();
 		failure.store(error, std::memory_order_relaxed);
 		failed_at.store(serial, std::memory_order_release);
+		report_failure(value.game, error);
 	}
 
 	bool journal::submit(operation value)
 	{
+		value.game = game;
 		const auto next = sequence.load(std::memory_order_relaxed) + 1;
-		if (!writer || !writer->submit(next, std::move(value)))
+		if (!sink || !sink->writer.submit(next, std::move(value)))
 		{
+			if (sink && !refused)
+				sink->report_failure(game, "replay_journal_queue_full");
 			refused = true;
 			return false;
 		}
@@ -66,32 +86,44 @@ namespace pbd::replay
 		return true;
 	}
 
-	void journal::start()
+	journal::output::output(std::function<void(std::uint32_t, const char*)> on_failure)
+		: report(std::move(on_failure)), writer([this](std::uint64_t serial, const operation& value)
+											 {
+												 run(serial, value);
+												 return pbd::numbered_files::publication_result{true, false, nullptr};
+											 },
+											 pbd::numbered_files::until_stop, false)
 	{
-		writer = std::make_unique<pbd::numbered_files::background_writer<256, operation>>([this](std::uint64_t serial, const operation& value)
+	}
+
+	void journal::start(std::function<void(std::uint32_t, const char*)> on_failure)
+	{
+		auto next = std::make_shared<output>(std::move(on_failure));
+		sink = next->writer.start_owned(next, [](output& done)
 			{
-				run(serial, value);
-				return pbd::numbered_files::publication_result{true, false, nullptr};
+				done.file.reset();
 			});
 	}
 
 	const char* journal::error() const noexcept
 	{
-		if (!writer)
+		if (!sink)
 			return "replay_journal_not_started";
 		if (refused)
 			return "replay_journal_queue_full";
-		return failed_at.load(std::memory_order_acquire) >= opened_at ? failure.load(std::memory_order_relaxed) : nullptr;
+		return sink->failed_at.load(std::memory_order_acquire) >= opened_at ? sink->failure.load(std::memory_order_relaxed) : nullptr;
 	}
 
-	bool journal::open(const std::filesystem::path& path)
+	bool journal::open(const std::filesystem::path& path, std::uint32_t number)
 	{
 		if (opened)
 			return false;
+		game = number;
 		refused = false;
 		opened_at = sequence.load(std::memory_order_relaxed) + 1;
-		opened = submit({kind::open, path, {}});
-		return opened;
+		const bool submitted = submit({kind::open, path, {}});
+		opened = submitted;
+		return submitted;
 	}
 
 	bool journal::close()

@@ -158,6 +158,8 @@ u32 pbd::session_runtime::menu_cursor::pointer_context() const
 		return pointer_set_editor + memory->set_editor->group;
 	if (menu.dropdown_open)
 		return (menu.dropdown_sub ? pointer_sub_dropdown : pointer_dropdown) + menu.page;
+	if (frequency_row())
+		return menu.page | ((*focused_slot() + 1) << 16);
 	return menu.page;
 }
 
@@ -204,18 +206,41 @@ std::optional<replay_control_result> pbd::session_runtime::game_call_runner::run
 {
 	const auto owner = pbd::practice::native::inspect(owned);
 	guest_called = play_sounds(owner);
-	if (!native.request || !menu.calls.sounds.empty() || !owner.pause_acknowledged ||
-		!pbd::practice::native::boundary_ready(ppu))
+	if (!native.request)
+		return std::nullopt;
+	// A resume START waits for this queue to drain. Use the silent restore's boundary budget for menu calls too.
+	const bool expired = !owned || native.request->generation != owner.generation ||
+	                     menu.calls.index - native.request->boundary > practice_store::restore_limit;
+	if (!expired && (!menu.calls.sounds.empty() || !owner.pause_acknowledged || !pbd::practice::native::boundary_ready(ppu)))
 		return std::nullopt;
 	// The request is taken off before the game's code is entered: a call that fails is reported and never repeated.
-	const auto command = *native.request;
+	auto command = *native.request;
 	native.request.reset();
-	guest_called = true;
 	const bool silent = command.kind == pbd::practice::native::operation::option_restore && menu.memory && menu.memory->restore_queued;
+	if (expired)
+	{
+		menu.calls.dummy.log(practice_row("practice_native_expired", menu.calls.index).integer("queued", command.boundary).line());
+		return outcome(command, {}, silent);
+	}
+	command.dispatch_at(menu.calls.index);
+	guest_called = true;
 	// A sound just played may have moved the game, so the request gets a reading of its own.
 	const auto result = pbd::practice::native::execute(ppu, command, pbd::practice::native::inspect(owner.owned), native.load);
 	if (silent)
 		menu.memory->restore_accepted = result.accepted;
+	using pbd::practice::native::operation;
+	if (result.accepted && command.kind == operation::option_restore)
+	{
+		native.route.action_committed(pbd::practice::unpack_game_options(command.value).front());
+		if (!silent)
+			reactions.options_restored();
+	}
+	else if (result.accepted && command.kind == operation::option_commit)
+	{
+		reactions.option_accepted(command);
+		if (command.choice == pbd::practice::native::option::action)
+			native.route.action_committed(command.value);
+	}
 	menu.calls.dummy.log(practice_row("practice_native_call", menu.calls.index)
 			.integer("operation", static_cast<u32>(command.kind))
 			.integer("entry", result.entry)
@@ -231,6 +256,8 @@ std::optional<replay_control_result> pbd::session_runtime::game_call_runner::run
 // cannot be called yet, and is dropped once the menu it belongs to is gone.
 bool pbd::session_runtime::game_call_runner::play_sounds(const pbd::practice::native::owner_view& owner)
 {
+	while (!menu.calls.sounds.empty() && menu.calls.index - menu.calls.sounds.front().boundary > practice_store::restore_limit)
+		menu.calls.sounds.pop_front();
 	if (menu.calls.sounds.empty())
 		return false;
 	const bool menu_gone = !owner.practice || !owner.owned || menu.calls.sounds.front().generation != owner.generation;
@@ -278,7 +305,6 @@ std::optional<replay_control_result> pbd::session_runtime::game_call_runner::out
 		{
 			pbd_session_log.error("Practice stage load stopped after a partial resource request.");
 			menu.close_panel();
-			close_practice_game();
 			return replay_control_result::stopped;
 		}
 	}
@@ -297,8 +323,7 @@ std::optional<replay_control_result> pbd::session_runtime::game_call_runner::out
 	{
 		if (menu.memory)
 			menu.memory->options_chosen();
-		menu.calls.sounds.push_back(pbd::practice::native::request{pbd::practice::native::operation::sound,
-			pbd::practice::native::option::action, static_cast<u32>(pbd::practice::native::sound::confirm), command.generation});
+		menu.calls.queue_sound(pbd::practice::native::sound::confirm);
 		if (command.kind == pbd::practice::native::operation::option_restore)
 		{
 			menu.view.show_notice("Defaults restored", std::chrono::seconds(3));

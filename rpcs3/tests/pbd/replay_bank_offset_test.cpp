@@ -170,6 +170,62 @@ PBD_TEST(PbdReplayBankOffset, AlternateImageLeavesTheFixedSlotAddressable)
 	check(!valid({base_kind::stock_left, pbd::moveset_field::payload - 2, 10}, cursor_alignment));
 }
 
+PBD_TEST(PbdReplayBankOffset, AShorterStyleKeepsOnlyTheReactionWordAlreadyInTheActor)
+{
+	namespace carry = pbd::replay_carry;
+	constexpr auto left = stock_slots[0], right = stock_slots[1];
+	constexpr bank alternate{0x36204240, 12, 0x36206d28}, shorter{left, 12, left + 0x5200}, other{right, 7, right + 0x6100};
+	constexpr auto cursor = left + 0x1087c, result = left + 0xc804;
+	banks live{alternate, other, {shorter, other}};
+	check(!identify(cursor, live, cursor_alignment));
+	live.retained = cursor;
+	const auto kept = identify(cursor, live, cursor_alignment);
+	check(same(kept, {base_kind::stock_left, cursor - left, 12}), "The cursor left by the longer style was lost");
+	check(!identify(cursor + 2, live, cursor_alignment));
+	live.retained = result;
+	const auto hit = identify(result, live, result_alignment);
+	check(same(hit, {base_kind::stock_left, result - left, 12}), "The result left by the longer style was lost");
+
+	carry::game_values saved;
+	saved.reaction_cursor.emplace();
+	saved.reaction_result.emplace();
+	saved.reaction_cursor->ports[1] = {rr::section_kind::bank_offset, 0, kept->byte_offset, kept->bank_style, kept->base};
+	saved.reaction_result->ports[1] = {carry::result_kind::bank_offset, hit->byte_offset, hit->bank_style, hit->base};
+	const auto read = carry::decode_game_values(carry::encode_game_values(saved));
+	check(read.value && read.value->reaction_cursor && read.value->reaction_result);
+	const auto& port = read.value->reaction_cursor->ports[1];
+	const reference ref{port.base, port.byte_offset, port.bank_style};
+	banks fresh{shorter, other, {shorter, other}};
+	check(!resolve(ref, fresh, cursor_alignment), "A file alone supplied an address beyond the loaded image");
+	fresh.retained = cursor;
+	check(resolve(ref, fresh, cursor_alignment) == cursor);
+	check(!resolve({base_kind::opposing, cursor - left, 12}, fresh, cursor_alignment));
+	check(!resolve({base_kind::stock_left, cursor - left, 7}, fresh, cursor_alignment));
+	const auto& saved_result = read.value->reaction_result->ports[1];
+	check(!pbd::replay_result::resolve_bank_offset(saved_result, fresh));
+	fresh.retained = result;
+	check(pbd::replay_result::resolve_bank_offset(saved_result, fresh) == result);
+	fresh.retained = right + max_bank_span - 4;
+	check(!identify(fresh.retained, fresh, result_alignment), "The last word cannot hold a whole record");
+	fresh.retained = right + 0x8212;
+	check(!identify(fresh.retained, fresh, result_alignment));
+	check(same(identify(fresh.retained, fresh, cursor_alignment), {base_kind::stock_right, 0x8212, 7}));
+}
+
+PBD_TEST(PbdReplayBankOffset, AResultCanStraddleTheEndOfTheNewImage)
+{
+	constexpr auto left = stock_slots[0], result = left + 0x5200;
+	constexpr bank shared{left, 12, result + 2};
+	banks mirror{shared, shared, {shared, unused_right_slot(shared, shared)}};
+	check(!retained_slot(mirror, result, cursor_alignment), "The last halfword still fits");
+	check(!identify(result, mirror, result_alignment));
+	check(retained_slot(mirror, result, result_alignment) == left, "The result extends two bytes past the image");
+	mirror.retained = result;
+	check(same(identify(result, mirror, result_alignment), {base_kind::stock_left, result - left, 12}));
+	check(same(identify(result, mirror, cursor_alignment), {base_kind::opposing, result - left, 12}));
+	check(!retained_slot(mirror, stock_slots[1] + max_bank_span, result_alignment));
+}
+
 PBD_TEST(PbdReplayBankOffset, AMirrorMatchKeepsAddressesFromThePairingBefore)
 {
 	namespace carry = pbd::replay_carry;
@@ -218,7 +274,21 @@ PBD_TEST(PbdReplayBankOffset, AMirrorMatchStillRefusesAnAddressOutsideTheUnusedS
 	constexpr bank other{right, 9, right + 0x6100}, alternate{0x36204240, 12, 0x36204240 + 0x4100};
 	check(!unused_right_slot(shared, other).base && !unused_right_slot(other, shared).base, "A filled right slot counted as unused");
 	check(!unused_right_slot(shared, {left, 9, left + 0x5200}).base, "Two styles counted as a mirror match");
-	check(!unused_right_slot(shared, alternate).base && !unused_right_slot({}, {}).base, "Another bank counted as a mirror match");
+	check(!unused_right_slot(alternate, alternate).base && !unused_right_slot(shared, {}).base && !unused_right_slot({}, {}).base,
+		"Two banks without the left slot counted as sharing it");
+	check(!unused_right_slot({right, 12, right + 0x5200}, alternate).base, "A right slot in use counted as unused");
+}
+
+// The second game of a set: the style-copying fighter took its opponent's style, whose image is loaded once, in the left slot.
+PBD_TEST(PbdReplayBankOffset, ACopiedStyleKeepsAddressesFromThePairingBefore)
+{
+	constexpr auto left = stock_slots[0], right = stock_slots[1];
+	constexpr bank shared{left, 30, left + 0x12000}, alternate{0x40748340, 30, 0x40748340 + 0x4100};
+	const auto unused = unused_right_slot(alternate, shared);
+	const banks copier{shared, alternate, {shared, unused}}, opponent{alternate, shared, {shared, unused}};
+	check(same(identify(right + 0x10c1c, copier, cursor_alignment), {base_kind::stock_right, 0x10c1c, 30}));
+	check(same(identify(right + 0x10b6c, opponent, cursor_alignment), {base_kind::stock_right, 0x10b6c, 30}));
+	check(resolve({base_kind::stock_right, 0x10c1c, 30}, copier, cursor_alignment) == 0x216c8d9c, "Playback restored another cursor");
 }
 
 PBD_TEST(PbdReplayBankOffset, EachBaseReadsBackByItsName)

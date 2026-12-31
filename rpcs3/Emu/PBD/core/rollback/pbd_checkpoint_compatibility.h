@@ -7,6 +7,7 @@ namespace pbd::checkpoint_compatibility
 	// Bump when checkpoint layout, capture policy or code before the captured boundary changes; setup and the launcher
 	// read this marker from the binary.
 	inline constexpr char key[] = "PBD_CHECKPOINT_COMPAT_V1_0000000000000000000000000000000000000000000000000000000000000003";
+	// Legacy checkpoints can omit the marker or leave it empty. Every supplied nonempty marker must match exactly.
 	inline bool accepts(const char* captured) noexcept
 	{
 		return !captured || !*captured || std::string_view(captured) == key;

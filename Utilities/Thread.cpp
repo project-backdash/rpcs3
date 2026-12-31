@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "Emu/System.h"
 #include "Emu/Cell/SPUThread.h"
@@ -3390,18 +3391,9 @@ u64 thread_base::get_cycles()
 	{
 		cycles = static_cast<u64>(thread_time.tv_sec) * 1'000'000'000 + thread_time.tv_nsec;
 #endif
-		if (const u64 old_cycles = m_cycles.exchange(cycles))
-		{
-			return cycles - old_cycles;
-		}
-
-		// Report 0 the first time this function is called
-		return 0;
+		return thread_ctrl::cycle_delta(m_cycles, cycles);
 	}
-	else
-	{
-		return m_cycles;
-	}
+	return thread_ctrl::cycle_delta(m_cycles, 0);
 }
 
 void thread_base::push(shared_ptr<thread_future> task)

@@ -115,12 +115,18 @@ namespace pbd::live_stats
 			m_block->game_slow.store(m_pace.observe(index, now_us, fighting) ? 1u : 0u, r);
 		}
 
+		// The route the inputs take from now on.
+		void relayed(bool value) noexcept
+		{
+			m_block->relayed.store(value ? 1u : 0u, r);
+		}
+
 		// The local player's leave prompt (filter_local_sample): Select held, and the Start + Select hold so far.
 		void leave(bool select_held, std::uint32_t hold_ms) noexcept;
 
-		// The other peer's boundary from a received datagram; a jump of more than one counts the boundaries whose first
-		// datagram never arrived.
-		void remote_boundary(std::uint32_t boundary) noexcept;
+		// The other peer's boundary from a received datagram; one that has not arrived by the time 64 newer
+		// ones have counts as lost, so a datagram that is only late does not.
+		void remote_boundary(std::uint32_t boundary, std::uint32_t first = 0, std::uint32_t aligned = 0) noexcept;
 
 		// An accepted restore.
 		void restore(std::uint32_t depth) noexcept;
@@ -133,6 +139,9 @@ namespace pbd::live_stats
 		fight_pace m_pace{};
 		std::uint32_t m_depth_current = 0, m_depth_previous = 0, m_depth_window_ticks = 0, m_remote_last = 0;
 		std::uint64_t m_loss_missed = 0, m_loss_total = 0;
+		std::uint64_t m_remote_window = ~std::uint64_t{0}; // Bit n: boundary m_remote_last - n arrived.
+		// Positions before the first datagram, and those the sender jumped over at a segment barrier.
+		std::uint64_t m_skipped = ~std::uint64_t{1};
 		bool m_remote_seen = false;
 	};
 

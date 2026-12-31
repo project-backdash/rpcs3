@@ -45,6 +45,7 @@ namespace rsx::overlays::pbd_ui::versus
 	// One player's prompts on the control bar, inside that player's half of the screen.
 	static void side_prompts(layer& out, const atlas_ref& atlas, font* f, u32 side, const std::vector<prompt_item>& items)
 	{
+		out.fit_across(pbd::overlay_canvas::foot_line);
 		if (side)
 			prompts_right(out, atlas, f, control_bar::right, control_bar::centre, items);
 		else
@@ -56,6 +57,7 @@ namespace rsx::overlays::pbd_ui::versus
 	static void select_prompts(layer& out, const atlas_ref& atlas, const fonts& type, const std::array<pbd::controllers::display, 2>& players,
 		const model::view& v)
 	{
+		out.fit_across(pbd::overlay_canvas::foot_line);
 		bar_scrim(out, scrim_top);
 		const std::vector<prompt_item> items{{"{cross}/{square}/{circle}/{r1}", "Costume"}, {"{triangle}", "Controller Setup"}, {"{select}", "Players"}};
 		for (u32 side = 0; side < model::sides; ++side)
@@ -75,6 +77,7 @@ namespace rsx::overlays::pbd_ui::versus
 	static void empty_side(layer& out, const atlas_ref& atlas, const fonts& type, u32 side)
 	{
 		constexpr f32 left = 94.f, right = 1186.f, centre = 218.f, scale = 1.65f;
+		out.fit_across(pbd::overlay_canvas::join_line);
 		const rich_style key{type.label, white, 24.f};
 		const f32 press_w = text_width(type.title, U"PRESS") * scale;
 		const f32 join_w = text_width(type.title, U"TO JOIN") * scale;
@@ -181,6 +184,7 @@ namespace rsx::overlays::pbd_ui::versus
 	static void setup_panel(layer& out, const atlas_ref& atlas, const atlas_ref& large, const fonts& type, const model::setup_view& v, u32 side)
 	{
 		const f32 x = setup_x(side), bottom = setup_bottom();
+		out.fit_across(pbd::overlay_canvas::menu_line);
 		out.rect(layer::b_under, panel_fill, x, setup_top, setup_w, bottom - setup_top);
 		outline(out, panel_edge, x, setup_top, setup_w, bottom - setup_top);
 		out.rect(layer::b_lines, player_color[side], x, setup_top, 2.f, bottom - setup_top);
@@ -239,6 +243,7 @@ namespace rsx::overlays::pbd_ui::versus
 		// The renderer caches images by address for the life of the process.
 		static const auto* plate = new plates;
 		constexpr f32 w = 396.f, pitch = 33.f, y = 190.f, text_scale = .75f;
+		out.fit_across(pbd::overlay_canvas::menu_line);
 		const f32 x = side ? 1186.f - w : 94.f;
 		const auto player = side ? U"PLAYER 2" : U"PLAYER 1";
 		plate_text(out, type.title, player_color[side], side ? x + w - text_width(type.title, player) * .7f : x + 3.f, 125.f, player, .7f);
@@ -265,6 +270,7 @@ namespace rsx::overlays::pbd_ui::versus
 				baseline(type.title, top + pitch / 2.f, text_scale), labels[i], text_scale, i == focus ? .2f : 0.f);
 		}
 		out.rect(layer::b_lines, rgb(0xFFFFFF, .1f), x, y + pitch * model::next_count, w, 1.f);
+		out.fit_across(pbd::overlay_canvas::foot_line);
 		bar_scrim(out, scrim_top);
 		side_prompts(out, atlas, type.body, side, {{"{dpad:ud}", "Move"}, {"{cross}", "Choose"}});
 		const auto waiting = side ? U"Player 2 is choosing" : U"Player 1 is choosing";
@@ -290,6 +296,7 @@ namespace rsx::overlays::pbd_ui::versus
 			select_prompts(out, atlas, type, players, v);
 		if (v.leave_player < model::sides)
 		{
+			out.fit_across(pbd::overlay_canvas::select_line);
 			const auto mine = player_atlas(atlas, players[v.leave_player]);
 			const rich_style line{type.caption, text_1, 16.f};
 			constexpr std::string_view words = "{start}+{select} Leaving Versus";
@@ -298,6 +305,9 @@ namespace rsx::overlays::pbd_ui::versus
 			rich_text(&out, mine, line, (1280.f - width) / 2.f, 35.f, words);
 		}
 		else if (!v.banner.empty())
+		{
+			out.fit_across(pbd::overlay_canvas::toast_line);
 			toast_band(out, type.caption, utf8_to_u32string(v.banner));
+		}
 	}
 } // namespace rsx::overlays::pbd_ui::versus

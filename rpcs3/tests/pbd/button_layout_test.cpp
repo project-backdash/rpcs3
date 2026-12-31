@@ -186,6 +186,18 @@ PBD_TEST(PbdButtonLayout, CircleTappedIsAChoiceAndHeldIsACancel)
 	check(m.current.input.mapping == controls_model().current.input.mapping, "nothing changed");
 }
 
+PBD_TEST(PbdButtonLayout, ReleasingAtTheHoldThresholdKeepsTheOldButtons)
+{
+	std::uint64_t now = 0;
+	auto m = controls_model();
+	const auto before = m.current.input.mapping;
+	auto c = waiting_on(m, 3, now);
+	check(c.poll(m, circle, now += 10) == effect::none);
+	check(c.poll(m, circle, now += hold_cancel_ms - 1) == effect::none && c.capture.active);
+	check(c.poll(m, 0, ++now) == effect::none && !c.capture.active);
+	check(m.current.input.mapping == before);
+}
+
 PBD_TEST(PbdButtonLayout, StartADirectionOrBackStopsTheWait)
 {
 	std::uint64_t now = 0;
@@ -311,6 +323,8 @@ PBD_TEST(PbdButtonLayout, AButtonDoesOneActionAndAnAttackKeepsAButton)
 	using namespace pbd::controllers::settings;
 	using mapping = pbd::controllers::settings::layout;
 	mapping layout{"1", "2", "3", "4", "1+2", "off", "1+2", "off", "off", "off"};
+	const auto before_invalid = layout;
+	check(assign_slot(layout, "1", UINT32_MAX) == assigned::unchanged && layout == before_invalid);
 	check(assign_slot(layout, "1+2", 5) == assigned::changed && layout == mapping{"1", "2", "3", "4", "off", "1+2", "off", "off", "off", "off"},
 		"a combination moves to the pressed button; a second button that held it is freed");
 	check(assign_slot(layout, "1+2", 0) == assigned::changed && layout == mapping{"1+2", "2", "3", "4", "off", "1", "off", "off", "off", "off"},
@@ -452,7 +466,7 @@ PBD_TEST(PbdButtonLayout, EachDeviceKeepsItsOwnLayout)
 	check(m.current.input.mapping[5] == "3+4" && m.current.input.mapping[0] == "1", "Keyboard survives publication and reopen without a pad's macro");
 	check(c.press(m, left) == effect::controls && m.current.input.device == "pad:two" && m.current.input.mapping == layouts.saved["pad:two"]);
 	m.current.input.mapping[6] = "2+4";
-	check(input::submit(m.current.input));
+	check(submit_controls(m));
 	for (const auto& change : input::take(seen))
 		layouts.saved[change.device] = change.mapping;
 	reopen("pad:two");
@@ -467,6 +481,38 @@ PBD_TEST(PbdButtonLayout, EachDeviceKeepsItsOwnLayout)
 	check(m.current.input.mapping == before_legacy, "a genuinely unmapped legacy device retains the shown layout");
 	show_controller(m, "pad:two");
 	check(m.current.input.device == "pad:two", "Button setup opens on its controller");
+
+	const auto accepted = m.current.input;
+	note_changes_sent(m);
+	auto expected = m;
+	input::publish({}, {devices.front()}, seen);
+	m.controllers = input::read().devices;
+	c.focus_controls(controls_reset);
+	check(c.press(m, cross) == effect::controls && m.current.input != accepted);
+	check(!submit_controls(m) && m.current.input == accepted, "unplugging the pad refuses its reset");
+	m.current.volume = expected.current.volume = 35;
+	check(changes_json(m) == changes_json(expected), "a volume edit saves the last accepted layout");
+	note_changes_sent(m);
+	c.hide();
+	check(changes_json(m) == changes_json(expected), "closing cannot save the refused reset");
+
+	auto only = layouts.presentation("keyboard", {devices.front()}, "keyboard");
+	input::publish(only.current, only.devices, seen);
+	m.controllers = only.devices;
+	m.current.input = only.current;
+	c.show(0);
+	c.level = page::controls;
+	const auto click = [&](unsigned row)
+	{
+		const auto box = controls_rect(row);
+		check(c.pointer(m, box.x + box.w / 2.f, box.y + box.h / 2.f, true) == effect::controls);
+		check(submit_controls(m));
+	};
+	click(controls_reset);
+	const auto reset = m.current.input;
+	check(reset.mapping[4] == "1+2" && reset != only.current);
+	click(0);
+	check(m.current.input == reset && input::read().current == reset, "a queued header click undid the keyboard reset");
 }
 
 PBD_TEST(PbdButtonLayout, TheLayoutIsSavedByButtonName)

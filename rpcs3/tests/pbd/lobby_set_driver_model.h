@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -100,7 +101,7 @@ namespace lobby_test_state
 			});
 	}
 	// Left wins three straight rounds; the match end is 11.
-	inline void win_game(pbd::lobby_set::driver& driver)
+	inline void win_rounds(pbd::lobby_set::driver& driver)
 	{
 		check(add_observation(driver, 0, phase::vs));
 		check(add_observation(driver, 1, phase::character_intro));
@@ -110,6 +111,10 @@ namespace lobby_test_state
 			check(add_observation(driver, boundary++, phase::fight));
 			check(add_observation(driver, boundary++, phase::round_result, won));
 		}
+	}
+	inline void win_game(pbd::lobby_set::driver& driver)
+	{
+		win_rounds(driver);
 		check(add_observation(driver, 11, phase::match_end, 3, 0, winner::left));
 		check(publish_rows(driver, 11));
 		check(driver.complete());
@@ -120,13 +125,17 @@ namespace lobby_test_state
 		const std::filesystem::path& directory = scratch.path;
 		channel events;
 		std::string record_lost, stream_ended;
+		// The digest of a chunk of inputs cannot be made.
+		bool digest_fails = false;
 		pbd::lobby_set::driver driver;
 		explicit sample_document(std::uint32_t first_to = 1, bool chosen = false, bool ban_jinpachi = false,
 			std::function<std::shared_ptr<const std::string>()> start_record = {}, const std::function<void(manifest&)>& edit = {})
 			: events(directory, edited(identity(first_to, chosen, !ban_jinpachi), edit)), driver(
 																							  events,
-																							  [](const std::vector<std::uint8_t>&)
+																							  [this](const std::vector<std::uint8_t>&)
 																							  {
+																								  if (digest_fails)
+																									  throw std::bad_alloc();
 																								  return std::string(64, 'a');
 																							  },
 																							  std::move(start_record), std::string(64, 'e'), {},
@@ -143,8 +152,9 @@ namespace lobby_test_state
 		bool begin(bool clean = true, bool round_state = false, bool from_start = false, bool ban_jinpachi = false)
 		{
 			pbd::lobby_set::clean_start start{123, 7, std::string(64, 'b'), "NPUB30009", clean};
-			start.require_round_state = round_state;
-			start.publish_from_start = from_start;
+			using pbd::lobby_set::stream_start;
+			start.stream = from_start ? stream_start::from_selection : round_state ? stream_start::round_call :
+			                                                                         stream_start::any_intro;
 			start.ban_jinpachi = ban_jinpachi;
 			return driver.begin(0, 0x8000007b, std::move(start));
 		}

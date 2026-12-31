@@ -20,11 +20,12 @@ namespace pbd::clips
 		SwrContext* m_resampler = nullptr;
 		AVAudioFifo* m_fifo = nullptr;
 		audio_track m_track;
-		unsigned m_channels = 0;
+		unsigned m_channels = 0, m_rate = 0;
 		std::int64_t m_start = -1, m_samples = 0;
 
 		void add(const std::uint8_t* samples, int length);
-		void encode_waiting(const std::function<void(packet_ptr)>& deliver);
+		void encode_waiting(const std::function<void(packet_ptr)>& deliver, bool finishing = false);
+		void receive(const std::function<void(packet_ptr)>& deliver);
 
 	public:
 		sound_encoder() = default;
@@ -40,5 +41,6 @@ namespace pbd::clips
 			return m_track;
 		}
 		void encode(const sound_block& value, const std::function<void(packet_ptr)>& deliver);
+		void finish(const std::function<void(packet_ptr)>& deliver);
 	};
 } // namespace pbd::clips

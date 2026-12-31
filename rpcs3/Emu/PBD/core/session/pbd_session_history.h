@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -8,6 +9,7 @@
 namespace pbd::session_history
 {
 	// Absolute identities distinguish a new tick from an older tick in the same physical slot.
+	// Only contains() may query a zero extent. Resize to a positive extent before indexing or claiming.
 	// The producer must retire trace and confirmed replay rows before reusing their storage.
 	template <typename T, std::size_t Capacity>
 	class buffer
@@ -23,6 +25,7 @@ namespace pbd::session_history
 		T m_default{};
 		std::size_t slot(std::uint32_t index) const noexcept
 		{
+			assert(m_capacity);
 			return m_capacity == Capacity ? index & (Capacity - 1) : index % m_capacity;
 		}
 

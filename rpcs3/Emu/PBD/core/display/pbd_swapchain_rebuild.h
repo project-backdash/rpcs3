@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 // When to rebuild a swapchain the driver reports suboptimal. Reports for an unchanged window are followed a bounded
 // number of times, so a driver that calls every swapchain suboptimal does not force a rebuild per flip.
@@ -10,6 +11,14 @@ namespace pbd::swapchain_rebuild
 	constexpr std::uint32_t same_window_limit = 2;
 	// About a second of frames whose acquire and present both succeeded.
 	constexpr std::uint32_t clean_frames_to_follow_again = 60;
+
+	// The queue result and the source image are independent. Neither establishes physical scan-out.
+	constexpr const char* present_disposition(bool queued, bool source) noexcept
+	{
+		if (queued)
+			return source ? "present_queue_accepted" : "present_queue_accepted_no_source_image";
+		return source ? "present_queue_rejected" : "present_queue_rejected_no_source_image";
+	}
 
 	class rule
 	{
@@ -82,6 +91,46 @@ namespace pbd::swapchain_rebuild
 		return count != 0 && (count <= 8 || count % 100 == 0);
 	}
 
+	// Cleanup treats an image index as proof of ownership. A driver can write any index on failure.
+	template <typename Result, typename Acquire>
+	Result acquire_image(std::uint32_t& image, Result success, Result suboptimal, Acquire&& acquire)
+	{
+		auto candidate = image;
+		const auto status = acquire(&candidate);
+		if (status == success || status == suboptimal)
+			image = candidate;
+		return status;
+	}
+
+	// A lost window goes back to surface creation. Other driver errors keep their normal handling.
+	template <typename Result, typename Check>
+	bool surface_lost(Result asked, Result lost, Result& last, Check&& check)
+	{
+		if (asked == lost)
+		{
+			last = asked;
+			return true;
+		}
+		check(asked);
+		return false;
+	}
+
+	// Do not expose an incomplete image list to the renderer.
+	template <typename Image, typename Query>
+	std::vector<Image> images(Query query)
+	{
+		std::uint32_t count = 0;
+		if (!query(&count, nullptr) || !count)
+			return {};
+		std::vector<Image> result(count);
+		if (!query(&count, result.data()) || count != result.size())
+			return {};
+		for (const auto image : result)
+			if (!image)
+				return {};
+		return result;
+	}
+
 	// Makes a swapchain to replace `old`, retiring it either way. A refused full-screen exclusive request is retried
 	// once without it, with the retired swapchain destroyed first. Returns whether a swapchain was made.
 	template <typename Handle, typename Create, typename Destroy>
@@ -99,18 +148,120 @@ namespace pbd::swapchain_rebuild
 		return made;
 	}
 
-	// Retries a refused swapchain rebuild until rendering can go on, `stopped` says to give up, or all `attempts` fail.
-	template <typename Attempt, typename Stopped, typename Wait>
-	bool rebuild_with_retries(std::uint32_t attempts, Attempt&& attempt, Stopped&& stopped, Wait&& wait)
+	// How long a flip waits for an image. The renderer draws the next frame only after this wait, so while a window that is not
+	// shown keeps every image, each flip only looks again briefly. The vblank paces the game, not this wait.
+	constexpr std::uint64_t image_wait_us(bool last_flip_had_none) noexcept
 	{
-		for (std::uint32_t i = 0; i < attempts; ++i)
+		return last_flip_had_none ? 2'000 : 100'000;
+	}
+
+	// A replacement can itself be out of date before the first image. Leave a second loss pending for the next flip.
+	class flip
+	{
+		bool m_replaced = false, m_polled = false;
+		const std::uint64_t m_started;
+
+	public:
+		explicit flip(std::uint64_t started) noexcept : m_started(started) {}
+
+		// Blocking acquisition and polling spend the same interval, including after a replacement.
+		std::uint64_t remaining(std::uint64_t now, std::uint64_t wait) const noexcept
 		{
-			if (attempt())
-				return true;
-			if (stopped())
-				return false;
-			wait();
+			const auto spent = now - m_started;
+			return spent < wait ? wait - spent : 0;
 		}
-		return false;
+
+		// Release completed presents once even when the driver spent the entire interval.
+		bool poll_again(std::uint64_t now, std::uint64_t wait) noexcept
+		{
+			return !std::exchange(m_polled, true) || remaining(now, wait);
+		}
+
+		bool replace_on_loss() noexcept
+		{
+			return !std::exchange(m_replaced, true);
+		}
+	};
+
+	enum class acquisition
+	{
+		ready, // Includes a suboptimal image, which can still be presented.
+		busy,
+		lost,
+		unavailable,
+		expired,
+		stopped
+	};
+
+	// Blocking and nonblocking requests share one budget, even across a replacement.
+	// Reacquire through the host each time because replacing the swapchain can replace the frame too.
+	template <typename Now, typename Acquire, typename Poll, typename Replace>
+	acquisition acquire_for_flip(bool polling, bool last_flip_had_none, Now now, Acquire acquire, Poll poll, Replace replace)
+	{
+		const auto wait = image_wait_us(last_flip_had_none);
+		flip recovery(now());
+		for (;;)
+		{
+			const auto result = acquire(polling ? 0 : recovery.remaining(now(), wait));
+			if (result == acquisition::busy)
+			{
+				if (!recovery.poll_again(now(), wait))
+					return acquisition::expired;
+				polling = true;
+				poll();
+				continue;
+			}
+			if (result != acquisition::lost)
+				return result;
+			if (!recovery.replace_on_loss())
+				return acquisition::unavailable;
+			const auto replacement = replace();
+			if (replacement != acquisition::ready)
+				return replacement;
+		}
+	}
+
+	enum class outcome
+	{
+		ready, // A new swapchain, or a frame that can be queued without presenting.
+		refused
+	};
+
+	// The client and the surface need not finish resizing together. The driver cannot create for this
+	// extent yet. With a frame left the game can keep submitting work without presenting it.
+	constexpr bool extent_pending(std::uint32_t width, std::uint32_t height, std::uint32_t max_width, std::uint32_t max_height,
+		std::uint32_t current_width, std::uint32_t current_height) noexcept
+	{
+		return !width || !height || width > max_width || height > max_height || !current_width || !current_height;
+	}
+
+	// The window has no size a swapchain could be made for, so nothing can be shown now. The game goes on with a frame to
+	// submit unshown, made again when a teardown took it: it never waits inside a flip for the window.
+	template <typename MakeFrame>
+	outcome without_picture(bool has_frame, MakeFrame&& make_frame)
+	{
+		if (!has_frame)
+			make_frame();
+		return outcome::ready;
+	}
+
+	template <typename Rebuild>
+	outcome rebuild_for_extent(bool pending, bool has_frame, Rebuild&& rebuild)
+	{
+		return pending && has_frame ? outcome::ready : rebuild();
+	}
+
+	// A live device can submit an unshown frame. Leave a refused swapchain for the next flip.
+	template <typename Attempt, typename Stopped, typename Restore>
+	bool rebuild_for_flip(Attempt&& attempt, Stopped&& stopped, Restore&& restore)
+	{
+		if (stopped())
+			return false;
+		const auto result = attempt();
+		if (stopped())
+			return false;
+		if (result == outcome::refused)
+			restore();
+		return true;
 	}
 } // namespace pbd::swapchain_rebuild

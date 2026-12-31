@@ -10,42 +10,13 @@
 #include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "Emu/PBD/core/input/pbd_controller_takeover.h"
 #include "Emu/PBD/core/display/pbd_settings_signals.h"
-#include "Emu/PBD/platform/windows/pbd_raw_keyboard.h"
+#include "Emu/PBD/platform/input/pbd_controller_keyboard.h"
 #include "Emu/PBD/platform/input/pbd_sdl_pads.h"
-#include "Utilities/StrUtil.h"
-#ifdef __linux__
-#include "Emu/PBD/platform/linux/pbd_keyboard.h"
-#endif
-#ifdef _WIN32
-#include <Windows.h>
-#endif
 
 namespace pbd::controllers
 {
 	namespace
 	{
-#ifdef _WIN32
-		int virtual_key(std::string_view key)
-		{
-			// Key names are UTF-8, so a letter such as "Ç" is one character in two bytes. It is looked up in the layout of
-			// the foreground window, the one the player types with.
-			if (const std::wstring character = utf8_to_wchar(key); character.size() == 1)
-			{
-				const SHORT code = VkKeyScanExW(character.front(), GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr)));
-				return code == -1 ? 0 : code & 255;
-			}
-			static const std::map<std::string_view, int> codes{
-				{"Up", VK_UP}, {"Down", VK_DOWN}, {"Left", VK_LEFT}, {"Right", VK_RIGHT}, {"Return", VK_RETURN}, {"Space", VK_SPACE},
-				{"Backspace", VK_BACK}, {"Tab", VK_TAB}, {"Ins", VK_INSERT}, {"Del", VK_DELETE}, {"Home", VK_HOME}, {"End", VK_END},
-				{"PgUp", VK_PRIOR}, {"PgDown", VK_NEXT}, {"Shift Left", VK_LSHIFT}, {"Shift Right", VK_RSHIFT}, {"Ctrl Left", VK_LCONTROL},
-				{"Ctrl Right", VK_RCONTROL}, {"Alt Left", VK_LMENU}, {"Alt Right", VK_RMENU},
-				{"Num++", VK_ADD}, {"Num+-", VK_SUBTRACT}, {"Num+*", VK_MULTIPLY}, {"Num+/", VK_DIVIDE}};
-			if (key.size() == 5 && key.starts_with("Num+") && key.back() >= '0' && key.back() <= '9')
-				return VK_NUMPAD0 + key.back() - '0';
-			const auto found = codes.find(key);
-			return found == codes.end() ? 0 : found->second;
-		}
-#endif
 		// The launcher's layout (its settings file, or the Controls page's last change): each physical button's
 		// action, so a face button or shoulder can be any attack or combination and a stick click with an action is that action.
 		state map_actions(state value, const settings::layout& mapping)
@@ -82,9 +53,7 @@ class pbd::controllers::backend::impl
 	launcher_controls m_launcher;
 	// The launcher's own view of the pads (run_controller_stream), without a game.
 	const bool m_standalone;
-#ifdef _WIN32
-	const std::shared_ptr<pbd::raw_keyboard::sink> m_keyboard = pbd::raw_keyboard::shared_sink();
-#endif
+	pbd::platform::controller_keyboard m_keyboard;
 #ifdef HAVE_SDL3
 	sdl_pads m_pads{m_standalone};
 #endif
@@ -92,6 +61,7 @@ class pbd::controllers::backend::impl
 	std::uint64_t m_polled_us = 0;
 	bool m_focused = false;
 	state m_last_report;
+	stream_sample m_stream;
 
 	selector m_first;
 	std::string m_requested; // the settings file's last used controller, which m_first starts from
@@ -111,6 +81,7 @@ class pbd::controllers::backend::impl
 	std::uint64_t m_page_revision = m_standalone ? 0 : settings::current_revision();
 	std::uint64_t m_page_published_us = 0;
 	pbd::pad_bits::word m_customize_previous = 0;
+	settings::menu_sample m_menu;
 
 	const pbd::configuration::environment* m_switches = nullptr;
 	bool m_raw_buttons = false; // read from `m_switches`
@@ -148,7 +119,9 @@ class pbd::controllers::backend::impl
 		if (last_used != m_requested && (last_used == "keyboard" || last_used.starts_with("sdl3:")))
 		{
 			m_requested = last_used;
-			m_first = selector(m_requested);
+			// A controller that plays already keeps what it holds, and a seated player keeps its own controller.
+			if (m_first.owner() != m_requested && m_players.player(0).empty())
+				m_first = selector(m_requested);
 		}
 	}
 
@@ -170,28 +143,7 @@ class pbd::controllers::backend::impl
 
 	state read_keyboard() const
 	{
-		state keyboard;
-		if (!m_focused)
-			return keyboard;
-#ifdef _WIN32
-		keyboard = sample_keyboard(m_launcher.keys(), [&](std::string_view key)
-			{
-				return m_keyboard->levels().pressed(key, [](std::string_view name)
-					{
-						const int vk = virtual_key(name);
-						return vk && (GetAsyncKeyState(vk) & 0x8000);
-					});
-			});
-		// Escape opens the game's menu through its window, without adding a guest button.
-		if (GetAsyncKeyState(VK_ESCAPE) & 0x8000)
-			keyboard.buttons |= bit(home);
-#elif defined(__linux__)
-		keyboard = sample_keyboard(m_launcher.keys(), [](std::string_view key)
-			{
-				return pbd::linux_keyboard::pressed(key);
-			});
-#endif
-		return keyboard;
+		return pbd::platform::read_controller_keyboard(m_launcher.keys(), m_focused, m_keyboard);
 	}
 
 	void read_controllers([[maybe_unused]] std::uint64_t now_us)
@@ -265,11 +217,12 @@ class pbd::controllers::backend::impl
 	// leaves a player when the VS mode opens again or by changing sides.
 	void seat_players()
 	{
-		const auto result = m_players.update(seat_reports());
+		auto result = m_players.update(seat_reports());
 		if (const auto opened = pbd::versus::input::opened().load(std::memory_order_acquire); opened != m_seats_opened)
 		{
 			m_seats_opened = opened;
 			m_players.reset();
+			result = seats::outcome::none;
 		}
 		join_on_start();
 		if (result == seats::outcome::setup)
@@ -279,11 +232,6 @@ class pbd::controllers::backend::impl
 		for (auto& input : m_now.sources)
 			if (m_players.withheld(input.id))
 				input.value = state{};
-		if (const auto view = m_players.snapshot(); view.revision != m_seats_shown)
-		{
-			m_seats_shown = view.revision;
-			seats::publish(view);
-		}
 	}
 
 	// The first controller nobody plays with; the keyboard comes last. Empty without one.
@@ -349,12 +297,12 @@ class pbd::controllers::backend::impl
 	}
 
 	// The in-game menu reads the buttons of every poll and, four times a second, the controllers and their layouts.
-	void publish_menu(const state& value, std::uint64_t now_us)
+	void publish_menu(const state& value, std::uint64_t now_us, bool seats_changed)
 	{
-		settings::menu_word().store(canonical(value), std::memory_order_release);
+		m_menu.first = canonical(value);
 		settings::active().store(true, std::memory_order_release);
 		pbd::settings_menu::customize_start(pbd::session_mode::customize(), canonical(value), m_customize_previous);
-		if (now_us - m_page_published_us < 250000)
+		if (!settings::publish_due(seats_changed, now_us, m_page_published_us))
 			return;
 		m_page_published_us = now_us;
 		settings::values controls;
@@ -396,6 +344,17 @@ public:
 	{
 		return m_launcher.lock();
 	}
+	bool controller_asleep() const
+	{
+		return m_polled_us && !m_seated && m_now.pads.empty() && m_first.owner().starts_with("sdl3:");
+	}
+	void publish_buttons()
+	{
+		if (pbd::settings_menu::closing_buttons())
+			pbd::settings_menu::still_down(m_menu.first | m_menu.second);
+		m_menu.publish();
+	}
+
 	std::uint16_t dpad() const
 	{
 		return m_now.dpad;
@@ -406,8 +365,7 @@ public:
 		const auto now_us = steady_us();
 		// The game samples at the same rate with or without the focus, since its controllers keep playing in the background
 		// and a press and release between two samples is never seen. Only the launcher's stream slows down behind the game.
-		const std::uint64_t interval_us = focused || !m_standalone ? 2000 : 16000;
-		if (focused == m_focused && now_us - m_polled_us < interval_us)
+		if (!m_stream.due(now_us - m_polled_us, m_standalone, focused, m_focused))
 			return m_last_report;
 		if (focused != m_focused)
 			m_launcher.look_now();
@@ -423,11 +381,24 @@ public:
 			publish_players();
 		}
 		auto value = m_seated ? sample_seated_first(typing) : sample_first(typing, locked);
-		publish_prompts();
+		if (!m_standalone)
+			publish_prompts();
 		add_keyboard_hud(m_first, value);
 		fold_left_stick(value);
+		const auto view = m_seated ? m_players.snapshot() : seats::view{};
+		const bool seats_changed = m_seated && view.revision != m_seats_shown;
 		if (!m_standalone)
-			publish_menu(value, now_us);
+			publish_menu(value, now_us, seats_changed);
+		// Setup must find the new player's mapping as soon as it sees the seat.
+		if (seats_changed)
+		{
+			m_seats_shown = view.revision;
+			seats::publish(view);
+		}
+		// The menu reads physical buttons. Keep its presses out of the game's tap buffer, including when two
+		// different buttons map to the same attack.
+		if (!m_standalone)
+			mask_buttons(value, pbd::settings_menu::claimed() ? 0xffff : pbd::settings_menu::closing_buttons());
 		if (m_seated)
 			pbd::versus::input::words()[0].store(canonical(value), std::memory_order_release);
 		// In a fight a stick click with an action is that action; with none it stays the click it was. Offline play's Versus reads
@@ -451,7 +422,10 @@ public:
 		fold_left_stick(value);
 		// Either player works the in-game menu, which holds both ports while it is open (Emu/Cell/Modules/pbd_pad_read.cpp).
 		if (!m_standalone)
-			settings::menu_word().fetch_or(canonical(value), std::memory_order_acq_rel);
+		{
+			m_menu.second = canonical(value);
+			mask_buttons(value, pbd::settings_menu::claimed() ? 0xffff : pbd::settings_menu::closing_buttons());
+		}
 		// Offline play's player 2 plays with its controller's own layout (Button setup) or the default one.
 		if (m_seated)
 		{
@@ -462,9 +436,12 @@ public:
 		return value;
 	}
 
-	std::string snapshot() const
+	const std::string& snapshot()
 	{
-		return controller_snapshot(m_now.pads, m_first.owner(), m_first.serial());
+		return m_stream.snapshot([&]
+			{
+				return controller_snapshot(m_now.pads, m_first.owner(), m_first.serial());
+			});
 	}
 };
 
@@ -476,9 +453,17 @@ namespace pbd::controllers
 	{
 		return m->available();
 	}
+	bool backend::controller_asleep() const
+	{
+		return m->controller_asleep();
+	}
 	bool backend::local_lock() const
 	{
 		return m->local_lock();
+	}
+	void backend::publish_buttons()
+	{
+		m->publish_buttons();
 	}
 	std::uint16_t backend::dpad() const
 	{
@@ -492,7 +477,7 @@ namespace pbd::controllers
 	{
 		return m->poll_second(focused);
 	}
-	std::string backend::snapshot() const
+	const std::string& backend::snapshot() const
 	{
 		return m->snapshot();
 	}
@@ -500,11 +485,5 @@ namespace pbd::controllers
 
 bool pbd::controllers::up_arrow() noexcept
 {
-#ifdef _WIN32
-	return (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
-#elif defined(__linux__)
-	return pbd::linux_keyboard::pressed("Up");
-#else
-	return false;
-#endif
+	return pbd::platform::controller_keyboard::up_arrow();
 }

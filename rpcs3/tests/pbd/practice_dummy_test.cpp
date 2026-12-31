@@ -1,4 +1,6 @@
 #include "local_fight_fixture.h"
+#include "Emu/PBD/emulator/rollback/pbd_rollback_tick_dispatch.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "test_switches.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_control_steps.h"
 
@@ -51,6 +53,16 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeDummy, PortFilterKeepsAllSelectSampl
 	practice.input_delay_frames = 1;
 	check(filter(0, 0x8000).word == 0 && before.practice_word == 0x8000 && before.practice_delay == 1);
 	check(filter(0, 0x2000).word == 0x8000 && before.practice_word == 0x2000);
+	check(filter(0, 0x0080).word == 0x2000);
+	practice.native.pause_valid = false;
+	practice.native.paused = true;
+	check(filter(0, 0x0040).word == 0x0080);
+	practice.native.pause_valid = true;
+	practice.native.paused = false;
+	check(filter(0, 0).word == 0x0040);
+	check(filter(0, 0x0080).word == 0);
+	practice.completed_input(46, false, {});
+	check(filter(0, 0).word == 0);
 	practice.dummy.state = dummy_state::ready;
 	check(filter(0, 0x8000, 0x1000).word == 0x1000 && before.practice_delay == 0);
 	practice.pause.requested = true;
@@ -341,4 +353,40 @@ PBD_TEST_IN(local_fight_fixture, PbdPracticeDummy, RepeatedKnockdownsRetainEvery
 						"standing releases the completed knockdown before the next one");
 				}
 			}
+}
+
+PBD_TEST_IN(local_fight_fixture, PbdPracticeDummy, StartSkipVerifiesThePauseWordThatPracticeInjected)
+{
+	local_fight_fixture session;
+	session.add_block(mapping_base & ~0xffffu);
+	for (u32 bit = 4; bit < 16; ++bit)
+		vm::write16(mapping_base + bit * 2, static_cast<u16>(1u << bit));
+	auto& engine = session.engine();
+	engine.rows.inputs.resize(1);
+	engine.rows.extend(false);
+	engine.rows.claim_match(0) = 1;
+	engine.session.start_skip = true;
+	auto& practice = session.practice();
+	practice.native.pause_valid = true;
+	practice.native.paused = practice.native.flag = false;
+	practice.pause.requested = true;
+	auto& row = engine.rows.claim_sample(0);
+	row.entry_seen = true;
+	row.entry_r1 = 0x110;
+	auto& ppu = *session.owner;
+	ppu.gpr[1] = ppu.gpr[26] = ppu.gpr[30] = ppu.gpr[31] = 0;
+	ppu.gpr[28] = game_address::held_masks;
+	ppu.gpr[27] = masks_address;
+	ppu.gpr[21] = mapping_base;
+	ppu.lr = session.pc = input_load_pc;
+	tick_dispatch{session.make_boundary(), 0, row}.input_stages(false);
+	check(!row.failure && row.ports[0].injected_r3 == pad_bits::start);
+	ppu.gpr[25] = ppu.gpr[29] = pad_bits::start;
+	const auto mask = pad_bits::mapped_mask(pad_bits::start);
+	ppu.gpr[0] = ppu.gpr[9] = mask;
+	vm::write32(game_address::held_masks, mask);
+	vm::write32(masks_address, mask);
+	session.pc = input_return_pc;
+	tick_dispatch{session.make_boundary(), 0, row}.input_stages(false);
+	check(!row.failure && row.ports[0].posted);
 }

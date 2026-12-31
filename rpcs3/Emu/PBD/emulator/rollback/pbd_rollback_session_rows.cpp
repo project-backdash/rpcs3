@@ -25,17 +25,50 @@ void pbd::session_runtime::finish_match_summary(rollback_engine& engine, const p
 	if (!engine.match_summary.active)
 		return;
 	const auto foreign = engine.writes.finish_match();
-	const auto build = rpcs3::get_verbose_version();
-	const auto text = pbd::match_summary::row(engine.match_summary,
-		{peer.delay.input_delay, peer.delay.automatic && peer.delay.forced < 0, peer.delay.allow_auto_zero,
-			peer.rtt.ring, peer.rtt.ring_count, build, foreign,
-			peer.delay.per_seat ? std::optional<u32>{peer.delay.opponent_delay} : std::nullopt, peer.delay.mismatch,
-			peer.delay.lead_short, peer.live.forced, peer.live.predrops},
-		completed);
 	engine.match_summary.active = false;
-	if (engine.session.enabled && !engine.status_directory.empty() &&
-		!engine.match_summary_file.append(engine.status_directory / "match-summaries.jsonl", text))
-		pbd_session_log.error("Match summary row could not be appended.");
+	if (!engine.session.enabled || engine.status_directory.empty())
+		return;
+	// A durable append can stall before this boundary has published the result or serviced the other PC.
+	if (!engine.pending_summaries.push([&]
+			{
+				const auto build = rpcs3::get_verbose_version();
+				return pbd::match_summary::row(engine.match_summary,
+					{peer.delay.input_delay, peer.delay.opening != delay_opening::configured && peer.delay.forced < 0, peer.delay.allow_auto_zero,
+						peer.rtt.ring, peer.rtt.ring_count, build, foreign,
+						peer.delay.opponent_delay, peer.delay.mismatch,
+						peer.delay.lead_short, peer.live.forced, peer.live.predrops},
+					completed);
+			}))
+		pbd_session_log.error("Match summary could not be queued. Row omitted.");
+}
+
+void rollback_engine::drain_match_summaries(const peer_state* ending) noexcept
+{
+	try
+	{
+		const auto drain = [&]
+		{
+			pending_summaries.consume([&](const std::string& text)
+				{
+					if (match_summary_file.append(status_directory / "match-summaries.jsonl", text))
+						return true;
+					pbd_session_log.error("Match summary row could not be saved.");
+					return false;
+				},
+				pbd::session_trace::write_failure::drop_row);
+		};
+		drain();
+		// Only the final drain owns the counter. Empty the queue first so even a full one has room for the last game.
+		if (ending && match_summary.active)
+		{
+			finish_match_summary(*this, *ending, false);
+			drain();
+		}
+	}
+	catch (...)
+	{
+		pbd_session_log.error("Match summary output incomplete.");
+	}
 }
 
 u32 pbd::session_runtime::write_memdump(const std::filesystem::path& stem,
@@ -71,7 +104,7 @@ u32 pbd::session_runtime::write_memdump(const std::filesystem::path& stem,
 		if (from < area.end)
 			data_pages.push_back({static_cast<u32>(from), area.end});
 	}
-	const auto bin_utf8 = pbd::env::to_utf8(std::filesystem::path(stem.wstring() + L".bin"));
+	const auto bin_utf8 = pbd::env::to_utf8(std::filesystem::path(stem) += ".bin");
 	pbd::diagnostic_output out(bin_utf8, fs::write_new + fs::isfile);
 	return out ? pbd::memory_dump::write_file(out, data_pages).value_or(0) : 0;
 }
@@ -144,15 +177,22 @@ bool pbd::rollback_session::write_status(const char* state, const char* reason) 
 		return true;
 	try
 	{
-		const auto& trace = m_engine->trace;
-		const auto text = pbd::json::object_writer{}
-		                      .string("schema", "pbd-session-status-1")
+		// Count the rows still on disk after the last write, including any tail rotation
+		// by the end marker. A failed write also strands the remainder of the queue.
+		const bool recorded = std::string_view(state) == "ended" && !m_practice->enabled && !m_spectator->quiet;
+		const auto expected = recorded ? m_engine->rows.published_steps : 0;
+		const auto retained = recorded ? m_engine->file.retained_steps() : 0;
+		const auto missing = expected - std::min<u64>(expected, retained);
+		pbd::json::object_writer status;
+		if (const auto detail = m_engine->guard_detail.load(); detail && reason && std::string_view(reason) == "guard_failed")
+			status.string("guardDetail", detail);
+		const auto text = status.string("schema", "pbd-session-status-1")
 		                      .value("state", nullable_quoted(state))
 		                      .integer("nativeGeneration", m_engine->generation)
 		                      .value("reasonCode", nullable_quoted(reason))
 		                      .value("checkpointUsable", m_start_state_usable ? json_bool(*m_start_state_usable) : "null")
-		                      .boolean("rawTraceComplete", !trace || (!trace->disabled() && !trace->dropped()))
-		                      .integer("rawTraceDropped", trace ? trace->dropped() : 0)
+		                      .boolean("rawTraceComplete", !missing && !m_engine->trace_missing && (!recorded || !m_engine->file.stopped()))
+		                      .integer("rawTraceDropped", missing)
 		                      .line();
 		const auto file = m_engine->status_directory / (std::string("session-") + state + ".json");
 		if (!pbd::launcher_files::publish(file, text))
@@ -174,7 +214,7 @@ bool pbd::rollback_session::write_header() noexcept
 	try
 	{
 		m_header_attempted = true;
-		if (m_practice->quiet || m_spectator->quiet)
+		if (m_practice->enabled || m_spectator->quiet)
 		{
 			m_header_written = true;
 			return true;
@@ -223,8 +263,10 @@ pbd::session_runtime::record_writer pbd::rollback_session::make_record_writer()
 	record_writer::source data{
 		.settings = {
 			.session_enabled = engine.session.enabled,
-			.quiet = m_practice->quiet || m_spectator->quiet,
+			.quiet = m_practice->enabled || m_spectator->quiet,
 			.tick = engine.checkpoint.tick,
+			.optional_trace = engine.optional_trace(),
+			.trace_missing = engine.trace_missing,
 			.menu_hash_mask = engine.session.menu_hash_mask,
 			.end_index = diagnostic_hooks::replay_end_index(engine),
 			.directory = engine.checkpoint.capture_directory,
@@ -244,6 +286,7 @@ pbd::session_runtime::record_writer pbd::rollback_session::make_record_writer()
 		},
 		.rows = engine.rows,
 		.rewind = {
+			.pause = takeover.rewind_pause,
 			.request = takeover.rewind_request,
 			.ack = takeover.rewind_ack,
 			.to = takeover.rewind_to,
@@ -261,31 +304,39 @@ pbd::session_runtime::record_writer pbd::rollback_session::make_record_writer()
 		{
 			finish(output_failed);
 		},
+		[this](bool ending)
+		{
+			m_engine->drain_match_summaries(ending ? &m_match->peer : nullptr);
+		},
 		[this](u32 reason)
 		{
 			// The owner may be sending already, which this waits for, or may not have come to it yet.
 			send_session_end(reason);
+			// The launcher can act on the update trace's end row as well as the ended file.
+			finish_channels();
 		},
 		[this](u32 reason)
 		{
-			m_playback->match_replay.live.drain();
 			// The journal's summary row goes to disk first too.
-			m_engine->correction.file.finish();
+			m_engine->correction.finish_journal();
+			// The session has already ended for a reason of its own. Events that cannot be written now do not replace it.
 			if (m_match->lobby.channel && !m_match->lobby.channel->flush())
-			{
-				reason = output_failed;
-				m_engine->reason.store(reason);
-			}
-			if (m_spectator->channel)
-				m_spectator->channel->flush();
+				pbd_session_log.error("The set's last events could not be written.");
 			write_status("ended", end_code(reason, m_engine->setup_failure, m_engine->guard_failure.load()));
+			m_playback->match_replay.live.drain(reason_text(reason));
 		},
-		[this](u64 quiet_ms)
+		[this](u64 quiet_ms, const std::function<bool()>& current)
 		{
 			const auto last_heard = m_match->peer.link.last_valid_us.load(std::memory_order_acquire);
 			if (write_peer_stop(m_match->peer.link, m_match->peer.role, m_match->peer.session, m_engine->checkpoint.capture_directory,
-					"game_stall_timeout", ~0u, ~0u, last_heard))
+					"game_stall_timeout", ~0u, ~0u, last_heard, [&]
+					{
+						// An accepted peer end has its own reason even while its writer waits for the file lock.
+						return !m_match->peer.link.stop_noticed.load(std::memory_order_acquire) && current();
+					}))
 			{
+				// The owner cannot come to its own end notice, and the other player would wait for this game until its lease ran out.
+				send_session_end(output_failed);
 				const auto shaders = pbd::shader_build::renderer().read();
 				pbd_session_log.error("Game stall: no tick boundary for %u ms outside the boundary call "
 									  "while the other PC is still heard; host fail-stop requested. %s",
@@ -306,8 +357,11 @@ void pbd::rollback_session::write_records() noexcept
 		finish(output_failed);
 		while (m_engine->callback.inside())
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		m_engine->correction.file.finish();
-		write_status("ended", reason_text(output_failed));
+		send_session_end(m_engine->reason.load());
+		finish_channels();
+		m_engine->drain_match_summaries(&m_match->peer);
+		m_engine->correction.finish_journal();
+		write_status("ended", end_code(m_engine->reason.load(), m_engine->setup_failure, m_engine->guard_failure.load()));
 		pbd_session_log.error("Update writer failed; injection disabled and output incomplete.");
 	}
 }

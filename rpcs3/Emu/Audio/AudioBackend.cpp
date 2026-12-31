@@ -1,8 +1,9 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-27.
 #include "stdafx.h"
 #include "AudioBackend.h"
 #include "Emu/IdManager.h"
 #include "Emu//Cell/Modules/cellAudioOut.h"
-#include "Emu/PBD/core/display/pbd_held_presentation.h"
+#include "AudioOutput.h"
 #include "Emu/PBD/core/session/pbd_supported_title.h"
 #include <cstring>
 #include <cmath>
@@ -27,29 +28,7 @@ void AudioBackend::SetWriteCallback(std::function<u32(u32 /* byte_cnt */, void* 
 	m_write_callback = [this, callback = std::move(cb)](u32 requested, void* buffer)
 	{
 		const u32 written = callback(requested, buffer);
-		auto& presentation = pbd::held_presentation::output();
-		if (written && presentation.awaiting_audio())
-		{
-			bool signal = false;
-			const u32 bytes = std::min(written, requested);
-			if (get_convert_to_s16())
-			{
-				const auto* samples = static_cast<const s16*>(buffer);
-				signal = std::any_of(samples, samples + bytes / sizeof(s16), [](s16 sample)
-					{
-						return sample != 0;
-					});
-			}
-			else
-			{
-				const auto* samples = static_cast<const f32*>(buffer);
-				signal = std::any_of(samples, samples + bytes / sizeof(f32), [](f32 sample)
-					{
-						return std::isfinite(sample) && sample != 0.0f;
-					});
-			}
-			presentation.submitted(signal);
-		}
+		audio_output::acknowledge(pbd::held_presentation::output(), true, buffer, std::min(written, requested), get_convert_to_s16());
 		return written;
 	};
 }

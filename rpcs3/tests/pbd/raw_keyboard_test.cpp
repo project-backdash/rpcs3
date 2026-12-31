@@ -49,6 +49,7 @@ namespace
 PBD_TEST(PbdRawKeyboard, ExtendedKeysKeepTheirE0ScanCodes)
 {
 	translator keys;
+	check(keys.release_all().empty(), "a release before the first press sends nothing");
 	const auto right_ctrl = only(keys, down(0x1d, vk_control, key_e0));
 	check(right_ctrl.pressed() && right_ctrl.extended() && right_ctrl.scan() == 0x11d && right_ctrl.vkey == vk_control);
 	check(right_ctrl.lparam == (1u | (0x1du << 16) | (1u << 24)), "count 1, scan code, extended, first press");
@@ -88,6 +89,26 @@ PBD_TEST(PbdRawKeyboard, PositionBindingsUseTheScanEvenWhenTheVirtualKeyDiffers)
 	check(keys.pressed("Scan:124:5186", no_symbol));
 	keys.clear();
 	check(!keys.pressed("Scan:124:5186", no_symbol));
+}
+
+PBD_TEST(PbdRawKeyboard, FirstWindowPressSurvivesRegistrationLoss)
+{
+	using namespace pbd::raw_keyboard;
+	key_levels levels;
+	levels.observe({0x1c, 0, 0x0d, wm_keydown});
+	struct observer
+	{
+		key_levels& keys;
+		void store(bool active)
+		{
+			check(!active);
+			keys.observe({0x24, 0, 0x4a, wm_keydown});
+		}
+	} window{levels};
+	levels.start_fallback(window);
+	const auto unavailable = [](std::string_view) { return false; };
+	check(!levels.pressed("Return", unavailable));
+	check(levels.pressed("Scan:36:4a", unavailable));
 }
 
 // While raw input is lost the levels come from the window's messages.
@@ -296,6 +317,31 @@ namespace
 	}
 } // namespace
 
+PBD_TEST(PbdRawKeyboard, AFailedStopEventLeavesWindowKeysUsableWithoutAThread)
+{
+	sink keys({}, {}, {}, [](LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR) -> HANDLE
+		{
+			return nullptr;
+		});
+	check(!keys.active() && !keys.window());
+	const auto down_now = [&]
+	{
+		return keys.levels().pressed("Scan:36:4a", [](std::string_view)
+			{
+				return false;
+			});
+	};
+	keys.fallback_message({nullptr, WM_KEYDOWN, 0x4a, 1 | (0x24 << 16)});
+	keys.fallback_message({nullptr, WM_KEYDOWN, VK_RETURN, 1 | (0x1c << 16)});
+	const auto no_name = [](std::string_view) { return false; };
+	check(down_now() && keys.levels().pressed("Return", no_name) && !keys.levels().pressed("Num+Enter", no_name));
+	keys.fallback_message({nullptr, WM_KEYDOWN, VK_RETURN, 1 | (0x11c << 16)});
+	keys.fallback_message({nullptr, WM_KEYUP, VK_RETURN, 1 | (0x1c << 16)});
+	check(!keys.levels().pressed("Return", no_name) && keys.levels().pressed("Num+Enter", no_name));
+	keys.fallback_message({nullptr, WM_KILLFOCUS});
+	check(!down_now() && !keys.levels().pressed("Num+Enter", no_name));
+}
+
 PBD_TEST(PbdRawKeyboard, TheSinkIsAMessageOnlyWindowOnAThreadOfItsOwn)
 {
 	counters seen;
@@ -308,11 +354,9 @@ PBD_TEST(PbdRawKeyboard, TheSinkIsAMessageOnlyWindowOnAThreadOfItsOwn)
 		check(GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId(), "its queue is not this thread's");
 		check(keys.active() && keyboard_target() == window, "it is the process's keyboard target");
 		keys.release();
-		std::this_thread::sleep_for(std::chrono::milliseconds(50));
-		check(seen.keys == 0, "with nothing held a release sends nothing");
 	}
 	check(keyboard_target() == nullptr, "closing the sink removes its registration");
-	check(seen.lost == 0);
+	check(seen.keys == 0 && seen.lost == 0);
 }
 
 PBD_TEST(PbdRawKeyboard, AnotherKeyboardRegistrationSendsKeysBackToTheWindow)

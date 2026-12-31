@@ -99,7 +99,13 @@ namespace pbd::controllers::seats
 			const std::uint32_t pressed = p.buttons & ~before;
 			if (m_prompt.open && p.id == m_prompt.device)
 			{
-				if (pressed)
+				// Start added to a held Select is the hold that leaves Versus, so the pair stays with the game.
+				if ((pressed & bit(start)) && (p.buttons & bit(select)))
+				{
+					m_prompt = {};
+					++m_revision;
+				}
+				else if (pressed)
 					result = answer(pressed);
 			}
 			else if (const int seat = seat_of(p.id);
@@ -135,6 +141,8 @@ namespace pbd::controllers::seats
 
 	void table::reset()
 	{
+		m_answered.clear();
+		m_answered_player = 0;
 		for (auto& seated : m_seat)
 			seated.clear();
 		m_prompt = {};

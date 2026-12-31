@@ -23,6 +23,14 @@ namespace pbd::spectator
 	// What the cover says from a drawn game's end until its replay begins.
 	inline constexpr std::string_view draw_notice = "This game is replayed after a draw.";
 
+	// The presentation control's `mode`: broadcast hides this PC's own controls, analyze adds both players' input histories.
+	enum class view_mode : std::uint8_t
+	{
+		watch,
+		broadcast,
+		analyze
+	};
+
 	struct presentation
 	{
 		struct input_run
@@ -33,7 +41,8 @@ namespace pbd::spectator
 		static constexpr u32 history_runs = 8;
 		// False once a held game was given a saved replay instead: this screen no longer draws.
 		bool active = true;
-		bool hidden = true, catch_up = false, broadcast = false, analyze = false;
+		bool hidden = true, catch_up = false;
+		view_mode mode = view_mode::watch;
 		u32 delay_frames = 180, left_score = 0, right_score = 0;
 		u32 native_game = 0, native_through = 0, sync_mask = 0;
 		std::array<std::array<input_run, history_runs>, 2> history{};

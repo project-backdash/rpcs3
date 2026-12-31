@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "pbd_test_directory.h"
 
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/customs/pbd_custom_wire.h"
@@ -10,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <vector>
 
 #include <stb_image.h>
@@ -35,6 +37,48 @@ namespace
 		return pose.observe(pbd::supported_game::versus_mode, at_scene, phase, visible);
 	}
 } // namespace
+
+PBD_TEST(PbdCustomPhoto, OnlyPracticeChecksTheBinaryForWornPictures)
+{
+	unsigned checks = 0;
+	const auto verify = [&]
+	{
+		++checks;
+		return true;
+	};
+	pbd::custom_photo::picture_queue looks;
+	const auto mode = pbd::supported_game::practice_mode;
+	check(!looks.ready(mode, true, verify) && checks == 0);
+	const pbd::custom_wire::drawn worn{3, {7}};
+	looks.load({worn});
+	check(!looks.ready(pbd::supported_game::versus_mode, true, verify) && checks == 0);
+	check(!looks.ready(mode, false, verify) && checks == 0);
+	check(looks.ready(mode, true, verify) && checks == 1);
+	check(!looks.ready(mode, true, []
+		{
+			return false;
+		}));
+	check(looks.begin(worn.value, 1, [](const auto&) { return false; }));
+	check(looks.ready(mode, true, verify) && checks == 2);
+	looks.finish();
+	check(!looks.ready(mode, true, verify) && checks == 2);
+	looks.load({worn});
+	check(looks.ready(mode, true, verify) && checks == 3);
+}
+
+PBD_TEST(PbdCustomPhoto, ASecondPortraitCannotRemoveTheFirst)
+{
+	const pbd::test::temporary_directory folder;
+	const auto target = folder.path / "custom-portrait.png";
+	const std::array<std::uint8_t, 4> first{1, 0, 2, 255}, second{3, 4, 5, 6};
+	check(pbd::custom_photo::save_picture(target, first));
+	check(!pbd::custom_photo::save_picture(target, second));
+	std::array<std::uint8_t, 4> saved{};
+	std::ifstream input(target, std::ios::binary);
+	input.read(reinterpret_cast<char*>(saved.data()), saved.size());
+	check(input && saved == first);
+	check(!std::filesystem::exists(folder.path / "custom-portrait.png.tmp"));
+}
 
 PBD_TEST(PbdCustomPhoto, EncodesTheFramePixelsAsAPortablePng)
 {

@@ -16,6 +16,7 @@
 #include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
+#include "Emu/PBD/emulator/session/pbd_host_entropy.h"
 #include "Emu/System.h"
 #include "Emu/Memory/vm.h"
 
@@ -44,7 +45,7 @@ namespace pbd::versus
 			output last;
 			std::optional<pbd::rematch::selection> pending;
 			std::chrono::steady_clock::time_point stepped{};
-			std::mt19937 random{std::random_device{}()};
+			std::mt19937 random{pbd::session_runtime::host_random_word()};
 			u64 generation = 0;
 			bool supported = false;
 			// The VS mode was on at the last step, so its next opening frees the players (pbd_versus_input.h opened).
@@ -60,6 +61,7 @@ namespace pbd::versus
 			pbd::custom_files::practice costume_files;
 			bool at_select = false, looks_pending = false;
 			bool menu_logged = false;
+			std::array<std::string, sides> previous_devices{};
 			std::array<u16, sides> menu_words{};
 		};
 
@@ -70,19 +72,16 @@ namespace pbd::versus
 		}
 
 		// The players' controllers: id, name and layout as the backend plays them now.
-		void controllers(frame& f)
+		void controllers(const runtime& s, frame& f)
 		{
 			const auto seated = pbd::controllers::seats::read();
-			const auto settings = pbd::controllers::settings::read();
+			f.read_layout = pbd::controllers::settings::seated_layout;
+			f.submit_layout = pbd::controllers::settings::submit;
 			for (unsigned i = 0; i < sides; ++i)
 			{
 				f.devices[i] = seated.ids[i];
 				f.names[i] = seated.names[i];
-				f.layouts[i] = default_layout();
-				for (const auto& d : settings.devices)
-					if (d.id == seated.ids[i] && d.mapped)
-						f.layouts[i] = d.mapping;
-				f.words[i] = input::words()[i].load(std::memory_order_acquire);
+				f.words[i] = input::words()[i].read(s.menu_logged && s.previous_devices[i] == f.devices[i]);
 			}
 		}
 
@@ -94,10 +93,10 @@ namespace pbd::versus
 				return;
 			const auto bits = guest_memory::read<u32>(*owner + pbd::stage_rule::stage_list_field);
 			u8 flags = 0;
-			if (!bits || !*bits || !vm::try_access(*bits, &flags, sizeof(flags), false) || (flags & pbd::stage_rule::original_stages))
+			if (!bits || !*bits || !pbd::guest_memory::access(*bits, &flags, sizeof(flags), false) || (flags & pbd::stage_rule::original_stages))
 				return;
 			flags |= pbd::stage_rule::original_stages;
-			vm::try_access(*bits, &flags, sizeof(flags), true);
+			pbd::guest_memory::access(*bits, &flags, sizeof(flags), true);
 		}
 
 		void read_wins(frame& f)
@@ -105,7 +104,9 @@ namespace pbd::versus
 			for (unsigned i = 0; i < sides; ++i)
 			{
 				be_t<u16> wins{};
-				if (vm::try_access(streak_words[i], &wins, sizeof(wins), false))
+				if (!pbd::guest_memory::access(streak_words[i], &wins, sizeof(wins), false))
+					f.wins_verified = false;
+				else
 					f.wins[i] = wins;
 			}
 		}
@@ -115,10 +116,10 @@ namespace pbd::versus
 			for (const u32 address : streak_words)
 			{
 				be_t<u16> wins{};
-				if (vm::try_access(address, &wins, sizeof(wins), false) && wins)
+				if (pbd::guest_memory::access(address, &wins, sizeof(wins), false) && wins)
 				{
 					wins = 0;
-					vm::try_access(address, &wins, sizeof(wins), true);
+					pbd::guest_memory::access(address, &wins, sizeof(wins), true);
 				}
 			}
 		}
@@ -138,8 +139,7 @@ namespace pbd::versus
 				for (u32 side = 0; side < sides; ++side)
 				{
 					auto& row = s.costumes[side];
-					const auto customs = pbd::custom_wire::choices(s.costume_files.table, f.players[side].base_character);
-					const auto choice = step_costume(row, *s.tables, f, shown, s.last, side, customs);
+					const auto choice = step_costume(row, *s.tables, f, shown, s.last, side, s.costume_files.table);
 					if (!choice)
 						continue;
 					if (choice->picked)
@@ -214,12 +214,13 @@ namespace pbd::versus
 			{
 				offer_every_stage();
 				// The winner is sampled by now; left standing, the streak would appear in the next game.
-				clear_wins();
+				if (f.wins_verified)
+					clear_wins();
 			}
 			for (u32 i = 0; i < sides; ++i)
 				if (const auto seen = pbd::hidden_selection::read_native_observation(i))
 					f.players[i] = *seen;
-			controllers(f);
+			controllers(s, f);
 			f.random = static_cast<u32>(s.random());
 			s.last = s.steps.step(f);
 			const auto shown = s.steps.snapshot(f);
@@ -233,13 +234,10 @@ namespace pbd::versus
 				s.pending.reset();
 			step_leave(s, f);
 			log_screen(s, f, *mode, shown);
+			s.previous_devices = std::move(f.devices);
 			publish(shown);
 			for (unsigned i = 0; i < sides; ++i)
-			{
 				input::panel()[i].store(shown.setup[i].open, std::memory_order_release);
-				if (s.last.changed[i])
-					pbd::controllers::settings::submit({f.devices[i], *s.last.changed[i]});
-			}
 			// At the select the buttons pick and confirm as themselves; in a game they are the actions the layouts give them.
 			input::select().store(at_select, std::memory_order_release);
 		}
@@ -253,13 +251,13 @@ namespace pbd::versus
 			{
 				const u32 row = guest_memory::read<u32>(game_address::selected_rows[side]).value_or(~0u);
 				const bool picked = looks[side] && looks[side]->look.row == row;
-				dressed = pbd::custom_look::write_record(vm::try_access, side, picked ? looks[side]->look : pbd::custom_look::look{row}) && dressed;
+				dressed = pbd::custom_look::write_record(pbd::guest_memory::access, side, picked ? looks[side]->look : pbd::custom_look::look{row}) && dressed;
 			}
 			pbd_versus_log.notice("Local costumes at resource scene: records written %u", dressed);
 		}
 
 		// Has the game load a rematch's fighters and stage, past the select.
-		bool load(ppu_thread& owner, u64 generation, const pbd::rematch::selection& wanted)
+		bool load(ppu_thread& owner, u64 generation, const pbd::rematch::selection& wanted, bool& partly_set)
 		{
 			const pbd::replay_native::choices selected{wanted.rows[0], wanted.rows[1], wanted.stage};
 			const char* refusal = "versus_direct_start_refused";
@@ -268,9 +266,11 @@ namespace pbd::versus
 			if (pbd::replay_native::service_owner(owner, generation, &refusal))
 			{
 				const pbd::replay_native::owner_guard guard(owner);
-				applied = pbd::replay_native::can_prepare_resources(owner, generation, selected, &refusal) &&
-				          pbd::replay_native::apply_handicap_options(owner, generation, 100, 100) &&
-				          pbd::replay_native::prepare_resources(owner, generation, selected, &refusal);
+				if (pbd::replay_native::can_prepare_resources(owner, generation, selected, &refusal))
+				{
+					applied = pbd::replay_native::apply_handicap_options(owner, generation, 100, 100, &partly_set) &&
+					          pbd::replay_native::prepare_resources(owner, generation, selected, &refusal);
+				}
 			}
 			if (applied)
 				pbd_versus_log.notice("Offline Versus direct load: rows %u/%u stage %u", selected.left, selected.right, selected.stage);
@@ -298,6 +298,7 @@ namespace pbd::versus
 				s.supported = pbd::supported_executable::running();
 				pbd_versus_log.notice("offline Versus %s for %s %s", s.supported ? "on" : "off", Emu.GetTitleID(), Emu.GetExecutableHash());
 				s.steps = {};
+				s.menu_logged = false;
 				s.last = {};
 				s.pending.reset();
 				s.versus = false;
@@ -354,8 +355,11 @@ namespace pbd::versus
 				dress(looks);
 			if (!request)
 				return true;
-			if (!load(owner, generation, *request))
-				return false;
+			if (bool partly_set = false; !load(owner, generation, *request, partly_set))
+			{
+				std::lock_guard lock(s.mutex);
+				return s.steps.load_refused(partly_set);
+			}
 			std::lock_guard lock(s.mutex);
 			s.looks_pending = pbd::custom_wire::enabled() && pbd::custom_catalogue::current();
 			return true;

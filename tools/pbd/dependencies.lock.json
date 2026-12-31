@@ -1,7 +1,7 @@
 {
   "source": "https://github.com/RPCS3/rpcs3/blob/47599599a4cea37f350eb0936d7c5e4de6f7bf57/.ci/setup-windows.sh",
   "rpcs3_commit": "47599599a4cea37f350eb0936d7c5e4de6f7bf57",
-  "thirdparty_tree": "adcd13fcb52501b9bdeba40ca122b4da70d0b1a2",
+  "thirdparty_tree": "d8e2f44f97a0a950d97fd5e06b54fd7548e55616",
   "artifacts": [
     {
       "name": "qtbase",

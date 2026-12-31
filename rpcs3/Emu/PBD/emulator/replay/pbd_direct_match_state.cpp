@@ -9,6 +9,7 @@
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/rollback/pbd_owner_flags.h"
+#include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/emulator/session/pbd_host_pace.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Memory/vm.h"
@@ -48,7 +49,7 @@ pbd::direct_match::state::~state()
 	finish_loading();
 }
 
-void pbd::direct_match::state::event(const char* name, const char* dependency, std::vector<std::pair<std::string, json_value>> details)
+void pbd::direct_match::state::write_event(const char* name, const char* dependency, event_fields details)
 {
 	const auto elapsed = started ? std::chrono::duration_cast<std::chrono::milliseconds>(
 									   std::chrono::steady_clock::now() - accepted)
@@ -65,17 +66,14 @@ void pbd::direct_match::state::event(const char* name, const char* dependency, s
 
 pbd::direct_match::state::owner_run::~owner_run() noexcept
 {
-	try
-	{
-		const auto flags = owner.state.load();
-		if (flags && pbd::owner_flags_allowed(flags, true, owner.ack_suspend))
-			replay.event("owner_flags_deferred", "",
-				{{"cpuFlags", json_value::number(static_cast<u32>(flags))},
-					{"schedulerPreemption", json_value::boolean(owner.ack_suspend)}});
-	}
-	catch (...)
-	{
-	} // A diagnostic allocation failure never changes the completed guest operation.
+	const auto flags = owner.state.load();
+	if (flags && pbd::owner_flags_allowed(flags, true, owner.ack_suspend))
+		replay.event("owner_flags_deferred", "",
+			[&]
+			{
+				return event_fields{{"cpuFlags", json_value::number(static_cast<u32>(flags))},
+					{"schedulerPreemption", json_value::boolean(owner.ack_suspend)}};
+			});
 }
 
 // The recorded round an input offset falls in, and that round's first input.
@@ -90,9 +88,12 @@ bool pbd::direct_match::state::refuse(const char* dependency)
 	finish_loading();
 	const auto* owner = get_current_cpu_thread<ppu_thread>();
 	event("refused", dependency,
-		{{"cpuFlags", json_value::number(owner ? static_cast<u32>(owner->state.load()) : 0)},
-			{"cpuOwnerPresent", json_value::boolean(owner != nullptr)},
-			{"schedulerPreemption", json_value::boolean(owner && owner->ack_suspend)}});
+		[&]
+		{
+			return event_fields{{"cpuFlags", json_value::number(owner ? static_cast<u32>(owner->state.load()) : 0)},
+				{"cpuOwnerPresent", json_value::boolean(owner != nullptr)},
+				{"schedulerPreemption", json_value::boolean(owner && owner->ack_suspend)}};
+		});
 	failed = true;
 	pbd::set_notices::publish(generation, {});
 	return false;
@@ -113,7 +114,10 @@ void pbd::direct_match::state::capture_round_start(u32 kind) noexcept
 			return; // A round played again after a jump back keeps the start it has.
 		round_starts[ordinal] = offset;
 		captured_round_mask.fetch_or(bit, std::memory_order_release);
-		event("round_start_captured", "", {{"round", json_value::number(ordinal + 1)}, {"inputOffset", json_value::number(offset)}});
+		event("round_start_captured", "", [&]
+			{
+				return event_fields{{"round", json_value::number(ordinal + 1)}, {"inputOffset", json_value::number(offset)}};
+			});
 	}
 	catch (...)
 	{
@@ -126,7 +130,8 @@ std::string pbd::direct_match::state::load_capsule(const json_value& cap)
 {
 	if (!game)
 		return "capsule_start_game";
-	auto parsed = pbd::replay_start::read_capsule_start(cap, seed);
+	using pbd::replay_start::source;
+	auto parsed = pbd::replay_start::read_capsule_start(cap, seed, external_inputs ? source::external : source::saved_game);
 	if (!parsed.value)
 		return std::move(parsed.error);
 	auto& start = *parsed.value;
@@ -155,13 +160,13 @@ std::string pbd::direct_match::state::load_capsule(const json_value& cap)
 	return {};
 }
 
-void pbd::direct_match::state::publish_notices(u32 scene, usz offset)
+void pbd::direct_match::state::publish_notices(u32 scene, usz offset, const session_runtime::match_pass& view)
 {
 	if (!placements || external_inputs)
 		return;
 	using pbd::guest_memory::read;
 	u32 pending = ~0u, native_round = ~0u, mode = 0, players = 0, humans = 0;
-	read(pbd::game_address::pending_phase, pending);
+	view.read_pending_phase(pending);
 	read(pbd::game_address::round_ordinal, native_round);
 	std::array<bool, 2> drawn{}, promoted{};
 	if (read(pbd::supported_game::game_mode_address, mode) && read(pbd::game_address::player_count, players) && read(pbd::game_address::human_mask, humans))

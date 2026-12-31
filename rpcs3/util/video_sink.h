@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 
 #include "util/types.hpp"
@@ -20,6 +21,7 @@ namespace utils
 		virtual void resume() = 0;
 		virtual bool wants_frame() const { return true; }
 		virtual bool asynchronous_capture() const { return false; }
+		virtual void readback_unavailable() {}
 		virtual bool offer_frame(std::vector<u8>& frame, u32 pitch, u32 width, u32 height, s32 pixel_format, usz timestamp_ms)
 		{
 			return add_frame(frame, pitch, width, height, pixel_format, timestamp_ms);

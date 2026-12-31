@@ -2,6 +2,7 @@
 
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/util/pbd_json_reader.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 
 namespace pbd::watch_view
 {
@@ -70,7 +71,26 @@ namespace pbd::watch_view
 	void start_from_environment(state& s)
 	{
 		const char* settings = pbd::configuration::current().find("PBD_GAME_SETTINGS_JSON");
-		start(settings ? saved(settings) : view::full, s);
+		view initial = view::full;
+		if (settings)
+			pbd::try_optional([&] { initial = saved(settings); });
+		start(initial, s);
+	}
+
+	void bind_view(const std::filesystem::path& root, state& s) noexcept
+	{
+		pbd::try_optional([&]
+			{
+				start_from_environment(s);
+				if (const auto text = pbd::json::read_text(root / file_name, 256); text.value)
+					if (const auto picked = handed(*text.value))
+						hand(*picked, s);
+			});
+	}
+
+	void next_game(state& s) noexcept
+	{
+		s.changed.store(false, std::memory_order_release);
 	}
 
 	void hand(view v, state& s) noexcept

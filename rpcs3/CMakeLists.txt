@@ -1,3 +1,4 @@
+# Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 # Define GNU standard installation directories
 include(GNUInstallDirs)
 
@@ -108,7 +109,7 @@ if (NOT ANDROID)
         add_custom_target(pbd_native_fonts
             COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${CMAKE_CURRENT_SOURCE_DIR}/Emu/RSX/Overlays/PbdFonts"
-                "${PROJECT_BINARY_DIR}/bin/fonts"
+                "$<TARGET_FILE_DIR:rpcs3>/fonts"
             VERBATIM)
         add_dependencies(rpcs3 pbd_native_fonts)
     endif()
@@ -165,6 +166,7 @@ if (NOT ANDROID)
         add_custom_command(TARGET rpcs3 POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/bin/Icons $<TARGET_FILE_DIR:rpcs3>/Icons
             COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/bin/GuiConfigs $<TARGET_FILE_DIR:rpcs3>/GuiConfigs
+            COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/Emu/RSX/Overlays/PbdFonts $<TARGET_FILE_DIR:rpcs3>/fonts
             COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/bin/test $<TARGET_FILE_DIR:rpcs3>/test
             COMMAND "${WINDEPLOYQT_EXECUTABLE}" --no-compiler-runtime --no-opengl-sw --no-patchqt
                 --no-system-d3d-compiler --no-system-dxc-compiler --no-quick-import
@@ -177,6 +179,8 @@ if (NOT ANDROID)
     if(UNIX AND NOT APPLE)
         # Install the binary
         install(TARGETS rpcs3 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        install(DIRECTORY Emu/RSX/Overlays/PbdFonts/
+            DESTINATION ${CMAKE_INSTALL_BINDIR}/fonts)
         # Install the application icon and menu item
         install(FILES rpcs3.svg
             DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps)
@@ -203,6 +207,10 @@ if(BUILD_RPCS3_TESTS)
     message(STATUS "Building unit tests...")
 
     add_executable(rpcs3_test)
+    if(MSVC)
+        target_link_options(rpcs3_test PRIVATE /DELAYLOAD:mfplat.dll)
+        target_link_libraries(rpcs3_test PRIVATE delayimp)
+    endif()
     if(TARGET pbd_native_fonts)
         add_dependencies(rpcs3_test pbd_native_fonts)
     endif()

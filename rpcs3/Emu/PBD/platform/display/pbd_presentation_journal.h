@@ -13,6 +13,22 @@
 // caller waits on the disk.
 namespace pbd::presentation
 {
+	// A report becomes the last reported state only when a writer owns its row.
+	template <class Change, class Start>
+	void record_change(rows& reported, std::string& queued, bool& writing, Change change, Start start)
+	{
+		auto next = reported;
+		if (const auto row = change(next))
+		{
+			queued += *row;
+			start_writer(writing, queued, start);
+			if (!writing)
+				return;
+		}
+		// Remember hosted mode even before the first swap chain produces a row.
+		reported = next;
+	}
+
 	class journal
 	{
 	public:
@@ -32,8 +48,8 @@ namespace pbd::presentation
 		// Touched only by the writer thread; one runs at a time.
 		bool m_failed = false;
 
-		explicit journal(const std::filesystem::path& folder)
-			: m_file(folder.empty() ? folder : folder / file_name)
+		journal() noexcept
+			: m_file(journal_file(folder_from_environment))
 		{
 		}
 
@@ -44,16 +60,14 @@ namespace pbd::presentation
 		{
 			if (m_file.empty())
 				return;
+			try_optional([&]
 			{
 				std::lock_guard lock(m_lock);
-				const auto row = change(m_rows);
-				if (!row)
-					return;
-				m_queued += *row;
-				if (std::exchange(m_writing, true))
-					return;
-			}
-			std::thread(&journal::drain, this).detach();
+				record_change(m_rows, m_queued, m_writing, change, [this]
+				{
+					std::thread(&journal::drain, this).detach();
+				});
+			});
 		}
 
 		// Appends until the queue is empty, then lets the next report start a writer again.

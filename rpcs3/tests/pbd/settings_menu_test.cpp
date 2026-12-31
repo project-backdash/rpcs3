@@ -21,6 +21,62 @@ using pbd::test::at;
 using pbd::test::check;
 using pbd::test::sample_model;
 
+PBD_TEST(PbdSettingsMenu, MatchIndicatorsDefaultOnAndKeepEachEditInTheLauncherPatch)
+{
+	using pbd::match_indicators::choices;
+	check(saved_indicators("{}") == choices{} && saved_indicators("bad") == choices{});
+	check(saved_indicators(R"({"game":{"comboCounter":false,"punish":"off","counterHit":false}})") == choices{false, true, false});
+	auto m = sample_model();
+	controller c;
+	c.show(0);
+	check(make_view(m, c, run_kind::practice).row_count == 8 && c.focused(m) == row::volume);
+	check(std::none_of(settings_rows(m).begin(), settings_rows(m).end(), indicator_row));
+	m.practice = false;
+	check(changes_json(m).find("comboCounter") == std::string::npos);
+	for (const auto run : {run_kind::offline, run_kind::replay, run_kind::spectating})
+	{
+		c.focus = 6;
+		auto view = make_view(m, c, run);
+		check(view.row_count == 11 && view.rows[6].label == "Combo Counter" && view.rows[7].label == "Punish" &&
+			  view.rows[8].label == "Counter Hit" && view.rows[9].label == "Controller / Button assignments");
+		for (const auto r : {row::combo_counter, row::punish, row::counter_hit})
+		{
+			check(c.focused(m) == r && row_help(r).empty() && when(r) == timing::now);
+			check(c.press(m, right) == effect::indicators && value_text(m, r) == "Off");
+			check(c.press(m, down) == effect::none);
+		}
+		check(changes_json(m).find(R"("game":{"comboCounter":false,"punish":false,"counterHit":false})") != std::string::npos);
+		note_changes_sent(m);
+		m.current.indicators = {};
+		check(changes_json(m).find(R"("game":{"comboCounter":true,"punish":true,"counterHit":true})") != std::string::npos);
+	}
+}
+
+PBD_TEST(PbdSettingsMenu, TakingControlsConsumesTheDeviceItself)
+{
+	request_controls_open("first");
+	request_controls_open("second");
+	check(take_controls_open_request() == "second");
+	{
+		std::lock_guard lock(pbd::settings_menu::detail::shared.controls_mutex);
+		const std::optional<std::string> pending = pbd::settings_menu::detail::shared.controls_device;
+		check(!pending);
+	}
+	check(!take_controls_open_request());
+	request_controls_open("");
+	check(take_controls_open_request() == "" && !take_controls_open_request());
+}
+
+PBD_TEST(PbdSettingsMenu, ClosingLeavesAHostFullscreenShortcutAlone)
+{
+	auto m = sample_model();
+	m.applied.fullscreen = m.current.fullscreen = false;
+	check(!toggle_window_on_close(m, true));
+	m.current.fullscreen = true;
+	check(toggle_window_on_close(m, false));
+	check(!toggle_window_on_close(m, true));
+}
+
 PBD_TEST(PbdSettingsMenu, LauncherAudioRefreshesTheOpenMenuAndItsSavedBaseline)
 {
 	auto m = sample_model();
@@ -36,6 +92,46 @@ PBD_TEST(PbdSettingsMenu, LauncherAudioRefreshesTheOpenMenuAndItsSavedBaseline)
 	check(changes_json(m).find("\"masterVolume\":45") != std::string::npos);
 	launcher_audio(m, 45, false);
 	check(value_text(m, row::volume) == "45");
+}
+
+PBD_TEST(PbdSettingsMenu, TheSameMenuRevisionFollowsTheConnection)
+{
+	view menu;
+	menu.open = menu.top = menu.online = true;
+	pbd::live_stats::snapshot stats;
+	stats.generation = stats.rtt_samples = 1;
+	stats.mode = pbd::live_stats::mode_session;
+	stats.input_delay = 2;
+	stats.rtt_avg_us = 40000;
+	const auto first = connection(menu, stats);
+	check(first.bars == 4 && first.text == "Delay 2f");
+	stats.game_slow = 1;
+	check(connection(menu, stats).bars == 1 && connection(menu, stats) != first);
+	stats.peer_delay = 4;
+	check(connection(menu, stats).text == "Delay 2f  Opponent 3f");
+	menu.top = false;
+	menu.controls = true;
+	const auto direct = connection(menu, stats);
+	stats.relayed = 1;
+	stats.depth_recent = 3;
+	const auto relay = connection(menu, stats);
+	check(relay != direct && relay.text.find("Relay") != std::string::npos && relay.text.find("Rollback 3f") != std::string::npos);
+	stats.generation = 0;
+	check(connection(menu, stats).text.empty());
+}
+
+PBD_TEST(PbdSettingsMenu, AVolumeKeyRefreshesAnIdleMenu)
+{
+	auto m = sample_model();
+	controller c;
+	c.show(0);
+	const auto published = c.revision;
+	c.volume_key(m, 85);
+	check(c.revision != published && value_text(m, row::volume) == "85");
+	check(m.applied.volume == 85 && changes_json(m).find("\"masterVolume\":85") != std::string::npos);
+	const auto updated = c.revision;
+	c.volume_key(m, 85);
+	check(c.revision == updated);
 }
 
 PBD_TEST(PbdSettingsMenu, APressHeldAtTheOpeningDoesNothing)
@@ -285,8 +381,11 @@ PBD_TEST(PbdSettingsMenu, TheViewCarriesEachRowAndItsControls)
 	c.press(m, cross);
 	v = make_view(m, c, run_kind::replay);
 	check(v.dropdown && v.options.size() == 3 && v.option_current == 1, "an open list");
-	c.focus = at(row::close);
 	c.dropdown = false;
+	c.focus = at(row::controls);
+	v = make_view(m, c, run_kind::practice);
+	check(v.prompts.size() == 3 && v.prompts[0].keys == "{cross}" && v.prompts[0].label == "Open");
+	c.focus = at(row::close);
 	v = make_view(m, c, run_kind::spectating);
 	check(v.prompts.size() == 3 && v.rows[at(row::close)].value.empty(), "Close's control bar");
 }

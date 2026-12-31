@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/peer/pbd_confirmed_hash.h"
 
@@ -110,6 +111,7 @@ namespace
 		watch.agree(tick, 7, local, remote);
 		compare_and_record(tick, tick, 7, arrival::immediate, local, remote, [&](const comparison& compared)
 			{
+				watch.checked(compared.tick);
 				if (!compared.equal)
 					watch.differ(compared);
 			});
@@ -222,4 +224,31 @@ PBD_TEST(PbdConfirmedHash, EachRegionLastsOnItsOwn)
 			++passed;
 		});
 	check(passed == 124 && !decide(watch).ends);
+}
+
+PBD_TEST(PbdConfirmedHash, ALongRunNeedsNoAllocationAndCanStillHeal)
+{
+	pbd::confirmed_hash::difference_watch watch;
+	decision lasting, healed;
+	{
+		const pbd::test::failing_allocations fail;
+		reports(watch, 100, 600, players_differ);
+		lasting = decide(watch);
+		report(watch, 601, same);
+		healed = decide(watch);
+	}
+	check(lasting.ends == 100u && !healed.ends && healed.overtaken && watch.empty());
+}
+
+PBD_TEST(PbdConfirmedHash, AnUnreadReportLeavesTheLateWindowOpen)
+{
+	pbd::confirmed_hash::difference_watch watch;
+	reports(watch, 100, 158, world_differs);
+	report(watch, 160, world_differs);
+	report(watch, 222, world_differs);
+	report(watch, 224, {11, pbd::confirmed_hash::unread_region, 33});
+	check(!decide(watch).ends);
+	report(watch, 159, same);
+	report(watch, 225, world_differs);
+	check(!decide(watch).ends);
 }

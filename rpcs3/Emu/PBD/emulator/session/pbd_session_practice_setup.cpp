@@ -3,6 +3,7 @@
 #include "Emu/PBD/core/display/pbd_settings_run.h"
 #include "Emu/PBD/emulator/rollback/pbd_boundary.h"
 #include "Emu/PBD/core/util/pbd_env_parse.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/PBD/core/match/pbd_notice_art.h"
 #include "Emu/PBD/core/session/pbd_emulator_identity.h"
 #include "Emu/PBD/emulator/replay/pbd_replay_standby.h"
@@ -10,6 +11,7 @@
 #include "Emu/PBD/emulator/match/pbd_spectator_standby.h"
 #include "Emu/PBD/emulator/session/pbd_session_log.h"
 #include "Emu/PBD/emulator/session/pbd_setup_checks.h"
+#include "Emu/PBD/emulator/session/pbd_launcher_files.h"
 #include "Emu/system_config.h"
 
 using namespace pbd::session_runtime;
@@ -19,7 +21,7 @@ void pbd::rollback_session::configure_practice_fight(const pbd::env::native_char
 {
 	require(switch_is(practice, "1"), "practice_invalid");
 	require(m_engine->session.enabled && m_engine->round_lifecycle && !m_match->peer.enabled && !m_playback->replay.session_replay &&
-			!m_playback->replay.controls,
+				!m_playback->replay.controls,
 		"practice_requires_local_session");
 	require(!m_engine->checkpoint.capture_directory.empty(), "practice_needs_record_directory");
 	m_practice->enabled = true;
@@ -44,7 +46,7 @@ void pbd::rollback_session::configure_practice_fight(const pbd::env::native_char
 	if (!m_playback->replay.control_file.open(pbd::env::to_utf8(m_engine->checkpoint.capture_directory / "practice-rewind.jsonl"),
 			fs::write_new + fs::isfile))
 		pbd_session_log.error("The record of Practice's restarts cannot be written; Practice continues.");
-	// The input capture is written whatever the quiet setting, and Practice runs the same when it cannot be opened.
+	// The input capture is independent of the update trace. Practice runs the same when it cannot be opened.
 	if (m_practice->inputs.open(m_engine->checkpoint.capture_directory / "practice-inputs.jsonl"))
 		m_practice->inputs.append(
 			"{\"type\":\"legend\",\"schema\":1,"
@@ -61,7 +63,7 @@ void pbd::rollback_session::configure_practice_dummy(const pbd::env::native_char
 {
 	require(switch_is(dummy, "1"), "practice_dummy_invalid");
 	require(m_practice->enabled && m_engine->session.enabled && m_engine->round_lifecycle && !m_match->peer.enabled &&
-			!m_playback->replay.session_replay && !m_playback->replay.controls,
+				!m_playback->replay.session_replay && !m_playback->replay.controls,
 		"practice_dummy_requires_local_practice");
 	m_practice->dummy.enabled = true;
 	for (u32 i = 0; i < m_practice->dummy.slots.size(); ++i)
@@ -89,29 +91,27 @@ void pbd::rollback_session::configure_practice()
 	if (const auto channel = m_engine->configuration.find_native("PBD_MENU_CHANNEL"); channel && *channel)
 	{
 		m_engine->game_overlay.dir = std::filesystem::path(pbd::env::native_string(channel));
-		std::error_code channel_error;
-		const bool channel_directory = std::filesystem::is_directory(m_engine->game_overlay.dir, channel_error);
-		require(m_engine->session.enabled && g_cfg.misc.use_native_interface && m_engine->game_overlay.dir.is_absolute() && !channel_error &&
-				channel_directory,
+		require(m_engine->session.enabled && g_cfg.misc.use_native_interface && m_engine->game_overlay.dir.is_absolute() &&
+					pbd::launcher_files::menu_directory([&](std::error_code& error)
+						{
+							return std::filesystem::is_directory(m_engine->game_overlay.dir, error);
+						}),
 			"game_overlay_requires_session_directory");
 		m_engine->game_overlay.enabled = true;
 		m_engine->game_overlay.command = m_engine->game_overlay.dir / "menu.pbd";
-		m_engine->game_overlay.search.file = m_engine->game_overlay.dir / "search.pbd";
+		if (m_practice->enabled)
+			pbd::try_optional([&]
+				{
+					auto search = std::make_shared<pbd::search_badge::reader>();
+					search->file = m_engine->game_overlay.dir / "search.pbd";
+					m_engine->game_overlay.search = std::move(search);
+				});
 		pbd::game_overlay::publish({});
 		pbd::search_badge::publish({});
 		pbd_session_log.notice("Project Backdash in-game menu channel on (bounded local files; no guest-memory access).");
-		// The notice pictures in the PBD_NOTICE_ART folder, read once for the overlays.
-		if (const auto art = pbd::notice_art::load())
-		{
-			if (art->recipe)
-				pbd_session_log.notice("Notice pictures: %u of %u read.", art->found, pbd::notice_art::picture_count);
-			else
-				pbd_session_log.warning("Notice pictures unavailable (%s): the notices draw their lettering alone.",
-					pbd::notice_art::directory().empty() ? "PBD_NOTICE_ART names no folder" : "the folder is missing or from another recipe");
-		}
+		// Read notice pictures and badges in the background for the overlays.
+		pbd::notice_art::load(!!m_engine->game_overlay.search);
 	}
-	require(!m_practice->quiet || m_practice->enabled,
-		"practice_quiet_requires_practice");
 }
 
 // Practice memory when the launcher names a store, local Practice only; an unusable store leaves Practice without it.
@@ -119,32 +119,39 @@ void pbd::rollback_session::configure_practice_memory()
 {
 	m_practice->store.reset();
 	const auto* root = m_engine->configuration.find_native("PBD_PRACTICE_STORE");
-	if (root && *root && pbd::settings_menu::available() && !pbd::session_mode::match_standby() && !m_engine->configuration.find("PBD_PEER_ROLE") &&
-		!m_engine->configuration.find("PBD_SET_CHANNEL") && std::filesystem::path(root).is_absolute())
+	try
 	{
-		auto memory = std::make_unique<practice_store::memory>();
-		const auto stored = memory->load(std::filesystem::path(root));
-		for (const auto& refused : stored.refused)
+		if (root && *root && pbd::settings_menu::available() && !pbd::session_mode::match_standby() && !m_engine->configuration.find("PBD_PEER_ROLE") &&
+			!m_engine->configuration.find("PBD_SET_CHANNEL") && std::filesystem::path(root).is_absolute())
 		{
-			if (refused.set_aside)
-				pbd_session_log.warning("Practice memory: %s could not be read (%s); it was set aside.", refused.name, refused.error);
-			else
-				pbd_session_log.error("Practice memory: %s could not be read (%s) or set aside; it stays as it is, and nothing is saved to it in this run.",
-					refused.name, refused.error);
+			auto memory = std::make_unique<practice_store::memory>();
+			const auto stored = memory->load(std::filesystem::path(root));
+			for (const auto& refused : stored.refused)
+			{
+				if (refused.set_aside)
+					pbd_session_log.warning("Practice memory: %s could not be read (%s); it was set aside.", refused.name, refused.error);
+				else
+					pbd_session_log.error("Practice memory: %s could not be read (%s) or set aside; it stays as it is, and nothing is saved to it in this run.",
+						refused.name, refused.error);
+			}
+			m_practice->training_mode = memory->saved.mode;
+			m_practice->view.displays = memory->saved.displays;
+			m_practice->restart.position = practice_store::live_restart(memory->saved.restart);
+			m_practice->restart.variant = {.switched = memory->saved.switch_positions, .dummy_back = memory->saved.dummy_back};
+			m_practice->input_delay_frames = memory->saved.input_delay;
+			m_practice->reactions.guard.choose(memory->saved.guard);
+			m_practice->reactions.counter_hit.choose(memory->saved.counter_hit_random);
+			pbd_session_log.notice("Practice memory on (%s profile, %u dummies).", stored.saved_profile ? "saved" : "fresh",
+				static_cast<u32>(memory->saved.dummies.size()));
+			m_practice->store = std::move(memory);
 		}
-		m_practice->training_mode = memory->saved.mode;
-		m_practice->view.displays = memory->saved.displays;
-		m_practice->restart.position = practice_store::live_restart(memory->saved.restart);
-		m_practice->restart.variant = {.switched = memory->saved.switch_positions, .dummy_back = memory->saved.dummy_back};
-		m_practice->input_delay_frames = memory->saved.input_delay;
-		m_practice->reactions.guard.choose(memory->saved.guard);
-		m_practice->reactions.counter_hit.choose(memory->saved.counter_hit_random);
-		pbd_session_log.notice("Practice memory on (%s profile, %u dummies).", stored.saved_profile ? "saved" : "fresh",
-			static_cast<u32>(memory->saved.dummies.size()));
-		m_practice->store = std::move(memory);
+		else if (root && *root)
+			pbd_session_log.warning("Practice memory: the store is unavailable here (not local Practice, or not an absolute path).");
 	}
-	else if (root && *root)
-		pbd_session_log.warning("Practice memory: the store is unavailable here (not local Practice, or not an absolute path).");
+	catch (...)
+	{
+		pbd_session_log.warning("Practice continues without saved settings or recordings.");
+	}
 	m_practice->view.active = true;
 	pbd::practice::publish(m_practice->presentation());
 }

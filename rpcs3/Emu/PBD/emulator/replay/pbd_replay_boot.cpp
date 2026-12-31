@@ -5,6 +5,14 @@
 #include "pbd_replay_standby.h"
 #include "Emu/Cell/timers.hpp"
 
+bool pbd::session_runtime::boundary::refuse_replay_boot(const char* reason)
+{
+	pbd_session_log.error("Fresh replay start refused: %s", reason);
+	end_at_guard(reason);
+	engine.release_callback();
+	return true;
+}
+
 bool pbd::session_runtime::boundary::wait_for_replay_boot()
 {
 	const bool held_checkpoint = pbd::replay_standby::requested();
@@ -25,12 +33,7 @@ bool pbd::session_runtime::boundary::wait_for_replay_boot()
 		                    read_word(pbd::supported_game::scene_address, observed.scene) &&
 		                    read_word(pbd::supported_game::subscene_address, observed.subscene);
 		if (const auto reason = pbd::replay_boot::refusal(observed))
-		{
-			pbd_session_log.error("Fresh replay start refused: %s", reason);
-			finish(guard_failed);
-			engine.release_callback();
-			return true;
-		}
+			return refuse_replay_boot(reason);
 		if (!playback.replay.start.observe(observed))
 		{
 			engine.release_callback();
@@ -50,16 +53,10 @@ bool pbd::session_runtime::boundary::wait_for_replay_boot()
 	}
 	catch (const session_error& error)
 	{
-		pbd_session_log.error("Fresh replay start refused: %s", error.message);
-		finish(guard_failed);
-		engine.release_callback();
-		return true;
+		return refuse_replay_boot(error.message);
 	}
 	catch (...)
 	{
-		pbd_session_log.error("Fresh replay start refused: replay_start_exception");
-		finish(guard_failed);
-		engine.release_callback();
-		return true;
+		return refuse_replay_boot("replay_start_exception");
 	}
 }

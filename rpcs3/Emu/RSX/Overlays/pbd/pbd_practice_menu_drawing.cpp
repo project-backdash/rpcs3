@@ -18,7 +18,14 @@ namespace rsx::overlays::pbd_ui
 		atlas_ref atlas;
 		pbd::practice::mouse::layout pointer_layout;
 		layer out, dropdown_layer, dialog_layer, chrome;
+		const pbd::overlay_canvas::fit menu_fit = pbd::overlay_canvas::across(pbd::display_shape::requested(), pbd::overlay_canvas::menu_line);
 		const u32 rows = std::min<u32>(panel.row_count, static_cast<u32>(pbd::game_overlay::max_rows));
+
+		// A pointer target of the menu, where it is on the canvas.
+		pbd::practice::mouse::rectangle target(f32 x, f32 y, f32 w, f32 h, u32 value) const
+		{
+			return menu_fit.area(pbd::practice::mouse::rectangle{x, y, w, h, value});
+		}
 
 		// A dialog's options, one bar each from `options_top` below the dialog's top.
 		static constexpr f32 dialog_x = 380.f, dialog_w = 520.f, option_x = dialog_x + 1.f, option_w = dialog_w - 2.f, options_top = 82.f;
@@ -44,7 +51,7 @@ namespace rsx::overlays::pbd_ui
 				const f32 top = y + options_top + 30.f * i;
 				option_bar(out, type.label, option_x, top, option_w, utf8_to_u32string(panel.rows[i].label), i == panel.selected, panel.rows[i].enabled);
 				if (pointer_layout.row_count < pointer_layout.rows.size())
-					pointer_layout.rows[pointer_layout.row_count++] = {option_x, top, option_w, 28.f, practice.mouse_row_base + i};
+					pointer_layout.rows[pointer_layout.row_count++] = target(option_x, top, option_w, 28.f, practice.mouse_row_base + i);
 			}
 		}
 
@@ -86,7 +93,7 @@ namespace rsx::overlays::pbd_ui
 				if (active && !rail_focus)
 					out.rect(layer::b_lines, gold, 56.f, top + 25.f, 312.f, 3.f);
 				if (practice.mouse_pages && pointer_layout.page_count < pointer_layout.pages.size())
-					pointer_layout.pages[pointer_layout.page_count++] = {56.f, top, 316.f, 28.f, i};
+					pointer_layout.pages[pointer_layout.page_count++] = target(56.f, top, 316.f, 28.f, i);
 			}
 		}
 
@@ -103,8 +110,8 @@ namespace rsx::overlays::pbd_ui
 				out.text(type.label, white, std::round(752.f - text_width(type.label, number) / 2.f), baseline(type.label, top + 14.f), number);
 				out.sprite(atlas, pbd::glyphs::chevron_r, 768.f, top + 8.f);
 				rich_text(&out, atlas, {type.caption, white, 16.f}, 784.f, top + 14.f, "{r1}");
-				pointer_layout.steppers[0] = {696.f, top, 40.f, 28.f, 0};
-				pointer_layout.steppers[1] = {768.f, top, 40.f, 28.f, 1};
+				pointer_layout.steppers[0] = target(696.f, top, 40.f, 28.f, 0);
+				pointer_layout.steppers[1] = target(768.f, top, 40.f, 28.f, 1);
 				pointer_layout.stepper_count = 2;
 			}
 			else
@@ -131,8 +138,8 @@ namespace rsx::overlays::pbd_ui
 			if (row.frequency)
 				frequency(row, top, focus, parent);
 			if (pointer_layout.row_count < pointer_layout.rows.size())
-				pointer_layout.rows[pointer_layout.row_count++] = {pbd::practice::menu_list_left, top, pbd::practice::menu_list_width,
-					pbd::practice::menu_row_height, practice.mouse_row_base + i};
+				pointer_layout.rows[pointer_layout.row_count++] = target(pbd::practice::menu_list_left, top,
+					pbd::practice::menu_list_width, pbd::practice::menu_row_height, practice.mouse_row_base + i);
 		}
 
 		void legend(const std::array<f32, pbd::game_overlay::max_rows>& tops)
@@ -194,7 +201,7 @@ namespace rsx::overlays::pbd_ui
 					dropdown_layer.text(type.body, focus ? rgb(0xFFFFFF, .75f) : text_3, 1244.f - text_width(type.body, note), baseline(type.body, top + 15.f), note);
 				}
 				if (pointer_layout.option_count < pointer_layout.options.size())
-					pointer_layout.options[pointer_layout.option_count++] = {left, top, width, 30.f, j};
+					pointer_layout.options[pointer_layout.option_count++] = target(left, top, width, 30.f, j);
 			}
 			pointer_layout.modal = true;
 		}
@@ -205,7 +212,7 @@ namespace rsx::overlays::pbd_ui
 			// frame with the message, an optional detail line and one bar per answer. Only the answers and the
 			// control bar answer the pointer while it is open.
 			const auto& question = practice.confirm;
-			dialog_layer.rect(layer::b_under, rgb(0x000000, .5f), 0.f, 0.f, overlay::virtual_width, overlay::virtual_height);
+			dialog_layer.shade(layer::b_under, rgb(0x000000, .5f));
 			const f32 extra = question.detail.empty() ? 0.f : 26.f;
 			constexpr u32 answer_rows = pbd::practice::answer_count;
 			const f32 y = dialog(dialog_layer, question.message, extra, answer_rows);
@@ -221,7 +228,7 @@ namespace rsx::overlays::pbd_ui
 				const f32 top = y + options_top + extra + 30.f * i;
 				option_bar(dialog_layer, type.label, option_x, top, option_w, utf8_to_u32string(pbd::practice::answers[i]), i == question.focus);
 				if (pointer_layout.option_count < pointer_layout.options.size())
-					pointer_layout.options[pointer_layout.option_count++] = {option_x, top, option_w, 28.f, i};
+					pointer_layout.options[pointer_layout.option_count++] = target(option_x, top, option_w, 28.f, i);
 			}
 			pointer_layout.stepper_count = 0;
 			pointer_layout.modal = true;
@@ -290,7 +297,7 @@ namespace rsx::overlays::pbd_ui
 			// on/off box, name and command, the highlighted one on the focus bar. Only the control bar and the wheel
 			// answer the pointer; a click anywhere else closes the list, as Circle does.
 			const auto& moves = practice.move_list;
-			dialog_layer.rect(layer::b_under, rgb(0x000000, .5f), 0.f, 0.f, overlay::virtual_width, overlay::virtual_height);
+			dialog_layer.shade(layer::b_under, rgb(0x000000, .5f));
 			menu_panel(dialog_layer, type, U"MOVE LIST");
 			const auto heading = utf8_to_u32string(moves.title + "  \xC2\xB7  " + moves.detail);
 			const auto position = utf8_to_u32string(moves.position);
@@ -328,7 +335,8 @@ namespace rsx::overlays::pbd_ui
 		void prompt_area(usz i, f32 x0, f32 x1, u32 value)
 		{
 			if (pointer_layout.prompt_count < pointer_layout.prompts.size())
-				pointer_layout.prompts[pointer_layout.prompt_count++] = {{x0, control_bar::centre - 13.f, x1 - x0, 26.f, value}, static_cast<u32>(i)};
+				pointer_layout.prompts[pointer_layout.prompt_count++] = {
+					chrome.placed().area(pbd::practice::mouse::rectangle{x0, control_bar::centre - 13.f, x1 - x0, 26.f, value}), static_cast<u32>(i)};
 		}
 
 		void prompt_target(usz i, f32 at, f32 width, int hovered_prompt)
@@ -399,8 +407,9 @@ namespace rsx::overlays::pbd_ui
 		{
 			pointer_layout.owner = {practice.menu_generation, practice.mouse_context, practice.mouse_emulation, practice.mouse_revision};
 			pointer_layout.active = true;
-			pointer_layout.width = overlay::virtual_width;
-			pointer_layout.height = overlay::virtual_height;
+			for (auto* part : {&out, &dropdown_layer, &dialog_layer})
+				part->fit_across(pbd::overlay_canvas::menu_line);
+			chrome.fit_across(pbd::overlay_canvas::foot_line);
 			menu_background(out);
 			if (practice.layout == pbd::practice::menu_layout::decision)
 				decision();

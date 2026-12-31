@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [peer, replay, spectator, text]
+        target: [link, peer, replay, spectator, text, viewer]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,3 +102,12 @@ jobs:
           mkdir -p build/found
           build/fuzz/pbd_fuzz_seeds build/seeds
           build/fuzz/pbd_fuzz_${{ matrix.target }} -max_total_time=600 -fork=4 build/found build/seeds/${{ matrix.target }}
+
+      # The checkout ends with the job, so the input that broke a target goes into the log.
+      - name: The input that failed
+        if: failure()
+        run: |
+          for file in crash-* leak-* oom-* timeout-*; do
+            [ -f "$file" ] && echo "$file" && base64 "$file"
+          done
+          true

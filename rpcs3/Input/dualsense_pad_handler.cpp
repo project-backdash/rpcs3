@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
 #include "dualsense_pad_handler.h"
 #include "pbd_menu_input.h"
@@ -157,6 +158,7 @@ void dualsense_pad_handler::check_add_device(hid_device* hidDevice, hid_enumerat
 			serial += static_cast<uchar>(ch);
 	}
 
+	device->reset_report();
 	device->hidDevice = hidDevice;
 
 	if (!get_calibration_data(device))
@@ -318,9 +320,6 @@ dualsense_pad_handler::DataStatus dualsense_pad_handler::get_data(DualSenseDevic
 	}
 	case 0x31:
 	{
-		device->data_mode     = DualSenseDevice::DualSenseDataMode::Enhanced;
-		device->bt_controller = true;
-
 		offset = offsetof(dualsense_input_report_bt, common);
 
 		const u8 btHdr = 0xA1;
@@ -332,6 +331,8 @@ dualsense_pad_handler::DataStatus dualsense_pad_handler::get_data(DualSenseDevic
 			dualsense_log.warning("Data packet CRC check failed, ignoring! Received 0x%x, Expected 0x%x", crcReported, crcCalc);
 			return DataStatus::NoNewData;
 		}
+		device->data_mode     = DualSenseDevice::DualSenseDataMode::Enhanced;
+		device->bt_controller = true;
 		break;
 	}
 	default:
@@ -569,6 +570,8 @@ PadHandlerBase::connection dualsense_pad_handler::update_connection(const std::s
 		// try to reconnect
 		if (hid_device* hid_dev = dev->open())
 		{
+			dev->practice_touchpad.reconnect();
+			dev->reset_report();
 			if (hid_set_nonblocking(hid_dev, 1) == -1)
 			{
 				dualsense_log.error("Reconnecting Device %s: hid_set_nonblocking failed with error %s", dev->path, hid_error(hid_dev));
@@ -586,7 +589,10 @@ PadHandlerBase::connection dualsense_pad_handler::update_connection(const std::s
 		}
 	}
 
-	if (get_data(dev) == DataStatus::ReadError)
+	const auto status = get_data(dev);
+	if (status == DataStatus::NoNewData && dev->practice_touchpad.down && !dev->practice_touchpad.held)
+		return connection::no_data;
+	if (status == DataStatus::ReadError)
 	{
 		// this also can mean disconnected, either way deal with it on next loop and reconnect
 		dev->close();
@@ -860,7 +866,6 @@ int dualsense_pad_handler::send_output_report(DualSenseDevice* device)
 
 		if (device->update_lightbar)
 		{
-			device->update_lightbar = false;
 
 			common.valid_flag_1 |= VALID_FLAG_1_LIGHTBAR_CONTROL_ENABLE;
 
@@ -882,7 +887,6 @@ int dualsense_pad_handler::send_output_report(DualSenseDevice* device)
 
 		if (device->update_player_leds)
 		{
-			device->update_player_leds = false;
 
 			// The dualsense controller uses 5 LEDs to indicate the player ID.
 			// Use OR with 0x1, 0x2, 0x4, 0x8 and 0x10 to enable the LEDs (from leftmost to rightmost).
@@ -910,6 +914,20 @@ int dualsense_pad_handler::send_output_report(DualSenseDevice* device)
 		}
 	}
 
+	const auto send = [&](const u8* report, usz size)
+	{
+		const int written = hid_write(device->hidDevice, report, size);
+		// Windows pads a report to the longest one the device takes and returns that length. Only -1 is a failure.
+		if (written < 0)
+			return -1;
+
+		if (common.valid_flag_1 & VALID_FLAG_1_LIGHTBAR_CONTROL_ENABLE)
+			device->update_lightbar = false;
+		if (common.valid_flag_1 & VALID_FLAG_1_PLAYER_INDICATOR_CONTROL_ENABLE)
+			device->update_player_leds = false;
+		return written;
+	};
+
 	if (device->bt_controller)
 	{
 		const u8 seq_tag = (device->bt_sequence << 4) | 0x0;
@@ -919,7 +937,7 @@ int dualsense_pad_handler::send_output_report(DualSenseDevice* device)
 		report.report_id = 0x31; // report id for bluetooth
 		report.seq_tag   = seq_tag;
 		report.tag       = 0x10; // magic number
-		report.common    = std::move(common);
+		report.common    = common;
 
 		const u8 btHdr    = 0xA2;
 		const u32 crcHdr  = CRCPP::CRC::Calculate(&btHdr, 1, crcTable);
@@ -927,14 +945,14 @@ int dualsense_pad_handler::send_output_report(DualSenseDevice* device)
 
 		write_to_ptr(report.crc32, crcCalc);
 
-		return hid_write(device->hidDevice, &report.report_id, sizeof(dualsense_output_report_bt));
+		return send(&report.report_id, sizeof(dualsense_output_report_bt));
 	}
 
 	dualsense_output_report_usb report{};
 	report.report_id = 0x02; // report id for usb
-	report.common    = std::move(common);
+	report.common    = common;
 
-	return hid_write(device->hidDevice, &report.report_id, DUALSENSE_USB_REPORT_SIZE);
+	return send(&report.report_id, DUALSENSE_USB_REPORT_SIZE);
 }
 
 void dualsense_pad_handler::apply_pad_data(const pad_ensemble& binding)

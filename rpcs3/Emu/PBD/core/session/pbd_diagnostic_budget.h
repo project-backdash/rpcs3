@@ -57,6 +57,12 @@ namespace pbd::diagnostics
 		{
 			return limits[group];
 		}
+		// A preflight for expensive producers. Only grow charges the actual write.
+		std::uint64_t remaining(std::size_t group) noexcept
+		{
+			std::lock_guard lock(mutex);
+			return limits[group] - used[group];
+		}
 		bool grow(const std::string& path, std::size_t group, std::uint64_t end, pool kind = pool::shared);
 	};
 	std::shared_ptr<budget> run_budget(const std::filesystem::path& directory);

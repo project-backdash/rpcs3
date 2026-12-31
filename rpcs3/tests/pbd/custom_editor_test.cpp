@@ -56,6 +56,8 @@ PBD_TEST(PbdCustomEditor, EditingHasNoDeadlineAndExitCapturesOnce)
 	for (u32 frame = 0; frame < 72000; ++frame)
 		check(entry.step(value, pad::start) == action::wait, "START held since before the shop left it");
 	check(entry.step(value, 0) == action::wait);
+	check(entry.step(value, pad::start, true) == action::wait && entry.step(value, pad::start) == action::wait, "the press that opened Settings");
+	check(entry.step(value, 0) == action::wait);
 	check(entry.step(value, pad::start | pad::select) == action::capture);
 	check(entry.step(value, 0) == action::wait);
 	check(entry.step(value, pad::start) == action::wait);
@@ -66,40 +68,55 @@ PBD_TEST(PbdCustomEditor, OnlyIsolatedOfflineSelectCanEnter)
 	using namespace pbd::custom_editor;
 	const auto ready = select_ready();
 	check(at_select(ready));
-	for (unsigned bad = 0; bad < 7; ++bad)
+	const auto refuse = [&](const char* reason, auto change)
 	{
 		auto value = ready;
-		if (bad == 0)
+		change(value);
+		check(flow{}.step(value) == action::refuse, reason);
+	};
+	refuse("unverified", [](auto& value)
+		{
 			value.verified = false;
-		if (bad == 1)
+		});
+	refuse("online", [](auto& value)
+		{
 			value.offline = false;
-		if (bad == 2)
+		});
+	refuse("unknown user", [](auto& value)
+		{
 			value.user = 2;
-		if (bad == 3)
+		});
+	refuse("practice", [](auto& value)
+		{
 			value.mode = pbd::supported_game::practice_mode;
-		if (bad == 4)
+		});
+	refuse("in battle", [](auto& value)
+		{
 			value.scene = pbd::supported_game::scene::round_play;
-		if (bad == 5)
+		});
+	refuse("loading resources", [](auto& value)
+		{
 			value.pending = pbd::supported_game::scene::resource_load;
-		if (bad == 6)
+		});
+	refuse("second player", [](auto& value)
+		{
 			value.user = 1;
-		check(flow{}.step(value) == action::refuse);
-	}
+		});
 	auto waiting = ready;
 	waiting.parent_ready = false;
 	flow entry;
-	check(entry.step(waiting) == action::wait);
-	check(entry.step(ready) == action::enter);
+	check(entry.step(waiting) == action::wait && !entry.renew_timer());
+	check(entry.step(ready) == action::enter && entry.renew_timer());
 }
 
 PBD_TEST(PbdCustomEditor, SaveIsolationExpiresWithItsEmulationAndWaitingIsBounded)
 {
 	using namespace pbd::custom_editor;
-	save_generation.store(42);
-	save_blocked.store(true);
-	check(blocks_saves(42) && !blocks_saves(43));
-	save_blocked.store(false);
-	check(!blocks_saves(42));
+	pbd::custom_editor::detail::save_generation.store(42);
+	pbd::custom_editor::detail::save_blocked.store(true);
+	const bool isolated = blocks_saves(42) && !blocks_saves(43);
+	pbd::custom_editor::detail::save_blocked.store(false);
+	check(isolated && !blocks_saves(42));
 	flow entry;
 	auto waiting = select_ready();
 	waiting.parent_ready = false;

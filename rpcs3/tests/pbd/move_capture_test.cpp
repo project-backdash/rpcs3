@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/stats/pbd_move_capture.h"
 #include "Emu/PBD/core/stats/pbd_tick_rows.h"
@@ -7,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <latch>
 #include <optional>
 #include <random>
 #include <string>
@@ -122,8 +124,20 @@ PBD_TEST(PbdMoveCapture, RestoringAConfirmedTickOrBeforeTheStartOrOverrunningThe
 	for (u32 tick = 0; tick < 5; ++tick)
 		g.play(full, tick);
 	check(!full.rows().lost());
-	g.play(full, 5);
+	u32 reads = 0;
+	const auto sample = [&](u32 tick)
+	{
+		++reads;
+		return row{0, tick, 0, 0};
+	};
+	for (u32 tick = 5; tick < 12; ++tick)
+		full.boundary(tick, sample);
 	check(full.rows().lost(), "a fifth row while the writer took none");
+	check(!reads);
+	full.confirm(11);
+	check(drain_all(full.rows()).size() == 4);
+	full.boundary(12, sample);
+	check(reads == 1);
 }
 
 PBD_TEST(PbdMoveCapture, ARandomRollbackSessionKeepsExactlyTheStraightThroughRows)
@@ -239,10 +253,10 @@ PBD_TEST(PbdMoveCapture, ATickRowCopiesBothFightersFieldsAndNamesTheMoveInItsTab
 	put32(actor.data(), 0x6ac, 0x00a00000); // life 160.0
 	put16(actor.data(), 0x6bc, 1 << 6);     // holding forward
 	actor[0x193] = 1;
-	put16(actor.data(), 0x314, 0x8123); // queued cancel's target
-	put16(actor.data(), 0x158, 0x0042); // running move's target
-	actor[0x191] = 3;                   // taken early through the end window
-	put16(actor.data(), 0x2d4, 2);      // input lock count
+	put16(actor.data(), 0x314, 0x8123);     // queued cancel's target
+	put16(actor.data(), 0x158, 0x0042);     // running move's target
+	actor[0x191] = 3;                       // taken early through the end window
+	put16(actor.data(), 0x2d4, 2);          // input lock count
 	put32(actor.data(), 0x760, 0x43520000); // ground x = 210.0f, where the body stands
 	put32(actor.data(), 0x768, 0xc2c00000); // ground z = -96.0f
 	const auto words = tr::fighter(actor.data(), own.data(), running.data());
@@ -283,7 +297,253 @@ PBD_TEST(PbdMoveCapture, ARowIsCompleteOnlyWhenBothFightersAndTheMatchFactsWereR
 			});
 	};
 	const auto whole = sample_without(0);
-	check(whole.complete && whole.values[1] == 42 && whole.values[2] == 9 && whole.values[6] == 8);
+	check(whole && (*whole)[1] == 42 && (*whole)[2] == 9 && (*whole)[6] == 8);
 	for (const u32 missing : {pbd::replay_memory::actors, pbd::replay_memory::actors + pbd::replay_memory::actor_stride, tr::ground_distance, tr::phase})
-		check(!sample_without(missing).complete, "a row with an unread part passed for a complete one");
+		check(!sample_without(missing), "a row with an unread part passed for a complete one");
+}
+
+PBD_TEST(PbdMoveCapture, AdmissionAndRetirementLeaveAllFileWorkToTheWriter)
+{
+	struct gates
+	{
+		std::latch opening{1}, allow_open{1}, closing{1}, allow_close{1}, destroyed{1};
+		bool drained = false, failed = false;
+		std::thread::id writer;
+	};
+	struct sink
+	{
+		gates& gate;
+		bool available;
+		std::stop_source stopping;
+
+		sink(gates& value, bool ok) : gate(value), available(ok) {}
+		~sink()
+		{
+			gate.destroyed.count_down();
+		}
+		bool open()
+		{
+			gate.writer = std::this_thread::get_id();
+			gate.opening.count_down();
+			gate.allow_open.wait();
+			return available;
+		}
+		void drain()
+		{
+			gate.drained = stopping.stop_requested() && gate.writer == std::this_thread::get_id();
+		}
+		void abandon() {}
+		void close(bool failed)
+		{
+			gate.failed = failed;
+			gate.closing.count_down();
+			gate.allow_close.wait();
+		}
+	};
+	for (bool available : {false, true})
+	{
+		gates gate;
+		auto capture = std::make_shared<sink>(gate, available);
+		pbd::move_capture::start_writer(capture);
+		gate.opening.wait();
+		capture->stopping.request_stop();
+		capture.reset();
+		gate.allow_open.count_down();
+		gate.closing.wait();
+		const bool owned = !gate.destroyed.try_wait();
+		gate.allow_close.count_down();
+		gate.destroyed.wait();
+		check(owned && gate.writer != std::this_thread::get_id());
+		check(gate.drained == available && gate.failed == !available);
+	}
+}
+
+PBD_TEST(PbdMoveCapture, AWriterThatCannotOpenItsFileStopsTheSampling)
+{
+	struct sink
+	{
+		rows game{64};
+		std::stop_source stopping;
+		std::latch allow_open{1}, closed{1};
+
+		bool open()
+		{
+			allow_open.wait();
+			return false;
+		}
+		void drain() {}
+		void abandon()
+		{
+			game.abandon();
+		}
+		void close(bool)
+		{
+			closed.count_down();
+		}
+	};
+	auto capture = std::make_shared<sink>();
+	pbd::move_capture::start_writer(capture);
+	u32 sampled = 0, tick = 0;
+	const auto play = [&](u32 count)
+	{
+		for (u32 i = 0; i < count; ++i)
+			capture->game.boundary(tick++, [&](u32 ran)
+				{
+					++sampled;
+					return row{0, ran, 0, 0};
+				});
+	};
+	play(4);
+	const auto opening = sampled;
+	capture->allow_open.count_down();
+	capture->closed.wait();
+	check(opening == 3, "rows are kept while the file is still opening");
+	play(4);
+	check(sampled == 3, "the fighters were still read for a file that will never take a row");
+}
+
+PBD_TEST(PbdMoveCapture, AMoveFromTheFightersOwnSetReadsItsHeaderOnce)
+{
+	namespace tr = pbd::tick_rows;
+	constexpr u32 set = 0x20000000;
+	u32 headers = 0;
+	const auto row = tr::sample(42, [&](u32 address, std::uint8_t* out, u32 bytes)
+		{
+			std::fill_n(out, bytes, std::uint8_t{});
+			if (address == set)
+				++headers;
+			else if (bytes == tr::actor_bytes)
+				for (const u32 field : {u32{pbd::actor_field::moveset}, u32{pbd::actor_field::move_moveset}})
+					out[field] = static_cast<std::uint8_t>(set >> 24);
+			return true;
+		});
+	check(row && headers == 2, "one header read for each fighter");
+	check((*row)[tr::head_words + 10] == (*row)[tr::head_words + 12], "both movesets are named from that read");
+}
+
+PBD_TEST(PbdMoveCapture, AnUnreadMovesetHeaderMakesTheRowIncomplete)
+{
+	namespace tr = pbd::tick_rows;
+	for (const unsigned pointers : {1u, 2u, 3u})
+	{
+		unsigned reads = 0;
+		const auto row = tr::sample(42, [&](u32 address, std::uint8_t* out, u32 bytes)
+			{
+				if (address == 0x20000000)
+				{
+					++reads;
+					return false;
+				}
+				std::fill_n(out, bytes, std::uint8_t{});
+				if (address == pbd::replay_memory::actors)
+				{
+					if (pointers & 1)
+						out[pbd::actor_field::moveset] = 0x20;
+					if (pointers & 2)
+						out[pbd::actor_field::move_moveset] = 0x20;
+				}
+				return true;
+			});
+		check(!row && reads == 1);
+	}
+}
+
+PBD_TEST(PbdMoveCapture, OnlyTheLastExecutionCanLeaveAGapInTheConfirmedRows)
+{
+	namespace tr = pbd::tick_rows;
+	// Games cover [96,100), [101,105) and [106,110). Lose a moveset between games, in game two or on the last tick.
+	for (const u32 missing : {100u, 101u, 102u, 104u, 109u})
+	{
+		recorder<tr::row> capture{16};
+		u32 unread = missing == 100 ? 102 : 100;
+		const auto sample = [&unread](u32 ran)
+		{
+			return tr::sample(ran, [ran, unread](u32 address, std::uint8_t* out, u32 bytes)
+				{
+					if (address == 0x20000000 && ran == unread)
+						return false;
+					std::fill_n(out, bytes, std::uint8_t{});
+					if (address == pbd::replay_memory::actors)
+						out[pbd::actor_field::moveset] = 0x20;
+					return true;
+				});
+		};
+		// Correct one unread tick and lose a previously readable one in the same rollback.
+		for (u32 tick = 96; tick <= 110; ++tick)
+			capture.boundary(tick, sample);
+		capture.confirm(100);
+		capture.restored(100);
+		unread = missing;
+		capture.confirm(110);
+		for (u32 tick = 100; tick <= 110; ++tick)
+		{
+			capture.boundary(tick, sample);
+			check(capture.rows().confirmed() == tick, "confirmation stopped at a missing row");
+		}
+
+		struct file
+		{
+			std::vector<tr::row> records;
+			std::uint64_t write_checked(const tr::row* data, std::uint64_t bytes)
+			{
+				records.insert(records.end(), data, data + bytes / sizeof(tr::row));
+				return bytes;
+			}
+		} output;
+		std::vector<tr::row> batch(3);
+		std::uint64_t written = 0;
+		check(write_rows(capture, output, batch, written) && written == 13 && output.records.size() == written);
+		check(!capture.rows().lost());
+		for (u32 i = 0; i < written; ++i)
+		{
+			const u32 tick = 96 + i;
+			check(output.records[i][0] == i && output.records[i][tick_word] == (tick < missing ? tick : tick + 1),
+				"the file must have consecutive places and only the final gap in the ticks");
+		}
+	}
+}
+
+PBD_TEST(PbdMoveCapture, AShortWriteCountsWholeRowsAndStopsTheSampling)
+{
+	// Takes two and a half rows, as a disk that fills does.
+	struct full_disk
+	{
+		std::uint64_t write_checked(const void*, std::uint64_t bytes)
+		{
+			return std::min<std::uint64_t>(bytes, sizeof(row) * 5 / 2);
+		}
+	} disk;
+	rows game{64};
+	u32 sampled = 0, tick = 0;
+	const auto play = [&](u32 count)
+	{
+		for (u32 i = 0; i < count; ++i)
+			game.boundary(tick++, [&](u32 ran) -> std::optional<row>
+				{
+					++sampled;
+					if (ran == 1)
+						return std::nullopt;
+					return row{0, ran, 0, 0};
+				});
+	};
+	play(5);
+	game.confirm(4);
+	std::vector<row> batch(16);
+	std::uint64_t written = 0;
+	check(!write_rows(game, disk, batch, written) && written == 2, "rows that are not in the file were counted");
+	check(batch[1][0] == 1 && batch[1][tick_word] == 2, "a missing tick took a place on disk");
+	const u32 before = sampled;
+	play(4);
+	check(sampled == before, "the fighters were still read for a file that takes no more");
+}
+
+PBD_TEST(PbdMoveCapture, ReaderAdmissionChecksTheNameWithoutBuildingAPath)
+{
+	const std::string id(64, 'a');
+	bool record = false;
+	{
+		pbd::test::failing_allocations fail;
+		record = pbd::move_capture::records_from_start(id, false, false);
+	}
+	check(record);
 }

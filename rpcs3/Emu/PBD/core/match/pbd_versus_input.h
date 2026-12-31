@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include <cstdint>
 
 #include "Emu/PBD/core/input/pbd_controller_mapper.h"
@@ -11,11 +12,35 @@ namespace pbd::versus::input
 {
 	// Versus writes its state from the game's frames; the controller backend writes each local
 	// player's buttons from its polling thread. Each side reads the other's at its next frame or poll.
+	// Low half: current level. High half: menu presses since the director last sampled this seat.
+	class buttons
+	{
+		std::atomic<std::uint32_t> state{};
+
+	public:
+		void store(std::uint16_t level, std::memory_order order) noexcept
+		{
+			constexpr std::uint32_t mask = pad_bits::cross | pad_bits::up | pad_bits::down;
+			auto old = state.load(std::memory_order_relaxed);
+			for (;;)
+			{
+				const auto pressed = (level & ~old & mask) << 16;
+				if (state.compare_exchange_weak(old, (old & 0xffff0000u) | pressed | level, order, std::memory_order_relaxed))
+					return;
+			}
+		}
+		std::uint16_t read(bool same_menu) noexcept
+		{
+			const auto sample = state.fetch_and(0xffffu, std::memory_order_acquire);
+			return static_cast<std::uint16_t>(sample | (same_menu ? sample >> 16 : 0));
+		}
+	};
+
 	struct exchange
 	{
 		std::atomic<bool> active{false};
 		// Each local player's controller as its own buttons: the game word before the controller's layout, from every poll.
-		std::array<std::atomic<std::uint16_t>, 2> words{};
+		std::array<buttons, 2> words{};
 		// The Versus character select is up. There a controller's buttons pick and confirm as themselves (its layout gives
 		// them actions only in a game), and Select asks which player the controller is.
 		std::atomic<bool> select{false};
@@ -35,7 +60,7 @@ namespace pbd::versus::input
 	{
 		return detail::shared.active;
 	}
-	inline std::array<std::atomic<std::uint16_t>, 2>& words() noexcept
+	inline std::array<buttons, 2>& words() noexcept
 	{
 		return detail::shared.words;
 	}

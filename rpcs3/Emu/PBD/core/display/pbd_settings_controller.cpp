@@ -1,7 +1,9 @@
 #include "Emu/PBD/core/display/pbd_settings_controller.h"
+#include "Emu/PBD/core/display/pbd_overlay_fit.h"
 #include "Emu/PBD/core/display/pbd_settings_layout.h"
 #include "Emu/PBD/core/input/pbd_button_layout.h"
 #include "Emu/PBD/core/input/pbd_controller_display.h"
+#include "Emu/PBD/core/input/pbd_controller_settings.h"
 #include "Emu/PBD/core/practice/pbd_practice_menu_model.h"
 
 #include <algorithm>
@@ -38,6 +40,18 @@ namespace pbd::settings_menu
 		for (const auto& d : m.controllers)
 			if (d.id == device && d.mapped)
 				m.current.input.mapping = d.mapping;
+	}
+
+	bool submit_controls(model& m)
+	{
+		if (!pbd::controllers::settings::submit(m.current.input))
+		{
+			m.current.input = m.applied.input;
+			return false;
+		}
+		pbd::controllers::settings::show_edit(m.controllers, m.current.input);
+		m.applied.input = m.current.input;
+		return true;
 	}
 
 	entry controller::focused_entry(const model& m) const noexcept
@@ -134,7 +148,7 @@ namespace pbd::settings_menu
 			return press_top(m, act);
 		if (level == page::controls)
 			return press_controls(m, act);
-		const row r = level == page::top ? row::online_strip : focused();
+		const row r = level == page::top ? row::online_strip : focused(m);
 		if (dropdown)
 			return press_list(m, r, act);
 		if (act & start)
@@ -143,7 +157,7 @@ namespace pbd::settings_menu
 			return back_out();
 		if (act & (up | down))
 		{
-			focus = pbd::practice::wrap_step(focus, row_count, (act & down) != 0);
+			focus = pbd::practice::wrap_step(focus, static_cast<std::uint32_t>(settings_rows(m).size()), (act & down) != 0);
 			++revision;
 			return effect::none;
 		}
@@ -175,6 +189,8 @@ namespace pbd::settings_menu
 		choose(m, r, o);
 		dropdown = false;
 		++revision;
+		if (indicator_row(r))
+			return effect::indicators;
 		return r == row::online_strip ? effect::strip : back_out();
 	}
 
@@ -258,9 +274,10 @@ namespace pbd::settings_menu
 		{
 			if (fresh & ~capture.button)
 				return settle_capture();
-			if (!(held & capture.button))
-				return choose_slot(m, action, capture.button);
-			return now_ms - capture.since >= hold_cancel_ms ? finish_capture("Nothing changed.") : effect::none;
+			// The first poll past the hold threshold may also be the release.
+			if (now_ms - capture.since >= hold_cancel_ms)
+				return finish_capture("Nothing changed.");
+			return held & capture.button ? effect::none : choose_slot(m, action, capture.button);
 		}
 		if (!fresh)
 			return effect::none;
@@ -341,6 +358,13 @@ namespace pbd::settings_menu
 		return changed ? effect::controls : effect::none;
 	}
 
+	void controller::volume_key(model& m, int volume) noexcept
+	{
+		if (m.current.volume != volume)
+			++revision;
+		m.current.volume = m.applied.volume = volume;
+	}
+
 	effect controller::step(model& m, row r, bool forward)
 	{
 		if (r == row::volume)
@@ -368,6 +392,8 @@ namespace pbd::settings_menu
 			next = forward ? i + 1 : i - 1;
 		choose(m, r, list[next]);
 		++revision;
+		if (indicator_row(r))
+			return effect::indicators;
 		return r == row::online_strip ? effect::strip : effect::none;
 	}
 
@@ -511,7 +537,8 @@ namespace pbd::settings_menu
 		const auto count = static_cast<std::uint32_t>(rows.size());
 		for (std::uint32_t i = 0; i < count; ++i)
 		{
-			if (!(m.online ? online_entry_rect(i, m.delay.side) : entry_rect(i, count)).contains(x, y))
+			const auto plate = m.online ? online_entry_rect(i, m.delay.side) : entry_rect(i, count);
+			if (!plate.contains(x, y))
 				continue;
 			if (!focusable(m, rows[i]))
 				return effect::none;
@@ -524,6 +551,13 @@ namespace pbd::settings_menu
 				return effect::none;
 			if (!notice.empty())
 				notice.clear();
+			if (rows[i] == entry::delay && m.online)
+			{
+				for (const bool forward : {false, true})
+					if (delay_arrow_rect(plate, m.delay.side, forward).contains(x, y))
+						return press_top(m, forward ? right : left);
+				return effect::none;
+			}
 			return rows[i] == entry::online_strip ? activate(m, row::online_strip) : pick(rows[i]);
 		}
 		return effect::none;
@@ -557,11 +591,17 @@ namespace pbd::settings_menu
 	{
 		if (!open || leaving)
 			return effect::none;
+		if (level != page::top || !m.online)
+		{
+			const auto menu = overlay_canvas::across(display_shape::requested(), overlay_canvas::menu_line);
+			x = menu.layout_x(x);
+			y = menu.layout_y(y);
+		}
 		if (level == page::controls)
 			return pointer_controls(m, x, y, click);
 		if (level == page::top)
 			return dropdown ? pointer_dropdown(m, row::online_strip, x, y, click) : pointer_top(m, x, y, click);
-		const row r = focused();
+		const row r = focused(m);
 		if (dropdown)
 			return pointer_dropdown(m, r, x, y, click);
 		if (r == row::volume)
@@ -573,16 +613,17 @@ namespace pbd::settings_menu
 				return click ? step(m, row::volume, forward) : effect::none;
 			}
 		}
-		for (std::uint32_t i = 0; i < row_count; ++i)
+		const auto rows = settings_rows(m);
+		for (std::uint32_t i = 0; i < rows.size(); ++i)
 		{
-			if (!row_rect(i).contains(x, y))
+			if (!row_rect(i, static_cast<std::uint32_t>(rows.size())).contains(x, y))
 				continue;
 			if (focus != i)
 			{
 				focus = i;
 				++revision;
 			}
-			return click ? activate(m, static_cast<row>(i)) : effect::none;
+			return click ? activate(m, rows[i]) : effect::none;
 		}
 		return effect::none;
 	}

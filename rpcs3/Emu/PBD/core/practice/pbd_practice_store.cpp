@@ -1,5 +1,6 @@
 #include "Emu/PBD/core/practice/pbd_practice_store.h"
 #include "Emu/PBD/core/util/pbd_file_host.h"
+#include "Emu/PBD/core/util/pbd_json.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
 
 #include <fstream>
@@ -45,6 +46,21 @@ namespace pbd::practice_store
 	bool commit_text(const std::filesystem::path& file, const std::string& text)
 	{
 		return replace_text(file, text, pbd::file_host::kept_through::process_end);
+	}
+
+	bool commit_fault(const std::filesystem::path& channel, std::string_view reason) noexcept
+	{
+		if (!channel.is_absolute() || reason.empty())
+			return false;
+		try
+		{
+			return commit_text(channel / "practice-ended.json",
+				json::object_writer{}.string("schema", "pbd-practice-ended-1").string("reason", reason).line());
+		}
+		catch (...)
+		{
+			return false;
+		}
 	}
 
 	bool save_text(const std::filesystem::path& file, const std::string& text)
@@ -106,7 +122,7 @@ namespace pbd::practice_store
 		m_kept.insert(std::move(file));
 	}
 
-	std::future<bool> writer::submit(std::filesystem::path file, std::function<std::string()> text)
+	std::future<bool> writer::submit(std::filesystem::path file, std::function<std::string()> text, commit_function commit)
 	{
 		auto done = std::make_shared<std::promise<bool>>();
 		auto result = done->get_future();
@@ -119,7 +135,7 @@ namespace pbd::practice_store
 			}
 			if (const auto old = m_pending.find(file); old != m_pending.end())
 				old->second.done->set_value(false);
-			m_pending[std::move(file)] = {std::move(text), std::move(done)};
+			m_pending[std::move(file)] = {std::move(text), std::move(done), std::move(commit)};
 		}
 		m_wake.notify_all();
 		return result;
@@ -148,7 +164,7 @@ namespace pbd::practice_store
 			auto next = m_pending.extract(m_pending.begin());
 			m_busy = true;
 			lock.unlock();
-			const bool ok = write_one(next.key(), next.mapped().text);
+			const bool ok = write_one(next.key(), next.mapped());
 			next.mapped().done->set_value(ok);
 			lock.lock();
 			m_busy = false;
@@ -156,11 +172,11 @@ namespace pbd::practice_store
 		}
 	}
 
-	bool writer::write_one(const std::filesystem::path& file, const std::function<std::string()>& text) const
+	bool writer::write_one(const std::filesystem::path& file, const pending_write& write) const
 	{
 		try
 		{
-			return m_commit(file, text());
+			return (write.commit ? write.commit : m_commit)(file, write.text());
 		}
 		catch (...)
 		{

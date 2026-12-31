@@ -89,7 +89,7 @@ namespace pbd::set_notices
 	struct set_view
 	{
 		set_mode mode = set_mode::lobby;
-		std::array<std::string, 2> names, characters;
+		std::array<std::string_view, 2> names{}, characters{}; // Borrowed only until composition or publication.
 		std::array<u32, 2> ranks{};
 		std::array<std::optional<pbd::rank_stakes::placement>, 2> placements;
 		u32 local = 0, game_number = 0, first_to = 0;
@@ -104,6 +104,25 @@ namespace pbd::set_notices
 		u32 intro_side = no_side;
 		bool rank_profiles = false;
 	};
+
+	inline void sample_placements(set_view& set, auto read_plates, auto promoted)
+	{
+		if (set.mode != set_mode::ranked || (set.now != screen::round_intro && set.now != screen::fight && set.now != screen::knockout))
+			return;
+		bool sampled = false;
+		for (u32 side = 0; side < 2; ++side)
+		{
+			if (!set.placements[side] || !set.placements[side]->total)
+				continue;
+			if (!sampled)
+			{
+				read_plates();
+				sampled = true;
+			}
+			if (set.now == screen::knockout)
+				set.promoted[side] = promoted(side);
+		}
+	}
 
 	snapshot compose(const set_view& set);
 
@@ -320,6 +339,9 @@ namespace pbd::set_notices
 	float handoff_shade(u64 generation, u64 now_ms) noexcept;
 
 	void publish(u64 generation, snapshot value);
+	std::array<plate, 2> plates(u64 generation);
+	// Returns true when a new owning snapshot was needed.
+	bool publish_view(u64 generation, const set_view& set);
 	u64 revision();
 	snapshot load();
 } // namespace pbd::set_notices

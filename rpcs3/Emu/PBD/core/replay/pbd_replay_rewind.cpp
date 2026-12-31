@@ -12,7 +12,7 @@ namespace pbd::replay_rewind
 		return needed;
 	}
 
-	std::optional<std::size_t> restore_choice(std::span<const point> points, u32 match, u32 frame, bool exact) noexcept
+	std::optional<std::size_t> restore_choice(std::span<const point> points, u32 match, u32 frame, bool exact, u32 round) noexcept
 	{
 		std::optional<std::size_t> best, first;
 		for (std::size_t i = 0; i < points.size(); ++i)
@@ -21,11 +21,13 @@ namespace pbd::replay_rewind
 				continue;
 			if (!first)
 				first = i;
-			if (points[i].frame <= frame)
+			if (points[i].frame <= last_checkpoint_frame(frame))
 				best = i;
 		}
-		return best ? best : exact ? std::nullopt :
-		                             first;
+		if (!exact && round && (!frame || !best))
+			if (const auto pinned = round_choice(points, match, round))
+				return pinned;
+		return best || exact ? best : first;
 	}
 
 	std::optional<std::size_t> round_choice(std::span<const point> points, u32 match, u32 round) noexcept
@@ -46,7 +48,7 @@ namespace pbd::replay_rewind
 			u32 best_span = std::numeric_limits<u32>::max();
 			for (std::size_t i = 1; i + 1 < points.size(); ++i)
 			{
-				if (points[i].pinned != pinned)
+				if (points[i].pinned != pinned || points[i].packing || points[i - 1].packing)
 					continue;
 				const u32 span = points[i + 1].index - points[i - 1].index;
 				if (span < best_span)

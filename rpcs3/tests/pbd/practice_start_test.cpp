@@ -81,6 +81,21 @@ PBD_TEST(PbdPracticeStart, AStartIsReadyAfterThreeFramesOfTheAskedFight)
 	check(sample.step(now) == progress::refused, "an online fight cannot acknowledge a Practice start");
 }
 
+PBD_TEST(PbdPracticeStart, APartialSceneReadRestartsTheFightCountWithoutRefusing)
+{
+	using namespace pbd::practice::start;
+	watch sample{{{26, 25}, 23}};
+	snapshot now{10, 17, 17, 23, 0, {26, 25}, true};
+	for (now.counter = 0; now.counter < 3; ++now.counter)
+		check(sample.step(now) == progress::waiting);
+	check(sample.advancing == 2);
+	check(sample.step(snapshot{.scene_read = false}) == progress::waiting);
+	check(!sample.advancing && !sample.previous);
+	for (; now.counter < 6; ++now.counter)
+		check(sample.step(now) == progress::waiting);
+	check(sample.step(now) == progress::ready);
+}
+
 PBD_TEST(PbdPracticeStart, OnlyTheFirstCharacterSelectIsTheStartsBoundary)
 {
 	using namespace pbd::practice::start;

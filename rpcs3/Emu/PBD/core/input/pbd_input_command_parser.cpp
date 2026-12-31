@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <utility>
 
 namespace pbd
 {
@@ -23,7 +24,7 @@ namespace pbd
 		const std::string addr_text(name.substr(colon + 1));
 		char* end = nullptr;
 		const u64 addr = std::strtoull(addr_text.c_str(), &end, 0);
-		if (!end || *end || addr > 0xfffffffcull)
+		if (end == addr_text.c_str() || end != addr_text.c_str() + addr_text.size() || addr > 0xfffffffcull)
 			return std::nullopt;
 		return field_ref{std::string(name), static_cast<u32>(addr), width};
 	}
@@ -56,7 +57,7 @@ namespace pbd
 			return false;
 		char* end = nullptr;
 		out = std::strtoull(w[k].c_str(), &end, 0);
-		return end && !*end && out <= max;
+		return end != w[k].c_str() && end == w[k].c_str() + w[k].size() && out <= max;
 	}
 
 	bool input_command_parser::acknowledgement(const std::vector<std::string>& w)
@@ -150,6 +151,9 @@ namespace pbd
 
 	bool input_command_parser::parse(const std::string& text)
 	{
+		cmd = {};
+		have_run = have_seq = false;
+		error.clear();
 		const auto lines = command_lines(text);
 		if (lines.empty() || lines.front() != header)
 		{
@@ -189,6 +193,7 @@ namespace pbd
 			error = "wait_without_ack";
 			return false;
 		}
+		output = std::move(cmd);
 		return true;
 	}
 } // namespace pbd

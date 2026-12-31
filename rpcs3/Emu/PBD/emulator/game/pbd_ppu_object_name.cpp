@@ -43,12 +43,12 @@ namespace pbd::ppu_object_name
 
 		hook_lists run_hook_lists()
 		{
-			return {pbd::fn_hook::emitted_observers(), pbd::fn_hook::emitted_skippable()};
+			return {pbd::fn_hook::configured_observers(), pbd::fn_hook::configured_skippable()};
 		}
 
 		object_hooks part_hooks(const ppu_module<lv2_obj>& part)
 		{
-			if (part.is_relocatable)
+			if (part.is_relocatable || !executables::native_driver(part.pbd_profile))
 				return {};
 			return hooks_of(part.get_funcs(), part.excluded_funcs, run_hook_lists(), run_switches());
 		}
@@ -125,6 +125,9 @@ namespace pbd::ppu_object_name
 	{
 		if (part.is_relocatable)
 			return {};
+		if (!executables::native_driver(part.pbd_profile))
+			// The old title-only cache could contain a timebase hook even in a part without named probes.
+			return part.pbd_unknown_revision ? "no-profile1-" : "";
 		const switches run = run_switches();
 		return run_tags(run) + object_tags(part_hooks(part));
 	}
@@ -134,7 +137,7 @@ namespace pbd::ppu_object_name
 		if (hits.empty())
 			return std::nullopt;
 		// A relocatable part names no probe and no switch, so any hit in one is unnamed.
-		return first_unnamed(hits, part_hooks(part), !part.is_relocatable && run_switches().input);
+		return first_unnamed(hits, part_hooks(part), !part.is_relocatable && executables::native_driver(part.pbd_profile) && run_switches().input);
 	}
 
 #ifdef LLVM_AVAILABLE

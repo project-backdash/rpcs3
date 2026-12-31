@@ -101,8 +101,9 @@ namespace pbd::search_badge
 		from.next = now + std::chrono::milliseconds(250);
 		std::error_code ec;
 		const auto written = std::filesystem::last_write_time(from.file, ec);
-		if (!ec && from.written_valid && written == from.written)
+		if (!ec && from.written_valid && written == from.written && now < from.recheck)
 			return {};
+		from.recheck = now + std::chrono::seconds(1);
 		auto parsed = read(from.file);
 		if (!parsed.value)
 		{
@@ -115,10 +116,7 @@ namespace pbd::search_badge
 		from.written = written;
 		from.last_error.clear();
 		if (parsed.value->generation > from.shown.generation)
-		{
 			from.shown = *parsed.value;
-			publish(from.shown);
-		}
 		return {};
 	}
 } // namespace pbd::search_badge

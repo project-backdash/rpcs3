@@ -234,6 +234,9 @@ namespace pbd::spectator
 			const auto *host = captured.find("hostContext"), *selection = captured.find("selection");
 			if (!number32(captured.find("sessionSeed"), 1, 0xffffffffu, seed) || seed != out.seed)
 				return mismatch("sessionSeed");
+			if (const auto* base = captured.find("segmentBase"))
+				if (!number32(base, 0, pbd::lobby_set::max_segment_base, out.segment_base))
+					return capsule_invalid("segmentBase");
 			if (!host || !number32(host->find("sourceSegment"), 0, pbd::lobby_set::max_sync_segment, segment) || segment != out.source_segment)
 				return mismatch("hostContext.sourceSegment");
 			bool allow = true;
@@ -295,7 +298,6 @@ namespace pbd::spectator
 				if (auto error = read_paired_start(*paired, *capsule, *captured, out); !error.empty())
 					return error;
 			out.start_capsule = pbd::json::serialize(*captured);
-			out.exact_hashes = pbd::replay_difference::exact_requested();
 			return {};
 		}
 	} // namespace
@@ -312,6 +314,7 @@ namespace pbd::spectator
 		for (const auto read : {read_identity, read_selection, read_input_policy, read_start_capsule})
 			if (auto error = read(*parsed.value, out); !error.empty())
 				return {{}, std::move(error)};
+		out.exact_hashes = pbd::replay_difference::exact_requested();
 		return {std::move(out), {}};
 	}
 } // namespace pbd::spectator

@@ -5,11 +5,14 @@
 #include "Emu/PBD/core/display/pbd_settings_signals.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/match/pbd_versus_input.h"
+#include "Emu/PBD/core/practice/pbd_practice_presentation.h"
 #include "Input/pbd_gamecontrollerdb.h"
 #include "Input/sdl_instance.h"
 #include "util/pbd_clips.h"
+#include "Emu/PBD/core/display/pbd_clip_hud.h"
 
 #include <QtCore/QCryptographicHash>
+#include <memory>
 
 namespace pbd::controllers
 {
@@ -67,7 +70,7 @@ namespace pbd::controllers
 	{
 		if (d.gamepad)
 			SDL_CloseGamepad(d.gamepad);
-		else
+		else if (d.joystick)
 			SDL_CloseJoystick(d.joystick);
 	}
 
@@ -77,6 +80,11 @@ namespace pbd::controllers
 		if (SDL_IsGamepad(instance))
 			d.gamepad = SDL_OpenGamepad(instance);
 		d.joystick = d.gamepad ? SDL_GetGamepadJoystick(d.gamepad) : SDL_OpenJoystick(instance);
+		const auto release = [](device* pad)
+		{
+			close(*pad);
+		};
+		std::unique_ptr<device, decltype(release)> guard(&d, release);
 		if (!d.joystick)
 			return;
 		identify(d, instance);
@@ -88,7 +96,8 @@ namespace pbd::controllers
 			assume_sony_order(d);
 		if (d.report.button_type.empty() && SDL_GetJoystickType(d.joystick) == SDL_JOYSTICK_TYPE_ARCADE_STICK)
 			d.report.button_type = "arcade";
-		m_devices.emplace(instance, std::move(d));
+		if (m_devices.try_emplace(instance, std::move(d)).second)
+			guard.release();
 	}
 
 	void sdl_pads::identify(device& d, SDL_JoystickID instance)
@@ -155,6 +164,7 @@ namespace pbd::controllers
 		int size = 0;
 		if (auto bindings = SDL_GetGamepadBindings(d.gamepad, &size))
 		{
+			const std::unique_ptr<void, decltype(&SDL_free)> owner(bindings, &SDL_free);
 			for (int i = 0; i < size; ++i)
 			{
 				const auto& b = *bindings[i];
@@ -169,7 +179,16 @@ namespace pbd::controllers
 					if (b.output.axis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
 						d.defaults[r2] = axis;
 				}
-				if (b.output_type != SDL_GAMEPAD_BINDTYPE_BUTTON)
+				// Many arcade sticks and adapters press a trigger with a plain button.
+				std::optional<unsigned> trigger;
+				if (b.output_type == SDL_GAMEPAD_BINDTYPE_AXIS && b.input_type != SDL_GAMEPAD_BINDTYPE_AXIS)
+				{
+					if (b.output.axis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER)
+						trigger = l2;
+					if (b.output.axis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)
+						trigger = r2;
+				}
+				if (b.output_type != SDL_GAMEPAD_BINDTYPE_BUTTON && !trigger)
 					continue;
 				std::optional<binding> input;
 				if (b.input_type == SDL_GAMEPAD_BINDTYPE_BUTTON)
@@ -179,6 +198,12 @@ namespace pbd::controllers
 				if (b.input_type == SDL_GAMEPAD_BINDTYPE_AXIS)
 					input = binding{binding::axis, static_cast<unsigned>(b.input.axis.axis), b.input.axis.axis_max > b.input.axis.axis_min ? 1 : -1};
 				// The clip button reads MISC1 from SDL, so it needs the input behind it to see a game button taught there.
+				if (trigger)
+				{
+					if (input)
+						d.defaults[*trigger] = *input;
+					continue;
+				}
 				if (b.output.button == SDL_GAMEPAD_BUTTON_MISC1)
 					d.misc1 = input;
 				unsigned a = count;
@@ -192,7 +217,6 @@ namespace pbd::controllers
 				if (a != count && input)
 					d.defaults[a] = *input;
 			}
-			SDL_free(bindings);
 		}
 	}
 
@@ -205,10 +229,10 @@ namespace pbd::controllers
 		int size = 0;
 		if (auto ids = SDL_GetJoysticks(&size))
 		{
+			const std::unique_ptr<void, decltype(&SDL_free)> owner(ids, &SDL_free);
 			for (int i = 0; i < size; ++i)
 				if (!m_devices.contains(ids[i]))
 					open(ids[i]);
-			SDL_free(ids);
 		}
 		std::erase_if(m_devices, [](const auto& entry)
 			{
@@ -246,8 +270,12 @@ namespace pbd::controllers
 		if (!m_standalone)
 		{
 			apply_movement(d, launcher.movement(), value, out);
-			open_menu(d, versus, value);
-			save_clip(d, versus, value);
+			const bool available = clips::hud::available();
+			open_menu(d, versus, value, available);
+			if (available)
+				save_clip(d, versus, value);
+			else
+				d.clip = {};
 		}
 		if (versus)
 			value = pbd::versus::input::home_as_start(value);
@@ -310,13 +338,10 @@ namespace pbd::controllers
 					if (assigned && assigned->type == binding::axis && assigned->index == d.stick_bindings[i]->index)
 						value.sticks[i] = 0.f;
 		value = map(value, raw, overrides);
-		for (unsigned a = up; a <= right; ++a)
-			if (overrides[a] && overrides[a]->type == binding::axis && overrides[a]->index < raw.axes.size())
-			{
-				const auto& binding = *overrides[a];
-				const float sign = a == up || a == left ? -1.f : 1.f;
-				value.sticks[a == up || a == down ? 1 : 0] = std::clamp((raw.axes[binding.index] - binding.rest) * binding.direction * sign, -1.f, 1.f);
-			}
+		const bool in_practice = practice::requested();
+		taught_sticks(value, raw, overrides, in_practice);
+		if (in_practice)
+			practice_stick_click(value, d.defaults, overrides);
 	}
 
 	// Applies the player's choice of stick or d-pad, and takes the HUD button from the digital Up before that.
@@ -333,10 +358,11 @@ namespace pbd::controllers
 	}
 
 	// The pad's PS / Home / Guide button opens the game's menu on its press, unless Clips was given that button.
-	void sdl_pads::open_menu(device& d, bool versus, const state& value)
+	void sdl_pads::open_menu(device& d, bool versus, const state& value, bool available)
 	{
 		const bool pressed = (value.buttons & bit(home)) != 0;
-		if (!versus && d.profile.saved.clip.source != clips::pad_source::home && pressed && !d.home_down)
+		const auto& saved = d.profile.saved;
+		if (pressed && !d.home_down && clips::home_opens_menu(saved.clip, d.defaults, saved.taught, versus, available))
 			settings_menu::request_top_open();
 		d.home_down = pressed;
 	}
@@ -362,6 +388,9 @@ namespace pbd::controllers
 		if (d.gamepad)
 			SDL_GetGamepadTouchpadFinger(d.gamepad, 0, 0, &finger, &x, &y, &pressure);
 		const bool clicked = (value.buttons & bit(touchpad)) != 0;
+		// Some arcade sticks report one button as Select and as the click: the click alone then says which it is, or
+		// holding it could count as Select and Start together.
+		d.profile.remove_shared_click(d.defaults, value);
 		const auto touch = d.click.update(clicked, finger ? std::optional<float>(x) : std::nullopt, true);
 		if (touch & pad_bits::select)
 			value.buttons |= bit(select);

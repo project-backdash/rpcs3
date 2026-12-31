@@ -8,6 +8,7 @@
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/match/pbd_stage_rule.h"
+#include "Emu/PBD/core/rollback/pbd_rewind_ranges.h"
 #include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/match/pbd_hidden_selection.h"
 #include "Emu/PBD/emulator/match/pbd_stage_rule_native.h"
@@ -19,6 +20,7 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -36,7 +38,7 @@ bool pbd::stage_rule::applied(u64 generation) noexcept
 	return fights.load() || product_applied(generation);
 }
 
-bool pbd::stage_rule::apply(ppu_thread& owner, u64 generation) noexcept
+const char* pbd::stage_rule::apply(ppu_thread& owner, u64 generation) noexcept
 {
 	return product_apply(owner, generation);
 }
@@ -56,9 +58,9 @@ namespace pbd::test
 	stand_in_fight::stand_in_fight(setup settings)
 		: m_settings(std::move(settings)), m_sent(m_settings.words[0].size()), m_saved_undo(g_pbd_tick_undo_enabled.load()), session(m_document.directory)
 	{
-		fights++;
 		prepare_game();
 		prepare_session();
+		fights++;
 	}
 
 	stand_in_fight::~stand_in_fight()
@@ -73,7 +75,7 @@ namespace pbd::test
 		const auto same_port = [&](u32 port)
 		{
 			const auto &left = a.row.ports[port], &right = b.row.ports[port];
-			return a.row.raw[port] == b.row.raw[port] && left.injected_r3 == right.injected_r3 && left.held == right.held && left.rising == right.rising;
+			return a.row.raw[port] == b.row.raw[port] && left.injected_r3 == right.injected_r3 && left.latched == right.latched;
 		};
 		return a.index == b.index && a.in_match == b.in_match && a.row.completed && b.row.completed && same_port(0) && same_port(1) &&
 		       a.row.before_counter == b.row.before_counter && a.row.after_counter == b.row.after_counter &&
@@ -131,7 +133,8 @@ namespace pbd::test
 		auto& checkpoint = engine.checkpoint;
 		checkpoint.tick = true;
 		checkpoint.pages.start({0x1008e000, 0x1008f000, 0x10090000, 0x10091000, 0x10099000, 0x104cc000, 0x1074f000}, 0);
-		checkpoint.memory.build(checkpoint.pages.addresses());
+		const auto& exclusions = game_address::checkpoint_exclusions;
+		checkpoint.memory.build(checkpoint.pages.addresses(), {exclusions.begin(), exclusions.end()});
 		checkpoint.ring.resize(max_prediction + 1);
 		for (auto& entry : checkpoint.ring)
 			entry.pages.resize(checkpoint.pages.bytes());
@@ -184,7 +187,8 @@ namespace pbd::test
 		while (tick() <= through)
 			frame(update);
 		check(!engine().correction.window.open(), "the last correction has not ended");
-		check(!engine().trace->dropped(), "a published row was lost");
+		if (!m_settings.write_trace)
+			check(!engine().trace->dropped(), "a published row was lost");
 	}
 
 	// One pass of the frame loop. A correction at the first call puts back the memory and the registers of an earlier tick, and
@@ -205,6 +209,26 @@ namespace pbd::test
 			deliver(window.at(), true);
 
 		std::array<u32, 2> held{}, pressed{};
+		// The pad thread never rewinds. Join at the chosen point so neither order depends on timing.
+		static_assert((pad_write::address >> 12) == (game_address::held_masks >> 12));
+		const auto read_pad = [&](bool first)
+		{
+			const auto& reader = m_settings.reader;
+			if (reader && !window.open() && reader->tick == tick() && reader->first == first)
+			{
+				const u32 port = m_settings.role;
+				u32 seen = 0;
+				std::jthread writer([&]
+					{
+						seen = vm::read32(game_address::held_masks + 4 * port);
+						vm::write32(pad_write::address, reader->value);
+					});
+				writer.join();
+				const u32 expected = first && !tick() ? 0 : pad_bits::mapped_mask(m_settings.words[port][tick() - (first ? 1 : 0)]);
+				check(seen == expected, "the pad reader ran on the wrong side of the game's store");
+			}
+		};
+		read_pad(true);
 		ppu.gpr[1] = input_stack;
 		ppu.gpr[21] = game_address::controller_mappings;
 		for (u32 port = 0; port < 2; ++port)
@@ -227,6 +251,7 @@ namespace pbd::test
 			ppu.gpr[9] = pressed[port];
 			call(supported_game::input_return);
 		}
+		read_pad(false);
 		store(game_address::input_counter, load<u32>(game_address::input_counter) + 1);
 		ppu.gpr[26] = 2;
 		call(supported_game::tick_complete);
@@ -243,6 +268,15 @@ namespace pbd::test
 		session.runtime.observe(thread(), pc);
 		check_alive();
 		check(engine().rows.published.load() <= m_words_through, "a row was published before the other PC's word for it had come");
+		if (m_settings.write_trace)
+		{
+			// Read confirmed game history independently of the optional queue, even after the sink stops.
+			auto& rows = engine().rows;
+			for (u32 i = static_cast<u32>(published.size()); i < rows.published.load(); ++i)
+				published.push_back({i, rows.sample_at(i), rows.tick_at(i), rows.match_at(i) != 0});
+			engine().trace->consume(m_settings.write_trace);
+			return;
+		}
 		engine().trace->consume([this](const trace_snapshot& row)
 			{
 				published.push_back(row);

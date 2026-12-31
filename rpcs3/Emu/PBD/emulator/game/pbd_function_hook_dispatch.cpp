@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "pbd_function_hook_event.h"
+#include "Emu/PBD/emulator/game/pbd_match_observer.h"
 #include "Emu/PBD/emulator/match/pbd_versus_native.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_paint.h"
 #include "Emu/PBD/core/practice/pbd_throw_break.h"
@@ -51,6 +52,7 @@ namespace pbd::fn_hook::detail
 
 	void hook_event::observe_screens()
 	{
+		pbd::match_observer::event(ppu, address);
 		pbd::practice::native::frame_event(ppu, address);
 		if (address == pbd::rank_screens::after_battle_setup || address == pbd::rank_screens::after_match_bookkeeping)
 			pbd::rank_screens::event(ppu, address);
@@ -178,12 +180,19 @@ namespace pbd::fn_hook::detail
 	// name the places where the order matters; the other handlers act at addresses of their own or only watch.
 	hook_action hook_event::run()
 	{
+		namespace site = pbd::practice::native::frame_site;
+		if ((address == site::commit && c.hud_commit_only) || (address == site::contact && c.hud_contact_only))
+		{
+			pbd::match_observer::event(ppu, address);
+			return hook_action::continue_guest;
+		}
 		// First, because it holds the thread for a setup save and stops a refused game before anything else has acted.
 		if (const auto action = admit())
 			return *action;
 		// These two serve every guest thread, so they stand before owner_entry, which ends the event for all but the main one.
 		trace_render();
-		detail::voice_actions(ppu, address);
+		if (!detail::voice_actions(ppu, address))
+			return refuse();
 		// Sets replay, and skip from the list of routines a re-executed frame leaves out. Everything below reads them.
 		if (const auto action = owner_entry())
 			return *action;
@@ -202,6 +211,8 @@ namespace pbd::fn_hook::detail
 			return *action;
 		if (const auto action = vs_gate())
 			return *action;
+		if (const auto action = style_gate())
+			return *action;
 		// The last step that may change skip.
 		hook_experiments::skips(*this);
 		random_event random{random_runtime(), ppu, address, replay};
@@ -215,18 +226,4 @@ namespace pbd::fn_hook::detail
 		recorded.probe.record(ppu, address, replay, skip);
 		return skip ? hook_action::skip : hook_action::continue_guest;
 	}
-
-#ifdef PBD_DIAGNOSTIC_BUILD
-	// Stage steering reads the select screen's work and player records from its live input call.
-	void note_select_screen(ppu_thread& ppu, u32 address, bool replay) noexcept
-	{
-		auto& t = cfg().test;
-		if (t.steer_stage && !replay && address == pbd::hidden_selection::select_input &&
-			static_cast<u32>(ppu.lr) == pbd::hidden_selection::select_input_return)
-		{
-			t.select_work = static_cast<u32>(ppu.gpr[3]);
-			t.select_players = static_cast<u32>(ppu.gpr[4]);
-		}
-	}
-#endif
 } // namespace pbd::fn_hook::detail

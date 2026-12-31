@@ -52,6 +52,8 @@ namespace pbd::select_band
 	snapshot compose(const pbd::select_timer::band& countdown, const pbd::select_timer::view& now, u32 local_role, std::string_view opponent);
 
 	// The session publishes the band on the owner thread; the overlay reads it on the render thread.
+	bool publish_view(u64 generation, const pbd::select_timer::band& countdown, const pbd::select_timer::view& now, u32 local_role,
+		std::string_view opponent) noexcept;
 	void publish(u64 generation, snapshot value);
 	void hide(u64 generation);
 	u64 revision();

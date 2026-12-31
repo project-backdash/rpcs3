@@ -25,7 +25,9 @@ namespace pbd::replay_carry
 				previous_game_flow saved;
 				const auto& words = array(field(node, "words"), saved.words.size());
 				for (std::size_t i = 0; i < saved.words.size(); ++i)
-					saved.words[i] = integer(words[i], replay_memory::previous_game_flow_limits[i]);
+					saved.words[i] = integer(words[i]);
+				if (!saved.in_range())
+					throw decode_error::invalid_integer;
 				return saved;
 			}
 			json write_flow(const previous_game_flow& saved)
@@ -51,8 +53,11 @@ namespace pbd::replay_carry
 			{
 				if (node.fields.size() != 4)
 					throw decode_error::wrong_shape;
-				return {hex_bytes<replay_memory::camera_block_bytes>(field(node, "bytesHex")),
-					integer(field(node, "koCameraVariant"), replay_memory::ko_camera_variant_count - 1), integer(field(node, "fadeWord"))};
+				const stage_camera saved{hex_bytes<replay_memory::camera_block_bytes>(field(node, "bytesHex")),
+					integer(field(node, "koCameraVariant")), integer(field(node, "fadeWord"))};
+				if (!saved.in_range())
+					throw decode_error::invalid_integer;
+				return saved;
 			}
 			json write_camera(const stage_camera& saved)
 			{
@@ -398,6 +403,10 @@ namespace pbd::replay_carry
 				const auto& value = saved.*place;
 				if (!value)
 					return;
+				// A first game plays without these; a value the reader refuses would cost the whole recording.
+				if constexpr (requires { value->in_range(); })
+					if (!value->in_range())
+						return;
 				json contents = write(*value);
 				contents.fields.emplace_back("schema", json::string(spec.schema));
 				out.fields.emplace_back(spec.name, std::move(contents));

@@ -2,6 +2,7 @@
 #include "Emu/PBD/emulator/practice/pbd_practice_set_editor.h"
 #include "Emu/PBD/emulator/practice/pbd_practice_sets.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace pbd::practice
@@ -15,13 +16,12 @@ namespace pbd::practice
 	std::vector<menu_option> recording_name_editor::choices() const
 	{
 		std::vector<menu_option> out;
-		// Counted in bytes, as the limit is: every letter offered here takes one.
 		const auto length = std::to_string(text.size()) + "/" + std::to_string(practice_store::max_set_name_bytes);
 		const auto add = [&](std::string label, bool enabled = true)
 		{
 			menu_option option;
 			option.text = std::move(label);
-			option.help = "Name: " + text + " | " + length + " characters";
+			option.help = "Name: " + text + " | " + length + " bytes";
 			option.enabled = enabled;
 			out.push_back(std::move(option));
 		};

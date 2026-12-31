@@ -3,6 +3,8 @@
 #include "Emu/PBD/core/customs/pbd_custom_wire.h"
 #include "Emu/PBD/emulator/customs/pbd_custom_photo.h"
 
+#include "Emu/PBD/core/game/pbd_supported_game.h"
+
 #include <optional>
 #include <utility>
 #include <vector>
@@ -23,6 +25,11 @@ namespace pbd::custom_photo
 		void load(std::vector<custom_wire::drawn> looks)
 		{
 			m_waiting = std::move(looks);
+		}
+		template <typename Verify>
+		bool ready(u32 mode, bool neutral, Verify verify) const
+		{
+			return mode == supported_game::practice_mode && neutral && (!m_waiting.empty() || !m_capturing.empty()) && verify();
 		}
 		const std::vector<custom_wire::drawn>& waiting() const noexcept
 		{

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-12 to 2026-12-27.
 #pragma once
 
 #include <util/types.hpp>
@@ -40,6 +41,7 @@ namespace rsx
 
 		// Renderer configuration has changed. Replace the backend.
 		void on_renderer_changed();
+		bool draw_lost() const { return m_draw_lost; }
 
 		// The guest's stage and scene words at a frame end, read on the renderer thread for the stage blur option.
 		void stage_blur_frame_end(bool enabled, pbd::stage_blur::frame_words words);

@@ -8,6 +8,7 @@ using pbd::test::check;
 
 PBD_TEST(PbdReplayEntry, RecordingRefusalContinuesGuest)
 {
+	// A player can finish a live set even when the recorder cannot start another game file.
 	unsigned recording_calls = 0, boot_calls = 0;
 	unsigned guest = 0;
 	const auto recording = [&](unsigned& owner, std::uint32_t address)
@@ -35,6 +36,7 @@ PBD_TEST(PbdReplayEntry, RecordingRefusalContinuesGuest)
 
 PBD_TEST(PbdReplayEntry, RequiredEntryRefusalsRemainFatal)
 {
+	// A viewer needs the recorded starting state. A requested boot likewise cannot continue with the wrong game setup.
 	unsigned recording_calls = 0, boot_calls = 0;
 	unsigned guest = 0;
 	const auto recording = [&](auto&, auto)

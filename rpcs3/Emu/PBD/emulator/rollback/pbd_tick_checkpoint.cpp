@@ -8,11 +8,23 @@ void pbd::session_runtime::tick_recorder::capture_checkpoint()
 	auto& checkpoint = engine.checkpoint;
 	if (checkpoint.ring.empty() || (engine.reexecution.active() && !engine.correction.enabled))
 		return;
-	pbd::stall_metrics::scope measure_capture("checkpoint_capture", checkpoint.pages.bytes());
 	auto& entry = checkpoint.ring[index % checkpoint.ring.size()];
-	fill_checkpoint(entry);
-	if (engine.host_timing.enabled)
-		engine.host_timing.ring_ns += tick.ring_capture_ns;
+	// Neither this neutral input nor any unsettled input before it can start a correction.
+	// Still hand off the write journal before the peer wait and retire the old slot's image.
+	const bool neutral = match.peer.enabled && engine.session.enabled && engine.rows.neutral_at(index) && !engine.throw_break.on &&
+	                     match.peer.confirmation.only_neutral_before(index) && !diagnostic_hooks::ledger_delay(engine);
+	pbd::stall_metrics::scope measure_capture("checkpoint_capture", neutral ? 0 : checkpoint.pages.bytes());
+	if (neutral)
+	{
+		entry.index = index;
+		entry.valid = false;
+	}
+	else
+	{
+		fill_checkpoint(entry);
+		if (engine.host_timing.enabled)
+			engine.host_timing.ring_ns += tick.ring_capture_ns;
+	}
 	arm_checkpoint(entry);
 }
 
@@ -67,8 +79,10 @@ void pbd::session_runtime::tick_recorder::arm_checkpoint(ring_entry& entry)
 	auto& notes = engine.writes.boundary_notes();
 	if (const auto pages = std::exchange(notes.armed_pages, {}); !pages.empty())
 	{
-		const auto text = pbd::correction_journal::arm_line(pages);
-		engine.correction.file.write(pbd::correction_journal::kind::fault, text.data(), text.size());
+		engine.correction.file.write_line(pbd::correction_journal::kind::fault, [&]
+			{
+				return pbd::correction_journal::arm_line(pages);
+			});
 	}
 	for (const auto& change : notes.remaps)
 		engine.correction.file.write(change);

@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #include "stdafx.h"
 #include "RSXDisplayEngine.h"
 #include "RSXDisplayOutput.h"
@@ -122,15 +123,6 @@ namespace rsx
 			return;
 		}
 
-		if (!m_queued_flip.pop(buffer))
-		{
-			// Frame was not queued before flipping
-			m_pump->on_frame_end(m_pump->get_context(), buffer, true);
-			ensure(m_queued_flip.pop(buffer));
-		}
-
-		m_pump->pbd_verify_flip_token(m_queued_flip, buffer);
-
 		double limit = 0.;
 		const auto frame_limit = g_disable_frame_limit ? frame_limit_type::none : g_cfg.video.frame_limit;
 
@@ -158,6 +150,24 @@ namespace rsx
 		if (const auto rate = m_pump->pbd_pacing.player_rate.load(std::memory_order_acquire))
 			limit = rate;
 
+		const bool by_vblank = !limit && frame_limit == frame_limit_type::_ps3;
+		if (defer_flip(by_vblank, m_pump->requested_vsync, +vblank_count, vblank_at_flip, flip_notification_count))
+		{
+			m_async_flip_request.buffer = buffer;
+			m_async_flip_request.context_id = m_pump->get_context()->id();
+			m_async_flip_request.requested |= flip_request::emu_requested;
+			return;
+		}
+
+		if (!m_queued_flip.pop(buffer))
+		{
+			// Frame was not queued before flipping
+			m_pump->on_frame_end(m_pump->get_context(), buffer, true);
+			ensure(m_queued_flip.pop(buffer));
+		}
+
+		m_pump->pbd_verify_flip_token(m_queued_flip, buffer);
+
 		if (frame_limit != frame_limit_type::display_rate && !m_frame_limit_logged && !m_frame_limit_logged.exchange(true))
 		{
 			perf_log.notice("PBD frame limiter: mode %s, effective cap %.6f fps; display refresh unused; second frame limit %.6f fps, playback frame limit %u fps",
@@ -180,33 +190,6 @@ namespace rsx
 			}
 
 			target_rsx_flip_time = std::max(time, target_rsx_flip_time) + needed_us;
-			flip_notification_count = 1;
-		}
-		else if (frame_limit == frame_limit_type::_ps3)
-		{
-			bool exit = false;
-
-			if (vblank_at_flip == umax)
-			{
-				vblank_at_flip = +vblank_count;
-				flip_notification_count = 1;
-				exit = true;
-			}
-
-			if (m_pump->requested_vsync && (exit || vblank_at_flip == vblank_count))
-			{
-				// Not yet signaled, handle it later
-				m_async_flip_request.buffer = buffer;
-				m_async_flip_request.context_id = m_pump->get_context()->id();
-				m_async_flip_request.requested |= flip_request::emu_requested;
-				return;
-			}
-
-			vblank_at_flip = umax;
-		}
-		else
-		{
-			flip_notification_count = 1;
 		}
 
 		int_flip_index += flip_notification_count;
@@ -226,7 +209,7 @@ namespace rsx
 
 		m_queued_flip.in_progress = false;
 
-		while (flip_notification_count--)
+		for (u64 left = std::exchange(flip_notification_count, 0); left; left--)
 		{
 			if (!m_pump->isHLE)
 			{
@@ -258,12 +241,10 @@ namespace rsx
 		}
 	}
 
-	display_flip_info_t& display_engine::queue_frame(const context* ctx, u32 buffer, const pbd::frame_presentation::frame_tag_queue::record& token)
+	void display_engine::queue_frame(const context* ctx, display_flip_info_t::queued_buffer entry)
 	{
 		m_queued_flip.stats = ctx->stats;
-		m_queued_flip.push(buffer, token);
-		m_queued_flip.skip_frame = ctx->frame_skip.skip_current_frame;
-		return m_queued_flip;
+		m_queued_flip.push(entry);
 	}
 
 	void display_engine::flip(const display_flip_info_t& info)

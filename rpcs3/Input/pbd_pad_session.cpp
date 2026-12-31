@@ -10,6 +10,7 @@
 #include "Emu/Io/PadHandler.h"
 #include "Emu/Io/pad_config.h"
 #include "Emu/PBD/core/util/pbd_env.h"
+#include "Emu/PBD/core/input/pbd_controller_settings.h"
 #include "Emu/PBD/core/session/pbd_session_mode.h"
 #include "Emu/PBD/core/util/pbd_steady_clock.h"
 
@@ -51,7 +52,7 @@ namespace pbd::pads
 
 	bool match_sides::bind(port_pads& pads, port_flags& connected, u32 role) noexcept
 	{
-		if (!available(pads) || !m_assignment.bind(match_ports(pads), role))
+		if (!pbd::session_mode::match_standby() || !m_assignment.bind(match_ports(pads), role))
 			return false;
 		swap_if_bound(pads, connected);
 		return true;
@@ -134,9 +135,30 @@ bool pad_thread::bind_match_side(u32 role) noexcept
 	return m_pbd_match.bind(m_pads, m_pads_connected, role);
 }
 
-u16 pad_thread::read_taps(pbd::input_taps::reader reader, const Pad& pad)
+bool pad_thread::controller_asleep() const noexcept
 {
-	return m_pbd_ports ? m_pbd_ports->read_taps(reader, pad) : 0;
+	return m_pbd_ports && m_pbd_ports->controller_asleep();
+}
+
+void pbd::pads::release_reports(port_pads& pads) noexcept
+{
+	for (const auto& pad : pads)
+	{
+		if (!pad)
+			continue;
+		for (ButtonExternal& button : pad->m_buttons_external)
+		{
+			button.m_pressed = false;
+			button.m_value = 0;
+		}
+		for (AnalogStickExternal& stick : pad->m_sticks_external)
+			stick.m_value = 128;
+	}
+}
+
+std::optional<u16> pad_thread::read_taps(pbd::input_taps::reader reader, const Pad& pad)
+{
+	return m_pbd_ports ? m_pbd_ports->read_taps(reader, pad) : std::nullopt;
 }
 
 void pad_thread::note_game_read(const Pad& pad)
@@ -147,13 +169,6 @@ void pad_thread::note_game_read(const Pad& pad)
 
 void pad_thread::pbd_update_controllers()
 {
-	// PBD: a new Player 1's held press stays out of the game, and PBD's controllers update their ports
-	// (Input/pbd_pad_takeover.h, Input/pbd_controller_ports.h).
-	if (m_pbd_takeover)
-	{
-		std::lock_guard lock(pad::g_pad_mutex);
-		m_pbd_takeover->hold_new_player(m_pads[0]);
-	}
 	if (m_pbd_ports)
 		m_pbd_ports->poll(m_pads, m_pbd_spectator.get());
 }
@@ -171,7 +186,7 @@ void pad_thread::pbd_poll_controllers()
 	// PBD: another pad's press may take Player 1 over; it asks for the reset below, which applies it.
 	if (m_pbd_takeover && Emu.IsRunning())
 	{
-		m_pbd_takeover->poll(m_pads);
+		m_pbd_takeover->poll(pbd::match_pad::snapshot(m_pads, pad::g_pad_mutex));
 	}
 
 	// PBD spectating: the watcher's controllers, for its own screen.
@@ -221,7 +236,16 @@ void pad_thread::pbd_refresh_connection(u32 port, Pad& pad, pbd::pads::device_id
 
 void pad_thread::pbd_release_controllers()
 {
-	// The watcher's screen sees no button while input is not allowed (another window has the focus).
+	// Input is not allowed (another window has the focus): what the last poll published and left in the ports, which the
+	// session's wait, the replay viewer and the menus read outside the game, shows nothing held.
+	if (m_pbd_ports)
+		m_pbd_ports->release();
+	{
+		std::lock_guard lock(pad::g_pad_mutex);
+		pbd::pads::release_reports(m_pads);
+	}
+	pbd::controllers::settings::menu_word().store(0, std::memory_order_release);
+	pbd::controllers::settings::dpad_word().store(0, std::memory_order_release);
 	if (m_pbd_spectator)
 	{
 		m_pbd_spectator->publish(0, 0);

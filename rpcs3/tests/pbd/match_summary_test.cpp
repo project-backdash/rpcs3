@@ -256,6 +256,24 @@ PBD_TEST(PbdMatchSummary, AnotherSessionAppendsWithoutReplacingPreviousGames)
 	check(summary_lines(path) == expected);
 }
 
+PBD_TEST(PbdMatchSummary, AReopenedFragmentCannotConsumeTheNextGame)
+{
+	const pbd::test::temporary_directory directory;
+	const auto path = directory.path / "match-summaries.jsonl";
+	const std::string fragment = R"({"game":)";
+	check(fs::write_file(pbd::env::to_utf8(path), fs::rewrite, fragment));
+	append_file summaries;
+	counter c;
+	c.start(2, 2, 3, 4);
+	check(summaries.append(path, row(c, {}, true)));
+	check(!summaries.append(directory.path / "other.jsonl", "{}"));
+	check(summaries.append(path, "{}"));
+	const auto saved = summary_lines(path);
+	check(saved.size() == 3 && saved.front() == fragment && saved.back() == "{}");
+	const auto parsed = pbd::json::json_parser(saved[1]).parse();
+	check(parsed.value && parsed.value->find("game")->text == "2");
+}
+
 PBD_TEST(PbdMatchSummary, AppendFailureIsReported)
 {
 	const pbd::test::temporary_directory directory;

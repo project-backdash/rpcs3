@@ -7,6 +7,7 @@
 #include "Emu/PBD/emulator/session/pbd_session_samples.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <string>
@@ -119,11 +120,15 @@ namespace pbd::session_runtime
 		std::string row_text;
 		// Creates tick-correction.jsonl (never over an existing one) and starts its writer.
 		bool open_journal(const std::filesystem::path& directory);
+		// The parked owner and the record writer can both ask for the final summary.
+		std::atomic_flag summary_warned{};
+		void finish_journal() noexcept;
 		// What becomes of the frames that a correction runs again, and how many the renderer was told to withhold.
 		replayed_frames frames = replayed_frames::drawn;
 		u32 withhold_flagged = 0;
 		restore_check check = restore_check::every;
 		session_clock::time_point begin{}; // Restore start of the latest correction (for correction_wall_ns).
+		u64 restore_ns = 0;                // This window's restore, paired with its elapsed time only when replay finishes.
 		u64 audio_begin[3]{};              // cellAudio underruns / time advances / silence blocks at the restore start (cumulative).
 		restore_locks locks;
 		callback_time callbacks;

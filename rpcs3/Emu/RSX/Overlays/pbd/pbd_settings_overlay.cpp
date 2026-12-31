@@ -63,13 +63,18 @@ namespace rsx
 				return {};
 			// The clip keys follow the device in use and the player's Clips settings.
 			const auto legend = pbd::clips::hud::legend_for(pbd::clips::hud::load(), pbd::controllers::read_display());
+			const auto connection = pbd::settings_menu::connection(view, pbd::live_stats::load());
 			const u64 text_revision = font::text_revision();
-			if (view.revision != m_revision || text_revision != m_text_revision || m_compiled_scale != m_output_scale || legend != m_legend)
+			const u64 prompt_revision = pbd::controllers::display_revision();
+			if (view.revision != m_revision || prompt_revision != m_prompt_revision || text_revision != m_text_revision || m_compiled_scale != m_output_scale ||
+				legend != m_legend || connection != m_connection)
 			{
 				m_revision = view.revision;
 				m_text_revision = text_revision;
+				m_prompt_revision = prompt_revision;
 				m_compiled_scale = m_output_scale;
 				m_legend = legend;
+				m_connection = connection;
 				refresh(view);
 			}
 			return m_compiled;
@@ -82,7 +87,8 @@ namespace rsx
 			using namespace pbd_ui;
 			const auto& q = seats.question;
 			constexpr f32 x = 360.f, y = 214.f, w = 560.f, h = 272.f, pad = 24.f, gap = 16.f;
-			out.rect(layer::b_under, rgb(0x000000, .45f), 0.f, 0.f, overlay::virtual_width, overlay::virtual_height);
+			out.fit_across(pbd::overlay_canvas::menu_line);
+			out.shade(layer::b_under, rgb(0x000000, .45f));
 			dialog_frame(out, x, y, w, h);
 			out.text(type.title, text_1, x + pad, baseline(type.title, y + 30.f), U"PLAYERS");
 			out.text(type.label, aqua, x + pad, baseline(type.label, y + 62.f), fit_text(type.label, utf8_to_u32string(q.name), w - 2.f * pad));
@@ -122,14 +128,21 @@ namespace rsx
 			auto [versus, versus_revision] = pbd::versus::read();
 			if (clip_toast)
 				versus.banner.clear();
-			const bool playing_versus = versus.select || versus.menu || versus.setup[0].open || versus.setup[1].open || !versus.banner.empty();
+			const bool playing_versus = versus.visible();
 			if (!toast && !asking && !playing_versus)
 				return {};
 			const u64 key = toast ? notice.serial : 0;
 			const u64 seats_revision = asking ? seats.revision : 0;
 			const u64 shown_versus = playing_versus ? versus_revision : 0;
-			if (key != m_notice_key || seats_revision != m_seats_revision || shown_versus != m_versus_revision || clip_toast != m_clip_toast)
+			const u64 text_revision = font::text_revision();
+			const u64 prompt_revision = pbd::controllers::display_revision();
+			const f32 scale = m_output_scale * fitted_scale();
+			if (scale != m_notice_scale || prompt_revision != m_notice_prompt_revision || text_revision != m_notice_text_revision || key != m_notice_key ||
+				seats_revision != m_seats_revision || shown_versus != m_versus_revision || clip_toast != m_clip_toast)
 			{
+				m_notice_scale = scale;
+				m_notice_text_revision = text_revision;
+				m_notice_prompt_revision = prompt_revision;
 				m_notice_key = key;
 				m_seats_revision = seats_revision;
 				m_versus_revision = shown_versus;
@@ -137,13 +150,16 @@ namespace rsx
 				static const fonts type = preload_fonts();
 				// The Versus layer is flushed first, so the player question draws whole over its panels.
 				layer under, out;
-				const auto atlas = atlas_ref::pick(m_output_scale, pbd_xbox_glyphs());
+				const auto atlas = atlas_ref::pick(scale, pbd_xbox_glyphs());
 				if (playing_versus)
-					pbd_ui::versus::draw(under, atlas, atlas_ref::pick(m_output_scale * 1.5f, atlas.xbox), type, versus);
+					pbd_ui::versus::draw(under, atlas, atlas_ref::pick(scale * 1.5f, atlas.xbox), type, versus);
 				if (asking)
 					seats_question(out, type, atlas, seats);
 				if (toast)
+				{
+					out.fit_across(pbd::overlay_canvas::toast_line);
 					toast_band(out, type.caption, utf8_to_u32string(notice.text));
+				}
 				m_notice_compiled.clear();
 				under.flush(m_notice_compiled);
 				out.flush(m_notice_compiled);
@@ -161,6 +177,7 @@ namespace rsx
 			atlas_ref atlas;
 			f32 output_scale;
 			const pbd::clips::hud::legend& clips;
+			const menu::connection_line& connection;
 			layer out, dropdown_layer, chrome;
 
 			void background()
@@ -203,10 +220,8 @@ namespace rsx
 				for (usz i = 0; i < lines.size(); ++i)
 					rich_text(&out, atlas, note, 71.f, 176.f + 22.f * static_cast<f32>(i), lines[i]);
 				// In a two-PC set, the connection's route and frames, which the fight no longer shows.
-				const auto snap = pbd::live_stats::load();
-				if (snap.generation && snap.mode == pbd::live_stats::mode_session)
-					rich_text(&out, atlas, {type.body, text_1, 16.f}, 71.f, 176.f + 22.f * static_cast<f32>(lines.size() + 1),
-						pbd::set_notices::connection_words(snap.input_delay, snap.depth_recent, snap.relayed != 0));
+				if (!connection.text.empty())
+					rich_text(&out, atlas, {type.body, text_1, 16.f}, 71.f, 176.f + 22.f * static_cast<f32>(lines.size() + 1), connection.text);
 			}
 
 			void timing_legend()
@@ -229,7 +244,7 @@ namespace rsx
 			void settings_row(u32 i, u32 focus)
 			{
 				const auto& row = view.rows[i];
-				const f32 top = menu::row_top(i);
+				const f32 top = menu::row_top(i, view.row_count);
 				const bool parent = view.dropdown && i == focus;
 				const bool focused = i == focus && !view.dropdown;
 				menu_row(out, type, top, row.label, true, focused, parent);
@@ -246,7 +261,7 @@ namespace rsx
 					out.text(type.label, focused || parent ? white : text_1, std::round(menu::value_centre - text_width(type.label, value) / 2.f),
 						baseline(type.label, top + 14.f), value);
 				}
-				if (focused && static_cast<menu::row>(i) == menu::row::volume)
+				if (focused && !view.online && static_cast<menu::row>(i) == menu::row::volume)
 				{
 					// The focused Volume row carries its < and > (Left/Right, or a click on either).
 					const auto left = menu::stepper_rect(false), right = menu::stepper_rect(true);
@@ -318,7 +333,7 @@ namespace rsx
 				const auto side = right ? notices::align::right : notices::align::left;
 				const auto edge = [right](f32 x)
 				{
-					return right ? 1280.f - x : x;
+					return at::picture().from_side(right, x);
 				};
 				notices::held_frame(out, .28f, right ? 1 : 0);
 				const auto set = pbd::set_notices::load();
@@ -348,20 +363,17 @@ namespace rsx
 						plate_delay(box.x, box.y, row.focus && row.enabled);
 				}
 				notices::prompts(out, atlas, view.prompts, right);
-				const auto snap = pbd::live_stats::load();
-				if (snap.generation && snap.mode == pbd::live_stats::mode_session)
-					notices::net_line(&out, pbd::live_stats::net_bars(snap), pbd::live_stats::delay_text(snap), 640.f, at::net_y,
-						notices::align::centre, type.body);
+				if (!connection.text.empty())
+					notices::net_line(&out, connection.bars, connection.text, 640.f, at::net_y, notices::align::centre, type.body);
 			}
 
 			// Input Delay's value at the far end of its plate, toward the screen's middle.
 			void plate_delay(f32 x, f32 top, bool focused)
 			{
 				namespace at = pbd::set_notices::layout;
-				const bool right = view.side == 1;
 				const color4f ink = focused ? notices::chosen_ink : view.delay_locked ? rgb(0xE9EEED, .38f) :
 				                                                                        notices::row_ink;
-				const f32 centre_x = right ? x + 64.f : x + at::row_w - 64.f;
+				const f32 centre_x = menu::delay_centre(x, view.side);
 				const f32 centre_y = top + at::row_label_y;
 				const auto value = utf8_to_u32string(std::to_string(view.delay_value));
 				const f32 width = text_width(type.label, value);
@@ -388,6 +400,8 @@ namespace rsx
 					out.flush(compiled);
 					return;
 				}
+				dropdown_layer.fit_across(pbd::overlay_canvas::menu_line);
+				chrome.fit_across(pbd::overlay_canvas::foot_line);
 				background();
 				if (view.top)
 					top_rows();
@@ -415,7 +429,9 @@ namespace rsx
 		{
 			assets::get();
 			static const fonts type = preload_fonts();
-			settings_drawing draw{view, type, atlas_ref::pick(m_output_scale, pbd_xbox_glyphs()), m_output_scale, m_legend};
+			// An online set's own rows are laid out in the picture; every other page spans the canvas.
+			const f32 scale = view.top && view.online ? m_output_scale : m_output_scale * fitted_scale();
+			settings_drawing draw{view, type, atlas_ref::pick(scale, pbd_xbox_glyphs()), scale, m_legend, m_connection};
 			draw.draw(m_compiled);
 		}
 	} // namespace overlays

@@ -1,6 +1,8 @@
 #include "Emu/PBD/core/util/pbd_json.h"
 
-#include <cstdio>
+#include <charconv>
+#include <cmath>
+#include <limits>
 
 namespace pbd::json
 {
@@ -103,12 +105,24 @@ namespace pbd::json
 
 	object_writer& object_writer::fixed(std::string_view name, double value, int digits)
 	{
+		if (!std::isfinite(value))
+			return null(name);
+		// Fixed notation needs room for a sign, the longest integer part, a decimal point and the requested fraction.
 		auto& out = key(name);
-		const auto size = static_cast<std::size_t>(std::snprintf(nullptr, 0, "%.*f", digits, value));
-		const auto at = out.size();
-		out.resize(at + size + 1);
-		std::snprintf(out.data() + at, size + 1, "%.*f", digits, value);
-		out.resize(at + size);
+		if (digits < 0)
+			digits = 6;
+		constexpr std::size_t whole = std::numeric_limits<double>::max_exponent10 + 3;
+		char buffer[whole + 32];
+		std::string extra;
+		if (digits > 32)
+			extra.resize(whole + static_cast<std::size_t>(digits));
+		auto* first = extra.empty() ? buffer : extra.data();
+		const auto size = extra.empty() ? sizeof(buffer) : extra.size();
+		const auto result = std::to_chars(first, first + size, value, std::chars_format::fixed, digits);
+		if (result.ec == std::errc{})
+			out.append(first, result.ptr);
+		else
+			out += "null";
 		return *this;
 	}
 

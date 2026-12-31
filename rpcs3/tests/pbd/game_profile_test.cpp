@@ -1,6 +1,9 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/game/pbd_game_profile.h"
+#include "Emu/PBD/core/game/pbd_features.h"
+#include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/PBD/core/match/pbd_player_plates.h"
 
 using pbd::test::check;
@@ -117,7 +120,7 @@ PBD_TEST(PbdGameProfile, FriendPlatesUseTheSelectedCharacterAndAgreeOnBothNames)
 		parse(R"({"schema":"pbd-player-plates-1","left":{"name":"Own","ranks":[{"rows":[12,13],"rank":19}]},"right":{"name":"Peer","ranks":[]}})");
 	check(parsed);
 	const auto shown = selected(*parsed, {13, 32});
-	check(shown.names == std::array<std::string, 2>{"Own", "Peer"});
+	check(shown.names == std::array<std::string_view, 2>{"Own", "Peer"});
 	check(shown.ranks == std::array<std::uint32_t, 2>{19, 0});
 	check(selected(*parsed, {32, 12}).ranks[0] == 0);
 	check(word({{"Left One", "r.2"}, {19, 40}}) == 0x52a71beau, "both PCs compare this word, so its value never changes");
@@ -129,10 +132,78 @@ PBD_TEST(PbdGameProfile, FriendPlatesUseTheSelectedCharacterAndAgreeOnBothNames)
 	check(word(shown) != word(other));
 	check(agreed(shown, false) == plan{});
 	check(agreed(shown, true) == shown);
-	check(replay_names(shown) == shown.names);
+	check(replay_names(shown) == std::array<std::string, 2>{"Own", "Peer"});
 	check(replay_names(plan{}) == std::array<std::string, 2>{"Player 1", "Player 2"});
 	const auto malformed = parse(R"({"schema":"pbd-player-plates-1","left":{"name":"<bad>","ranks":[{"rows":[85],"rank":19}]},"right":{"name":"Peer"}})");
 	check(malformed && malformed->ignored.size() == 2);
 	check(selected(*malformed, {12, 32}).names[0].empty());
 	check(!parse(R"({"schema":"other"})"));
+}
+
+PBD_TEST(PbdGameProfile, ALongFriendNameIsOptionalAtSetupAndBorrowedDuringPlay)
+{
+	using namespace pbd::player_plates;
+	constexpr auto text = R"({"schema":"pbd-player-plates-1","left":{"name":"SixteenLettersAB"}})";
+	const auto parsed = parse(text);
+	check(parsed && !parsed->players[0].name.empty());
+	bool missing = false;
+	plan shown;
+	{
+		const pbd::test::failing_allocations fail;
+		missing = !parse(text);
+		shown = agreed(selected(*parsed, {12, 32}), true);
+	}
+	check(missing && shown.names[0] == "SixteenLettersAB");
+}
+
+PBD_TEST(PbdGameProfile, TwoRevisionsOfOneTitleCannotBorrowHooksOrCapabilities)
+{
+	using namespace pbd;
+	using namespace executables;
+	static constexpr std::array<std::string_view, 1> limited{"watch-view-1"};
+	static constexpr auto alternate = []
+	{
+		auto image = retail;
+		image.ppu_hash = "PPU-invented";
+		image.file_sha256 = "invented-file";
+		image.sites.boundary_pc = 0x1100;
+		image.sites.mapping_pointer = 0x2200;
+		image.features = limited;
+		return image;
+	}();
+	constexpr std::array known{&retail, &alternate};
+	const auto* first = select(retail.title, retail.ppu_hash, known);
+	const auto* second = select(retail.title, alternate.ppu_hash, known);
+	check(first == &retail && native_driver(first) && first->sites.boundary_pc == 0x12d74);
+	check(second == &alternate && native_driver(second) && second->sites.boundary_pc == 0x1100);
+	check(input_slot(second, 0x1100) == 0 && input_slot(second, 0x12d74) == -1 && input_slot(first, 0x1100) == -1);
+	unsigned reads = 0;
+	const auto read = [&](std::uint32_t address, std::uint32_t& value)
+	{
+		++reads;
+		value = 0x3300;
+		return address == 0x2200;
+	};
+	check(first->sites.mapping_pointer == 0x468628 && !mapping_pointer_matches(first, 0x3300, read));
+	check(mapping_pointer_matches(second, 0x3300, read) && !mapping_pointer_matches(second, 0x3304, read));
+	check(!mapping_pointer_matches(nullptr, 0x3300, read) && reads == 3);
+	check(second->supports("watch-view-1") && !second->supports("rank-stakes-1"));
+	check(features::describe(second) == R"({"schema":"pbd-features-1","features":["watch-view-1"]})");
+	struct restore_selection
+	{
+		const profile* previous = supported_title::loaded();
+		~restore_selection()
+		{
+			supported_title::note_boot(previous);
+		}
+	} restore;
+	supported_title::note_boot(first);
+	check(supported_title::running());
+	for (const auto* missing : {select(retail.title, "PPU-unverified", known), select("OTHER", retail.ppu_hash, known),
+			 select(retail.title, "", known), select(retail.title, alternate.ppu_hash)})
+	{
+		supported_title::note_boot(missing);
+		check(!supported_title::loaded() && !supported_title::running() && !native_driver(missing) && input_slot(missing, 0x12d74) == -1);
+		check(features::describe(missing) == R"({"schema":"pbd-features-1","features":[]})");
+	}
 }

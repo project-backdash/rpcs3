@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-27.
 #pragma once
 
 #include "util/types.hpp"
@@ -35,6 +36,9 @@ public:
 	virtual bool has_alpha() = 0;
 
 	virtual display_handle_t handle() const = 0;
+#ifdef HAVE_X11
+	virtual unsigned long x11_window_id() const = 0;
+#endif
 
 	virtual bool can_consume_frame() const = 0;
 	virtual bool asynchronous_capture() const { return false; }

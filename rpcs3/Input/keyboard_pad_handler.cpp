@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "keyboard_pad_handler.h"
 #include "Emu/PBD/core/input/pbd_physical_key.h"
 #include "pad_thread.h"
@@ -81,6 +82,12 @@ void keyboard_pad_handler::init_config(cfg_pad* cfg)
 }
 
 void keyboard_pad_handler::Key(const u32 code, bool pressed, u16 value)
+{
+	std::lock_guard lock(m_input_mutex);
+	key_locked(code, pressed, value);
+}
+
+void keyboard_pad_handler::key_locked(u32 code, bool pressed, u16 value)
 {
 	if (!pad::g_enabled)
 	{
@@ -257,8 +264,8 @@ void keyboard_pad_handler::Key(const u32 code, bool pressed, u16 value)
 					continue;
 
 				// Update already pressed sticks
-				const bool is_min_pressed = !stick.m_pressed_combos_min.empty();
-				const bool is_max_pressed = !stick.m_pressed_combos_max.empty();
+				const bool is_min_pressed = stick.m_stick_min != 0;
+				const bool is_max_pressed = stick.m_stick_max != 128;
 
 				const u32 stick_multiplier = is_left_stick ? l_stick_multiplier : r_stick_multiplier;
 
@@ -275,91 +282,10 @@ void keyboard_pad_handler::Key(const u32 code, bool pressed, u16 value)
 			{
 				const u16 actual_value = pressed ? MultipliedInput(value, is_left_stick ? l_stick_multiplier : r_stick_multiplier) : value;
 
-				const auto register_new_stick_value = [&](bool is_max) -> std::pair<bool, u16>
-				{
-					const std::vector<std::set<u32>>& key_combos = is_max ? stick.m_key_combos_max : stick.m_key_combos_min;
-					std::map<u32, u16>& pressed_keys = is_max ? stick.m_pressed_keys_max : stick.m_pressed_keys_min;
-					std::map<u32, u16>& pressed_combos = is_max ? stick.m_pressed_combos_max : stick.m_pressed_combos_min;
-
-					// Make sure we keep this stick pressed until all related keys are released.
-					if (pressed)
-					{
-						pressed_keys[code] = actual_value;
-					}
-					else
-					{
-						pressed_keys.erase(code);
-					}
-
-					// Get the value of all the combos for this stick direction
-					bool any_combo_pressed = false;
-					u16 new_val = 0;
-
-					for (const std::set<u32>& key_codes : key_combos)
-					{
-						if (key_codes.empty()) continue;
-
-						// Every key in this combination has to be pressed for this button to be considered pressed
-						u16 combo_value = 0;
-						const bool combo_pressed = std::all_of(key_codes.cbegin(), key_codes.cend(), [&pressed_keys, &combo_value, is_max, i, pressed](u32 key_code)
-						{
-							const auto it = pressed_keys.find(key_code);
-							if (it == pressed_keys.cend() || it->second == 0)
-							{
-								return false; // This combo button is not pressed, so the combo is not pressed either.
-							}
-
-							// Take minimum combo value. Otherwise we will always end up with the max value.
-							combo_value = (combo_value == 0) ? it->second : std::min(combo_value, it->second);
-							return true;
-						});
-
-						if (combo_pressed)
-						{
-							// Take minimum combo value. Otherwise we will always end up with the max value.
-							new_val = (new_val == 0) ? combo_value : std::min(new_val, combo_value);
-							any_combo_pressed = true;
-						}
-					}
-
-					// Make sure we keep this combo pressed until all related keys are released.
-					if (any_combo_pressed)
-					{
-						new_val = std::ceil(new_val / 2.0f);
-
-						pressed_combos[code] = new_val;
-					}
-					else
-					{
-						pressed_combos.erase(code);
-
-						if (pressed_combos.empty())
-						{
-							return std::pair(false, 0);
-						}
-					}
-
-					// Get the min/max value of all pressed combos for this stick
-					const auto min_max_it = is_max
-						? std::max_element(pressed_combos.cbegin(), pressed_combos.cend(), [](const auto& a, const auto& b) { return a.second < b.second; })
-						: std::min_element(pressed_combos.cbegin(), pressed_combos.cend(), [](const auto& a, const auto& b) { return a.second < b.second; });
-
-					return std::pair(!pressed_combos.empty(), min_max_it->second);
-				};
-
 				if (is_max)
-				{
-					const std::pair<bool, u16> stick_value = register_new_stick_value(true);
-
-					stick.m_stick_max = stick_value.first ? std::min<int>(128 + stick_value.second, 255) : 128;
-				}
-
+					stick.m_stick_max = std::min<int>(128 + stick.keyboard_value(true, code, pressed ? actual_value : 0), 255);
 				if (is_min)
-				{
-					const std::pair<bool, u16> stick_value = register_new_stick_value(false);
-
-					stick.m_stick_min = stick_value.first ? std::min<u8>(stick_value.second, 128) : 0;
-				}
+					stick.m_stick_min = std::min<u16>(stick.keyboard_value(false, code, pressed ? actual_value : 0), 128);
 			}
 
 			stick.m_stick_val = stick.m_stick_max - stick.m_stick_min;
@@ -377,6 +303,7 @@ void keyboard_pad_handler::Key(const u32 code, bool pressed, u16 value)
 
 void keyboard_pad_handler::release_all_keys()
 {
+	std::lock_guard lock(m_input_mutex);
 	for (auto& pad : m_pads_internal)
 	{
 		for (Button& button : pad.m_buttons)
@@ -396,8 +323,6 @@ void keyboard_pad_handler::release_all_keys()
 			stick.m_stick_val = 128;
 			stick.m_pressed_keys_min.clear();
 			stick.m_pressed_keys_max.clear();
-			stick.m_pressed_combos_min.clear();
-			stick.m_pressed_combos_max.clear();
 		}
 	}
 
@@ -426,14 +351,16 @@ bool keyboard_pad_handler::eventFilter(QObject* target, QEvent* ev)
 	// !m_target->isVisible() is a hack since currently a guiless application will STILL inititialize a gsrender (providing a valid target)
 	if (!m_target || !m_target->isVisible()|| target == m_target)
 	{
-		// PBD: this filter runs before gs_frame::event. Clicks and movement in the replay viewer must not become fight inputs
-		// through a mouse binding. Releases still clear a button held before the viewer opened, and keys keep working.
-		if (pbd::replay_viewer::presentation.enabled.load(std::memory_order_relaxed) &&
-			(ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseButtonDblClick ||
-				ev->type() == QEvent::MouseMove || ev->type() == QEvent::Wheel))
-			return false;
-		const bool pointer_event = ev->type() == QEvent::MouseMove || ev->type() == QEvent::MouseButtonPress ||
-		                           ev->type() == QEvent::MouseButtonRelease || ev->type() == QEvent::MouseButtonDblClick || ev->type() == QEvent::Wheel;
+		const bool press = ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseButtonDblClick;
+		const bool pointer_event = press || ev->type() == QEvent::MouseButtonRelease || ev->type() == QEvent::MouseMove || ev->type() == QEvent::Wheel;
+		// PBD: the viewer uses left and right clicks even with hidden controls. During Take Control the other
+		// bindings belong to the fighter. Always let releases clear earlier presses.
+		if (pointer_event && ev->type() != QEvent::MouseButtonRelease)
+		{
+			const auto button = press ? static_cast<QMouseEvent*>(ev)->button() : Qt::NoButton;
+			if (pbd::replay_viewer::presentation.blocks_mouse_binding(button == Qt::LeftButton || button == Qt::RightButton))
+				return false;
+		}
 		if (pointer_event && pbd::menu_input::owns_pointer())
 		{
 			// Clear a mouse binding held before pause or before the in-game Settings menu opened, without converting any menu
@@ -740,30 +667,31 @@ void keyboard_pad_handler::mouseMoveEvent(QMouseEvent* event)
 		deadzone_y = std::abs(m * deadzone_x);
 	}
 
+	std::lock_guard lock(m_input_mutex);
 	if (movement_x < 0)
 	{
-		Key(mouse::move_right, false);
-		Key(mouse::move_left, true, std::min(deadzone_x + std::abs(movement_x), 255));
+		key_locked(mouse::move_right, false);
+		key_locked(mouse::move_left, true, std::min(deadzone_x + std::abs(movement_x), 255));
 		m_last_mouse_move_left = steady_clock::now();
 	}
 	else if (movement_x > 0)
 	{
-		Key(mouse::move_left, false);
-		Key(mouse::move_right, true, std::min(deadzone_x + movement_x, 255));
+		key_locked(mouse::move_left, false);
+		key_locked(mouse::move_right, true, std::min(deadzone_x + movement_x, 255));
 		m_last_mouse_move_right = steady_clock::now();
 	}
 
 	// in Qt mouse up is equivalent to movement_y < 0
 	if (movement_y < 0)
 	{
-		Key(mouse::move_down, false);
-		Key(mouse::move_up, true, std::min(deadzone_y + std::abs(movement_y), 255));
+		key_locked(mouse::move_down, false);
+		key_locked(mouse::move_up, true, std::min(deadzone_y + std::abs(movement_y), 255));
 		m_last_mouse_move_up = steady_clock::now();
 	}
 	else if (movement_y > 0)
 	{
-		Key(mouse::move_up, false);
-		Key(mouse::move_down, true, std::min(deadzone_y + movement_y, 255));
+		key_locked(mouse::move_up, false);
+		key_locked(mouse::move_down, true, std::min(deadzone_y + movement_y, 255));
 		m_last_mouse_move_down = steady_clock::now();
 	}
 
@@ -785,18 +713,19 @@ void keyboard_pad_handler::mouseWheelEvent(QWheelEvent* event)
 		return;
 	}
 
+	std::lock_guard lock(m_input_mutex);
 	if (const int x = direction.x())
 	{
 		const bool to_left = event->inverted() ? x < 0 : x > 0;
 
 		if (to_left)
 		{
-			Key(mouse::wheel_left, true);
+			key_locked(mouse::wheel_left, true);
 			m_last_wheel_move_left = steady_clock::now();
 		}
 		else
 		{
-			Key(mouse::wheel_right, true);
+			key_locked(mouse::wheel_right, true);
 			m_last_wheel_move_right = steady_clock::now();
 		}
 	}
@@ -806,12 +735,12 @@ void keyboard_pad_handler::mouseWheelEvent(QWheelEvent* event)
 
 		if (to_up)
 		{
-			Key(mouse::wheel_up, true);
+			key_locked(mouse::wheel_up, true);
 			m_last_wheel_move_up = steady_clock::now();
 		}
 		else
 		{
-			Key(mouse::wheel_down, true);
+			key_locked(mouse::wheel_down, true);
 			m_last_wheel_move_down = steady_clock::now();
 		}
 	}
@@ -1212,6 +1141,7 @@ bool keyboard_pad_handler::bindPadToDevice(std::shared_ptr<Pad> pad)
 	pad->m_vibrate_motors[0] = VibrateMotor(true);
 	pad->m_vibrate_motors[1] = VibrateMotor(false);
 
+	std::lock_guard lock(m_input_mutex);
 	m_bindings.emplace_back(pad, nullptr, nullptr);
 	m_pads_internal.push_back(*pad);
 
@@ -1220,6 +1150,7 @@ bool keyboard_pad_handler::bindPadToDevice(std::shared_ptr<Pad> pad)
 
 void keyboard_pad_handler::process()
 {
+	std::lock_guard lock(m_input_mutex);
 	constexpr double stick_interval = 10.0;
 	constexpr double button_interval = 10.0;
 
@@ -1253,22 +1184,22 @@ void keyboard_pad_handler::process()
 		// roughly 1-2 frames to process the next mouse move
 		if (elapsed_left > mouse_interval)
 		{
-			Key(mouse::move_left, false);
+			key_locked(mouse::move_left, false);
 			m_last_mouse_move_left = now;
 		}
 		if (elapsed_right > mouse_interval)
 		{
-			Key(mouse::move_right, false);
+			key_locked(mouse::move_right, false);
 			m_last_mouse_move_right = now;
 		}
 		if (elapsed_up > mouse_interval)
 		{
-			Key(mouse::move_up, false);
+			key_locked(mouse::move_up, false);
 			m_last_mouse_move_up = now;
 		}
 		if (elapsed_down > mouse_interval)
 		{
-			Key(mouse::move_down, false);
+			key_locked(mouse::move_down, false);
 			m_last_mouse_move_down = now;
 		}
 	}
@@ -1360,22 +1291,22 @@ void keyboard_pad_handler::process()
 
 		if (update_threshold >= m_last_wheel_move_up)
 		{
-			Key(mouse::wheel_up, false);
+			key_locked(mouse::wheel_up, false);
 			m_last_wheel_move_up = distant_future;
 		}
 		if (update_threshold >= m_last_wheel_move_down)
 		{
-			Key(mouse::wheel_down, false);
+			key_locked(mouse::wheel_down, false);
 			m_last_wheel_move_down = distant_future;
 		}
 		if (update_threshold >= m_last_wheel_move_left)
 		{
-			Key(mouse::wheel_left, false);
+			key_locked(mouse::wheel_left, false);
 			m_last_wheel_move_left = distant_future;
 		}
 		if (update_threshold >= m_last_wheel_move_right)
 		{
-			Key(mouse::wheel_right, false);
+			key_locked(mouse::wheel_right, false);
 			m_last_wheel_move_right = distant_future;
 		}
 	}

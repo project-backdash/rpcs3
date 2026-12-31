@@ -13,7 +13,7 @@ using namespace pbd::direct_match_detail;
 namespace pbd::direct_match_detail
 {
 	std::atomic<pbd::direct_match*> active{nullptr};
-	std::filesystem::path game_path()
+	const std::filesystem::path::value_type* game_path() noexcept
 	{
 		if (const auto path = pbd::configuration::current().find_native("PBD_REPLAY_V2_GAME"); path && *path)
 			return path;
@@ -33,18 +33,11 @@ pbd::direct_match::~direct_match()
 }
 bool pbd::direct_match::requested() noexcept
 {
-	try
-	{
-		const auto* capsule = pbd::configuration::current().find("PBD_SPECTATOR_NATIVE_2");
-		const auto* channel = pbd::configuration::current().find("PBD_SPECTATOR_CHANNEL");
-		return !game_path().empty() || pbd::replay_standby::requested() ||
-		       (capsule && std::string_view(capsule) == "1" && channel && *channel);
-	}
-	catch (...)
-	{
-		pbd_replay_log.error("Replay request unreadable; the game runs without it: %s", pbd::current_exception_text());
-		return false;
-	}
+	const auto& config = pbd::configuration::current();
+	const auto* capsule = config.find("PBD_SPECTATOR_NATIVE_2");
+	const auto* channel = config.find("PBD_SPECTATOR_CHANNEL");
+	return game_path() || pbd::replay_standby::requested() ||
+	       (capsule && std::string_view(capsule) == "1" && channel && *channel);
 }
 u32 pbd::direct_match::captured_rounds() const noexcept
 {
@@ -162,6 +155,10 @@ bool pbd::direct_match::restore_cursor(const pbd::replay_cursor& cursor) noexcep
 	s.continuation.store(cursor.continuation, std::memory_order_release);
 	s.battle_seen = cursor.battle_seen;
 	return true;
+}
+bool pbd::direct_match::can_take(u64 generation) const noexcept
+{
+	return begun() && generation == data->generation;
 }
 bool pbd::direct_match::set_continuation(u64 generation, pbd::replay_continuation continuation) noexcept
 {

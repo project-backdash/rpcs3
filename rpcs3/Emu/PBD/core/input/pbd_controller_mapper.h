@@ -93,6 +93,9 @@ namespace pbd::controllers
 	// The left stick also as the directions, so an analog stick moves the fighter and the menus.
 	void fold_left_stick(state& value);
 
+	// Remove menu buttons before mapping attacks. A masked stick direction must also stay out of the analog report.
+	void mask_buttons(state& value, pad_bits::word mask);
+
 	enum class movement_mode
 	{
 		both,
@@ -119,9 +122,6 @@ namespace pbd::controllers
 	movement_sample sample_movement(state value, movement_mode mode, bool left_stick_is_dpad, bool has_left_stick,
 		const std::optional<binding>& up_binding);
 
-	bool neutral(const raw_state& rest, const raw_state& now);
-	std::optional<binding> learn(const raw_state& rest, const raw_state& before, const raw_state& now);
-
 	struct source
 	{
 		std::string id;
@@ -139,6 +139,7 @@ namespace pbd::controllers
 		{
 			std::uint32_t buttons = 0, withheld = 0;
 			std::array<bool, 4> moved{}, withheld_axes{};
+			bool present = false;
 		};
 		std::map<std::string, history, std::less<>> m_history;
 		std::string m_owner;

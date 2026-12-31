@@ -44,6 +44,9 @@ namespace pbd::session_runtime
 
 	inline bool lobby_executable_matches(std::string_view expected)
 	{
-		return expected.size() == 64 && !executable_sha256().empty() && executable_sha256() == expected;
+		if (expected.size() != 64)
+			return false;
+		const auto& actual = executable_sha256();
+		return !actual.empty() && actual == expected;
 	}
 } // namespace pbd::session_runtime

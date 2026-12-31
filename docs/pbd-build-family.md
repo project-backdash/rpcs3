@@ -24,12 +24,8 @@ self-reference. The complete NUL-terminated
 `PBD_NATIVE_FAMILY_V1_<family>_<tree>` marker is retained in the executable through
 its startup identity log. The launcher reads it without starting the emulator.
 
-Committing any native change changes the tree and therefore the family. Compiler
-and OS differences change the executable SHA-256 while preserving the family.
+A different source tree changes the family. A different compiler or OS can change the executable hash without changing the family.
 
-Source with edits or untracked files cannot claim a committed tree's family. Its
-marker carries, in place of the tree, a SHA-1 over the committed tree, the edits
-and the untracked files. That family matches only a build of the same changes, and
-package signing, which expects the committed tree, refuses it. `PBD_RELEASE_BUILD`
-(CMake) and `PbdReleaseBuild` (MSBuild) refuse to build such source. Edits inside
-submodules count; untracked files there are build output and do not.
+For a local build, tracked changes (including edits in submodules) and non-ignored untracked paths in the main
+repository enter a substitute tree ID. Git ignores untracked files inside submodules for this check.
+Package signing requires the committed tree. Release builds (`PBD_RELEASE_BUILD` or `PbdReleaseBuild`) reject local changes.

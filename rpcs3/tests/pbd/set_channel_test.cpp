@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 #include "pbd_test_directory.h"
 #include "set_channel_fixture.h"
 #include "test_switches.h"
@@ -7,6 +8,7 @@
 #include "Emu/PBD/core/match/pbd_set_event_payload.h"
 #include "Emu/PBD/emulator/customs/pbd_costume_panel.h"
 #include "Emu/PBD/core/util/pbd_file_host.h"
+#include "Emu/PBD/emulator/session/pbd_launcher_files.h"
 
 #include <array>
 #include <chrono>
@@ -45,6 +47,147 @@ PBD_TEST(PbdSetChannel, AnOversizeCosmeticFieldDoesNotRefuseTheSet)
 	const auto set = parse_manifest(serialize(*parsed.value), supported);
 	check(set.value && set.value->left.custom_fields);
 	check(!set.value->left.look && set.value->left.look_table.empty());
+}
+
+PBD_TEST(PbdSetChannel, APublishedSetRetriesOnlyDeniedReadsBeforeItBinds)
+{
+	using namespace std::chrono_literals;
+	using namespace pbd::set_channel;
+	for (const std::string_view outcome : {"recover", "denied", "cancel", "malformed", "missing"})
+	{
+		std::chrono::steady_clock::time_point now{};
+		unsigned reads = 0;
+		const auto result = pbd::launcher_files::read_published([&]() -> pbd::json::result<manifest>
+			{
+				++reads;
+				if (outcome == "malformed")
+					return parse_manifest("{", supported);
+				if (outcome == "missing")
+					return {{}, "unavailable"};
+				if (reads == 1 || outcome != "recover")
+					return {{}, "read_failed"};
+				return parse_manifest(sample_document, supported);
+			},
+			[&]
+			{
+				now += 250ms;
+				return outcome != "cancel";
+			},
+			[&]
+			{
+				return now;
+			});
+		check(result.value.has_value() == (outcome == "recover"));
+		const unsigned expected = outcome == "recover" ? 2u : 1u;
+		check(reads == (outcome == "denied" ? 5u : expected));
+		if (outcome == "malformed" || outcome == "missing")
+			check(now == std::chrono::steady_clock::time_point{});
+	}
+}
+
+PBD_TEST(PbdSetChannel, ResourcePressureRetriesOnlyTheUnstartedThread)
+{
+	using namespace std::chrono_literals;
+	for (const unsigned delayed : {0u, 1u})
+	{
+		std::chrono::steady_clock::time_point now{};
+		std::array<unsigned, 2> attempts{}, runs{};
+		std::array<std::thread, 2> workers;
+		for (unsigned i = 0; i < workers.size(); ++i)
+			workers[i] = pbd::launcher_files::start_workers([&, i]
+				{
+					if (++attempts[i] == 1 && i == delayed)
+						throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+					return std::thread([&, i]
+						{
+							++runs[i];
+						});
+				},
+				[&]
+				{
+					now += 25ms;
+					return true;
+				},
+				[&]
+				{
+					return now;
+				});
+		for (auto& worker : workers)
+			worker.join();
+		check(attempts[delayed] == 2 && attempts[1 - delayed] == 1);
+		check(runs[0] == 1 && runs[1] == 1 && now.time_since_epoch() == 25ms);
+	}
+	unsigned attempts = 0;
+	try
+	{
+		pbd::launcher_files::start_workers([&]() -> std::thread
+			{
+				++attempts;
+				throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+			},
+			[]
+			{
+				return false;
+			},
+			[]
+			{
+				return std::chrono::steady_clock::time_point{};
+			});
+		check(false);
+	}
+	catch (const std::system_error& error)
+	{
+		check(attempts == 1 && error.code() == std::errc::resource_unavailable_try_again);
+	}
+}
+
+PBD_TEST(PbdSetChannel, AFailedWorkerStartKeepsTheAdmittedSetAndFirstSerial)
+{
+	using namespace std::chrono_literals;
+	using namespace pbd::set_channel;
+	const auto admitted = parse_manifest(sample_document, supported);
+	check(admitted.value);
+	for (const std::string_view fault : {"writer", "reader", "persistent", "other"})
+	{
+		const pbd::test::temporary_directory scratch;
+		std::chrono::steady_clock::time_point now{};
+		unsigned attempts = 0;
+		try
+		{
+			auto output = pbd::launcher_files::start_workers([&]
+				{
+					if (++attempts == 1 || fault == "persistent")
+					{
+						if (fault == "other")
+							throw std::system_error(std::make_error_code(std::errc::invalid_argument));
+						// A reader launch unwinds the writer that has already started.
+						std::optional<pbd::numbered_files::outgoing_series> writer;
+						if (fault == "reader")
+							writer.emplace(pbd::numbered_files::series{scratch.path, "set-event"}, true);
+						throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+					}
+					return std::make_unique<channel>(scratch.path, *admitted.value, true);
+				},
+				[&]
+				{
+					now += 500ms;
+					return true;
+				},
+				[&]
+				{
+					return now;
+				});
+			check((fault == "reader" || fault == "writer") && attempts == 2);
+			check(output->identity().session_id == admitted.value->session_id);
+			check(output->write_event("game_started", picks()) && output->flush());
+			check(output->last_event() == 1 && read_text(scratch.path / "set-event-1.json").value);
+		}
+		catch (const std::system_error& error)
+		{
+			check((fault == "persistent" && attempts == 3 && error.code() == std::errc::resource_unavailable_try_again) ||
+				  (fault == "other" && attempts == 1 && error.code() == std::errc::invalid_argument));
+		}
+	}
 }
 
 PBD_TEST(PbdSetChannel, BackgroundChannelDrainsExactEnvelopesAndRefusesACollision)
@@ -87,8 +230,9 @@ PBD_TEST(PbdSetChannel, BackgroundChannelDrainsExactEnvelopesAndRefusesACollisio
 	{
 		channel collision(directory, *admitted.value, true);
 		check(collision.write_event("game_started", picks()));
-		check(!collision.flush() && !collision.healthy() && collision.output_failed());
-		check(!collision.write_event("game_started", picks()));
+		check(!collision.flush() && collision.healthy() && collision.retrying());
+		const auto second = read_text(directory / "set-event-2.json");
+		check(second.value && second.value->find("command_applied") != std::string::npos);
 		check(collision.last_event() == 1);
 	}
 }
@@ -104,9 +248,8 @@ PBD_TEST(PbdSetChannel, AnEventThatCannotBeWrittenYetWaitsAndTheChannelStaysUsab
 	check(admitted.value);
 	channel output(directory, *admitted.value, true);
 	check(output.write_event("game_started", picks()));
-	// Long enough for the writer to have tried.
-	std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	check(output.healthy() && !output.output_failed() && output.write_event("game_started", picks()));
+	check(std::filesystem::is_directory(directory / "set-event-1.json") && !std::filesystem::exists(directory / "set-event-2.json"));
 	check(std::filesystem::remove(directory / "set-event-1.json"));
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	while (!std::filesystem::exists(directory / "set-event-2.json") && std::chrono::steady_clock::now() < deadline)
@@ -138,6 +281,27 @@ PBD_TEST(PbdSetChannel, AGameStartCarriesTheNativeCapsuleStringBudget)
 		payload.fields.emplace_back("unrelated", json_value::string(native_hex));
 		check(!output.write_event("game_started", payload) && output.error() == "invalid_event_payload");
 	}
+}
+
+PBD_TEST(PbdSetChannel, AGameTakesOnlyASetItCanPlay)
+{
+	const auto fixed = fixed_session(), selected = selected_session(); // the left player's and the right player's
+	const auto code = [](const manifest& set, const set_start& game) -> std::string_view
+	{
+		const auto refused = refuse_start(set, game);
+		return refused ? refused->code : "";
+	};
+	const set_start left{true, 0, true, true}, right{true, 1, true, false};
+	check(code(fixed, left).empty() && code(selected, right).empty());
+	// A warm game takes the way of picking from the set.
+	check(code(fixed, {true, 0, true, {}}).empty() && code(selected, {true, 1, true, {}}).empty());
+	check(code(fixed, {true, 0, true, false}) == "lobby_preselect_required");
+	check(code(selected, {true, 1, true, true}) == "lobby_preselect_conflict");
+	// The first reason is given when several hold.
+	check(code(fixed, {true, 0, false, false}) == "emulator_build_mismatch");
+	check(std::string_view(refuse_start(fixed, {true, 0, false, true})->stop) == "lobby_emulator_build_mismatch");
+	check(code(fixed, {false, 0, false, false}) == "lobby_session_unverified");
+	check(code(fixed, right) == "lobby_session_unverified" && code(selected, left) == "lobby_session_unverified");
 }
 
 PBD_TEST(PbdSetChannel, AFixedSetsRulesAreExact)
@@ -476,7 +640,33 @@ PBD_TEST(PbdSetChannel, ASelectedSetReportsThePicksTheGameApplied)
 }
 
 #ifdef _WIN32
-PBD_TEST(PbdSetChannel, ALockedCommandFileIsReadAgainForASecond)
+PBD_TEST(PbdSetChannel, APublishedManifestSurvivesAWindowsSharingDenial)
+{
+	const pbd::test::temporary_directory folder;
+	const auto file = folder.path / "set-session.json";
+	{
+		std::ofstream out(file, std::ios::binary);
+		out << sample_document;
+	}
+	const HANDLE locked = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	check(locked != INVALID_HANDLE_VALUE);
+	unsigned reads = 0;
+	const auto admitted = pbd::launcher_files::read_published([&]
+		{
+			++reads;
+			auto result = read_manifest(folder.path, supported);
+			if (reads == 1)
+				check(CloseHandle(locked));
+			return result;
+		},
+		[&]
+		{
+			return reads == 1;
+		});
+	check(reads == 2 && admitted.value && admitted.value->session_id == "session-1");
+}
+
+PBD_TEST(PbdSetChannel, ACommandAnotherProgramHoldsWaitsLikeOneNotWrittenYet)
 {
 	const auto session = fixed_session();
 	const pbd::test::temporary_directory folder;
@@ -487,27 +677,29 @@ PBD_TEST(PbdSetChannel, ALockedCommandFileIsReadAgainForASecond)
 	}
 	channel retry(directory, session);
 	const auto file = directory / "set-command-1.json";
-	const HANDLE locked = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	check(locked != INVALID_HANDLE_VALUE);
-	check(retry.next_command(1).error == "unavailable" && retry.last_command() == 0);
-	check(CloseHandle(locked));
+	const auto denied = [&]
+	{
+		const HANDLE locked = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		check(locked != INVALID_HANDLE_VALUE);
+		const auto result = retry.next_command(1);
+		check(CloseHandle(locked));
+		check(!result.value && retry.last_command() == 0);
+		return result.error;
+	};
+	for (int look = 0; look < 3; ++look)
+		check(denied() == "unavailable", "the set goes on for as long as the file is held");
 	check(retry.next_command(1).value && retry.last_command() == 0);
-	const HANDLE denied = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	check(denied != INVALID_HANDLE_VALUE);
-	check(retry.next_command(1).error == "unavailable");
-	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-	check(retry.next_command(1).error == "read_failed" && retry.last_command() == 0);
-	check(CloseHandle(denied));
-	check(retry.next_command(1).value);
 	{
 		std::ofstream malformed(file, std::ios::binary | std::ios::trunc);
 		malformed << "{";
 	}
-	check(!retry.next_command(1).value && retry.next_command(1).error != "unavailable");
+	const auto invalid = retry.next_command(1);
+	check(!invalid.value && !invalid.error.empty() && invalid.error != "unavailable");
 	{
 		std::ofstream restored(file, std::ios::binary | std::ios::trunc);
 		restored << next_fixed_game;
 	}
+	check(retry.next_command(1).value && retry.last_command() == 0);
 }
 #endif
 
@@ -546,10 +738,59 @@ PBD_TEST(PbdSetChannel, AChannelWritesEachEventOnce)
 		std::ofstream file(directory / "set-event-3.json", std::ios::binary);
 		file << "immutable previous fact";
 	}
-	check(!output.write_event("between_games_ready", json_value::object({{"gameNumber", json_value::number(1)}})));
-	check(output.last_event() == 2 && !output.healthy());
+	check(output.write_event("between_games_ready", json_value::object({{"gameNumber", json_value::number(1)}})));
+	check(output.last_event() == 3 && output.ending_pending() && output.retrying());
 	check(read_text(directory / "set-event-3.json").value == "immutable previous fact");
-	check(!output.write_event("game_started", picks()));
+	check(!std::filesystem::exists(directory / "set-event-4.json"));
+}
+
+PBD_TEST(PbdSetChannel, LostEventOutputLeavesTheFirstBlockedCommandInPlace)
+{
+	for (const bool ending : {false, true})
+	{
+		const pbd::test::temporary_directory folder;
+		channel output(folder.path, fixed_session());
+		std::ofstream(folder.path / "set-event-1.json") << "earlier event";
+		check(!output.write_event("command_applied", json_value::object({{"commandSerial", json_value::number(1)}})) && output.output_failed());
+		const auto file = folder.path / "set-command-1.json";
+		if (ending)
+		{
+			std::ofstream(file) << envelope(R"("type":"end_set","reason":"service_lost")");
+			const auto command = output.next_command(1);
+			check(command.value && command.value->kind == command_kind::end_set);
+			continue;
+		}
+		std::ofstream(file) << next_fixed_game;
+		const auto first = output.next_command(1);
+		check(!first.value && first.error == output.error());
+		// The first immutable command cannot be acknowledged. No later serial can replace it.
+		std::filesystem::rename(file, folder.path / "held.json");
+		const auto again = output.next_command(1);
+		check(!again.value && again.error == first.error && !output.last_command());
+	}
+}
+
+PBD_TEST(PbdSetChannel, ABlockedSerialCannotAdmitAMissingStartAnotherGameOrASecondResult)
+{
+	for (const std::string_view fault : {"no start", "other game", "second result"})
+	{
+		const pbd::test::temporary_directory folder;
+		channel output(folder.path, fixed_session());
+		const auto blocked = folder.path / "set-event-1.json";
+		std::ofstream(blocked) << "another session";
+		if (fault != "no start")
+			check(output.write_event("game_started", picks()));
+		auto payload = picks(fault == "other game" ? 2u : 1u);
+		payload.fields.emplace_back("winner", json_value::string("left"));
+		payload.fields.emplace_back("roundWins", json_value::object({{"left", json_value::number(3)}, {"right", json_value::number(1)}}));
+		if (fault == "second result")
+			check(output.write_event("game_result", payload));
+		const auto before = output.last_event();
+		check(!output.write_event("game_result", payload) && !output.valid() && output.last_event() == before);
+		check(read_text(blocked).value == "another session");
+		check(std::filesystem::remove(blocked) && output.flush());
+		check(!std::filesystem::exists(folder.path / ("set-event-" + std::to_string(before + 1) + ".json")));
+	}
 }
 
 PBD_TEST(PbdSetChannel, AResultRepeatsThePicksItsGameStartedWith)
@@ -722,6 +963,12 @@ PBD_TEST(PbdSetChannel, AnInvalidNoticeFieldIsLeftOutAndNamed)
 	const auto long_name =
 		cards(R"("left":{"language":"","region":"","character":"XXXXXXXXXXXXXXXXXXXXXXXXX"},"right":{"language":"","region":"","character":7})");
 	check(long_name.value && long_name.value->characters[0].empty() && long_name.value->ignored.size() == 2);
+	for (const std::size_t length : {4096u, 4097u})
+	{
+		const auto oversized = cards(R"("left":{"character":")" + std::string(length, 'X') + R"("})");
+		check(oversized.value && oversized.value->characters[0].empty() && oversized.value->ignored.size() == 1);
+	}
+	check(!cards(R"("other":")" + std::string(4097, 'X') + "\"").value);
 	check(
 		cards(R"("left":{"language":"","region":"","character":"XXXXXXXXXXXXXXXXXXXXXXXX"},"right":{"language":"","region":""})").value->characters[0].size() ==
 		24);
@@ -780,6 +1027,14 @@ PBD_TEST(PbdSetChannel, ANextSetMovesTheChannelToItsIdentity)
 		auto same = *next.value;
 		same.next_set_id = "set-1";
 		check(!output.next_set(same) && output.last_event() == 0);
+		auto large = *next.value;
+		large.next_set_id.assign(64, 'S');
+		bool accepted;
+		{
+			pbd::test::failing_allocations fail;
+			accepted = output.next_set(large);
+		}
+		check(!accepted && output.last_event() == 0);
 		check(output.next_set(*next.value));
 		check(output.last_command() == 1 && output.last_event() == 1);
 		const auto acknowledged = event(1);
@@ -814,7 +1069,8 @@ PBD_TEST(PbdSetChannel, AHeldGameAsksForTheSetScreens)
 	switches.set({{"PBD_SET_CHANNEL", ""}, {"PBD_MATCH_STANDBY_CHANNEL", ""}});
 	check(!set_screens_requested(), "empty switches are off");
 
-	const std::string channel = (std::filesystem::temp_directory_path() / "pbd-held-set").string();
+	const auto native = std::filesystem::temp_directory_path() / u8"pbd-held-set-\u00e9";
+	const auto channel = pbd::env::to_utf8(native);
 	switches.set("PBD_MATCH_STANDBY_CHANNEL", channel);
 	check(set_screens_requested(), "a game held ready for a set makes its screens");
 	check(!requested_directory(), "a held game has no set channel until it binds one");
@@ -822,6 +1078,6 @@ PBD_TEST(PbdSetChannel, AHeldGameAsksForTheSetScreens)
 
 	switches.set("PBD_MATCH_STANDBY_CHANNEL", std::nullopt);
 	switches.set("PBD_SET_CHANNEL", channel);
-	check(set_screens_requested() && requested_directory() == std::filesystem::path(channel), "a set configured at launch");
+	check(set_screens_requested() && requested_directory() == native, "a set configured at launch");
 	check(pbd::costume_panel::requested(set_screens_requested(), false, false), "cold online starts create the same picker");
 }

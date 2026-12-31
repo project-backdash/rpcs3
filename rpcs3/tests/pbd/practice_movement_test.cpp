@@ -423,6 +423,13 @@ PBD_TEST(PbdPracticeMovement, AMovementAfterAContactStartsOnceTheDummyIsBackAtRe
 	}
 	{
 		contact_tracker watch;
+		watch.previous_rest = at_rest;
+		check(watch.observe(false, moving, facing::toward) == event::contact && watch.left, "a change of stance leaves rest");
+		check(watch.observe(true, at_rest, facing::toward, true) == event::none && !watch.left, "a hit during it starts the recovery over");
+		check(watch.observe(false, at_rest, facing::toward) == event::none, "so the dummy has not recovered one frame after the hit");
+	}
+	{
+		contact_tracker watch;
 		check(watch.observe(true, std::nullopt, facing::unknown) == event::contact, "without a rest reading a hit is still a contact");
 		std::uint32_t frames = 1;
 		while (watch.observe(false, std::nullopt, facing::unknown) == event::none)
@@ -496,7 +503,7 @@ PBD_TEST(PbdPracticeMovement, AStanceHeldWithANeutralWordIsLearnedAsRest)
 	check(learner.learned() && learner.at_rest(220) && !learner.at_rest(221), "the game's standing is the reading until ours is learned");
 }
 
-PBD_TEST(PbdPracticeMovement, AThrowOrItsBreakIsNeverLearnedAsRest)
+PBD_TEST(PbdPracticeMovement, ReturningToStandingExcludesTheBreakOnLaterEncounters)
 {
 	using namespace pbd::practice::movement;
 	// Throw and break animations are moves, however long they hold the dummy still with a neutral word. A recorded
@@ -522,7 +529,9 @@ PBD_TEST(PbdPracticeMovement, AThrowOrItsBreakIsNeverLearnedAsRest)
 			rest_888 = rest_888 || learner.at_rest(888);
 			resting_888 = resting_888 || learner.resting(888, false);
 		}
-		if (!first)
+		if (first)
+			check(settled_888 && !rest_888 && resting_888, "a new neutral entry settles before its return identifies the move");
+		else
 			check(!settled_888 && !rest_888 && !resting_888, "a second break is never read as rest");
 		run(236, 1);
 		check(learner.is_move(888) && !learner.at_rest(888) && !learner.settled(888) && learner.at_rest(236) && learner.resting(236, false),

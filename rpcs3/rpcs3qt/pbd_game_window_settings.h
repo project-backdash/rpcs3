@@ -52,10 +52,12 @@ namespace pbd::game_window
 			std::uint64_t audio_revision = 0;
 			// The HUD view's revision last seen (pbd_watch_view.h).
 			std::uint64_t view_revision = 0;
-			// Closed, still holding the controller until every button is up.
-			bool releasing = false;
+			// Buttons still down from the read that closed the menu.
+			u16 releasing = 0;
 			u64 published = 0;
 			u64 last_flip_ms = 0;
+			// When a row came, went or changed what it does under the open menu.
+			u64 rows_changed_ms = 0;
 			std::optional<std::filesystem::path> changes_file = pbd::settings_menu::changes_path();
 			// What the changes file holds (nothing changed yet: no file is written).
 			std::string written;
@@ -90,9 +92,9 @@ namespace pbd::game_window
 		void take_values();
 		void open(bool from_escape);
 		void choose_leave(u32 row);
-		void result(pbd::settings_menu::effect effect);
+		void result(pbd::settings_menu::effect effect, std::optional<u16> held = {});
 		void apply_video();
-		void close();
+		void close(std::optional<u16> held = {});
 		void navigate();
 		void publish();
 		void write_changes();

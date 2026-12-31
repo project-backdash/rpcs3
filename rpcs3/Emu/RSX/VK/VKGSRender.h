@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-29.
 #pragma once
 
 #include "upscalers/upscaling.h"
@@ -237,12 +238,12 @@ private:
 		VkPipelineStageFlags pipeline_stage_flags = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
 	void flush_command_queue(bool hard_sync = false, bool do_not_switch = false);
-	void queue_swap_request();
+	bool queue_swap_request();
 	void pbd_queue_unshown_frame();
 	void frame_context_cleanup(vk::frame_context_t *ctx);
 	void advance_queued_frames();
-	void present(vk::frame_context_t *ctx);
-	bool reinitialize_swapchain();
+	bool present(vk::frame_context_t* ctx);
+	pbd::swapchain_rebuild::outcome reinitialize_swapchain();
 
 	vk::viewable_image* get_present_source(vk::present_surface_info* info, const rsx::avconf& avconfig);
 
@@ -266,6 +267,7 @@ private:
 	void pbd_drop_readbacks();                    // before the frame contexts are destroyed
 	// A surface the driver reported lost is created again for the same window before the next swapchain.
 	bool m_pbd_surface_lost = false;
+	bool m_pbd_no_image = false; // the last flip that asked for an image got none in time
 	// Rebuilds that only a suboptimal report asks for, for an unchanged window, are bounded (Emu/PBD/core/display/pbd_swapchain_rebuild.h).
 	pbd::swapchain_rebuild::rule m_pbd_rebuilds;
 	u32 m_pbd_swapchain_number = 1; // the swapchains made so far, the first one included, to tell them apart in the log
@@ -279,13 +281,16 @@ private:
 	// Counts a rebuild for the bounds above and returns its reasons for the new swapchain's log line.
 	std::string pbd_note_rebuild(const sizeu& previous, uptr monitor);
 	bool pbd_rebuild_swapchain();
+	// The CPU frame contexts of the current swapchain, after its teardown took the previous ones.
+	void pbd_make_frame_contexts();
 	pbd::present_pacing::cadence m_pbd_present_rhythm;
 	pbd::present_pacing::stats m_pbd_present_stats;
 	void pbd_hold_present();
-	void pbd_note_presented(const rsx::display_flip_info_t& info, const vk::image* image, u64 flip, u32 width, u32 height, u32 pitch);
-	std::vector<std::unique_ptr<pbd::clip_readback>> m_clip_readbacks;
+	void pbd_note_presented(const rsx::display_flip_info_t& info, const vk::image* image, u64 flip, u32 width, u32 height, u32 pitch, bool queued);
+	pbd::clips::readback_ring<pbd::clip_readback> m_clip_readbacks;
 	pbd::clips::frame_copy m_clip_copies;
-	bool clips_record(vk::image* image, u32 width, u32 height, u32 left = 0);
+	pbd::clip_readback* clips_prepare(VkFormat format, u32 width, u32 height);
+	void clips_record(pbd::clip_readback& slot, vk::image& image, u32 left);
 	void clips_resolve(vk::frame_context_t* ctx);
 
 	void begin_render_pass();

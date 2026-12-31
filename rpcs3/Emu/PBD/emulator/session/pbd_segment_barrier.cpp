@@ -1,4 +1,6 @@
 #include "stdafx.h"
+#include "Emu/PBD/core/peer/pbd_peer_inputs.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/session/pbd_agreement_wait.h"
 #include "Emu/PBD/emulator/match/pbd_profile_steps.h"
 #include "Emu/PBD/emulator/match/pbd_rank_screens.h"
@@ -12,21 +14,28 @@
 #include "Emu/PBD/emulator/match/pbd_character_rule_native.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 
-bool pbd::session_runtime::segment_agreement::barrier()
+bool pbd::session_runtime::segment_agreement::barrier(const match_pass& view)
 {
 	if (!engine.session.enabled)
 		return false;
 	std::array<be_t<u32>, 2> scene_at{};
-	if (!vm::try_access(pbd::supported_game::scene_address, scene_at.data(), sizeof(scene_at), false))
-		return false;
+	// The live pass takes both selectors once, before assigning inputs. Only a correction samples its restored scene.
+	if (!pbd::guest_memory::read_array(pbd::supported_game::scene_address, scene_at))
+	{
+		end_at_guard("entry_scene_mismatch");
+		return true;
+	}
 	const std::array<u32, 2> now_scene{u32{scene_at[0]}, u32{scene_at[1]}};
 
 	const bool change = engine.session.segments.last_scene_valid && now_scene[0] != engine.session.segments.last_scene[0] &&
 	                    !(pbd::supported_game::battle_scene(now_scene[0]) && pbd::supported_game::battle_scene(engine.session.segments.last_scene[0]));
 	engine.session.segments.last_scene = now_scene;
 	engine.session.segments.last_scene_valid = true;
-	if (change && !match.peer.enabled)
-		profiles().write_custom_looks(engine.next_index, now_scene[0]);
+	if (change && !match.peer.enabled && !profiles().write_custom_looks(engine.next_index, now_scene[0]))
+	{
+		end_at_guard("custom_catalogue_rejected");
+		return true;
+	}
 	// A saved replay's players in the game's records, so names, ranks and PLAYER DATA show as recorded. Display
 	// only; rewritten after a scrub.
 	if (!match.lobby.channel && engine.direct_match.enabled() && !engine.direct_match.live_inputs())
@@ -43,7 +52,7 @@ bool pbd::session_runtime::segment_agreement::barrier()
 	if (change && match.peer.enabled && peer_segment_change(now_scene))
 		return true;
 	// Publish after the shared barrier resolved the actual picks, so the first VS frame already has their plates.
-	lobby().publish_set_notices(now_scene[0]);
+	lobby().publish_set_notices(now_scene[0], view);
 	lobby().publish_vs_cards(now_scene[0]);
 	return false;
 }
@@ -62,14 +71,15 @@ bool pbd::session_runtime::segment_agreement::replay_segment_change(const std::a
 	if (counter != replay_counters.end())
 	{
 		be_t<u32> word = counter->second;
-		if (!vm::try_access(pbd::supported_game::frame_counter, &word, sizeof(word), true))
+		if (!pbd::guest_memory::access(pbd::supported_game::frame_counter, &word, sizeof(word), true))
 			pbd_session_log.error("Session: the frame counter could not be set at segment %u.", n);
 	}
 	// With no other PC to compare the segment digest, a scene that could not be set ends the replay here.
 	if (!reseed_menu_scene(n, now_scene[0]))
 	{
-		match.peer.fault = "character_rule_panel_sync";
-		finish(guard_failed);
+		if (!match.peer.fault)
+			match.peer.fault = "character_rule_panel_sync";
+		end_at_guard(match.peer.fault);
 		engine.release_callback();
 		return true;
 	}
@@ -87,35 +97,36 @@ bool pbd::session_runtime::segment_agreement::replay_segment_change(const std::a
 bool pbd::session_runtime::segment_agreement::peer_segment_change(const std::array<u32, 2>& now_scene)
 {
 	const u32 k = engine.next_index;
-	u32 counter_now = 0;
-	const u32 n = prepare_peer_segment(k, now_scene, counter_now);
-	const auto start = wait_peer_segment(n, k);
+	const u32 n = engine.session.segments.number + 1;
+	const bool announced = prepare_peer_segment(k, now_scene[0]);
+	const auto start = wait_peer_segment(n, k, session_clock::now(), announced ? std::nullopt : std::optional{now_scene[0]});
 	if (!start)
 		return true;
 	const u32 target = start->boundary;
-	if (target > k)
-	{
-		// This peer got here first: skip to the other's index. The skipped indices never run here; the tick's checks compare with the
-		// boundary that really ran last, and the game's input counter did not move with the index.
-		const u32 jump = target - k;
-		if (k > 0)
-			engine.rows.claim_tick(target - 1) = engine.rows.tick_at(k - 1);
-		// Re-anchor the logical battle clock so the index jump advances guest time by exactly one frame.
-		// A longer frame would trigger the game's CPU overload monitor and prune active effects on this peer.
-		engine.battle_clock.renumber(k, target);
-		engine.carried.consumer_offset -= static_cast<s32>(jump);
-		engine.next_index = target;
-	}
-	if (sync_segment_state(n, k, counter_now, now_scene))
+	// A battle is gated at each round's result screen. Arming it tells the other PC, which may need this PC's ready
+	// index for the load before until it too has announced this segment.
+	if (engine.session.gate.enabled && pbd::supported_game::battle_scene(now_scene[0]))
+		engine.session.gate.arm(n, true);
+	// A longer frame would trigger the game's CPU overload monitor and prune active effects on this peer.
+	engine.align_boundary(target);
+	if (sync_segment_state(n, k, now_scene))
 		return true;
 	// Writes names, ranks and PLAYER DATA here, where both peers are aligned and nothing earlier can be re-executed,
 	// and settles the Ranked stakes.
 	match.lobby.look_slots[match.peer.role] = engine.session.segments.look_slot;
 	match.lobby.look_slots[1 - match.peer.role] = engine.session.segments.peer.slot(n).look_slot;
-	profiles().write_game_profiles(target, now_scene[0], n);
+	if (!profiles().write_game_profiles(target, now_scene[0], n))
+	{
+		end_at_guard("custom_catalogue_rejected");
+		return true;
+	}
 	profiles().settle_rank_stakes(n);
 	// Nothing before the segment's first boundary can be re-executed, awaited or hash-checked any more, on either peer.
 	confirmed().publish_through(target);
+	// Both segment announcements are immutable, including an abstention. The match initializer
+	// runs during this load, so its recording and the subsequent options digest see the same L.
+	if (now_scene[0] == pbd::supported_game::scene::pre_battle_load)
+		peer().apply_delay_offer(target, engine.session.segments.delay_offer, engine.session.segments.peer.slot(n).delay_offer);
 	const auto states = peer().states().end_segment(k);
 	if (states.missing && !states.compared)
 		pbd_session_log.warning(
@@ -124,34 +135,38 @@ bool pbd::session_runtime::segment_agreement::peer_segment_change(const std::arr
 	match.peer.confirmation.scan_from = std::max(match.peer.confirmation.scan_from, target);
 	match.peer.confirmation.confirmed = std::max<s32>(match.peer.confirmation.confirmed, static_cast<s32>(target) - 1);
 	match.peer.confirmation.hash_checked = std::max(match.peer.confirmation.hash_checked, match.peer.confirmation.confirmed);
-	const auto text = pbd::json::object_writer{}
-	                      .string("type", "session_barrier")
-	                      .integer("segment", n)
-	                      .integer_array("scene", now_scene)
-	                      .integer("local_first", k)
-	                      .integer("remote_first", engine.session.segments.peer.slot(n).index)
-	                      .integer("aligned", target)
-	                      .integer("jump", target - k)
-	                      .integer("wait_ns", start->waited_ns)
-	                      .integer("ended_compared", states.compared)
-	                      .integer("ended_missing", states.missing)
-	                      .line();
-	match.peer.file.write(text.data(), text.size());
+	match.peer.file.write_line([&]
+		{
+			return pbd::json::object_writer{}
+		        .string("type", "session_barrier")
+		        .integer("segment", n)
+		        .integer_array("scene", now_scene)
+		        .integer("local_first", k)
+		        .integer("remote_first", engine.session.segments.peer.slot(n).index)
+		        .integer("aligned", target)
+		        .integer("jump", target - k)
+		        .integer("wait_ns", start->waited_ns)
+		        .integer("ended_compared", states.compared)
+		        .integer("ended_missing", states.missing)
+		        .line();
+		});
 	confirmed().replay_segment(target);
 	return false;
 }
 
-u32 pbd::session_runtime::segment_agreement::prepare_peer_segment(u32 k, const std::array<u32, 2>& now_scene, u32& counter_now)
+bool pbd::session_runtime::segment_agreement::prepare_peer_segment(u32 k, u32 scene)
 {
 	// Read before the wait, because the other PC needs it to agree on the counter that both games start the segment with.
-	read_word(pbd::supported_game::frame_counter, counter_now);
+	u32 counter_now = 0;
+	if (!pbd::guest_memory::read_word(pbd::supported_game::frame_counter, counter_now))
+		return false;
 	engine.session.segments.prev_index = engine.session.segments.index;
 	engine.session.segments.prev_scene = engine.session.segments.scene;
 	engine.session.segments.prev_counter = engine.session.segments.counter;
 	engine.session.segments.prev_rank_stakes = engine.session.segments.rank_stakes;
 	engine.session.segments.number++;
 	engine.session.segments.index = k;
-	engine.session.segments.scene = now_scene[0];
+	engine.session.segments.scene = scene;
 	engine.session.segments.counter = counter_now;
 	engine.session.segments.rank_stakes = pbd::rank_screens::enabled() && match.lobby.rank_stakes ?
 	                                          pbd::rank_stakes::stakes_word(*match.lobby.rank_stakes) :
@@ -169,27 +184,28 @@ u32 pbd::session_runtime::segment_agreement::prepare_peer_segment(u32 k, const s
 	}
 	engine.session.segments.prev_look_slot = engine.session.segments.look_slot;
 	engine.session.segments.look_slot = match.lobby.look_slot_own;
+	auto& segments = engine.session.segments;
+	segments.prev_delay_offer = segments.delay_offer;
+	match.peer.delay.round = {};
+	segments.delay_offer = scene == pbd::supported_game::scene::pre_battle_load ? peer().delay_offer(true) : pbd::set_delay::offer{};
 	const u32 n = engine.session.segments.number;
 	pbd::fn_hook::current_segment.store(n);
 	// A repick's VS loader runs after its select, as in any in-game continuation: only a straight load is gated.
 	if (engine.session.gate.enabled &&
-		(now_scene[0] == pbd::supported_game::scene::pre_battle_load || now_scene[0] == pbd::supported_game::scene::pre_vs_load ||
-			(now_scene[0] == pbd::supported_game::scene::mode_init && match.lobby.rematch.straight_to_vs())))
+		(scene == pbd::supported_game::scene::pre_battle_load || scene == pbd::supported_game::scene::pre_vs_load ||
+			(scene == pbd::supported_game::scene::mode_init && match.lobby.rematch.straight_to_vs())))
 	{
 		// A gated screen starts: nothing of it has been tested yet (the function callback reports its first ready index from now on).
-		engine.session.gate.seg = n;
-		engine.session.gate.ready = 0;
-		engine.session.gate.opened = false;
-		engine.session.gate.waiting = false;
+		engine.session.gate.arm(n, false);
 		pbd::fn_hook::gate_ready_tick.store(0);
 	}
 
-	return n;
+	return true;
 }
 
 void pbd::session_runtime::segment_agreement::report_arrived_rows(u32 end, u32 k)
 {
-	const u32 arrived = std::min({end, readiness().first_unconfirmed(k), k > 0 ? k - 1 : 0});
+	const u32 arrived = std::min(end, k > 0 ? k - 1 : 0);
 	if (arrived <= match.peer.confirmation.scan_from)
 		return;
 	match.peer.confirmation.scan_from = arrived;
@@ -199,16 +215,18 @@ void pbd::session_runtime::segment_agreement::report_arrived_rows(u32 end, u32 k
 
 std::optional<u32> pbd::session_runtime::segment_agreement::peer_segment_ready(u32 n, u32 k)
 {
+	const u32 confirmed = readiness().first_unconfirmed(k);
 	const auto first_mispredicted = [&](u32 end)
 	{
 		return readiness().first_mispredicted(end, k, [this](u32 t)
 			{
 				return keep_neutral_word(engine.rows, engine.session, match.peer.role, t);
-			});
+			},
+			confirmed);
 	};
 	if (!engine.session.segments.peer.known(n))
 	{
-		report_arrived_rows(first_mispredicted(k), k);
+		report_arrived_rows(std::min(first_mispredicted(k), confirmed), k);
 		return std::nullopt;
 	}
 	const auto& other = engine.session.segments.peer.slot(n);
@@ -234,33 +252,55 @@ std::optional<u32> pbd::session_runtime::segment_agreement::peer_segment_ready(u
 	// A segment edge is announced from confirmed execution only, comparing only frames before the other peer's exit
 	// from the previous segment.
 	const u32 check_end = std::min(k, other.index);
-	if (first_mispredicted(check_end) < check_end)
-	{
-		match.peer.fault = "session_barrier_after_misprediction";
+	const auto start = peer_inputs::barrier(k, other.index, confirmed, first_mispredicted(check_end), match.peer.fault);
+	if (match.peer.fault)
 		return std::nullopt;
-	}
-	if (readiness().first_unconfirmed(k) < check_end)
+	if (!start)
 	{
-		report_arrived_rows(check_end, k);
+		report_arrived_rows(confirmed, k);
 		return std::nullopt;
 	}
 	// The other PC's reports of the ended segment that wait here have their last chance: nothing before the new one is
 	// compared any more. Ticks from `check_end` on ran on one PC only.
 	peer().states().take_waiting(k, static_cast<s32>(check_end) - 1);
-	return std::max(k, other.index);
+	return start;
 }
 
-std::optional<pbd::session_runtime::segment_start> pbd::session_runtime::segment_agreement::wait_peer_segment(u32 n, u32 k)
+std::optional<pbd::session_runtime::segment_start> pbd::session_runtime::segment_agreement::wait_peer_segment(u32 n, u32 k, session_clock::time_point from,
+	std::optional<u32> pending_scene, agreement_clock now)
 {
 	std::optional<u32> boundary;
-	agreement_wait waiting{*this, k > 0 ? k - 1 : 0};
+	agreement_wait waiting{*this, k > 0 ? k - 1 : 0, from, now};
+	const auto ready = [&]
+	{
+		if (pending_scene)
+		{
+			// Wait on the previous segment while the counter is unavailable. No part of the new
+			// announcement, including delay proposals, can escape with an invented counter.
+			waiting.away.reset();
+			const bool prepared = prepare_peer_segment(k, *pending_scene);
+			waiting.away.emplace(ppu);
+			if (!prepared)
+				return false;
+			pending_scene.reset();
+			waiting.send();
+		}
+		boundary = peer_segment_ready(n, k);
+		return boundary.has_value();
+	};
+	const auto final_check = [&]
+	{
+		const bool settled = ready();
+		if (pending_scene)
+			match.peer.fault = "sync_frame_counter_read_failed";
+		return settled;
+	};
 	for (;;)
 	{
 		waiting.poll();
 		if (match.peer.fault)
 			break;
-		boundary = peer_segment_ready(n, k);
-		if (boundary || match.peer.fault)
+		if (ready() || match.peer.fault)
 			break;
 		// The other PC may have gone on while its words for a loading scene here are still missing: it resends those.
 		if (engine.session.segments.peer_newest > n && !engine.session.segments.peer.known(n))
@@ -271,7 +311,7 @@ std::optional<pbd::session_runtime::segment_start> pbd::session_runtime::segment
 		if (waiting.emulation_stopping() || waiting.left())
 			break;
 		waiting.resend();
-		if (waiting.expired(120, "session_barrier_timeout") || waiting.stop_seen())
+		if (waiting.expired(peer_recovery::scene_barrier, "session_barrier_timeout", final_check) || waiting.stop_seen())
 			break;
 		// An end asked for in game (the Start + Select hold) just before this wait ends it the same way.
 		if (engine.session.pending_end != collecting)
@@ -291,13 +331,13 @@ std::optional<pbd::session_runtime::segment_start> pbd::session_runtime::segment
 	// The scene that ended is over, so whatever differed in it, read at once or after a wait, keeps no one from going on.
 	peer().states().let_pass();
 	waiting.send(); // the other peer may be the one waiting
-	const u64 waited = std::chrono::duration_cast<std::chrono::nanoseconds>(session_clock::now() - waiting.from).count();
-	if (waiting.close(fmt::format("at session barrier %u", n), k))
+	const u64 waited = std::chrono::duration_cast<std::chrono::nanoseconds>(now() - waiting.from).count();
+	if (waiting.close("session barrier", n, k))
 		return std::nullopt;
 	if (match.peer.fault)
 	{
 		pbd_session_log.error("Guard '%s' failed at session barrier %u (boundary %u).", match.peer.fault, n, k);
-		finish(guard_failed);
+		end_at_guard(match.peer.fault);
 		return std::nullopt;
 	}
 	if (*boundary >= engine.rows.extent())
@@ -314,14 +354,14 @@ bool pbd::session_runtime::segment_agreement::sync_random_panel(u32 segment_n)
 	// The value is a character index 0..0x22; the roulette skips locked or unavailable characters at its next step, exactly
 	// as it does for the stock rand() % N draw, so no availability test is needed here.
 	u32 scene_word = 0;
-	if (!read_word(pbd::supported_game::scene_address, scene_word) || scene_word != pbd::supported_game::scene::character_select)
+	if (!pbd::guest_memory::read_word(pbd::supported_game::scene_address, scene_word) || scene_word != pbd::supported_game::scene::character_select)
 		return false;
 	const u32 base = engine.session.seed ^ (segment_n * 0x9e3779b1u) ^ 0x52414e44u;
 	const u32 chosen0 = base % 0x23u, chosen1 = (base >> 7) % 0x23u;
 	be_t<u32> w0 = chosen0, w1 = chosen1;
 	constexpr u32 left_random_panel = game_address::select_record(0) + game_address::select_random_panel;
 	constexpr u32 right_random_panel = game_address::select_record(1) + game_address::select_random_panel;
-	const bool ok = vm::try_access(left_random_panel, &w0, sizeof(w0), true) && vm::try_access(right_random_panel, &w1, sizeof(w1), true);
+	const bool ok = pbd::guest_memory::access(left_random_panel, &w0, sizeof(w0), true) && pbd::guest_memory::access(right_random_panel, &w1, sizeof(w1), true);
 	if (ok && !pbd::character_rule::normalize(ppu, engine.generation))
 	{
 		match.peer.fault = "character_rule_unverified";
@@ -362,30 +402,22 @@ static bool add_segment_words(pbd::fnv1a32& digest, u32 r13)
 	return true;
 }
 
-// Adds what only the session's start compares: what each checkpoint took from its PC's game save, and the code target both
-// translators compile for. That is one baseline unless a PC lacks AVX2 or FMA3, which then compiles for itself and must not
-// pair with the baseline. False when a part of the setup could not be read.
-static bool add_start_setup(pbd::fnv1a32& digest)
+// Compare what each checkpoint took from its PC's save and the CPU target used by both translators.
+// jit_compiler::cpu honors an explicit setting ahead of the supported title's AVX2/FMA3 baseline.
+static std::optional<u32> read_start_state(u32 segment)
 {
 	const auto setup = pbd::setup_digest::digest([](u32 address, std::span<u8> bytes)
 		{
-			return vm::try_access(address, bytes.data(), static_cast<u32>(bytes.size()), false);
+			return pbd::guest_memory::access(address, bytes.data(), static_cast<u32>(bytes.size()), false);
 		});
-	digest.add_word(setup.save);
-	digest.add_word(setup.record0);
-	digest.add_word(setup.record1);
 #ifdef LLVM_AVAILABLE
 	const std::string target = jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string());
 #else
 	const std::string target = "none";
 #endif
-	pbd::fnv1a32 target_digest;
-	for (const char c : target)
-		target_digest.add_byte(static_cast<u8>(c));
-	digest.add_word(target_digest.value());
-	pbd_session_log.notice("Session: setup digest at the start: save %08x, records %08x / %08x, code target %s%s", setup.save,
+	pbd_session_log.notice("Session: setup digest at the start: segment %08x, save %08x, records %08x / %08x, code target %s%s", segment, setup.save,
 		setup.record0, setup.record1, target, setup.complete ? "" : " (incomplete: guest memory unreadable)");
-	return setup.complete;
+	return pbd::setup_digest::start_state(segment, setup, target);
 }
 
 // The segment state digest, taken after a segment's syncs and sent in every datagram. If the other peer's for the same
@@ -398,81 +430,110 @@ bool pbd::session_runtime::segment_agreement::take_segment_digest(u32 segment_n)
 		return false;
 	if (pbd::character_rule::banned(engine.generation))
 		digest.add_word(pbd::character_rule::ban_word);
-	const bool setup_read = segment_n != 0 || add_start_setup(digest);
-	const u32 state = digest.value();
+	u32 state = digest.value();
+	if (segment_n == 0)
+	{
+		const auto start = read_start_state(state);
+		if (!start)
+		{
+			// No peer should compare the placeholders from an incomplete read, even in a last send.
+			if (match.peer.enabled)
+			{
+				pbd_session_log.error("Session: this PC's setup could not be read in full, so the session cannot start.");
+				match.peer.fault = pbd::setup_digest::setup_unreadable_guard;
+			}
+			return false;
+		}
+		state = *start;
+	}
 	auto& digests = engine.session.digests;
 	digests.segment.take(segment_n + 1, state);
 	if (!match.peer.enabled)
 		return true;
-	const auto text = pbd::transport_rows::segment_digest(segment_n, engine.next_index, state, match.peer.session, match.peer.role,
-		segment_n == 0 ? utils::get_cpu_brand() : std::string());
-	match.peer.file.write(text.data(), text.size());
+	match.peer.file.write_line([&]
+		{
+			return pbd::transport_rows::segment_digest(segment_n, engine.next_index, state, match.peer.session, match.peer.role,
+				segment_n == 0 ? utils::get_cpu_brand() : std::string());
+		});
 	if (digests.segment.differs())
 	{
 		pbd_session_log.error("Session: segment %u state digest %08x differs from the other peer's %08x (their message came first).", segment_n, state,
 			digests.segment.peer_value());
 		match.peer.fault = digests.mismatch();
 	}
-	// A start digest that could not read this PC's setup would compare unreadable bytes, so a peer session ends at its
-	// start instead. Set last, so it names the cause even when the other PC's digest differs too.
-	if (!setup_read)
-	{
-		pbd_session_log.error("Session: this PC's setup could not be read in full, so the session cannot start.");
-		match.peer.fault = pbd::setup_digest::setup_unreadable_guard;
-	}
 	return true;
+}
+
+bool pbd::session_runtime::segment_agreement::seed_generator(u32 seed, bool required)
+{
+	const u32 r13 = static_cast<u32>(ppu.gpr[13]);
+	const u32 word_at = r13 - pbd::supported_game::random_tls::seed_before_r13;
+	const u32 flag_at = r13 + pbd::supported_game::random_tls::flag_after_r13;
+	be_t<u32> word = seed;
+	u8 flag = 0;
+	// The two stores can fail independently. Give a pending mapping change a turn, then repeat
+	// both stores before the guest can draw from the old table. The digest covers only the seed.
+	for (unsigned attempt = 0; attempt < 2; ++attempt)
+	{
+		if (attempt)
+			pbd::yield_unlocked(ppu);
+		if (pbd::guest_memory::access(word_at, &word, sizeof(word), true) && pbd::guest_memory::access(flag_at, &flag, 1, true))
+			return true;
+	}
+	if (pbd::guest_memory::read<u32>(word_at) == seed && pbd::guest_memory::byte(flag_at) == 0)
+		return true;
+	if (required)
+		match.peer.fault = "session_generator_sync";
+	return false;
 }
 
 bool pbd::session_runtime::segment_agreement::reseed_menu_scene(u32 segment_n, u32 scene)
 {
 	if (pbd::supported_game::battle_scene(scene) || !engine.session.seed_set)
 		return true;
-	const u32 r13 = static_cast<u32>(ppu.gpr[13]);
-	be_t<u32> seed_word = pbd::stage_sync::menu_seed(engine.session.seed, segment_n);
-	u8 flag = 0;
-	const bool written = vm::try_access(r13 - pbd::supported_game::random_tls::seed_before_r13, &seed_word, sizeof(seed_word), true) &&
-	                     vm::try_access(r13 + pbd::supported_game::random_tls::flag_after_r13, &flag, 1, true);
-	if (written)
-		engine.session.generator_syncs++;
-	else
+	if (!seed_generator(pbd::stage_sync::menu_seed(engine.session.seed, segment_n), true))
+	{
 		pbd_session_log.error("Session: the generator could not be set at segment %u.", segment_n);
+		return false;
+	}
+	engine.session.generator_syncs++;
 	// Into character select the random-panel characters are set too (see session_state::random_panel_syncs).
-	const bool panel = scene != pbd::supported_game::scene::character_select || sync_random_panel(segment_n);
-	return written && panel;
+	return scene != pbd::supported_game::scene::character_select || sync_random_panel(segment_n);
 }
 
-bool pbd::session_runtime::segment_agreement::sync_segment_state(u32 n, u32 k, u32 counter_now, const std::array<u32, 2>& now_scene)
+bool pbd::session_runtime::segment_agreement::sync_segment_state(u32 n, u32 k, const std::array<u32, 2>& now_scene)
 {
 	// Menu sync: both peers take the larger announced counter and, entering a menu scene, the same generator state.
 	const u32 remote_counter = engine.session.segments.peer.slot(n).counter;
 	const u32 synced = std::max(engine.session.segments.counter, remote_counter);
 	be_t<u32> word = synced;
 	const bool counter_set =
-		synced == counter_now || vm::try_access(pbd::supported_game::frame_counter, &word, sizeof(word), true);
+		synced == engine.session.segments.counter || pbd::guest_memory::access(pbd::supported_game::frame_counter, &word, sizeof(word), true);
 	if (!counter_set)
 		pbd_session_log.error("Session: the frame counter could not be set at segment %u.", n);
-	// A peer goes on after a failed write: a rule failure names its own fault, which ends the session below once the sync
-	// row and digest are recorded, and a counter, generator or panel left unwritten makes this PC's segment digest differ
-	// from the other PC's. The row says what was written.
+	// The digest compares the counter and panel words. A generator or rule fault ends the session
+	// after recording the sync, without advertising an incomplete state.
 	const auto generator_syncs = engine.session.generator_syncs;
 	const bool scene_set = reseed_menu_scene(n, now_scene[0]);
-	const auto sync_text = pbd::json::object_writer{}
-	                           .string("type", "session_sync")
-	                           .integer("segment", n)
-	                           .integer("counter_local", engine.session.segments.counter)
-	                           .integer("counter_remote", remote_counter)
-	                           .integer("counter", synced)
-	                           .boolean("generator", engine.session.generator_syncs != generator_syncs)
-	                           .boolean("complete", counter_set && scene_set)
-	                           .line();
-	match.peer.file.write(sync_text.data(), sync_text.size());
+	match.peer.file.write_line([&]
+		{
+			return pbd::json::object_writer{}
+		        .string("type", "session_sync")
+		        .integer("segment", n)
+		        .integer("counter_local", engine.session.segments.counter)
+		        .integer("counter_remote", remote_counter)
+		        .integer("counter", synced)
+		        .boolean("generator", engine.session.generator_syncs != generator_syncs)
+		        .boolean("complete", counter_set && scene_set)
+		        .line();
+		});
 	// The segment's state digest is taken after the syncs, so both PCs record the same one when they agree.
-	if (engine.session.seed_set && !take_segment_digest(n))
+	if (!match.peer.fault && engine.session.seed_set && !take_segment_digest(n))
 		pbd_session_log.warning("Session: segment %u state could not be read, so it is not compared.", n);
 	if (match.peer.fault)
 	{
 		pbd_session_log.error("Guard '%s' failed at session barrier %u (boundary %u).", match.peer.fault, n, k);
-		finish(guard_failed);
+		end_at_guard(match.peer.fault);
 		return true;
 	}
 	return false;

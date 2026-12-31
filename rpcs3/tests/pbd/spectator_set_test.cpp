@@ -9,6 +9,7 @@
 #include <string_view>
 
 using namespace watch_fixture;
+using exit_state = local_channel::exit_state;
 
 // A game's start may name the values the players' games wrote for the stock Ranked screens; the watcher writes the same.
 // Display only: a malformed value shows none rather than ending the watch.
@@ -44,15 +45,17 @@ PBD_TEST(PbdSpectatorChannel, EachGameNamesItsThrowBreakRule)
 		sample_document g;
 		g.prepare();
 		g.begin(1, 0, nullptr, true, rule(R"({"version":2,"left":3,"right":2})"));
-		check(g.input.throw_break_setting() == pbd::throw_break::lookahead_setting{{3, 2}}, "L per side");
+		check(g.input.throw_break_setting().lookahead == std::array<std::uint32_t, 2>{3, 2} &&
+				  g.input.throw_break_setting() != pbd::throw_break::lookahead_setting{{3, 2}},
+			"version 2 keeps its own rule at the same L");
 		sample_document h;
 		h.prepare();
-		h.begin(1, 0, nullptr, true, rule(R"({"version":2,"left":2,"right":4,"techRolls":true})"));
+		h.begin(1, 0, nullptr, true, rule(R"({"version":3,"left":2,"right":4,"techRolls":true})"));
 		check(h.input.throw_break_setting() == pbd::throw_break::lookahead_setting{{2, 4}, true}, "the developer's tech-roll switch");
 	}
 	for (const char* bad : {R"({"version":2,"left":0,"right":0})", R"({"version":2,"left":7,"right":3})", R"({"version":2,"left":3})",
 			 R"({"version":2,"left":3,"right":3,"techRolls":false})", R"({"version":2,"left":3,"right":3,"other":1})", R"({"left":3,"right":3})",
-			 R"({"version":3,"left":3,"right":3})", "3"})
+			 R"({"version":4,"left":3,"right":3})", "3"})
 	{
 		sample_document f;
 		f.prepare();
@@ -74,11 +77,11 @@ PBD_TEST(PbdSpectatorChannel, EachGameNamesItsThrowBreakRule)
 		check(!f.input.throw_break_setting().any());
 		const native_round round{4, 1, {0x1234, 0xabcd}};
 		const auto witness = "\"type\":\"game_witness\",\"gameNumber\":1,\"nativeRound\":" + pbd::json::serialize(round.json());
-		f.control(witness + R"(,"throwBreakLookahead":{"version":2,"left":3,"right":3})");
+		f.control(witness + R"(,"throwBreakLookahead":{"version":3,"left":3,"right":3})");
 		check(f.input.throw_break_setting() == pbd::throw_break::lookahead_setting{{3, 3}}, "the witness fills it in");
 		f.control(witness);
 		check(f.input.throw_break_setting() == pbd::throw_break::lookahead_setting{{3, 3}}, "a witness that names none keeps it");
-		f.control(witness + R"(,"throwBreakLookahead":{"version":2,"left":2,"right":2})", false);
+		f.control(witness + R"(,"throwBreakLookahead":{"version":3,"left":2,"right":2})", false);
 		check(f.input.reason() == "native_round_control_invalid", "and none changes it");
 		sample_document g;
 		g.prepare();
@@ -102,8 +105,12 @@ PBD_TEST(PbdSpectatorChannel, EachGameNamesItsThrowBreakRule)
 		};
 		sample_document same(false, m);
 		same.prepare();
-		same.control(capsule_start(rule(R"({"version":2,"left":3,"right":3})")));
+		same.control(capsule_start(rule(R"({"version":3,"left":3,"right":3})")));
 		check(same.input.throw_break_setting() == pbd::throw_break::lookahead_setting{{3, 3}});
+		sample_document older(false, m);
+		older.prepare();
+		older.control(capsule_start(rule(R"({"version":2,"left":3,"right":3})")), false);
+		check(older.input.reason() == "spectator_capsule_identity_mismatch", "equal delays cannot hide a different version");
 		sample_document other(false, m);
 		other.prepare();
 		other.control(capsule_start(fixed_picks), false);
@@ -148,7 +155,7 @@ PBD_TEST(PbdSpectatorChannel, AWatchPassesThroughEveryGameOfItsSet)
 	check(standing_of(f.input) == playing && !f.input.reserve(), "no input is held");
 	f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
 	check(standing_of(f.input) == standing{.active = true, .visible = true, .awaiting_end = true, .next = 2});
-	check(f.input.end(2, true) && standing_of(f.input) == standing{.between = true, .next = 2}, "a decided game");
+	check(f.finish(2) && standing_of(f.input) == standing{.between = true, .next = 2}, "a decided game");
 	f.begin(2, 2);
 	check(standing_of(f.input) == standing{.active = true, .next = 3}, "the next game starts under the cover again");
 	f.packet(2, 2, 0, 2);
@@ -156,7 +163,7 @@ PBD_TEST(PbdSpectatorChannel, AWatchPassesThroughEveryGameOfItsSet)
 	f.play(2, true);
 	f.play(3);
 	f.control("\"type\":\"end_game\",\"gameNumber\":2,\"finalFrame\":2");
-	check(f.input.end(4, true, true) && standing_of(f.input) == standing{.between = true, .drawn = true, .next = 2}, "a drawn game's number comes again");
+	check(f.finish(4, true) && standing_of(f.input) == standing{.between = true, .drawn = true, .next = 2}, "a drawn game's number comes again");
 	f.begin(2, 4, nullptr, false);
 	check(
 		standing_of(f.input) == standing{.between = true, .drawn = true, .healthy = false, .stopped = true, .next = 2}, "its replay without a load is a stop");
@@ -197,7 +204,7 @@ PBD_TEST(PbdSpectatorChannel, AWatchFromTheSelectShowsItUnlessTheGameLoadsStraig
 			  f.input.expose(0x01000000, 1, 17, 12, 32, 3, true, &round) && f.input.commit(0x01000000, 0x12efc, 1, f.completed(), {0x40, 0x20}));
 		check(f.input.visible());
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(2, true) && !f.input.visible(), "the frames that ran do not show the finished game");
+		check(f.finish(2) && !f.input.visible(), "the frames that ran do not show the finished game");
 	}
 }
 
@@ -210,7 +217,8 @@ PBD_TEST(PbdSpectatorChannel, AWatchKeepsHowItEnded)
 		f.control("\"type\":\"stop\"");
 		check(standing_of(f.input) == standing{.active = true, .healthy = false, .stopped = true, .next = 2} && f.input.reason().empty());
 		check(!f.input.close("window_closed") && f.input.reason().empty(), "a stopped watch is not closed again");
-		check(!f.input.refuse("late") && f.input.stopped() && !f.input.healthy(), "and a refusal leaves it a stop");
+		check(!f.input.refuse("late") && f.input.stopped() && f.input.reason().empty(), "and a refusal leaves it a stop");
+		check(!std::filesystem::exists(f.directory / "spectator-native-2.json"), "no refusal follows a stop");
 	}
 	{
 		sample_document f;
@@ -219,12 +227,52 @@ PBD_TEST(PbdSpectatorChannel, AWatchKeepsHowItEnded)
 		check(!f.input.refuse("first") && standing_of(f.input) == standing{.active = true, .healthy = false, .next = 2} && f.input.reason() == "first");
 		const auto refused = json_parser(f.report(2)).parse();
 		check(refused.value && is(refused.value->find("type"), "refused") && is(refused.value->find("reason"), "first"));
-		check(!f.input.refuse("second") && f.input.reason() == "second" && !std::filesystem::exists(f.directory / "spectator-native-3.json"),
-			"the launcher is told the first reason only");
-		check(!f.input.close("window_closed") && !f.input.stopped() && f.input.reason() == "second");
+		check(!f.input.refuse("second") && f.input.reason() == "first" && !std::filesystem::exists(f.directory / "spectator-native-3.json"),
+			"the watch keeps the reason it gave the launcher");
+		check(!f.input.close("window_closed") && !f.input.stopped() && f.input.reason() == "first");
 		check(!f.input.poll_control() && !f.input.poll_input(test_hash) && !f.input.reserve());
 	}
 	check(!local_channel("not-an-absolute-path", identity()).healthy());
+}
+
+PBD_TEST(PbdSpectatorChannel, IntroKeepsItsFrameWhileTheRoundControlCatchesUp)
+{
+	for (const bool denied : {false, true})
+	{
+		const native_round round{4, 1, {0x1234, 0xabcd}};
+		sample_document f;
+		f.prepare();
+		f.begin(1, 0, nullptr, true, fixed_picks + "\"roundWitnessRequired\":true,");
+		f.packet(1, 1, 0, 0, 1 + pbd::throw_break::max_lookahead);
+		check(f.input.poll_input(test_hash) && f.input.reserve());
+		check(f.input.verify_state(0, 1, 17, 0x8000004d, 7, {11, 22, 33}));
+		f.queue_control("\"type\":\"presentation\",\"hidden\":false,\"catchUp\":false,\"mode\":\"watch\",\"delayFrames\":120,"
+						"\"score\":{\"left\":0,\"right\":0},\"leftName\":\"Left\",\"rightName\":\"Right\"");
+		const auto witness = "\"type\":\"game_witness\",\"gameNumber\":1,\"nativeRound\":" + pbd::json::serialize(round.json());
+		const auto file = f.directory / "spectator-control-3.json";
+		if (denied)
+			check(std::filesystem::create_directory(file));
+		else
+			f.queue_control(witness);
+		std::chrono::steady_clock::time_point now{};
+		const auto service = [&](bool idle)
+		{
+			check(f.input.display().delay_frames == 120 && !f.input.consumed());
+			if (idle)
+			{
+				check(denied && std::filesystem::remove(file));
+				now += std::chrono::milliseconds(999);
+				f.queue_control(witness);
+			}
+			return true;
+		};
+		check(f.input.await_round(service, [&]
+			{
+				return now;
+			}));
+		check(f.input.expose(0x01000000, 0, 17, 12, 32, 3, true, &round));
+		check(f.input.commit(0x01000000, 0x12efc, 0, f.completed(), {0x40, 0x20}));
+	}
 }
 
 PBD_TEST(PbdSpectatorChannel, NativeRoundState)
@@ -254,7 +302,7 @@ PBD_TEST(PbdSpectatorChannel, NativeRoundState)
 			f.play(boundary);
 		const u32 final_frame = 1 + pbd::throw_break::max_lookahead;
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":" + std::to_string(final_frame));
-		check(f.input.end(final_frame, true));
+		check(f.finish(final_frame));
 		f.begin(2, final_frame, nullptr, true, fields);
 		check(f.input.needs_round_state() && !f.input.visible());
 	}
@@ -288,6 +336,7 @@ PBD_TEST(PbdSpectatorChannel, NativeRoundState)
 
 PBD_TEST(PbdSpectatorChannel, RoundStateMismatchRefusals)
 {
+	// A viewer needs the same round data across games and must reproduce the announced start before showing the fight.
 	{
 		const native_round round{4, 1, {0x1234, 0xabcd}};
 		sample_document f;
@@ -302,7 +351,7 @@ PBD_TEST(PbdSpectatorChannel, RoundStateMismatchRefusals)
 		check(f.input.commit(0x01000000, 0x12efc, 0, f.completed(), {0x40, 0x20}));
 		f.play(1);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(2, true));
+		check(f.finish(2));
 		f.begin(2, 2, nullptr, false);
 		check(f.input.reason() == "native_round_contract_changed");
 	}
@@ -354,7 +403,7 @@ PBD_TEST(PbdSpectatorChannel, InGamePickBinding)
 		check(ready.value && is(ready.value->find("type"), "ready") && number32(ready.value->find("stageId"), 5, 5, pick) &&
 			  number32(ready.value->find("leftCharacterRow"), 40, 40, pick) && number32(ready.value->find("rightCharacterRow"), 41, 41, pick));
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(2, true));
+		check(f.finish(2));
 		f.begin(2, 2, nullptr, true, "\"stageId\":null,\"leftCharacterRow\":null,\"rightCharacterRow\":null,");
 		f.packet(2, 2, 0, 2);
 		check(f.input.poll_input(test_hash));
@@ -379,6 +428,7 @@ PBD_TEST(PbdSpectatorChannel, InGamePickBinding)
 
 PBD_TEST(PbdSpectatorChannel, PickReportMismatchRefusals)
 {
+	// The viewer's introduction has the two fighters on opposite sides from the announced picks.
 	{
 		sample_document f(true);
 		f.prepare();
@@ -458,7 +508,7 @@ PBD_TEST(PbdSpectatorChannel, DrawEndAndReplayMarkers)
 		f.play(0, true, {5, 40, 41});
 		f.play(1);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.awaiting_end() && f.input.end(2, true, true));
+		check(f.input.awaiting_end() && f.finish(2, true));
 		const auto ended = json_parser(f.report(5)).parse();
 		check(ended.value && is(ended.value->find("type"), "ended") && is(ended.value->find("outcome"), "draw"));
 		check(f.input.drawn() && f.input.healthy() && load_presentation(9).hidden && load_presentation(9).notice == draw_notice);
@@ -477,7 +527,7 @@ PBD_TEST(PbdSpectatorChannel, DrawEndAndReplayMarkers)
 		f.play(0, true, {5, 40, 41});
 		f.play(1);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(!f.input.end(2, false, true));
+		check(!f.input.finish_game(2, exit_state::in_battle, local_channel::final_score{{3, 3}, std::nullopt}));
 		check(f.input.reason() == "natural_end_unverified" && !f.input.drawn());
 	}
 	{
@@ -491,7 +541,7 @@ PBD_TEST(PbdSpectatorChannel, DrawEndAndReplayMarkers)
 		f.play(0, true, {5, 40, 41});
 		f.play(1);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(2, true, true));
+		check(f.finish(2, true));
 		f.game_picks(1, 6, 50, 51, false);
 		check(f.input.stopped() && f.input.reason() == "draw_replay");
 		const auto stopped = json_parser(f.report(6)).parse();
@@ -511,7 +561,7 @@ PBD_TEST(PbdSpectatorChannel, DrawReplayEndWatermark)
 		f.play(0, true, {5, 40, 41});
 		f.play(1);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(2, true, true));
+		check(f.finish(2, true));
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":7", false);
 		check(f.input.stopped() && f.input.reason() == "draw_replay");
 	}
@@ -523,8 +573,17 @@ PBD_TEST(PbdSpectatorChannel, RematchOptionReadback)
 	{
 		sample_document f(true);
 		f.prepare();
-		f.control("\"type\":\"begin_game\",\"gameNumber\":1,\"originBoundary\":0,\"originCounter\":2147483725,"
+		unsigned reads = 0;
+		pbd::rematch::options actual;
+		const auto read = [&](pbd::rematch::options& out)
+		{
+			++reads;
+			out = actual;
+			return changed != 5;
+		};
+		f.queue_control("\"type\":\"begin_game\",\"gameNumber\":1,\"originBoundary\":0,\"originCounter\":2147483725,"
 				  "\"kind\":\"clean_character_select\",\"roundsPerGame\":3,\"roundWitnessRequired\":true");
+		check(f.input.poll_control(read) && f.input.poll_control(read) && !reads);
 		const native_round round{4, 0, {1, 2}};
 		f.control("\"type\":\"game_witness\",\"gameNumber\":1,\"nativeRound\":" +
 				  pbd::json::serialize(round.json()));
@@ -535,8 +594,6 @@ PBD_TEST(PbdSpectatorChannel, RematchOptionReadback)
 		check(f.input.commit(0x01000000, 0x12efc, 0, f.completed(), {0x40, 0x20}));
 		f.play(1);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(2, true));
-		pbd::rematch::options actual;
 		pbd::rematch::load load{1, 2, 2, 1, {{12, 32}, 23}, actual, true};
 		switch (changed)
 		{
@@ -546,10 +603,12 @@ PBD_TEST(PbdSpectatorChannel, RematchOptionReadback)
 		case 4: actual.time_index++; break;
 		}
 		const auto text = pbd::json::serialize(pbd::rematch::load_json(load));
-		f.control("\"type\":\"begin_game\",\"gameNumber\":2,\"originBoundary\":2,\"originCounter\":2147483727,"
+		f.queue_control("\"type\":\"begin_game\",\"gameNumber\":2,\"originBoundary\":2,\"originCounter\":2147483727,"
 				  "\"kind\":\"natural_vs\",\"roundsPerGame\":3,\"roundWitnessRequired\":true,\"load\":" +
-					  text,
-			changed == 0, changed == 5 ? nullptr : &actual);
+					  text);
+		check(f.input.poll_control(read) && !reads);
+		check(f.finish(2));
+		check(f.input.poll_control(read) == (changed == 0) && reads == 1);
 		if (changed)
 		{
 			check(f.input.reason() == (changed == 5 ? "rematch_options_unverified" : "rematch_load_changed"));
@@ -595,7 +654,7 @@ PBD_TEST(PbdSpectatorChannel, RematchLoadAndGameNumber)
 			check(f.input.commit(0x01000000, 0x12efc, origin, f.completed(), {0x40, 0x20}));
 			f.play(origin + 1);
 			f.control("\"type\":\"end_game\",\"gameNumber\":" + std::to_string(game) + ",\"finalFrame\":2");
-			check(f.input.end(origin + 2, true));
+			check(f.finish(origin + 2));
 			const pbd::rematch::load load{game, game + 1, 2, game, {{12, 32}, game == 1 ? 17u : 23u}, actual, game == 2};
 			begin(game + 1, origin + 2, &load);
 			const auto queued = f.input.take_rematch();
@@ -636,9 +695,18 @@ PBD_TEST(PbdSpectatorChannel, DrawnGameAndItsReplay)
 		play(f, 0, 0, true);
 		play(f, 1, 1, false);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(drawn ? f.input.end(2, true, *drawn) : f.input.finish_game(2, true, std::nullopt));
+		check(drawn ? f.finish(2, *drawn) : f.input.finish_game(2, exit_state::left_battle, std::nullopt));
 	};
 	// Without a score the next load says which it is: the same number replays a draw, the next one goes on with the set.
+	{
+		sample_document f;
+		first_game(f, std::nullopt);
+		// A repeated game number alone cannot stand in for the draw's validated load.
+		f.control(R"("type":"begin_game","gameNumber":1,"originBoundary":2,"originCounter":2147483725,"kind":"natural_vs",)" +
+					  fixed_picks + "\"roundsPerGame\":3" + round_field,
+			false, &actual);
+		check(f.input.reason() == "rematch_load_missing" && f.input.games_begun() == 1);
+	}
 	for (const u32 next_game : {1u, 2u})
 	{
 		sample_document f;
@@ -665,7 +733,7 @@ PBD_TEST(PbdSpectatorChannel, DrawnGameAndItsReplay)
 		play(f, 2, 2, true);
 		play(f, 3, 3, false);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(4, true) && f.input.next_game() == 2);
+		check(f.finish(4) && f.input.next_game() == 2);
 		const pbd::rematch::load next{1, 2, 2, 2, {{12, 32}, 17}, actual, false};
 		begin(f, 2, 4, &next);
 		check(f.input.healthy() && f.input.game() == 2 && f.input.games_begun() == 3);
@@ -712,7 +780,7 @@ PBD_TEST(PbdSpectatorChannel, DrawnGameAndItsReplay)
 		play(f, 5, 107, true);
 		play(f, 6, 108, false);
 		f.control("\"type\":\"end_game\",\"gameNumber\":3,\"finalFrame\":4");
-		check(f.input.end(7, true, true));
+		check(f.finish(7, true));
 		const pbd::rematch::load replay{3, 3, 4, 3, {{12, 32}, 17}, actual, false};
 		begin(f, 3, 109, &replay);
 		for (u32 packet = 0; packet < 2; ++packet)
@@ -768,7 +836,7 @@ PBD_TEST(PbdSpectatorChannel, RoundStateRequiredPerGame)
 		check(f.input.commit(0x01000000, 0x12efc, 0, f.completed(), {0x40, 0x20}));
 		f.play(1);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(2, true));
+		check(f.finish(2));
 		pbd::rematch::options actual;
 		const pbd::rematch::load load{1, 2, 2, 1, {{12, 32}, 17}, actual, false};
 		f.control("\"type\":\"begin_game\",\"gameNumber\":2,\"originBoundary\":2,\"originCounter\":2147483727,"
@@ -792,7 +860,7 @@ PBD_TEST(PbdSpectatorChannel, RepickReadbackMatchesSource)
 {
 	// Change character: the Right side picks again. Its select plays from the recorded input and shows like any in-game select,
 	// and the intro may name any row for the chooser but must keep the other row and the stage.
-	for (unsigned variant = 0; variant < 4; ++variant)
+	for (unsigned variant = 0; variant < 5; ++variant)
 	{
 		sample_document f(true);
 		f.prepare();
@@ -806,16 +874,22 @@ PBD_TEST(PbdSpectatorChannel, RepickReadbackMatchesSource)
 			f.control("\"type\":\"game_witness\",\"gameNumber\":" + std::to_string(game) + ",\"nativeRound\":" + pbd::json::serialize(round.json()));
 		};
 		round_state(1);
+		const bool boss = variant == 0 || variant == 4;
+		const u32 stage = boss ? 37u : 17u, kept = boss ? 81u : 12u;
+		if (variant == 0)
+			check(f.game_picks(1, stage, kept, 32));
 		f.packet(1, 1, 0, 0);
 		check(f.input.poll_input(test_hash));
 		check(f.input.reserve() && f.input.verify_state(0, 1, 17, 0x8000004d, 7, {11, 22, 33}));
-		check(f.input.expose(0x01000000, 0, 17, 12, 32, 3, true, &round));
+		check(f.input.expose(0x01000000, 0, boss ? 35u : stage, kept, 32, 3, true, &round));
+		if (variant == 4)
+			check(f.game_picks(1, stage, kept, 32));
 		check(f.input.commit(0x01000000, 0x12efc, 0, f.completed(), {0x40, 0x20}));
 		f.play(1);
 		f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-		check(f.input.end(2, true));
+		check(f.finish(2));
 		pbd::rematch::options actual;
-		pbd::rematch::load load{1, 2, 2, 1, {{12, 32}, 17}, actual, false};
+		pbd::rematch::load load{1, 2, 2, 1, {{kept, 32}, stage}, actual, false};
 		load.repick = 1;
 		f.control("\"type\":\"begin_game\",\"gameNumber\":2,\"originBoundary\":2,\"originCounter\":2147483727,"
 				  "\"kind\":\"natural_vs\",\"roundsPerGame\":3,\"roundWitnessRequired\":true,\"load\":" +
@@ -836,13 +910,13 @@ PBD_TEST(PbdSpectatorChannel, RepickReadbackMatchesSource)
 			continue;
 		}
 		if (variant == 0)
-			check(f.game_picks(2, 17, 12, 61));
+			check(f.game_picks(2, stage, kept, 61));
 		const picks shown = variant == 1 ? picks{17, 13, 61} : variant == 2 ? picks{23, 12, 61} :
-		                                                                      picks{17, 12, 61};
+		                                                                      picks{boss ? 35u : stage, kept, 61};
 		check(f.input.reserve() && f.input.verify_state(3, 1, 17, 0x8000004d + 3, 7, {11, 22, 33}));
 		const bool exposed = f.input.expose(0x01000000, 3, shown.stage, shown.left, shown.right, 3, true, &round);
-		check(exposed == (variant == 0));
-		if (variant)
+		check(exposed == boss);
+		if (!boss)
 			check(f.input.reason() == "rematch_picks_changed");
 	}
 }
@@ -859,23 +933,37 @@ PBD_TEST(PbdSpectatorChannel, AnUnreadableScoreEndsTheGameAndTheWatchGoesOn)
 	f.play(0, true, {5, 40, 41});
 	f.play(1);
 	f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-	check(f.input.awaiting_end() && f.input.finish_game(2, true, std::nullopt));
+	check(f.input.awaiting_end() && f.input.finish_game(2, exit_state::left_battle, std::nullopt));
 	check(f.input.healthy() && f.input.between_games() && !f.input.drawn());
 	const auto ended = json_parser(f.report(5)).parse();
 	check(ended.value && is(ended.value->find("type"), "ended") && !ended.value->find("outcome"));
 }
 
-// A score that could be read and names no result of this game is still a game that did not end as the players' did.
-PBD_TEST(PbdSpectatorChannel, AReadScoreThatDecidesNothingStillEndsTheWatch)
+// A score can still be incomplete when the source ends. The watch can follow the next game once all words
+// have been applied, unless a known battle scene still needs more input.
+PBD_TEST(PbdSpectatorChannel, OnlyAConfirmedRunningFightContradictsTheSourceEnd)
 {
-	sample_document f(true);
-	f.prepare();
-	f.begin(1, 0, nullptr, true, "");
-	f.packet(1, 1, 0, 0);
-	check(f.input.poll_input(test_hash));
-	f.play(0, true, {5, 40, 41});
-	f.play(1);
-	f.control("\"type\":\"end_game\",\"gameNumber\":1,\"finalFrame\":2");
-	check(!f.input.finish_game(2, true, pbd::spectator::local_channel::final_score{{1, 0}, 0u}));
-	check(f.input.reason() == "natural_end_unverified");
+	for (const auto state : {exit_state::left_battle, exit_state::in_battle, exit_state::unread})
+	{
+		sample_document f(true);
+		f.prepare();
+		f.begin(1, 0, nullptr, true, "");
+		f.packet(1, 1, 0, 0);
+		check(f.input.poll_input(test_hash));
+		f.play(0, true, {5, 40, 41});
+		f.play(1);
+		f.control(R"("type":"end_game","gameNumber":1,"finalFrame":2)");
+		using score_type = pbd::spectator::local_channel::final_score;
+		const auto score = state == exit_state::unread ? score_type{{3, 3}, std::nullopt} : score_type{{1, 0}, 0u};
+		if (state == exit_state::in_battle)
+		{
+			check(!f.input.finish_game(2, state, score) && f.input.reason() == "natural_end_unverified");
+			continue;
+		}
+		check(f.input.finish_game(2, state, score) && f.input.healthy() && f.input.between_games());
+		check(f.input.may_follow(1) && f.input.may_follow(2) && !f.input.drawn());
+		const auto ended = json_parser(f.report(5)).parse();
+		check(ended.value && !ended.value->find("outcome"));
+		check(is(ended.value->find("localObservation"), state == exit_state::left_battle ? "exit_without_score" : "source_end_only"));
+	}
 }

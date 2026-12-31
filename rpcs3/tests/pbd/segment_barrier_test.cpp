@@ -1,20 +1,174 @@
 #include "peer_match_fixture.h"
-#include "Emu/PBD/emulator/session/pbd_segment_agreement.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
+#include "Emu/PBD/emulator/session/pbd_agreement_wait.h"
+#include "Emu/PBD/emulator/match/pbd_character_rule_native.h"
+#include "Emu/PBD/core/util/pbd_fnv1a.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+#include "Emu/PBD/core/session/pbd_stage_sync.h"
 
 #include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace pbd;
 using namespace pbd::session_runtime;
 using pbd::test::check;
 using pbd::test::peer_match_fixture;
 
+namespace
+{
+	// The last poll starts after the load allowance, regardless of host uptime.
+	constexpr session_clock::time_point barrier_entry{std::chrono::seconds(1)};
+	constexpr auto barrier_age = std::chrono::microseconds(peer_recovery::scene_barrier.load_us) + std::chrono::seconds(1);
+
+	session_clock::time_point expired_barrier()
+	{
+		return barrier_entry + barrier_age;
+	}
+}
+
+PBD_TEST(PbdSegmentBarrier, AGuestTransferWaitsOnlyWhileTheWholeRangePermitsIt)
+{
+	constexpr u32 base = 0x10080000;
+	pbd::test::guest_memory memory{base};
+	std::array<u8, 4096> chunk{};
+	for (const bool write : {true, false})
+	{
+		chunk.fill(write ? 0x59 : 0);
+		unsigned attempts = 0;
+		check(pbd::guest_memory::transfer(base, sizeof(chunk), write, [&](u32 size)
+			{
+				return ++attempts > 4 && vm::try_access(base, chunk.data(), size, write);
+			}));
+		check(attempts == 5 && chunk.front() == 0x59 && chunk.back() == 0x59);
+		attempts = 0;
+		check(!pbd::guest_memory::transfer(base + 0xffff, 2, write, [&](u32)
+			{
+				++attempts;
+				return false;
+			}));
+		check(attempts == 1);
+	}
+	constexpr std::size_t too_large = 0x1'0000'0001ull;
+	check(!pbd::guest_memory::access(base, chunk.data(), too_large, true));
+	check(!pbd::guest_memory::access(base, chunk.data(), too_large, false));
+	check(!pbd::guest_memory::read_stream(base, chunk.data(), too_large));
+	std::array<be_t<u32>, 2> scene{};
+	constexpr u32 at = supported_game::scene_address;
+	vm::write32(at, supported_game::scene::character_select);
+	vm::write32(at + 4, supported_game::scene::nothing_pending);
+	check(pbd::guest_memory::read_array(at, scene) && scene[0] == supported_game::scene::character_select &&
+		  scene[1] == supported_game::scene::nothing_pending);
+	vm::write32(at, supported_game::scene::round_play);
+	check(pbd::guest_memory::read_array(at, scene) && scene[0] == supported_game::scene::round_play);
+	check(!pbd::guest_memory::read_array(base + 0xfffc, scene));
+	check(vm::page_protect(base, 0x10000, 0, 0, vm::page_writable));
+	check(!pbd::guest_memory::access(base, chunk.data(), sizeof(chunk), true));
+	check(pbd::guest_memory::read<u32>(base) == 0x59595959u);
+	u32 value = 7;
+	check(!pbd::guest_memory::read(base + 0xfffe, value) && value == 7);
+}
+
+PBD_TEST(PbdSegmentBarrier, AContendedSaveChunkGivesTheSameCompleteStartState)
+{
+	pbd::test::guest_memory memory({});
+	const auto map_blocks = [&](u32 at, u32 bytes)
+	{
+		for (u32 block = at & 0xffff0000u; block < at + bytes; block += 0x10000)
+			memory.add_block(block);
+	};
+	map_blocks(setup_digest::save_image, setup_digest::save_size);
+	map_blocks(setup_digest::records, 2 * setup_digest::record_stride);
+	constexpr u32 busy = setup_digest::save_image + 4096;
+	vm::write32(busy, 0xc0decafeu);
+	const auto take = [&](bool deny)
+	{
+		const auto setup = setup_digest::digest([&](u32 at, std::span<u8> bytes)
+			{
+				return pbd::guest_memory::transfer(at, bytes.size(), false, [&](u32 size)
+					{
+						if (at == busy && std::exchange(deny, false))
+							return false;
+						return vm::try_access(at, bytes.data(), size, false);
+					});
+			});
+		check(setup.complete && !deny);
+		return setup_digest::start_state(1, setup, "test");
+	};
+	const auto clean = take(false);
+	check(clean && take(true) == clean);
+	vm::write32(busy, 0);
+	check(take(false) != clean);
+}
+
+PBD_TEST(PbdSegmentBarrier, SelectDoesNotWaitForLookaheadPastTheOtherPlayersExit)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	engine.rows.inputs.resize(32);
+	engine.rows.extend(session.playback().match_replay.requested);
+	engine.rows.peer_remote_arrival.fill(-1);
+	engine.throw_break.on = true;
+	engine.throw_break.peer_lookahead = {3, 3};
+	auto& segments = engine.session.segments;
+	segments.last_scene_valid = true;
+	segments.last_scene[0] = supported_game::scene::character_select;
+	segments.number = 0;
+	segments.peer_newest = 1;
+	segments.peer.slot(1) = {.number = 1, .index = 10, .scene = supported_game::scene::resource_load};
+	engine.rows.claim_sample(7) = {};
+	engine.rows.claim_sample(8) = {};
+	engine.rows.claim_match(8) = 0;
+	auto call = session.make_boundary();
+	check(call.readiness().lookahead_arrived(8));
+	segments.peer.slot(1).index = 12;
+	check(!call.readiness().lookahead_arrived(8));
+	segments.peer.slot(1).index = 10;
+	segments.last_scene[0] = supported_game::scene::round_play;
+	engine.rows.claim_match(8) = 1;
+	check(!call.readiness().lookahead_arrived(8));
+}
+
+PBD_TEST(PbdSegmentBarrier, ADelayedPacketCannotDisplaceTheSegmentBeingAwaited)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& state = session.engine().session;
+	state.segments.number = 9;
+	state.segments.scene = 9;
+	peer_message::input_message fresh;
+	fresh.segment.number = 10;
+	fresh.segment.prev_first_index = 1;
+	fresh.segment.prev_scene = 9;
+	fresh.gate.segment = 9;
+	fresh.gate.ready = 2;
+	fresh.gate.through = 4;
+	session.queue_message(fresh, 1);
+	for (u32 old : {1u, 2u})
+	{
+		peer_message::input_message late;
+		late.segment.number = old;
+		late.gate.segment = old;
+		late.gate.ready = 1;
+		late.gate.through = 1;
+		late.count = 1;
+		late.inputs[0] = {0, 0x10};
+		session.queue_message(late, 1);
+	}
+	check(session.poll(1));
+	check(state.segments.peer_newest == 10 && state.segments.peer.known(9) && state.segments.peer.known(10));
+	check(state.gate.peer_ready.known(9) && state.gate.peer_ready.slot(9).value == 2);
+	check(state.gate.peer_through.known(10) && state.gate.peer_through.slot(10).value == 4);
+	check(session.engine().rows.peer_remote_value[0] == 0x10);
+}
+
 // Both games take the larger frame counter at a scene change, so the other PC's must be one this game could have reached.
 PBD_TEST(PbdSegmentBarrier, ASegmentRefusesAFrameCounterOutOfReach)
 {
+	// Two PCs can finish loading a few updates apart. The second counter is fabricated beyond the entire session budget.
 	lobby_test_state::sample_document test;
 	peer_match_fixture session(test.directory);
 	auto& engine = session.engine();
@@ -31,6 +185,42 @@ PBD_TEST(PbdSegmentBarrier, ASegmentRefusesAFrameCounterOutOfReach)
 	check(!call.segments().peer_segment_ready(1, 1) && std::string_view(match.peer.fault) == "session_segment_counter_invalid");
 }
 
+PBD_TEST(PbdSegmentBarrier, AnUnreadableLocalCounterCannotAdvertiseTheNextSegment)
+{
+	// One PC reaches resource loading before it can read its own clock. Both that read and the peer's last input must recover.
+	constexpr u32 scene = supported_game::scene::resource_load, counter = 0x80000100;
+	for (const auto& [recovered, received] : {std::pair{false, true}, std::pair{true, false}, std::pair{true, true}})
+	{
+		lobby_test_state::sample_document test;
+		pbd::test::guest_memory memory({});
+		peer_match_fixture session(test.directory);
+		auto& segments = session.engine().session.segments;
+		segments.counter = counter - 1;
+		auto agreement = session.make_boundary().segments();
+		check(!agreement.prepare_peer_segment(1, scene));
+		check(!segments.number && segments.counter == counter - 1 && !segments.index);
+		if (recovered)
+		{
+			memory.add_block(0x10080000);
+			vm::write32(supported_game::frame_counter, counter);
+		}
+		peer_message::input_message packet;
+		packet.segment = {.number = 1, .first_index = 1, .scene = scene, .counter = counter + 1};
+		packet.count = received ? 1 : 0;
+		packet.inputs[0] = {0, 0};
+		session.queue_message(packet, 0);
+		const pbd::test::running_ppu guest{*session.owner};
+		const auto start = agreement.wait_peer_segment(1, 1, barrier_entry, scene, expired_barrier);
+		check(guest.has_share());
+		if (recovered && !received)
+			check(!start && segments.number == 1 && session.match().peer.fault && std::string_view(session.match().peer.fault) == "session_barrier_timeout");
+		else if (recovered)
+			check(start && start->boundary == 1 && segments.number == 1 && segments.counter == counter && segments.prev_counter == counter - 1);
+		else
+			check(!start && !segments.number && session.match().peer.fault && std::string_view(session.match().peer.fault) == "sync_frame_counter_read_failed");
+	}
+}
+
 // A generator that could not be written is no synchronized one.
 PBD_TEST(PbdSegmentBarrier, ASceneWhoseGeneratorCannotBeSetSaysSo)
 {
@@ -44,6 +234,54 @@ PBD_TEST(PbdSegmentBarrier, ASceneWhoseGeneratorCannotBeSetSaysSo)
 	check(call.segments().reseed_menu_scene(5, supported_game::scene::round_play), "a fight's generator is the game's own");
 }
 
+PBD_TEST(PbdSegmentBarrier, ASeedAloneCannotCompleteTheMenuSync)
+{
+	for (const bool flag_mapped : {false, true})
+	{
+		lobby_test_state::sample_document test;
+		pbd::test::round_call_memory memory;
+		peer_match_fixture session(test.directory);
+		constexpr u32 r13 = 0x10097000, segment = 5;
+		constexpr u32 flag = r13 + supported_game::random_tls::flag_after_r13;
+		if (flag_mapped)
+		{
+			memory.add_block(0x100a0000);
+			vm::write8(flag, 1);
+		}
+		session.owner->gpr[13] = r13;
+		auto& engine = session.engine();
+		engine.session.seed_set = true;
+		engine.session.seed = 77;
+		auto call = session.make_boundary();
+		const pbd::test::running_ppu guest{*session.owner};
+		check(call.segments().sync_segment_state(segment, 1, {supported_game::scene::resource_load, 0}) == !flag_mapped);
+		check(vm::read32(r13 - supported_game::random_tls::seed_before_r13) == stage_sync::menu_seed(77, segment));
+		check(guest.has_share() && engine.active.load() == flag_mapped);
+		if (flag_mapped)
+			check(!vm::read8(flag) && engine.session.generator_syncs == 1 && engine.session.digests.segment.number == segment + 1);
+		else
+		{
+			check(!engine.session.generator_syncs && !engine.session.digests.segment.number);
+			check(engine.guard_failure.load() && std::string_view(engine.guard_failure.load()) == "session_generator_sync");
+		}
+	}
+}
+
+PBD_TEST(PbdSegmentBarrier, APartialOpeningReseedCannotAdvertiseAStartState)
+{
+	lobby_test_state::sample_document test;
+	pbd::test::round_call_memory memory;
+	peer_match_fixture session(test.directory);
+	session.owner->gpr[13] = 0x10097000;
+	auto& engine = session.engine();
+	engine.session.seed_set = true;
+	engine.session.seed = 77;
+	auto call = session.make_boundary();
+	check(call.segments().seed_start() && !engine.active.load());
+	check(vm::read32(0x10090000) == 77u && !engine.session.generator_syncs && !engine.session.digests.segment.number);
+	check(engine.guard_failure.load() && std::string_view(engine.guard_failure.load()) == "session_generator_sync");
+}
+
 // The other PC read its game where this one could not.
 PBD_TEST(PbdSegmentBarrier, AStateThatCannotBeReadIsNoDifference)
 {
@@ -54,10 +292,71 @@ PBD_TEST(PbdSegmentBarrier, AStateThatCannotBeReadIsNoDifference)
 	// The fixture maps no guest memory where the game keeps these.
 	digests.segment.receive(4, 0x12345678);
 	check(!call.segments().take_segment_digest(3) && !digests.segment.number && !digests.mismatch());
-	std::string listing;
 	digests.options.receive(digests.start_options_seq, 0x12345678);
-	check(!call.segments().record_start_digest(listing) && !digests.options.number && !digests.mismatch());
+	check(!call.segments().record_start_digest() && !digests.options.number && !digests.mismatch());
 	check(!session.match().peer.fault);
+}
+
+PBD_TEST(PbdSegmentBarrier, TheOptionsRetryOnlyComparesACompleteRead)
+{
+	lobby_test_state::sample_document test;
+	pbd::test::round_call_memory memory;
+	peer_match_fixture session(test.directory);
+	auto& digests = session.engine().session.digests;
+	auto call = session.make_boundary();
+	check(!call.segments().record_start_digest() && !digests.message().options_seq);
+	memory.add_block(0x10680000);
+	check(call.segments().record_start_digest());
+	const auto first = digests.message();
+	check(first.options_seq == digests.start_options_seq);
+	// The zero-filled fixture contributes exactly 76 bytes, independent of any log listing.
+	fnv1a32 expected;
+	expected.add_bytes(std::array<u8, 76>{});
+	check(digests.options.value == lobby_set::start_policy_digest(expected.value(), character_rule::banned(session.engine().generation)));
+	auto agreement = call.segments();
+	agreement_wait waiting{agreement, 0};
+	check(!waiting.close("session barrier", 1, 0) && !waiting.away && session.engine().active.load());
+	digests.receive(first);
+	check(!digests.mismatch() && std::string_view(digests.start_agreement()) == "Start options match. Start state was not compared.");
+	vm::write8(game_address::save_preferences, 1);
+	check(call.segments().record_start_digest() && digests.options.differs());
+	check(std::string_view(digests.start_agreement()) == "Start options differ.");
+}
+
+PBD_TEST(PbdSegmentBarrier, AStartFaultSurvivesAnUnreadableSetup)
+{
+	// The players already disagree about the starting options when a second read of the local setup fails.
+	lobby_test_state::sample_document test;
+	pbd::test::round_call_memory memory;
+	peer_match_fixture session(test.directory);
+	session.owner->gpr[13] = 0x10087000;
+	auto& state = session.engine().session;
+	state.seed_set = true;
+	state.digests.options.take(state.digests.start_options_seq, 5);
+	peer_message::input_message packet;
+	packet.digests.options_seq = state.digests.start_options_seq;
+	packet.digests.options = 6;
+	session.queue_message(packet, 0);
+	auto call = session.make_boundary();
+	check(!call.segments().wait_start_digest(0));
+	check(state.digests.options.differs());
+	check(session.match().peer.fault && std::string_view(session.match().peer.fault) == "session_options_mismatch");
+}
+
+PBD_TEST(PbdSegmentBarrier, IncompleteSetupNeverAdvertisesAStartState)
+{
+	// A PC can see the new scene before it can verify the players' records. Sending a partial digest could certify the wrong setup.
+	lobby_test_state::sample_document test;
+	pbd::test::round_call_memory memory;
+	peer_match_fixture session(test.directory);
+	session.owner->gpr[13] = 0x10087000;
+	auto call = session.make_boundary();
+	auto& digests = session.engine().session.digests;
+	digests.segment.receive(1, 5);
+	// The segment words are mapped, the save and both records are not.
+	check(!call.segments().take_segment_digest(0));
+	check(session.match().peer.fault && std::string_view(session.match().peer.fault) == setup_digest::setup_unreadable_guard);
+	check(!digests.segment.compared() && !digests.message().state_segment && !digests.mismatch());
 }
 
 // The other PC's reports of the last frames before a scene change wait here while its inputs for them are missing.
@@ -451,6 +750,37 @@ PBD_TEST(PbdSegmentBarrier, ABarrierOutlastsAGapTheOtherPcHasPassed)
 	check(start && start->boundary == gap_there, "the segment starts where the other PC began it");
 }
 
+// During a long load one player is already at the next scene. At the last poll the missing
+// 88 inputs are behind a batch of newer packets. Only a complete prefix can settle the wait.
+PBD_TEST(PbdSegmentBarrier, TheLastResendAtExpiryCountsAndTheWaitIncludesTheWholeGap)
+{
+	for (const bool complete : {true, false})
+	{
+		lobby_test_state::sample_document test;
+		peer_match_fixture session(test.directory);
+		stand_at_the_barrier_with_a_gap(session);
+		for (u32 message = 0; message < 300; ++message)
+			queue_from_the_other_barrier(session, true, gap_there - 14, peer_message::max_inputs);
+		const u32 end = complete ? gap_here : gap_here - 1;
+		for (u32 first = gap_first; first < end; first += peer_message::max_inputs)
+			queue_from_the_other_barrier(session, true, first, std::min(end - first, peer_message::max_inputs));
+
+		auto call = session.make_boundary();
+		const pbd::test::running_ppu guest{*session.owner};
+		const auto start = call.segments().wait_peer_segment(gap_segment, gap_here, barrier_entry, {}, expired_barrier);
+		check(guest.has_share());
+		const auto fault = session.match().peer.fault;
+		if (!complete)
+		{
+			// The final input never reached this PC even after the load allowance ran out.
+			check(!start && fault && std::string_view(fault) == "session_barrier_timeout");
+			continue;
+		}
+		check(!fault && start && start->boundary == gap_there);
+		check(start->waited_ns == static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(barrier_age).count()));
+	}
+}
+
 // The other PC lacks this one's words. This PC has left the scene and the barrier and stands at the next one, and still
 // resends the words of the rows it ran, 16 after each tick that the other PC reports.
 PBD_TEST(PbdSegmentBarrier, APcAtTheNextBarrierResendsTheSceneBefore)
@@ -474,6 +804,7 @@ PBD_TEST(PbdSegmentBarrier, APcAtTheNextBarrierResendsTheSceneBefore)
 	engine.rows.claim_sample(gap_there).entry_seen = true;
 	engine.next_index = gap_there + 1;
 	peer.live.enabled = true;
+	peer.live.assigned_through = gap_there;
 	peer.delay.input_delay = 1;
 	peer.confirmation.scan_from = gap_there;
 	peer.confirmation.confirmed = peer.confirmation.hash_checked = gap_there - 1;
@@ -557,6 +888,87 @@ PBD_TEST(PbdSegmentBarrier, AnExitGateHeldForTheOtherPcEndsAfterItsLease)
 	check(!engine.active.load() && engine.reason.load() == session_runtime::guard_failed && engine.callback.inside());
 }
 
+PBD_TEST(PbdSegmentBarrier, ReadinessAlreadyReceivedWinsOverTheHoldClock)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	auto& gate = engine.session.gate;
+	held_gate held{engine, 0};
+	auto call = session.make_boundary();
+	check(!call.segments().exit_gate(20) && gate.waiting && fn_hook::gate_hold.load());
+	gate.waiting_from = session_clock::now() - std::chrono::seconds(100);
+	gate.peer_ready.slot(1) = {.number = 1, .value = 15};
+	// Ready at 14 plus eight ticks of lag. No more information from the other PC is needed.
+	check(!call.segments().exit_gate(21) && !gate.waiting && !gate.opened && fn_hook::gate_hold.load());
+	check(!call.segments().exit_gate(22) && gate.opened && !fn_hook::gate_hold.load());
+	check(engine.active.load() && !session.match().peer.fault);
+}
+
+PBD_TEST(PbdSegmentBarrier, ReadinessQueuedDuringAPauseIsPolledBeforeExpiry)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	engine.rows.inputs.resize(64);
+	engine.rows.extend(session.playback().match_replay.requested);
+	held_gate held{engine, 0};
+	auto call = session.make_boundary();
+	check(!call.segments().exit_gate(20) && engine.session.gate.waiting);
+	engine.session.gate.waiting_from = session_clock::now() - std::chrono::seconds(100);
+	peer_message::input_message ready;
+	ready.gate = {.segment = 1, .ready = 14, .through = 20};
+	session.queue_message(ready, 20);
+	check(!call.segments().exit_gate(21));
+	check(engine.session.gate.opened && !engine.session.gate.waiting && !fn_hook::gate_hold.load() && !session.match().peer.fault);
+}
+
+PBD_TEST(PbdSegmentBarrier, TheLastQueuedLoadTestCanBeInASecondBatch)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	engine.rows.inputs.resize(64);
+	engine.rows.extend(session.playback().match_replay.requested);
+	held_gate held{engine, 0};
+	auto call = session.make_boundary();
+	check(!call.segments().exit_gate(20) && engine.session.gate.waiting);
+	engine.session.gate.waiting_from = session_clock::now() - std::chrono::seconds(100);
+	peer_message::input_message packet;
+	packet.segment.number = 1;
+	packet.gate = {.segment = 1, .through = 12};
+	for (u32 i = 0; i < 256; ++i)
+		session.queue_message(packet, 20);
+	packet.gate = {.segment = 1, .ready = 14, .through = 20};
+	session.queue_message(packet, 20);
+	check(!call.segments().exit_gate(21));
+	check(engine.session.gate.opened && !fn_hook::gate_hold.load() && !session.match().peer.fault);
+}
+
+PBD_TEST(PbdSegmentBarrier, AReadyPeerCanBeAheadWhenThisPcResumes)
+{
+	lobby_test_state::sample_document test;
+	peer_match_fixture session(test.directory);
+	auto& engine = session.engine();
+	engine.rows.inputs.resize(64);
+	engine.rows.extend(session.playback().match_replay.requested);
+	held_gate held{engine, 0};
+	auto& gate = engine.session.gate;
+	gate.peer_through.slot(1).value = 20;
+	auto call = session.make_boundary();
+	check(!call.segments().exit_gate(20) && gate.waiting);
+	gate.waiting_from = session_clock::now() - std::chrono::seconds(100);
+	// The other PC ran neutral loading frames while this one was paused. Ready at 24, open at 32.
+	peer_message::input_message ready;
+	ready.segment.number = 1;
+	ready.gate = {.segment = 1, .ready = 25, .through = 25};
+	session.queue_message(ready, 20);
+	for (u32 at = 21; at < 32; ++at)
+		check(!call.segments().exit_gate(at) && !gate.waiting && !gate.opened && fn_hook::gate_hold.load());
+	check(!call.segments().exit_gate(32) && gate.opened && !fn_hook::gate_hold.load());
+	check(engine.active.load() && !session.match().peer.fault);
+}
+
 PBD_TEST(PbdSegmentBarrier, AReadyIndexAtTheTopOfItsRangeKeepsTheExitGateClosed)
 {
 	lobby_test_state::sample_document test;
@@ -568,6 +980,8 @@ PBD_TEST(PbdSegmentBarrier, AReadyIndexAtTheTopOfItsRangeKeepsTheExitGateClosed)
 	auto call = session.make_boundary();
 	check(!call.segments().exit_gate(20) && fn_hook::gate_hold.load() == 1);
 	check(!engine.session.gate.opened && engine.session.gate.waiting && !match.peer.fault && engine.active.load());
+	engine.session.gate.waiting_from = session_clock::now() - std::chrono::seconds(100);
+	check(call.segments().exit_gate(21) && !engine.session.gate.opened && !engine.active.load());
 }
 
 // The other PC names the index at which it was ready once. A copy of that message, or a later one with another index,

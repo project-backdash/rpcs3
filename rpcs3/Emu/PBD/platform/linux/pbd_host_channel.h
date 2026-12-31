@@ -5,6 +5,8 @@
 #include "Emu/PBD/platform/pbd_os_handle.h"
 #include "Emu/PBD/platform/pbd_process_watch.h"
 
+#include <atomic>
+#include <cerrno>
 #include <functional>
 #include <stop_token>
 #include <string>
@@ -22,6 +24,42 @@ namespace pbd::game_host
 		                                                  "NO\n";
 	}
 
+	// A resource error leaves the connection queued. An immediate poll would still see it.
+	template <class Accept, class Pause>
+	int accept_connection(Accept accept, Pause pause)
+	{
+		const int fd = accept();
+		if (fd < 0 && errno != ECONNABORTED && errno != EAGAIN && errno != EINTR)
+			pause(1000);
+		return fd;
+	}
+
+	// Reserve a slot for Close at startup. Only the channel thread arms it or confirms a reply.
+	class close_request
+	{
+		bool armed = false;
+		std::atomic<bool> pending{false};
+
+	public:
+		void begin(bool close)
+		{
+			armed = close;
+		}
+		void acknowledge(auto wake)
+		{
+			if (armed)
+			{
+				armed = false;
+				pending.store(true);
+				wake();
+			}
+		}
+		bool take()
+		{
+			return pending.exchange(false);
+		}
+	};
+
 	// Each connection carries one short request and its answer (docs/design/game-hosting.md).
 	class channel
 	{
@@ -37,6 +75,7 @@ namespace pbd::game_host
 
 	private:
 		os_handle listener, stop_event;
+		std::atomic<bool> stopping{false};
 		std::string path;
 		pbd::process_watch launcher;
 

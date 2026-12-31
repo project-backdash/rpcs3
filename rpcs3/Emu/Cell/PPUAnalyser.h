@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-29.
 #pragma once
 
 #include <string>
@@ -111,6 +112,11 @@ struct ppua_reg_mask_t
 	u64 mask;
 };
 
+namespace pbd::executables
+{
+	struct profile;
+}
+
 // PPU Module Information
 template <typename Type>
 struct ppu_module : public Type
@@ -127,6 +133,8 @@ struct ppu_module : public Type
 
 	ppu_module& operator=(ppu_module&&) noexcept = default;
 
+	const pbd::executables::profile* pbd_profile = nullptr; // The profile of this image, including virtual precompilation.
+	bool pbd_unknown_revision = false;
 	uchar sha1[20]{}; // Hash
 	std::string name{}; // Filename
 	std::string path{}; // Filepath
@@ -185,6 +193,8 @@ struct ppu_module : public Type
 	// Copy info without functions
 	void copy_part(const ppu_module& info)
 	{
+		pbd_profile = info.pbd_profile;
+		pbd_unknown_revision = info.pbd_unknown_revision;
 		std::memcpy(sha1, info.sha1, sizeof(sha1));
 		name = info.name;
 		path = info.path;

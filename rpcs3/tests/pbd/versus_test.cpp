@@ -1,7 +1,14 @@
 #include "pbd_test.h"
+#include "stdafx.h"
+#include "Emu/Cell/Modules/pbd_pad_read.h"
+#include "Emu/Cell/Modules/cellPad.h"
+#include "Emu/Io/pad_types.h"
 
 #include "Emu/PBD/emulator/match/pbd_versus.h"
+#include "Emu/PBD/emulator/session/pbd_host_entropy.h"
+#include <stdexcept>
 #include "Emu/PBD/core/match/pbd_versus_input.h"
+#include "Emu/PBD/core/input/pbd_pad_bits.h"
 #include "Emu/PBD/core/match/pbd_stage_rule.h"
 #include "Emu/PBD/emulator/match/pbd_versus_costumes.h"
 #include "select_tables_fixture.h"
@@ -49,6 +56,47 @@ namespace
 	}
 
 } // namespace
+
+PBD_TEST(PbdVersus, MappedStickAxesDistinguishFullUpLeftFromMissingInput)
+{
+	using pbd::pad_read::stick_directions;
+	Pad pad(pad_handler::keyboard, 0, CELL_PAD_STATUS_CONNECTED, 0, 0);
+	pad.data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = 0;
+	pad.data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 0;
+	check(!stick_directions(pad));
+	pad.m_sticks_external[0].m_offset = CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X;
+	check(stick_directions(pad) == CELL_PAD_CTRL_LEFT);
+	pad.m_sticks_external[1].m_offset = CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y;
+	check(stick_directions(pad) == (CELL_PAD_CTRL_LEFT | CELL_PAD_CTRL_UP));
+	pad.clear_buffer();
+	check(!stick_directions(pad));
+}
+
+PBD_TEST(PbdVersus, SettingsKeepsTheClosingPressOutOfTheGameRing)
+{
+	CellPadData report{};
+	pbd::pad_read::fill_canonical(report, CELL_PAD_SETTING_PRESS_ON, CELL_PAD_CTRL_LEFT | CELL_PAD_CTRL_UP,
+		CELL_PAD_CTRL_CIRCLE | CELL_PAD_CTRL_SQUARE, {128, 128, 10, 20});
+	pbd::pad_read::mask_buttons(report, pbd::pad_bits::circle | pbd::pad_bits::up);
+	check(report.button[CELL_PAD_BTN_OFFSET_DIGITAL1] == CELL_PAD_CTRL_LEFT);
+	check(report.button[CELL_PAD_BTN_OFFSET_DIGITAL2] == CELL_PAD_CTRL_SQUARE);
+	check(!report.button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] && !report.button[CELL_PAD_BTN_OFFSET_PRESS_UP]);
+	check(report.button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE] == 255 && report.button[CELL_PAD_BTN_OFFSET_PRESS_LEFT] == 255);
+	check(report.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] == 10 && report.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] == 128);
+}
+
+PBD_TEST(PbdVersus, SettingsReplacesAnUnchangedSecondPadAndRequestsItsRelease)
+{
+	std::array<CellPadData, 2> ports{};
+	auto& second = ports[1];
+	second.len = CELL_PAD_LEN_NO_CHANGE;
+	second.button[CELL_PAD_BTN_OFFSET_DIGITAL1] = CELL_PAD_CTRL_RIGHT;
+	bool resend = false;
+	pbd::pad_read::hold_offline_pad(second, 0, resend);
+	check(second.len == CELL_PAD_LEN_CHANGE_DEFAULT && !second.button[CELL_PAD_BTN_OFFSET_DIGITAL1]);
+	check(second.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] == 128 && resend);
+	check(ports[0].len == CELL_PAD_LEN_NO_CHANGE);
+}
 
 PBD_TEST(PbdVersus, ControllerSetupTradesButtonsAndKeepsEveryAttack)
 {
@@ -124,6 +172,86 @@ PBD_TEST(PbdVersus, ADrawnStageIsLoadableAndNeverTheLastOne)
 		check(draw_stage(random, 0x12) != 0x12);
 	}
 }
+
+PBD_TEST(PbdVersus, ControllerSetupDoesNotApplyThePreviousPlayersLayout)
+{
+	director d;
+	auto f = select_frame();
+	d.step(f);
+	f.words[1] = triangle;
+	d.step(f);
+	check(d.snapshot(f).setup[1].open);
+	std::swap(f.devices[0], f.devices[1]);
+	f.words[1] = cross;
+	const auto out = d.step(f);
+	check(!out.changed[1] && out.words[1] == 0 && !d.snapshot(f).setup[1].open);
+	check(d.step(f).words[1] == 0);
+	f.words[1] = 0;
+	d.step(f);
+	f.words[1] = cross;
+	check(!d.step(f).words[1]);
+}
+
+PBD_TEST(PbdVersus, PressureFollowsTheButtonsTheGameGets)
+{
+	u16 triangle_press = 0, r1_press = 90;
+	match_pressure(triangle_press, r1_press, triangle | r1, triangle);
+	check(triangle_press == 90 && r1_press == 0, "R1's press becomes Triangle's");
+	triangle_press = 0;
+	match_pressure(triangle_press, r1_press, triangle | r1, triangle);
+	check(triangle_press == 255, "a controller without pressure presses fully");
+	match_pressure(triangle_press, r1_press, triangle | r1, 0);
+	check(triangle_press == 0, "a hidden Triangle has no press");
+	triangle_press = 80;
+	r1_press = 70;
+	match_pressure(triangle_press, r1_press, leave_chord, 0);
+	check(triangle_press == 80 && r1_press == 70, "a fight's attacks keep theirs");
+}
+
+PBD_TEST(PbdVersus, SetupReadsTheNewSeatsLayoutOnlyWhenItOpens)
+{
+	static unsigned reads;
+	reads = 0;
+	auto f = select_frame();
+	f.read_layout = [](std::string_view id, unsigned side)
+	{
+		++reads;
+		pbd::controllers::settings::layouts saved;
+		saved.first[4] = "1+2";
+		const auto list = saved.presentation(id, {{std::string(id), "Stick"}}, "");
+		return list.devices.front().seated(side);
+	};
+	director d;
+	f.scene = pbd::supported_game::scene::round_load;
+	d.step(f);
+	f.scene = pbd::supported_game::scene::character_select;
+	d.step(f);
+	check(!reads);
+	f.words[0] = triangle;
+	d.step(f);
+	f.words[0] = cross;
+	const auto out = d.step(f);
+	check(reads == 1 && out.changed[0] && (*out.changed[0])[4] == "1+2");
+}
+
+PBD_TEST(PbdVersus, ARefusedEditLeavesThePanelOnTheAcceptedButtons)
+{
+	auto f = select_frame();
+	director d;
+	f.words[0] = triangle;
+	d.step(f);
+	const auto original = d.snapshot(f).setup[0].buttons;
+	f.submit_layout = [](const pbd::controllers::settings::values&) { return false; };
+	f.words[0] = cross;
+	check(!d.step(f).changed[0]);
+	check(d.snapshot(f).setup[0].buttons == original);
+	f.words[0] = 0;
+	d.step(f);
+	f.submit_layout = [](const pbd::controllers::settings::values&) { return true; };
+	f.words[0] = cross;
+	check(d.step(f).changed[0]);
+}
+
 PBD_TEST(PbdVersus, ALocalMatchRunsFromTheSelectToTheNextGame)
 {
 	using pbd::versus::select;
@@ -183,7 +311,14 @@ PBD_TEST(PbdVersus, ALocalMatchRunsFromTheSelectToTheNextGame)
 	check(d.snapshot(f).menu, "a press as the menu appears does not choose");
 	f.words[1] = 0;
 	run(d, f, menu_settle);
-	f.words[1] = cross;
+	pbd::versus::input::buttons pad;
+	pad.store(cross, std::memory_order_release);
+	pad.store(0, std::memory_order_release);
+	check(!pad.read(false) && !pad.read(true));
+	pad.store(cross | start, std::memory_order_release);
+	pad.store(0, std::memory_order_release);
+	f.words[1] = pad.read(true);
+	check(f.words[1] == cross && !pad.read(true));
 	d.step(f);
 	check(!d.snapshot(f).menu);
 	f.words[1] = 0;
@@ -209,6 +344,15 @@ PBD_TEST(PbdVersus, ALocalMatchRunsFromTheSelectToTheNextGame)
 	check(leaves == 1, "START + SELECT held leaves once");
 	f.words[1] = 0;
 	check(!d.step(f).leave && d.snapshot(f).banner.empty(), "let go, nothing more");
+	// Two holds that overlap, each let go of early, are not one hold.
+	for (unsigned i = 0; i < leave_frames + 10; ++i)
+	{
+		f.words[0] = i < 70 ? static_cast<u16>(start | select) : u16{0};
+		f.words[1] = i >= 60 && i < leave_frames + 5 ? static_cast<u16>(start | select) : u16{0};
+		check(!d.step(f).leave, "neither player held it for two seconds");
+		if (i == 65 || i == 90)
+			check(d.snapshot(f).leave_player == (i == 65 ? 0u : 1u), "the banner names the player who has held it longest");
+	}
 
 	// Leaving the VS mode closes everything.
 	director fresh;
@@ -286,6 +430,70 @@ PBD_TEST(PbdVersus, RematchShortcutsRequestDirectLoads)
 		check(!d.step(f).direct_start);
 		f = select_frame();
 		check(d.snapshot(f).banner.empty() && d.snapshot(f).select);
+	}
+}
+
+PBD_TEST(PbdVersus, ARefusedDirectLoadThatSetNothingGoesBackToTheSelect)
+{
+	director d;
+	auto f = select_frame();
+	d.step(f);
+	check(!d.load_refused(true) && d.snapshot(f).banner.empty(), "a partly set load let the game go on");
+	check(d.load_refused(false));
+	check(d.snapshot(f).select && d.snapshot(f).banner == "The game could not be started. Choose your characters.");
+	check(!d.step(f).direct_start);
+}
+
+PBD_TEST(PbdVersus, ARefusedLockedLoadWaitsForBothPlayersToChooseAgain)
+{
+	director d;
+	auto f = select_frame();
+	d.step(f);
+	for (auto& player : f.players)
+	{
+		player.state = handicap;
+		player.committed_row = 12;
+	}
+	check(d.step(f).direct_start.has_value());
+	check(d.load_refused(false));
+	check(d.snapshot(f).banner == "The game could not be started. Press Cross to try again.");
+	for (unsigned i = 0; i < 10; ++i)
+		check(!d.step(f).direct_start, "the refused load was submitted again without a choice");
+	f.words = {circle, 0};
+	check(d.step(f).words[0] == circle, "a locked player can give up the fighter");
+	f.words = {};
+	d.step(f);
+	f.words = {cross, 0};
+	auto out = d.step(f);
+	check(!out.direct_start && out.words[0] == u16{0}, "one player cannot retry for both");
+	f.words = {0, cross};
+	out = d.step(f);
+	check(out.direct_start.has_value() && out.words[1] == u16{0});
+	check(d.load_refused(false));
+	f.words = {};
+	check(!d.step(f).direct_start, "a second refusal waits again");
+}
+
+PBD_TEST(PbdVersus, TheFirstVerifiedSelectKeepsTheWinnerWhileTheSceneSettles)
+{
+	for (const bool unread : {false, true})
+	{
+		director d;
+		auto f = select_frame();
+		f.scene = pbd::supported_game::scene::round_play;
+		d.step(f);
+		f = select_frame();
+		f.wins_verified = !unread;
+		if (!unread)
+		{
+			f.subscene = 0;
+			f.wins[0] = 1;
+		}
+		d.step(f);
+		f = select_frame();
+		f.wins[0] = unread ? 1 : 0;
+		run(d, f, menu_settle + 1);
+		check(d.snapshot(f).menu && d.snapshot(f).menu_player == 1);
 	}
 }
 
@@ -452,4 +660,21 @@ PBD_TEST(PbdVersus, HomeActsAsStart)
 	const auto word = canonical(pbd::versus::input::home_as_start(pad));
 	check(word == (pbd::versus::start | pbd::versus::square));
 	check(canonical(pbd::versus::input::home_as_start({})) == 0);
+}
+
+PBD_TEST(PbdVersus, AnExitWarningKeepsVersusVisibleWithoutABanner)
+{
+	pbd::versus::view shown;
+	shown.leave_player = 1;
+	check(shown.visible());
+	shown.leave_player = pbd::versus::sides;
+	check(!shown.visible());
+}
+
+PBD_TEST(PbdVersus, AFaultOpeningTheHostRandomDeviceStillGivesTheDirectorASeed)
+{
+	const auto clock_ticks = []() -> u64 { return 0x0000000300000004ull; };
+	using pbd::session_runtime::host_random_word;
+	check(host_random_word([]() -> u32 { return 11; }, clock_ticks) == 11);
+	check(host_random_word([]() -> u32 { throw std::runtime_error("device"); }, clock_ticks) == 7);
 }

@@ -9,19 +9,19 @@
 #include <string>
 
 // What the in-game Settings menu, on the game window's thread, and the game's and the renderer's threads tell each other. The
-// game only learns that the menu holds the controller; each request is a flag the other side takes once.
+// game only learns that the menu holds the controller; each request is a signal the other side takes once.
 namespace pbd::settings_menu
 {
 	struct menu_signals
 	{
 		std::atomic<bool> claim{false};
+		std::atomic<pad_bits::word> closing{0};
 		std::atomic<bool> showing{false};
 		std::atomic<bool> pointer_captured{false};
 		std::atomic<bool> open_requested{false};
 		std::atomic<bool> top_open_requested{false};
-		std::atomic<bool> controls_open_requested{false};
 		std::mutex controls_mutex;
-		std::string controls_device;
+		std::optional<std::string> controls_device;
 		std::atomic<bool> practice_pause_requested{false};
 		std::atomic<bool> practice_resume_requested{false};
 		// Steady-clock milliseconds of the overlay's last composed frame. While the game presents nothing (a paused replay, a
@@ -39,9 +39,27 @@ namespace pbd::settings_menu
 	std::atomic<bool>& pointer_captured() noexcept;
 	std::atomic<std::uint64_t>& composed_ms() noexcept;
 
-	// Raised while the menu is open and kept until every button that was down when it closed is released, so the press that
-	// closed it never reaches the game or the menu under it.
+	// The full controller claim. A close hands back everything except the buttons down on that read.
 	bool claimed() noexcept;
+	void release_pad(pad_bits::word held) noexcept;
+	pad_bits::word closing_buttons() noexcept;
+	pad_bits::word legacy_pad_mask(bool menu_open = false) noexcept;
+	pad_bits::word still_down(pad_bits::word held) noexcept;
+
+	struct pad_sample
+	{
+		pad_bits::word word;
+		bool owned;
+	};
+
+	// A pad read can straddle the window thread taking the controller or releasing the closing press.
+	inline pad_sample sample_pad(pad_bits::word (*read)() noexcept) noexcept
+	{
+		const bool before = claimed();
+		const auto word = read();
+		const bool owned = before || claimed();
+		return {word, owned};
+	}
 
 	// Whether the claim blanks a port the session writes: only in Practice, whose ports carry this PC's controller.
 	// Elsewhere ports carry recorded input, and blanking would desync a replay or fault a watch.

@@ -8,8 +8,6 @@ using namespace pbd::direct_match_detail;
 
 namespace
 {
-	using event_fields = std::vector<std::pair<std::string, json_value>>;
-
 	event_fields planar_terms_fields(const pbd::replay_carry::actor_planar_terms& terms)
 	{
 		return {{"left0Bits", json_value::number(terms.bits[0][0])},
@@ -81,26 +79,26 @@ bool pbd::direct_match::state::apply_actor_terms(ppu_thread& owner)
 	{
 		if (!pbd::replay_carry::apply_actor_planar_terms(owner, generation, *carry_values.planar))
 			return refuse("native_match_actor_planar_context");
-		event("native_actor_planar_terms_applied", "", planar_terms_fields(*carry_values.planar));
+		event("native_actor_planar_terms_applied", "", planar_terms_fields, *carry_values.planar);
 	}
 	if (carry_values.transform_sum)
 	{
 		if (!pbd::replay_carry::apply_actor_transform_sum(owner, generation, *carry_values.transform_sum))
 			return refuse("native_match_actor_transform_sum_context");
-		event("native_actor_transform_sum_applied", "", transform_sum_fields(*carry_values.transform_sum));
+		event("native_actor_transform_sum_applied", "", transform_sum_fields, *carry_values.transform_sum);
 	}
 	if (carry_values.descriptor_code)
 	{
 		if (!pbd::replay_carry::apply_actor_descriptor_code(owner, generation, *carry_values.descriptor_code))
 			return refuse("native_match_actor_descriptor_code_context");
-		event("native_actor_descriptor_code_applied", "", descriptor_code_fields(*carry_values.descriptor_code));
+		event("native_actor_descriptor_code_applied", "", descriptor_code_fields, *carry_values.descriptor_code);
 	}
 	if (carry_values.descriptor_deltas)
 	{
 		if (!pbd::replay_carry::apply_actor_descriptor_deltas(
 				owner, generation, *carry_values.descriptor_deltas))
 			return refuse("native_match_actor_descriptor_deltas_context");
-		event("native_actor_descriptor_deltas_applied", "", descriptor_deltas_fields(*carry_values.descriptor_deltas));
+		event("native_actor_descriptor_deltas_applied", "", descriptor_deltas_fields, *carry_values.descriptor_deltas);
 	}
 	return true;
 }
@@ -157,7 +155,7 @@ bool pbd::direct_match::state::apply_reaction_conditions(ppu_thread& owner)
 	const auto& saved = *carry_values.reaction_conditions;
 	if (!pbd::replay_carry::apply_actor_reaction_conditions(owner, generation, saved))
 		return refuse("native_match_actor_reaction_conditions_context");
-	event("native_actor_reaction_conditions_applied", "", reaction_conditions_fields(saved));
+	event("native_actor_reaction_conditions_applied", "", reaction_conditions_fields, saved);
 	return true;
 }
 
@@ -167,19 +165,19 @@ bool pbd::direct_match::state::apply_actor_reactions(ppu_thread& owner)
 	{
 		if (!pbd::replay_carry::apply_actor_reaction_cursor(owner, generation, *carry_values.reaction_cursor))
 			return refuse("native_match_actor_reaction_cursor_context");
-		event("native_actor_reaction_cursor_applied", "", reaction_cursor_fields(*carry_values.reaction_cursor));
+		event("native_actor_reaction_cursor_applied", "", reaction_cursor_fields, *carry_values.reaction_cursor);
 	}
 	if (carry_values.motion_step)
 	{
 		if (!pbd::replay_carry::apply_actor_motion_step(owner, generation, *carry_values.motion_step))
 			return refuse("native_match_actor_motion_step_context");
-		event("native_actor_motion_step_applied", "", motion_step_fields(*carry_values.motion_step));
+		event("native_actor_motion_step_applied", "", motion_step_fields, *carry_values.motion_step);
 	}
 	if (carry_values.last_reaction_code)
 	{
 		if (!pbd::replay_carry::apply_actor_last_reaction_code(owner, generation, *carry_values.last_reaction_code))
 			return refuse("native_match_actor_last_reaction_code_context");
-		event("native_actor_last_reaction_code_applied", "", last_reaction_code_fields(*carry_values.last_reaction_code));
+		event("native_actor_last_reaction_code_applied", "", last_reaction_code_fields, *carry_values.last_reaction_code);
 	}
 	return apply_reaction_conditions(owner) && apply_reaction_result(owner) && apply_bone_segments(owner) &&
 	       apply_hit_contacts(owner) && apply_retained_terms(owner);
@@ -193,14 +191,17 @@ bool pbd::direct_match::state::apply_descriptor_flag(ppu_thread& owner)
 				owner, generation, *carry_values.descriptor_derived_flag))
 			return refuse("native_match_descriptor_flag_context");
 		event(
-			"native_descriptor_flag_applied", "", {{"value", json_value::number(*carry_values.descriptor_derived_flag)}});
+			"native_descriptor_flag_applied", "", [&]
+			{
+				return event_fields{{"value", json_value::number(*carry_values.descriptor_derived_flag)}};
+			});
 	}
 	else
 	{
 		pbd::replay_carry::descriptor_flag flag;
 		if (!pbd::replay_carry::refresh_descriptor_flag(owner, generation, flag))
 			return refuse("native_match_descriptor_flag_context");
-		event("native_descriptor_flag_refreshed", "", descriptor_flag_fields(flag));
+		event("native_descriptor_flag_refreshed", "", descriptor_flag_fields, flag);
 	}
 	return true;
 }
@@ -213,7 +214,10 @@ bool pbd::direct_match::state::apply_actor_records(ppu_thread& owner)
 	const auto result = pbd::replay_carry::apply_actor_records(owner, generation, *carry_values.records, changed);
 	if (result != pbd::replay_carry::records_refusal::none)
 		return refuse(pbd::replay_carry::refusal_reason(result));
-	event("native_actor_records_applied", "", {{"bytesChanged", json_value::number(changed)}});
+	event("native_actor_records_applied", "", [&]
+		{
+			return event_fields{{"bytesChanged", json_value::number(changed)}};
+		});
 	return true;
 }
 

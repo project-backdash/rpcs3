@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "pbd_overlays.h"
 #include "pbd_overlay_drawing.h"
+#include "pbd_notice_drawing.h"
+#include "Emu/PBD/core/display/pbd_match_indicator_layout.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/RSX/Overlays/overlay_manager.h"
 #include "Emu/Io/pad_config.h"
 #include "Emu/PBD/core/display/pbd_settings_run.h"
@@ -24,8 +27,10 @@ namespace rsx
 	{
 		bool pbd_net_overlay_wanted()
 		{
-			static pbd::configuration::decoded_switch<bool> wanted;
-			return wanted.get([](const auto&)
+			// The renderer setting can change on a new boot even when all environment switches are identical.
+			const bool native_ui = g_cfg.misc.use_native_interface.get();
+			static pbd::configuration::decoded_switch<bool> wanted[2];
+			return wanted[native_ui].get([native_ui](const auto&)
 				{
 					const auto& decision = pbd::live_stats::net_decision();
 					if (decision.compact)
@@ -34,7 +39,7 @@ namespace rsx
 						rsx_log.notice("PBD_NET_OVERLAY=1: connection line on (captured frames never show it)");
 					else if (decision.why != pbd::live_stats::note::none)
 						rsx_log.warning("PBD_NET_OVERLAY off (%s%s)", pbd::live_stats::describe(decision.why), decision.variable ? decision.variable : "");
-					if (decision.show() && !g_cfg.misc.use_native_interface)
+					if (decision.show() && !native_ui)
 					{
 						rsx_log.warning("PBD_NET_OVERLAY ignored: native UI off");
 						return false;
@@ -64,7 +69,7 @@ namespace rsx
 		static std::u32string panel_label(font* f, const pbd::practice::panel_line& line, f32 room)
 		{
 			constexpr f32 gap = 8.f;
-			const f32 space = room - gap - pbd_ui::text_width(f, utf8_to_u32string(line.value));
+			const f32 space = room - gap;
 			const auto full = utf8_to_u32string(line.label);
 			if (line.short_label.empty() || pbd_ui::text_width(f, full) <= space)
 				return pbd_ui::fit_text(f, full, space);
@@ -91,26 +96,24 @@ namespace rsx
 		}
 
 		// The value, right-aligned: a frame advantage in the colour of its tone, and the part the line marks in gold.
-		static void panel_value(pbd_ui::layer& out, font* f, const pbd::practice::panel_line& line, f32 right, f32 y)
+		static void panel_value(pbd_ui::layer& out, font* f, const pbd::practice::panel_line& line, std::u32string_view value, f32 x, f32 y)
 		{
 			using namespace pbd_ui;
 			color4f tint = line.value == pbd::practice::unknown_value ? text_3 : text_1;
 			if (line.advantage && line.value != pbd::practice::unknown_value)
 				tint = advantage_colour(pbd::practice::advantage_tone_of(line.value));
-			const auto value = utf8_to_u32string(line.value);
-			const f32 x = right - text_width(f, value);
 			const usz marked_at = std::min<usz>(line.marked_at, value.size());
 			const usz marked_size = std::min<usz>(line.marked_size, value.size() - marked_at);
 			if (!marked_size)
 			{
-				out.text(f, tint, x, y, value);
+				out.draw_text(f, tint, x, y, value);
 				return;
 			}
 			const std::u32string_view whole = value, head = whole.substr(0, marked_at), mark = whole.substr(marked_at, marked_size);
 			const f32 mark_x = x + text_width(f, head);
-			out.text(f, tint, x, y, head);
-			out.text(f, gold, mark_x, y, mark);
-			out.text(f, tint, mark_x + text_width(f, mark), y, whole.substr(marked_at + marked_size));
+			out.draw_text(f, tint, x, y, head);
+			out.draw_text(f, gold, mark_x, y, mark);
+			out.draw_text(f, tint, mark_x + text_width(f, mark), y, whole.substr(marked_at + marked_size));
 		}
 
 		// Attack Info or Frame Data over the fight, the same in Practice and in a replay: a light colourless shade keeps the
@@ -126,16 +129,133 @@ namespace rsx
 			{
 				const auto cell = pbd::practice::panel_line_rect(rect, i, lines.size());
 				const f32 base = baseline(f, cell.y + cell.h / 2.f);
-				out.text(f, text_2, cell.x + inset, base, panel_label(f, lines[i], cell.w - 2.f * inset));
-				panel_value(out, f, lines[i], cell.x + cell.w - inset, base);
+				const auto value = utf8_to_u32string(lines[i].value);
+				const f32 width = text_width(f, value);
+				out.draw_text(f, text_2, cell.x + inset, base, panel_label(f, lines[i], cell.w - 2.f * inset - width));
+				panel_value(out, f, lines[i], value, cell.x + cell.w - inset - width, base);
 			}
+		}
+
+		u16 pbd_overlay::get_virtual_width() const
+		{
+			return static_cast<u16>(pbd::overlay_canvas::shown(pbd::display_shape::requested()).width);
 		}
 
 		void pbd_scaled_overlay::set_render_viewport(u16 width, u16 height)
 		{
 			if (width && height)
-				m_output_scale = std::min(width / 1280.f, height / 720.f);
+				m_output_scale = std::min(static_cast<f32>(width) / get_virtual_width(), height / pbd::overlay_canvas::height);
 		}
+
+		// One renderer for local Practice and the confirmed match channel. Never fall back to an installed font.
+		struct pbd_match_overlay final : pbd_scaled_overlay
+		{
+			void init()
+			{
+				visible = false;
+				m_practice = pbd::practice::requested();
+				// A held game can bind its picture directory later. Leave the shared reader available in that case.
+				if (const auto* folder = pbd::configuration::current().find("PBD_NOTICE_ART"); folder && *folder)
+					pbd::notice_art::load();
+			}
+
+			~pbd_match_overlay() override
+			{
+				if (m_practice)
+					pbd::practice::punish::font_ready.store(false, std::memory_order_release);
+			}
+
+			void update(u64) override
+			{
+				visible = false;
+				if (Emu.IsStopped() || (!m_practice && !pbd::match_indicators::display::enabled(pbd::match_indicators::output.token())))
+					return;
+				if (!pbd::try_optional([&]
+						{
+							refresh();
+						}))
+				{
+					m_previous.reset();
+					if (m_practice)
+						pbd::practice::punish::font_ready.store(false, std::memory_order_release);
+				}
+			}
+
+			compiled_resource get_compiled() override
+			{
+				if (visible && !Emu.IsStopped())
+				{
+					try
+					{
+						return m_compiled;
+					}
+					catch (...)
+					{
+						// A lost overlay frame never stops presentation.
+					}
+				}
+				return {};
+			}
+
+		private:
+			using block = pbd::match_indicators::block;
+			bool m_practice = false;
+			u64 m_revision = 0;
+			const image_info* m_image = nullptr;
+			std::optional<pbd::match_indicators::font3::sheet> m_sheet;
+			std::optional<block> m_previous;
+			compiled_resource m_compiled{};
+
+			block current() const
+			{
+				if (!m_practice)
+					return {pbd::match_indicators::output.read()};
+				// Read only the small result and the two history switches under the snapshot's existing lock.
+				auto& shared = pbd::practice::state();
+				std::lock_guard lock(shared.mutex);
+				if (!pbd::practice::punish::replacing.load(std::memory_order_acquire))
+					return {};
+				return pbd::match_indicators::training(shared.current.indicators, pbd::practice::shown_displays(shared.current).command_history);
+			}
+
+			void refresh()
+			{
+				namespace art = pbd::notice_art;
+				namespace mask = pbd::match_indicators::font3;
+				if (!m_image)
+				{
+					const auto revision = art::revision();
+					if (m_revision == revision)
+						return;
+					m_revision = revision;
+					m_image = pbd_ui::notices::picture(art::picture::match_font);
+					if (m_image && m_image->w == mask::width && m_image->h == mask::height && m_image->channels == 4)
+						m_sheet = mask::measure(m_image->as_span());
+				}
+				if (!m_sheet)
+					return;
+				if (m_practice)
+					pbd::practice::punish::font_ready.store(true, std::memory_order_release);
+				const block view = current();
+				if (view.sides == pbd::match_indicators::picture{})
+					return;
+				if (!m_previous || *m_previous != view)
+				{
+					pbd_ui::layer out;
+					mask::draw_match_font3(*m_sheet, view, pbd::display_shape::requested(), [&](const mask::quad& q)
+						{
+							const auto& box = q.source;
+							constexpr f32 u = 1.f / mask::width, v = 1.f / mask::height;
+							out.image(pbd_ui::layer::b_sprites, m_image, pbd_ui::rgb(q.rgb), q.x, q.y, q.x + q.w, q.y + q.h,
+								box.x * u, box.y * v, (box.x + box.w) * u, (box.y + box.h) * v);
+						});
+					m_compiled.clear();
+					out.flush(m_compiled);
+					m_previous = view;
+				}
+				visible = true;
+			}
+		};
 
 		// Creates the overlay when it is wanted and does not exist yet.
 		template <typename Overlay>
@@ -154,6 +274,10 @@ namespace rsx
 			const bool spectator = pbd::spectator::watch_capable();
 			const bool set_screens = pbd::set_channel::set_screens_requested();
 			create_missing<pbd_practice_overlay>(manager, practice);
+			pbd::try_optional([&]
+				{
+					create_missing<pbd_match_overlay>(manager, pbd::settings_menu::available());
+				});
 			create_missing<pbd_clip_overlay>(manager, true);
 			create_missing<pbd_corner_chat_overlay>(manager, pbd::corner_chat::requested() || spectator);
 			create_missing<pbd_spectator_overlay>(manager, spectator);

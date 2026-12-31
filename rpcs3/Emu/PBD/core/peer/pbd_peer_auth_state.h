@@ -31,6 +31,7 @@ namespace pbd::peer_auth
 		void retire();
 		bool current(std::uint64_t epoch) const;
 		std::uint64_t epoch() const;
+		// The returned payload borrows bytes even after the state lock is released. Consume it before reusing that buffer.
 		std::optional<received> receive(std::span<const std::uint8_t> bytes, pbd::peer_diagnostics::rejection* rejected = nullptr);
 		std::size_t send(std::span<const std::uint8_t> payload, std::span<std::uint8_t> output);
 	};

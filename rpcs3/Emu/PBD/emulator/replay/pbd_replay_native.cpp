@@ -114,7 +114,7 @@ namespace pbd::replay_native
 			{
 				const u32 model = pbd::guest_memory::word(actor + actor_field::model);
 				std::array<u8, 0x20> header{};
-				if (!model || !vm::try_access(model, header.data(), header.size(), false))
+				if (!model || !pbd::guest_memory::access(model, header.data(), header.size(), false))
 					return "native_match_actor_model_not_prepared";
 			}
 			return nullptr;
@@ -205,7 +205,7 @@ namespace pbd::replay_native
 			return refuse("native_match_scheduler_exception");
 		}
 	}
-	bool apply_handicap_options(ppu_thread& ppu, u64 generation, u32 left_percent, u32 right_percent) noexcept
+	bool apply_handicap_options(ppu_thread& ppu, u64 generation, u32 left_percent, u32 right_percent, bool* write_started) noexcept
 	{
 		try
 		{
@@ -219,10 +219,12 @@ namespace pbd::replay_native
 				return false;
 			be_t<u16> left = static_cast<u16>(left_percent), right = static_cast<u16>(right_percent);
 			be_t<u16> observed_left{}, observed_right{};
-			return vm::try_access(game_address::handicaps[0], &left, 2, true) &&
-			       vm::try_access(game_address::handicaps[1], &right, 2, true) &&
-			       vm::try_access(game_address::handicaps[0], &observed_left, 2, false) &&
-			       vm::try_access(game_address::handicaps[1], &observed_right, 2, false) &&
+			if (write_started)
+				*write_started = true;
+			return pbd::guest_memory::access(game_address::handicaps[0], &left, 2, true) &&
+			       pbd::guest_memory::access(game_address::handicaps[1], &right, 2, true) &&
+			       pbd::guest_memory::access(game_address::handicaps[0], &observed_left, 2, false) &&
+			       pbd::guest_memory::access(game_address::handicaps[1], &observed_right, 2, false) &&
 			       observed_left == left && observed_right == right;
 		}
 		catch (...)

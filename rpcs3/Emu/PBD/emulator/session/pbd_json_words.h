@@ -5,6 +5,8 @@
 #include "Emu/PBD/core/util/pbd_json.h"
 #include "Utilities/StrFmt.h"
 
+#include <concepts>
+#include <optional>
 #include <string>
 
 namespace pbd::session_runtime
@@ -19,5 +21,11 @@ namespace pbd::session_runtime
 	inline std::string number_or_null(bool present, u64 value)
 	{
 		return present ? fmt::format("%u", value) : "null";
+	}
+
+	template <std::unsigned_integral T>
+	std::string number_or_null(const std::optional<T>& value)
+	{
+		return number_or_null(value.has_value(), value.value_or(0));
 	}
 } // namespace pbd::session_runtime

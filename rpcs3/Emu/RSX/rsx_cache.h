@@ -1,6 +1,8 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #pragma once
 #include "../system_config.h"
 #include "Utilities/File.h"
+#include "rsx_cache_file.h"
 #include "Utilities/lockless.h"
 #include "Utilities/Thread.h"
 #include "Common/bitfield.hpp"
@@ -101,7 +103,7 @@ namespace rsx
 						continue;
 					}
 
-					if (f.size() != sizeof(pipeline_data))
+					if (tmp.size != sizeof(pipeline_data))
 					{
 						rsx_log.error("Removing cached pipeline object %s since it's not binary compatible with the current shader cache", tmp.name.c_str());
 						fs::remove_file(filename);
@@ -109,7 +111,8 @@ namespace rsx
 					}
 
 					pipeline_data pdata{};
-					f.read(&pdata, f.size());
+					if (!cache_file::read(f, &pdata, sizeof(pdata)))
+						continue;
 
 					auto entry = unpack(pdata);
 
@@ -263,7 +266,7 @@ namespace rsx
 
 			for (auto&& tmp : root)
 			{
-				if (tmp.is_directory)
+				if (tmp.is_directory || !tmp.name.ends_with(".bin"))
 					continue;
 
 				entries.push_back(tmp);
@@ -330,15 +333,16 @@ namespace rsx
 			std::string vp_name = root_path + "/raw/" + fmt::format("%llX.vp", data.vertex_program_hash);
 
 			// Writeback to cache either if file does not exist or it is invalid (unexpected size)
-			// Note: fs::write_file is not atomic, if the process is terminated in the middle an empty file is created
 			if (fs::stat_t s{}; !fs::get_stat(fp_name, s) || s.size != fp.ucode_length)
 			{
-				fs::write_file(fp_name, fs::rewrite, fp.get_data(), fp.ucode_length);
+				if (!cache_file::store(fp_name, fp.get_data(), fp.ucode_length))
+					return;
 			}
 
 			if (fs::stat_t s{}; !fs::get_stat(vp_name, s) || s.size != vp.data.size() * sizeof(u32))
 			{
-				fs::write_file(vp_name, fs::rewrite, vp.data);
+				if (!cache_file::store(vp_name, vp.data.data(), vp.data.size() * sizeof(u32)))
+					return;
 			}
 
 			const u32 state_params[] =
@@ -362,26 +366,31 @@ namespace rsx
 
 			const std::string pipeline_file_name = fmt::format("%llX+%llX+%llX+%llX.bin", data.vertex_program_hash, data.fragment_program_hash, data.pipeline_storage_hash, state_hash);
 			const std::string pipeline_path = root_path + "/pipelines/" + pipeline_class_name + "/" + version_prefix + "/" + pipeline_file_name;
-			fs::write_file(pipeline_path, fs::rewrite, &data, sizeof(data));
+			cache_file::store(pipeline_path, &data, sizeof(data));
 		}
 
 		RSXVertexProgram load_vp_raw(u64 program_hash) const
 		{
 			RSXVertexProgram vp = {};
 
-			fs::file f(fmt::format("%s/raw/%llX.vp", root_path, program_hash));
-			if (f) f.read(vp.data, f.size() / sizeof(u32));
+			const auto path = fmt::format("%s/raw/%llX.vp", root_path, program_hash);
+			const u32 size = cache_file::program_size(path);
+			if (!size || size > max_vertex_program_instructions * 16)
+				return vp;
+			vp.data.resize(size / sizeof(u32));
+			if (!cache_file::read(fs::file(path), vp.data.data(), size))
+				vp.data.clear();
 
 			return vp;
 		}
 
 		RSXFragmentProgram load_fp_raw(u64 program_hash)
 		{
-			fs::file f(fmt::format("%s/raw/%llX.fp", root_path, program_hash));
+			const auto path = fmt::format("%s/raw/%llX.fp", root_path, program_hash);
 
 			RSXFragmentProgram fp = {};
 
-			const u32 size = fp.ucode_length = f ? ::size32(f) : 0;
+			const u32 size = cache_file::program_size(path);
 
 			if (!size)
 			{
@@ -389,8 +398,10 @@ namespace rsx
 			}
 
 			auto buf = std::make_unique<u8[]>(size);
+			if (!cache_file::read(fs::file(path), buf.get(), size))
+				return fp;
+			fp.ucode_length = size;
 			fp.data = buf.get();
-			f.read(buf.get(), size);
 			fragment_program_data[fragment_program_data.push_begin()] = std::move(buf);
 			return fp;
 		}

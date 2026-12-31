@@ -5,6 +5,8 @@
 #include "Emu/PBD/emulator/rollback/pbd_checkpoint_restore.h"
 #include "Emu/PBD/emulator/rollback/pbd_tick_call.h"
 
+#include <span>
+
 namespace pbd::session_runtime
 {
 	// Tells the renderer to withhold the next `count` frames, which the session is about to run again, when that is what
@@ -24,6 +26,13 @@ namespace pbd::session_runtime
 		u32 rsx_parked = 0, rsx_get = 0, rsx_put = 0;
 	};
 
+	// Journal-only observations. The builder cannot alter the window, its pacing or the peer.
+	correction_journal::window_record completed_window(const correction_state& correction, const pbd::replay_pacing::channel& pacing,
+		correction_counters counts, bool replay_vblank, u64 wall_ns);
+
+	// The undo journals of the window. False when one of them is missing or a write failed.
+	bool apply_undo(undo_walk& undo, checkpoint_memory_writer& memory, std::span<const ring_entry> ring, u32 first, u32 index);
+
 	struct correction_steps : tick_call
 	{
 		const bool replay_vblank; // each replayed frame needs a credit for its vblank wait
@@ -36,7 +45,6 @@ namespace pbd::session_runtime
 
 		// The first live boundary after a window ends it and records it (pbd_rollback_session_correction.cpp).
 		void close_window();
-		void write_completed_window(u64 wall_ns);
 		void start_record(session_clock::time_point restore_begin);
 		const char* restore_refusal(const ring_entry& entry) const;
 		// Goes back when this boundary is the one to correct at. True then: the boundary's own tick does not run now.
@@ -47,8 +55,6 @@ namespace pbd::session_runtime
 		void wait_locks();
 		// False when the memory could not be restored; the run is then ended.
 		bool restore_memory(ring_entry& entry, restore_report& report);
-		// The undo journals of the window. False when one of them is missing or a write failed.
-		bool apply_undo();
 		// The correction's row. `refusal`: why it did not go back; null when it did.
 		void write_summary(const restore_report& report, const char* refusal);
 

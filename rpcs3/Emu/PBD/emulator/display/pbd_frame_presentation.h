@@ -35,17 +35,10 @@ namespace pbd::frame_presentation
 		}
 
 	public:
-		static std::unique_ptr<Capture>& slot() noexcept
-		{
-			static std::unique_ptr<Capture> value;
-			return value;
-		}
 		static Capture& get() noexcept
 		{
-			auto& value = slot();
-			if (!value)
-				value.reset(new Capture);
-			return *value;
+			static Capture value;
+			return value;
 		}
 	};
 
@@ -53,18 +46,26 @@ namespace pbd::frame_presentation
 	{
 		friend class image_capture<capture>;
 		u32 count = 0;
-		u64 bytes = 0;
+		std::shared_ptr<diagnostics::budget> allowance;
+		u64 bytes = 0, previous_size = 0, max_bytes = 0;
 		bool enabled = false;
 		static constexpr u32 max_frames = 32;
-		static constexpr u64 max_bytes = 512ull * 1024 * 1024;
+		static u32 frame_limit() noexcept
+		{
+			return pbd::ordinary_metrics::requested() ? 1u : max_frames;
+		}
 
 		capture() noexcept;
 
 	public:
 		// Called only by the owning Vulkan renderer thread, on guest flips.
-		bool wants_frame() const noexcept
+		bool wants_frame(u64 size = 0) const noexcept
 		{
-			return enabled && count < (pbd::ordinary_metrics::requested() ? 1u : max_frames) && bytes < max_bytes && pbd::ordinary_metrics::capture_allowed();
+			if (!enabled || count >= frame_limit() || !pbd::ordinary_metrics::capture_allowed())
+				return false;
+			// Before readback the last extent is the best estimate. Recheck the actual bytes on append.
+			const auto needed = size ? size : previous_size ? previous_size : 4;
+			return needed <= max_bytes - bytes && needed <= diagnostics::file::binary_room(*allowance);
 		}
 		void append(const std::vector<u8>& pixels, u32 width, u32 height, bool bgra, u32 buffer, u64 flip) noexcept;
 	};

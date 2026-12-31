@@ -7,6 +7,7 @@
 namespace pbd::player_plates
 {
 	std::optional<document> parse(std::string_view text)
+	try
 	{
 		using namespace set_channel;
 		auto parsed = json_parser(text, max_json_nodes, max_file_bytes, max_file_bytes).parse();
@@ -41,6 +42,10 @@ namespace pbd::player_plates
 		}
 		return out;
 	}
+	catch (...)
+	{
+		return {};
+	}
 
 	plan selected(const document& profiles, const std::array<std::uint32_t, 2>& rows)
 	{
@@ -50,7 +55,7 @@ namespace pbd::player_plates
 
 	std::array<std::string, 2> replay_names(const plan& value)
 	{
-		return {value.names[0].empty() ? "Player 1" : value.names[0], value.names[1].empty() ? "Player 2" : value.names[1]};
+		return {std::string(value.names[0].empty() ? "Player 1" : value.names[0]), std::string(value.names[1].empty() ? "Player 2" : value.names[1])};
 	}
 
 	std::uint32_t word(const plan& value)

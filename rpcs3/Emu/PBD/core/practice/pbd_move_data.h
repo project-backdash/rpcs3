@@ -37,8 +37,6 @@ namespace pbd::move_data
 	inline constexpr table requirements{moveset_field::requirements, moveset_field::requirement_bytes, 65536};
 	inline constexpr table extras{moveset_field::extras, 4, 4096};
 	inline constexpr table properties{moveset_field::properties, property_field::bytes, 65536};
-	inline constexpr table contact_groups{moveset_field::groups_catalog, moveset_field::group_bytes, 65536};
-	inline constexpr table contact_records{moveset_field::records_catalog, moveset_field::record_bytes, 8192};
 
 	// Whether `address` is a record of the table.
 	template <class Word>
@@ -104,6 +102,16 @@ namespace pbd::move_data
 	inline constexpr u16 requirement_end = 327;
 	// The extra word of a cancel whose target starts on its first frame.
 	inline constexpr u32 plain_entry = 0x80;
+	// The class an extra word gives the move it enters. The game commits a pair together: the holder's move with pair_holder
+	// and the partner's reaction with pair_held, which no cancel carries.
+	inline constexpr u32 entry_class = 0x3c00, pair_holder = 0x1800, pair_held = 0x1c00;
+	// Whether the cancel's extra word is the plain one.
+	template <class Word>
+	bool enters_plainly(u32 bank, u32 cancel, Word word)
+	{
+		const u32 extra = word(cancel + cancel_field::extra);
+		return contains(bank, extras, extra, word) && word(extra) == plain_entry;
+	}
 
 	// A target from first_alias on stands for whatever move the moveset gives that purpose, standing and crouching among
 	// them.
@@ -132,6 +140,14 @@ namespace pbd::move_data
 		const u32 begin = word(moveset + moves.header), count = word(moveset + moves.header + 4);
 		return target < count && fits(begin, count, moves.bytes, moves.limit) ? begin + target * moves.bytes : 0;
 	}
+	// The caller has located the running record in one of the two banks. If the selection register differs,
+	// require the actor's running bank and resolved target (including a floor alias) to identify that same record.
+	template <class Word, class Half>
+	bool committed_move(u32 actor, u32 bank, u32 move, u32 selected, Word word, Half half)
+	{
+		return selected == move || (word(actor + actor_field::move_moveset) == bank &&
+									   target_move(bank, half(actor + actor_field::move_target), word) == move);
+	}
 	// The stance a target returns the fighter to: standing or crouching, by its own alias or by another that stands for the
 	// same move, and 0 for any other move.
 	template <class Word>
@@ -142,6 +158,8 @@ namespace pbd::move_data
 		if (!is_alias(target))
 			return 0;
 		const u32 move = alias_move(moveset, target, word);
+		if (move >= moves.limit)
+			return 0;
 		for (const u32 stance : {standing, crouching})
 			if (move == alias_move(moveset, stance, word))
 				return stance;

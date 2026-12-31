@@ -88,22 +88,35 @@ namespace pbd::fight_money
 			if (change[i] && !writable(saves[i] + money_offset, 4))
 				return {status::refused};
 		}
+		std::array<std::array<u8, 4>, saves.size()> before{};
 		for (std::size_t i = 0; i < saves.size(); ++i)
-			if (change[i])
+		{
+			if (!change[i])
+				continue;
+			const auto address = saves[i] + money_offset;
+			std::array<u8, 4> after{};
+			const bool saved = read(address, std::span<u8>(before[i]));
+			if (saved && write(address, std::span<const u8>(limit_bytes)) &&
+				read(address, std::span<u8>(after)) && after == limit_bytes)
 			{
-				std::array<u8, 4> after{};
-				std::array<u8, 4> before{};
-				if (!read(saves[i] + money_offset, std::span<u8>(before)))
-					return {status::refused, out.profiles, out.writes};
-				if (!write(saves[i] + money_offset, std::span<const u8>(limit_bytes)) ||
-					!read(saves[i] + money_offset, std::span<u8>(after)) || after != limit_bytes)
-				{
-					// Part of the word may have been written.
-					write(saves[i] + money_offset, std::span<const u8>(before));
-					return {status::refused, out.profiles, out.writes};
-				}
 				++out.writes;
+				continue;
 			}
+			// The last word may be torn. Try every earlier write even if restoring one copy fails.
+			out.state = status::refused;
+			out.writes = 0;
+			for (std::size_t j = saved ? i + 1 : i; j > 0; --j)
+			{
+				const auto index = j - 1;
+				if (!change[index])
+					continue;
+				const auto target = saves[index] + money_offset;
+				write(target, std::span<const u8>(before[index]));
+				if (!read(target, std::span<u8>(after)) || after != before[index])
+					++out.writes;
+			}
+			break;
+		}
 		return out;
 	}
 

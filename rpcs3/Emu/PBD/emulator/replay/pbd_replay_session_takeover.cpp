@@ -3,6 +3,7 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/replay/pbd_takeover_restore_steps.h"
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 #include "Emu/PBD/emulator/session/pbd_json_words.h"
 
 #include <algorithm>
@@ -115,26 +116,30 @@ namespace
 
 	void write_takeover_anchor(auto& file, u32 index, const takeover_anchor& a, usz static_pages)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "takeover_anchor")
-		                      .integer("boundary", index)
-		                      .integer("match", a.match)
-		                      .integer("frame", a.frame)
-		                      .integer("segment", a.segment)
-		                      .integer("static_pages", static_pages)
-		                      .integer("static_bytes", a.checkpoint.pages.size())
-		                      .line();
-		file.write(text.data(), text.size());
+		file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "takeover_anchor")
+			        .integer("boundary", index)
+			        .integer("match", a.match)
+			        .integer("frame", a.frame)
+			        .integer("segment", a.segment)
+			        .integer("static_pages", static_pages)
+			        .integer("static_bytes", a.checkpoint.pages.size())
+			        .line();
+			});
 	}
 
 	void write_remember_fallback(auto& file, u32 index, const char* reason)
 	{
-		const auto text = pbd::json::object_writer{}
-		                      .string("type", "practice_remember_fallback")
-		                      .integer("boundary", index)
-		                      .string("reason", reason)
-		                      .line();
-		file.write(text.data(), text.size());
+		file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "practice_remember_fallback")
+			        .integer("boundary", index)
+			        .string("reason", reason)
+			        .line();
+			});
 	}
 
 	// The pages the tick armed and the remaps it saw, as journal lines; taking them empties both notes.
@@ -151,15 +156,17 @@ namespace
 
 	void write_takeover_bridge(auto& file, u32 to, u32 from, const update_sample& row, u32 next_index)
 	{
-		const auto bridge_text = pbd::json::object_writer{}
-		                             .string("type", "takeover_bridge")
-		                             .integer("to", to)
-		                             .integer("from", from)
-		                             .boolean("completed", row.completed)
-		                             .value("failure", nullable_quoted(row.failure))
-		                             .integer("next", next_index)
-		                             .line();
-		file.write(bridge_text.data(), bridge_text.size());
+		file.write_row([&]
+			{
+				return pbd::json::object_writer{}
+			        .string("type", "takeover_bridge")
+			        .integer("to", to)
+			        .integer("from", from)
+			        .boolean("completed", row.completed)
+			        .value("failure", nullable_quoted(row.failure))
+			        .integer("next", next_index)
+			        .line();
+			});
 	}
 } // namespace
 
@@ -212,7 +219,7 @@ bool pbd::session_runtime::replay_session::capture_anchor(takeover_anchor& a, u3
 	std::array<be_t<u32>, 2> scene{};
 	u32 counter = 0;
 	if (!pages_ok || !read_word(counter_address, counter) ||
-		!vm::try_access(pbd::supported_game::scene_address, scene.data(), sizeof(scene), false))
+		!pbd::guest_memory::read_array(pbd::supported_game::scene_address, scene))
 	{
 		playback.takeover.refusal = pbd::replay_takeover::refusal::anchor_read_failed;
 		return false;
@@ -238,7 +245,6 @@ bool pbd::session_runtime::replay_session::capture_anchor(takeover_anchor& a, u3
 	a.host = host;
 	if (playback.replay.controls || practice.enabled)
 		a.frame_state = pbd::practice::native::frame_save();
-	a.valid = true;
 	return true;
 }
 
@@ -255,7 +261,7 @@ bool pbd::session_runtime::replay_session::capture_takeover(u32 index)
 	if (engine.rows.practice_continuous)
 	{
 		engine.rows.practice_anchor = {true, engine.rows.tick_at(index), engine.rows.match_at(index), engine.rows.neutral_at(index),
-			engine.rows.start_executed_at(index), engine.rows.practice_produced};
+			engine.rows.start_executed_at(index), engine.rows.owner_totals};
 	}
 	g_pbd_takeover_anchor_live.store(true, std::memory_order_release);
 	write_takeover_anchor(playback.replay.control_file, index, a, engine.checkpoint.pages.addresses().size());
@@ -293,18 +299,55 @@ bool pbd::session_runtime::replay_session::restore_anchor(takeover_anchor& a, st
 	return takeover_restore_steps{*this, a, journals, action, next, from}.run();
 }
 
-void pbd::session_runtime::replay_session::capture_checkpoints(u32 index, tick_sample& tick)
+void pbd::session_runtime::replay_session::finish_takeover_capture(u32 index, tick_sample& tick, update_sample& row)
+{
+	auto& take = playback.takeover;
+	const bool saved = capture_takeover(index);
+	if (practice.enabled)
+	{
+		if (!saved)
+		{
+			write_remember_fallback(playback.replay.control_file, index, name(take.refusal));
+			practice.position_remembered();
+		}
+		return;
+	}
+	if (take.phase != pbd::replay_takeover::phase::controlling || take.start != index || !take.port)
+		return;
+	// The cursor sampled the recording. Commit the side and release its result gate only now, before injection.
+	if (saved && (take.null_input || !engine.direct_match.enabled()))
+		return;
+	if (saved && engine.direct_match.set_continuation(engine.generation, static_cast<pbd::replay_continuation>(take.port)))
+	{
+		tick.gate_hold = 0;
+		pbd::fn_hook::gate_hold.store(0, std::memory_order_release);
+		return;
+	}
+	if (!take.null_input)
+	{
+		const u32 side = take.port - 1;
+		row.raw[side] = take.recorded_word;
+		playback.replay.viewer_history[side].update(index, row.raw[side]);
+#ifdef PBD_DIAGNOSTIC_BUILD
+		auto& values = engine.diagnostic.replay.values;
+		if (playback.replay.session_replay && index < values.size())
+			values[index] = row.raw[0] | (u32{row.raw[1]} << 16);
+#endif
+	}
+	playback.replay.taken = take.capture_host.replay_taken;
+	playback.replay.control_port = take.capture_host.replay_control_port;
+	take.phase = pbd::replay_takeover::phase::watching;
+	take.port = take.start = take.start_frame = take.deadline = 0;
+	take.auto_start = false;
+	pbd_session_log.warning("Replay: no return point at boundary %u, continuing the recording.", index);
+}
+
+void pbd::session_runtime::replay_session::capture_checkpoints(u32 index, tick_sample& tick, update_sample& row)
 {
 	// Finish the requested takeover anchor at the same point as the production rollback checkpoint.
 	// Its since-anchor write journal is armed immediately below, before guest execution resumes.
 	if (playback.takeover.capture_pending && playback.takeover.capture_index == index)
-	{
-		if (!capture_takeover(index) && practice.enabled)
-		{
-			write_remember_fallback(playback.replay.control_file, index, name(playback.takeover.refusal));
-			practice.position_remembered();
-		}
-	}
+		finish_takeover_capture(index, tick, row);
 	// A replay rewind checkpoint asked for at this boundary (rewind_schedule); its journal is armed just below too.
 	if (playback.rewind.capture_pending && playback.rewind.capture_index == index)
 		rewind_capture(index);
@@ -312,7 +355,7 @@ void pbd::session_runtime::replay_session::capture_checkpoints(u32 index, tick_s
 		return;
 	const bool keep_armed = engine.session.in_match &&
 	                        (playback.takeover.fault_armed || tick.fight ||
-								playback.takeover.keyframe.valid || !playback.rewind.points.empty());
+								playback.takeover.keyframe.checkpoint.valid || !playback.rewind.points.empty());
 	if (!keep_armed)
 		rewind_clear();
 	const bool was_armed = engine.writes.armed();
@@ -324,12 +367,13 @@ void pbd::session_runtime::replay_session::capture_checkpoints(u32 index, tick_s
 	else if (was_armed)
 	{
 		playback.takeover.fault_armed = false;
-		playback.takeover.keyframe.valid = false;
+		playback.takeover.keyframe.checkpoint.valid = false;
 		g_pbd_takeover_anchor_live.store(false, std::memory_order_release);
 	}
-	const auto rows = take_protection_rows(engine.writes.boundary_notes());
-	if (!rows.empty())
-		playback.replay.control_file.write(rows.data(), rows.size());
+	playback.replay.control_file.write_row([&]
+		{
+			return take_protection_rows(engine.writes.boundary_notes());
+		});
 }
 
 void pbd::session_runtime::replay_session::complete_takeover_bridge(const update_sample& row)
@@ -368,7 +412,7 @@ void pbd::session_runtime::replay_session::complete_takeover_bridge(const update
 			playback.replay.control_port = 0;
 			playback.replay.taken = playback.takeover.bridge.taken;
 			playback.takeover.null_input = false;
-			playback.takeover.keyframe.valid = false;
+			playback.takeover.keyframe.checkpoint.valid = false;
 			// Rewind checkpoints still compare the lifecycle count, so it keeps counting while they exist.
 			g_pbd_takeover_anchor_live.store(!playback.rewind.points.empty(), std::memory_order_release);
 			break;

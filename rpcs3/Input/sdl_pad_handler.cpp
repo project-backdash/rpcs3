@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-28.
 #ifdef HAVE_SDL3
 
 #include "stdafx.h"
@@ -309,7 +310,7 @@ SDLDevice::sdl_info sdl_pad_handler::get_sdl_info(SDL_JoystickID id)
 		else
 		{
 			info.data_rate_gyro = SDL_GetGamepadSensorDataRate(info.gamepad, SDL_SENSOR_GYRO);
-			sdl_log.notice("Gyro sensor data rate of device %d = %.2f/s", id, info.data_rate_accel);
+			sdl_log.notice("Gyro sensor data rate of device %d = %.2f/s", id, info.data_rate_gyro);
 		}
 	}
 
@@ -519,6 +520,9 @@ PadHandlerBase::connection sdl_pad_handler::update_connection(const std::shared_
 			SDL_CloseGamepad(dev->sdl.gamepad);
 			dev->sdl.gamepad = nullptr;
 		}
+
+		// A disconnected pad cannot send the release for its last click.
+		dev->practice_touchpad.release();
 
 		// Try to reconnect every now and then.
 		const steady_clock::time_point now = steady_clock::now();

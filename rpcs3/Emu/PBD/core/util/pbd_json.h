@@ -128,10 +128,11 @@ namespace pbd::json
 		}
 		object_writer& string(std::string_view name, std::string_view text);
 		object_writer& null(std::string_view name);
-		// Text that is already JSON: a nested object, an array, null.
+		// Insert a complete JSON value verbatim. Use string() for unquoted text that needs escaping.
 		object_writer& value(std::string_view name, std::string_view json);
 		// Every field of another object, after the ones written so far, so records can share a group of fields.
 		object_writer& fields(const object_writer& other);
+		// Uses a decimal point in every locale. Nonfinite measurements are missing (null).
 		object_writer& fixed(std::string_view name, double value, int digits);
 		std::string text() const
 		{

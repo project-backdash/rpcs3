@@ -1,16 +1,17 @@
 #pragma once
 
-// Two PCs that play one hold of the throw break tests over a lossy link. The rule is the real one. The loop around it, which
-// predicts, corrects and confirms, is a model of the session's, so that a test can try many links and delays: a fault in the
-// session itself does not show here. throw_break_session_test.cpp plays a hold through the session.
+// Two PCs play one hold over a lossy link. The game, checkpoints and packet delivery are local to the
+// fixture. Each PC runs the session's input loop with a hold yielding to the other PC instead of sleeping.
 #include "throw_break_cases.h"
+#include "Emu/PBD/core/peer/pbd_peer_recovery.h"
+#include "Emu/PBD/core/peer/pbd_peer_inputs.h"
 
 namespace throw_fixture
 {
-	// Two PCs playing a hold over a lossy link, modelled on the peer boundary (pbd_peer_boundary_steps.h) with each received
-	// word counted once it arrives (PBD_PEER_USE_ARRIVED). Each PC owns one port, fixes its word D ticks ahead and sends the
-	// newest 16 fixed words every frame, also while it holds; when the other PC's report of what it confirmed has not moved
-	// for 15 frames and lies before that window, every other datagram carries the 16 words after it (append_outgoing_inputs).
+	namespace peer_inputs = pbd::peer_inputs;
+
+	// Each PC owns one port, fixes its word D ticks ahead and sends on every frame, even while held.
+	// The session's input windows choose the fixed words to send and when to fill a gap.
 	// It holds while its first unconfirmed row is max_prediction behind, or in lockstep until every earlier row is confirmed
 	// and this tick's word is in, with every possible word L past it; runs a missing word as the last one received,
 	// except in lockstep, which waits before execution; corrects from the first row that ran on a wrong word, from a ring
@@ -55,7 +56,7 @@ namespace throw_fixture
 	struct datagram
 	{
 		u32 arrives = 0;
-		s64 confirmed = -1; // the newest of the receiver's ticks the sender has confirmed
+		std::int32_t confirmed = -1; // the newest of the receiver's ticks the sender has confirmed
 		std::vector<std::pair<u32, u16>> words;
 	};
 
@@ -65,7 +66,7 @@ namespace throw_fixture
 		fighter now; // the state before tick `next`
 		std::array<std::optional<std::pair<u32, fighter>>, checkpoint_ring> checkpoints;
 		std::vector<std::array<port_record, 2>> rows;
-		std::vector<u16> ran; // the other port's word each row ran with
+		std::vector<std::array<u16, 2>> ran, published_words;
 		std::vector<u8> arrived;
 		std::vector<u16> received;
 		std::vector<u64> digests; // after each tick, as last run
@@ -74,9 +75,9 @@ namespace throw_fixture
 		std::vector<datagram> inbox;
 		span_cache spans;
 		u32 next = 0, scan_from = 0, confirmed_through = 0, published_through = 0;
-		s64 remote_confirmed = -1;
-		u32 remote_confirmed_at = 0;
-		bool resend_turn = false;
+		std::int32_t remote_confirmed = -1;
+		u64 remote_confirmed_us = 0;
+		pbd::peer_recovery::input_windows windows;
 		bool done = false;
 	};
 
@@ -113,6 +114,7 @@ namespace throw_fixture
 			p.now = start(c);
 			p.rows.resize(extent);
 			p.ran.resize(extent);
+			p.published_words.resize(extent);
 			p.arrived.resize(extent);
 			p.received.resize(extent);
 			p.digests.resize(extent);
@@ -136,12 +138,7 @@ namespace throw_fixture
 		};
 		const auto remote_for = [&](const peer_side& p, u32 t) -> u16
 		{
-			if (t < extent && !p.arrived[t] && peer_left(p, t))
-				return 0;
-			for (u32 k = std::min(t + 1, extent); k-- > 0;)
-				if (p.arrived[k])
-					return p.received[k];
-			return 0;
+			return peer_inputs::predict(std::min(t, extent - 1), [&](u32 at) { return usable(p, at); }, [&](u32 at) { return p.received[at]; });
 		};
 		const auto remote_use = [](const peer_side& p, u32 t) -> const lookahead_use&
 		{
@@ -154,10 +151,9 @@ namespace throw_fixture
 			row = {};
 			for (u32 port = 0; port < 2; ++port)
 				carry(row[port], t ? &p.rows[t - 1][port] : nullptr, t);
-			p.ran[t] = remote_for(p, t);
-			std::array<u16, 2> words{};
+			auto& words = p.ran[t];
 			words[p.role] = word(p.role, t);
-			words[1 - p.role] = p.ran[t];
+			words[1 - p.role] = remote_for(p, t);
 			// The own port's words are fixed through the boundary + D; the other port's are what has arrived, or the prediction,
 			// which a lockstep row never runs.
 			const auto held_at = [&](u16 port, u32 source) -> std::optional<u16>
@@ -185,18 +181,18 @@ namespace throw_fixture
 		const auto publish = [](peer_side& p, u32 through)
 		{
 			for (; p.published_through < through; ++p.published_through)
-				p.published[p.published_through] = p.digests[p.published_through];
+			{
+				const auto t = p.published_through;
+				p.published[t] = p.digests[t];
+				p.published_words[t] = p.ran[t];
+			}
 		};
 		// The boundary's scan: the first row from scan_from this PC cannot confirm, and the first that ran on a wrong word of
 		// the other PC (`end` when none).
 		const auto first_unconfirmed_row = [&](const peer_side& p, u32 end)
 		{
-			u32 unusable = p.scan_from;
-			while (unusable < end && usable(p, unusable))
-				++unusable;
-			if (!s.confirm_reads_ahead)
-				return unusable;
-			return first_unconfirmed(p.scan_from, unusable, [&](u32 t) -> const lookahead_use&
+			return peer_inputs::first_unconfirmed(p.scan_from, end, [&](u32 t) { return usable(p, t); }, s.confirm_reads_ahead,
+				[&](u32 t) -> const lookahead_use&
 				{
 					return remote_use(p, t);
 				},
@@ -211,16 +207,16 @@ namespace throw_fixture
 			{
 				return usable_ahead(p, t) ? std::optional<u16>{held_mask(p.received[t])} : std::nullopt;
 			};
-			for (u32 t = p.scan_from; t < end; ++t)
-			{
-				read_ahead = s.confirm_reads_ahead && known_misprediction(remote_use(p, t), received);
-				if (read_ahead || (usable(p, t) && p.ran[t] != p.received[t]))
-					return t;
-			}
-			return end;
+			return peer_inputs::first_mispredicted(p.scan_from, end, [&](u32 t)
+				{
+					read_ahead = s.confirm_reads_ahead && known_misprediction(remote_use(p, t), received);
+					return read_ahead;
+				},
+				[&](u32 t) { return usable(p, t) && p.ran[t][1 - p.role] != p.received[t]; });
 		};
 		const auto boundary = [&](peer_side& p, peer_side& other, u32 step)
 		{
+			const u64 now_us = 1 + u64{step} * 1'000'000 / 60;
 			for (auto at = p.inbox.begin(); at != p.inbox.end();)
 			{
 				if (at->arrives > step)
@@ -228,10 +224,10 @@ namespace throw_fixture
 					++at;
 					continue;
 				}
-				if (at->confirmed > p.remote_confirmed)
+				if (at->confirmed > p.remote_confirmed || !p.remote_confirmed_us)
 				{
 					p.remote_confirmed = at->confirmed;
-					p.remote_confirmed_at = step;
+					p.remote_confirmed_us = now_us;
 				}
 				for (const auto& [t, value] : at->words)
 				{
@@ -248,14 +244,9 @@ namespace throw_fixture
 			const u32 index = p.next;
 			datagram sent;
 			sent.arrives = step + s.link.latency + (s.link.jitter ? static_cast<u32>(next_random() % (s.link.jitter + 1)) : 0u);
-			sent.confirmed = static_cast<s64>(p.confirmed_through) - 1;
-			u32 last = std::min(index + s.delay, extent - 1), first = last >= 15 ? last - 15 : 0;
-			const s64 needed = p.remote_confirmed + 1;
-			if (step - p.remote_confirmed_at > 15 && needed < first && (p.resend_turn = !p.resend_turn))
-			{
-				first = static_cast<u32>(needed);
-				last = std::min(last, first + 15);
-			}
+			sent.confirmed = static_cast<std::int32_t>(p.confirmed_through) - 1;
+			const auto [first, last] = p.windows.choose(index, std::min(index + s.delay, extent - 1),
+				p.remote_confirmed, p.remote_confirmed_us, now_us);
 			for (u32 t = first; t <= last; ++t)
 				sent.words.push_back({t, word(p.role, t)});
 			const bool outage = p.role == 0 && step >= s.link.outage_from && step < s.link.outage_to;
@@ -268,9 +259,7 @@ namespace throw_fixture
 			if (index == ticks)
 			{
 				// The segment barrier: nothing before it can run again.
-				if (first_wrong_row(p, index, read_ahead) < index)
-					result.fault = "session_barrier_after_misprediction";
-				else if (u < index)
+				if (!peer_inputs::barrier(index, ticks, u, first_wrong_row(p, index, read_ahead), result.fault))
 					++result.holds;
 				else
 				{
@@ -281,22 +270,34 @@ namespace throw_fixture
 				}
 				return;
 			}
-			// Lockstep waits for every possible source before the battle update can open a window.
-			const bool ahead_in = !s.lockstep_waits_ahead || !index || lookahead_arrived(p.rows[index - 1][1 - p.role], index, s.delay, [&](u32 source)
-																		   {
-																			   return source >= extent || p.arrived[source];
-																		   });
-			if (index >= s.lockstep_from ? !(u >= index && usable(p, index) && ahead_in) : index - u >= s.max_prediction)
+			const auto ready = [&]
 			{
-				++result.holds;
+				return usable(p, index) && (!s.lockstep_waits_ahead || !index ||
+					lookahead_arrived(p.rows[index - 1][1 - p.role], index, s.delay, [&](u32 source)
+					{
+						return source >= extent || p.arrived[source];
+					}));
+			};
+			if (!peer_inputs::wait(index, index >= s.lockstep_from, s.max_prediction,
+					[&] { return std::optional{peer_inputs::sample{u}}; }, ready, [](u32) { return false; },
+					[&](bool) { ++result.holds; return true; }))
+				return;
+			std::optional<u32> correction;
+			const auto fault = peer_inputs::resolve(index, u, first_wrong_row(p, index, read_ahead), p.checkpoints.size(),
+				[&](u32 first_wrong) { correction = first_wrong; },
+				[&](u32 end) { p.scan_from = end; confirm(p, end); },
+				[&](u32 end) { publish(p, end); });
+			if (fault)
+			{
+				result.fault = fault;
 				return;
 			}
-			const u32 m = first_wrong_row(p, index, read_ahead);
-			if (m < index)
+			if (correction)
 			{
+				const u32 m = *correction;
 				const u32 depth = index - m;
 				const auto& saved = p.checkpoints[m % checkpoint_ring];
-				if (depth >= checkpoint_ring || depth > replay_slots || !saved || saved->first != m)
+				if (depth > replay_slots || !saved || saved->first != m)
 				{
 					result.fault = "peer_correction_beyond_ring";
 					return;
@@ -307,20 +308,13 @@ namespace throw_fixture
 					result.fault = "a correction runs a published row again";
 				if (m >= s.lockstep_from)
 					result.fault = "a correction runs a lockstep row again";
-				publish(p, std::min(m, u));
 				p.now = saved->second;
 				for (u32 t = m; t < index; ++t)
 					execute(p, t, index);
-				publish(p, std::min(m + 1, first_unconfirmed_row(p, index)));
+				publish(p, peer_inputs::corrected_end(m, first_unconfirmed_row(p, index)));
 				++result.corrections;
 				result.read_ahead_corrections += read_ahead;
 				result.deepest = std::max(result.deepest, depth);
-			}
-			else
-			{
-				p.scan_from = u;
-				confirm(p, u);
-				publish(p, u);
 			}
 			execute(p, index, index);
 			if (p.now.refusal)
@@ -342,6 +336,8 @@ namespace throw_fixture
 			for (const peer_side& p : pcs)
 				if (p.confirmed[t] != p.digests[t] || p.published[t] != p.digests[t])
 					result.fault = "a confirmed or published row ran again";
+				else if (p.published_words[t] != std::array<u16, 2>{word(0, t), word(1, t)})
+					result.fault = "a published input differs from the delayed pad word";
 			const lookahead_use &left = pcs[0].rows[t][c.port].use, &right = pcs[1].rows[t][c.port].use;
 			if (pcs[0].digests[t] != pcs[1].digests[t])
 				result.fault = "the PCs differ at a confirmed tick";
@@ -354,7 +350,7 @@ namespace throw_fixture
 			result.commits[role] = pcs[role].now.commits;
 		for (u32 t = 0; t < ticks; ++t)
 		{
-			result.words.push_back({word(0, t), word(1, t)});
+			result.words.push_back(pcs[0].published_words[t]);
 			result.digests.push_back(pcs[0].digests[t]);
 			result.rows.push_back(pcs[0].rows[t]);
 			if (s.policies)
@@ -396,7 +392,7 @@ namespace throw_fixture
 	}
 
 	// One hold played by two PCs at every D from 1 to 6, on every link, with the held fighter on either side: both PCs end
-	// on the same state at every tick and every escape lands on the tick it lands on offline. The thrower's moves land on
+	// on the same state at every tick and escapes match their offline or delayed reference. The thrower's moves land on
 	// the same ticks at every delay (its pad is read D ticks before the tick that runs it); the held player's pad is read on
 	// the ticks it is offline. Returns the corrections the read-ahead words caused.
 	struct pair_case
@@ -406,6 +402,7 @@ namespace throw_fixture
 		std::vector<u16> thrower_words; // by executed tick
 		std::vector<u16> held_words;    // by boundary, the same as executed offline
 		u32 ticks = 0, lockstep_from = 0;
+		bool delayed = false, shared = false;
 	};
 
 	// A LAN, a link that loses and reorders, a late and lossy one, and one whose datagrams from port 0's PC stop for 40 frames.
@@ -419,12 +416,13 @@ namespace throw_fixture
 			scenario c = base_of(*p.w, p.ticks);
 			c.grab = ~0u;
 			c.thrower = p.thrower;
+			c.shared = p.shared;
 			c.hooks = hook::rule;
 			c.port = side;
 			c.actor = side ? side_1 : side_0;
-			const auto expected = offline_commits(c, p.held_words, p.thrower_words);
+			const auto offline = offline_commits(c, p.held_words, p.thrower_words);
 			if (offline_out)
-				*offline_out = expected;
+				*offline_out = offline;
 			for (u32 delay = 1; delay <= 6; ++delay)
 				for (u32 link = 0; link < links.size(); ++link)
 				{
@@ -442,7 +440,11 @@ namespace throw_fixture
 					const pair_result r = play_pair(s);
 					const std::string where = " (side " + std::to_string(side) + ", D " + std::to_string(delay) + ", link " + std::to_string(link) + ")";
 					check(!r.fault, (r.fault ? r.fault : "") + where);
-					check(r.commits[0] == expected && r.commits[1] == expected, "both PCs land every move on its offline tick" + where);
+					auto samples = p.held_words;
+					if (p.delayed)
+						samples.insert(samples.begin(), delay, 0);
+					const auto expected = p.delayed ? offline_commits(c, samples, p.thrower_words) : offline;
+					check(r.commits[0] == expected && r.commits[1] == expected, "both PCs agree with the reference" + where);
 					read_ahead += r.read_ahead_corrections;
 				}
 		}

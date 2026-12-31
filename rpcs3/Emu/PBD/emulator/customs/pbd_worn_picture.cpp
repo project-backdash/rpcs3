@@ -69,8 +69,7 @@ namespace pbd::custom_photo
 				};
 				if (!look.slot)
 					return root / ("costume-" + numbered(look.value[0]));
-				const auto* row = custom_look::catalogue_row(look.value[0]);
-				return root / (std::string(custom_files::character_ids[row->fighter]) + "-" + numbered(look.slot));
+				return root / (std::string(custom_files::fighter_of(look.value[0]).id) + "-" + numbered(look.slot));
 			}
 
 			// Hands the picture to the writer once the renderer has delivered it.
@@ -119,8 +118,8 @@ namespace pbd::custom_photo
 			{
 				be_t<u16> worn_row{};
 				std::array<u8, custom_look::blocks_size> blocks{};
-				if (!vm::try_access(game_address::actor(fighter) + actor_field::row, &worn_row, sizeof(worn_row), false) ||
-					!vm::try_access(custom_look::record_address(fighter), blocks.data(), blocks.size(), false))
+				if (!pbd::guest_memory::access(game_address::actor(fighter) + actor_field::row, &worn_row, sizeof(worn_row), false) ||
+					!pbd::guest_memory::access(custom_look::record_address(fighter), blocks.data(), blocks.size(), false))
 					return {};
 				const u32 row = u16{worn_row};
 				const auto* entry = custom_look::catalogue_row(row);
@@ -142,9 +141,17 @@ namespace pbd::custom_photo
 			state.pose.finish();
 			return;
 		}
-		if (!practice::native::boundary_readable(ppu) || !hidden_selection::pinned_binary())
+		if (!practice::native::boundary_readable(ppu))
 			return;
-		const moment now{guest_memory::word(supported_game::game_mode_address), guest_memory::word(supported_game::scene_address),
+		const auto mode = guest_memory::word(supported_game::game_mode_address);
+		if (mode != supported_game::practice_mode)
+		{
+			state.pose.finish();
+			state.looks.give_back(pending);
+			state.was_visible = false;
+			return;
+		}
+		const moment now{mode, guest_memory::word(supported_game::scene_address),
 			guest_memory::word(game_address::pending_phase)};
 		const bool visible = output_gain::output().visible();
 		const bool neutral = state.pose.observe(now.mode, now.scene, now.phase, visible);
@@ -155,11 +162,16 @@ namespace pbd::custom_photo
 		state.last = now;
 		// Pictures are taken only in local Practice: an online opening varies with the peer and the stage, so online
 		// games show the saved pictures but never take one. A hidden game keeps its opening in mind and asks for no frame.
-		if (now.mode != supported_game::practice_mode || !visible)
-			state.looks.give_back(pending);
-		else if (!neutral)
+		if (!state.looks.ready(mode, neutral, hidden_selection::pinned_binary))
 		{
-			if (!state.looks.capturing().empty())
+			if (neutral && (!state.looks.waiting().empty() || !state.looks.capturing().empty()))
+			{
+				state.pose.finish();
+				state.was_visible = false;
+			}
+			if (state.looks.capturing().empty())
+				return;
+			if (visible && !neutral)
 				pbd_customize_log.notice("First-use picture opening ended before capture; retry on another load.");
 			state.looks.give_back(pending);
 		}

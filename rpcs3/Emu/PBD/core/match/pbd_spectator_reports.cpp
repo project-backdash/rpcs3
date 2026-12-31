@@ -11,15 +11,16 @@ namespace pbd::spectator
 	{
 		// A file's size, and the last number a session gives a report and a press.
 		constexpr std::size_t maximum_bytes = 4096;
-		constexpr u32 maximum_reports = 131072, maximum_presses = 65536;
-		// A report the launcher's folder refuses for a moment is kept and written later; the watch plays on meanwhile. As
-		// long as the watch waits for input that does not come.
-		constexpr std::chrono::seconds report_patience{60};
+		constexpr u32 maximum_presses = 65536;
 	} // namespace
 
 	report_writer::report_writer(const std::filesystem::path& directory, const manifest& identity, bool background)
 		: m_binding(hex(identity.binding)), m_generation(std::to_string(identity.generation)),
-		  m_reports({directory, "spectator-native"}, background, report_patience), m_presses({directory, "spectator-pad"})
+		  m_reports(open_reports(directory, background, [](const numbered_files::series& files)
+			  {
+				  return numbered_files::outgoing_series(files, true, report_patience);
+			  })),
+		  m_presses({directory, "spectator-pad"})
 	{
 	}
 

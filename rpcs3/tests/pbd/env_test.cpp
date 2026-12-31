@@ -1,4 +1,6 @@
 #include "pbd_test.h"
+#include "test_switches.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/util/pbd_env.h"
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
@@ -22,6 +24,17 @@ namespace
 			setenv(name, value, 1);
 		else
 			unsetenv(name);
+#endif
+	}
+
+	// Whether the host has the variable, asked without the code under test.
+	bool in_host(const char* name)
+	{
+#ifdef _WIN32
+		std::size_t size = 0;
+		return getenv_s(&size, nullptr, 0, name) == 0 && size != 0;
+#else
+		return std::getenv(name) != nullptr;
 #endif
 	}
 
@@ -66,14 +79,77 @@ PBD_TEST(PbdEnv, ASwitchReadsBackUntilItIsUnset)
 
 PBD_TEST(PbdEnv, ANameTooLongOrEmptyReadsAsUnset)
 {
-	const std::string name = "PBD_" + std::string(100, 'X');
-	check(!pbd::env::find(name), "A name longer than the lookup buffer reads as unset");
+	const std::string name = "PBD_" + std::string(pbd::env::detail::key_capacity - 4, 'X');
+	const auto fits = name.substr(0, name.size() - 1);
+	const auto reads = [](const std::string& key)
+	{
+		put(key.c_str(), "set");
+		const bool present = in_host(key.c_str());
+		const bool found = equals(pbd::env::find(key), "set");
+		put(key.c_str(), nullptr);
+		check(present, "the host must have the switch");
+		return found;
+	};
+	check(reads(fits) && !reads(name), "only the name that fits with its terminator reads back");
 	check(!pbd::env::find({}), "An empty name reads as unset");
+}
+
+PBD_TEST(PbdEnv, AConcurrentAnswerForTheSameSnapshotIsKept)
+{
+	static pbd::configuration::decoded_switch<int> cache;
+	pbd::configuration::capture();
+	const auto& value = cache.get([&](const auto&)
+		{
+			// Publish a competing answer between the outer read and its compare and exchange.
+			cache.get([](const auto&)
+				{
+					return 1;
+				});
+			return 2;
+		});
+	check(value == 1);
+}
+
+PBD_TEST(PbdEnv, RepeatedHeldBootsReuseSnapshotsAndBorrowedAnswers)
+{
+	using namespace pbd::configuration;
+	pbd::test::test_switches restore{{"PBD_GAME_HOST", "first"}};
+	// Restore boot() as well as the process environment when the test leaves.
+	struct restore_boot
+	{
+		const environment* saved;
+		~restore_boot()
+		{
+			detail::published.boot.store(saved, std::memory_order_release);
+		}
+	} restore_boot_state{detail::published.boot.load(std::memory_order_acquire)};
+	static decoded_switch<std::string> cached;
+	auto name = [](const environment& e)
+	{
+		return std::string(e.find("PBD_GAME_HOST"));
+	};
+	const auto* first = &capture_boot();
+	const auto* first_answer = &cached.get(name);
+	check(pbd::env::set_utf8("PBD_GAME_HOST", "second"));
+	const auto* second = &current();
+	const auto* second_answer = &cached.get(name);
+	check(first != second && first_answer != second_answer && &boot() == first);
+	for (unsigned i = 0; i < 256; ++i)
+	{
+		const bool a = i % 2 == 0;
+		check(pbd::env::set_utf8("PBD_GAME_HOST", a ? "first" : "second"));
+		check(&capture_boot() == (a ? first : second) && &capture() == &boot());
+		check(&cached.get(name) == (a ? first_answer : second_answer));
+	}
+	check(*first_answer == "first" && *second_answer == "second" && equals(first->find("PBD_GAME_HOST"), "first"));
 }
 
 PBD_TEST(PbdEnv, SeveralValuesArePublishedTogether)
 {
+	pbd::test::test_switches restore{{"PBD_GAME_HOST", std::nullopt}, {"PBD_QUIET_WINDOW", std::nullopt}};
 	check(pbd::env::set_utf8({{"PBD_GAME_HOST", "one"}, {"PBD_QUIET_WINDOW", "two"}}));
+	check(!pbd::env::set_utf8({{"PBD_GAME_HOST", "changed"}, {"Z_INVALID", "bad"}}));
+	check(pbd::env::read_utf8("PBD_GAME_HOST") == "one");
 	const auto& before = pbd::configuration::current();
 	check(equals(before.find("PBD_GAME_HOST"), "one") && equals(before.find("PBD_QUIET_WINDOW"), "two"));
 	// An empty value removes a switch. The reader of the snapshot before keeps its values.
@@ -182,3 +258,49 @@ PBD_TEST(PbdEnv, ASnapshotKeepsTheTextOfItsMoment)
 	check(pbd::env::is(pbd::env::find_native("PBD_ENV_TEST_NATIVE_TEXT"), "after"));
 	check(pbd::env::set_utf8("PBD_ENV_TEST_NATIVE_TEXT", ""));
 }
+
+PBD_TEST(PbdEnv, PartialSetupRestoresEarlierSwitchesEvenAfterACaptureFailure)
+{
+	using pbd::test::test_switches;
+	const test_switches baseline{{"PBD_GAME_HOST", "old"}, {"PBD_QUIET_WINDOW", "old"}};
+	for (const bool after_store : {false, true})
+	{
+		static bool fail_after;
+		fail_after = after_store;
+		bool failed = false;
+		try
+		{
+			test_switches changed({{"PBD_GAME_HOST", "new"}, {"PBD_QUIET_WINDOW", "new"}},
+				[](const char* name, const test_switches::value& text)
+				{
+					const bool second = std::string_view(name) == "PBD_QUIET_WINDOW";
+					if (second && !fail_after && text == "new")
+						throw std::bad_alloc{};
+					put(name, text->c_str());
+					if (second)
+						throw std::bad_alloc{};
+					pbd::configuration::capture();
+					return true;
+				});
+		}
+		catch (const std::bad_alloc&)
+		{
+			failed = true;
+		}
+		check(failed && pbd::env::read_utf8("PBD_GAME_HOST") == "old" && pbd::env::read_utf8("PBD_QUIET_WINDOW") == "old");
+		check(equals(pbd::configuration::current().find("PBD_QUIET_WINDOW"), "old"));
+	}
+}
+
+#ifdef _WIN32
+PBD_TEST(PbdEnv, AFailedWideSnapshotReportsFailure)
+{
+	const pbd::test::test_switches baseline{{"PBD_GAME_HOST", "before"}};
+	bool published = false;
+	{
+		const pbd::test::failing_allocations fail;
+		published = pbd::env::set_wide("PBD_GAME_HOST", L"after");
+	}
+	check(!published && equals(pbd::configuration::current().find("PBD_GAME_HOST"), "before"));
+}
+#endif

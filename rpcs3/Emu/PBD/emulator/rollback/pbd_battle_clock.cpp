@@ -2,7 +2,7 @@
 
 #include "Emu/PBD/core/game/pbd_game_addresses.h"
 #include "Emu/PBD/emulator/rollback/pbd_session_hooks.h"
-#include "Emu/Memory/vm.h"
+#include "Emu/PBD/emulator/game/pbd_guest_memory.h"
 
 namespace pbd::session_runtime
 {
@@ -65,7 +65,7 @@ namespace pbd::session_runtime
 	bool battle_clock_state::write_frame_start(u64 index) noexcept
 	{
 		be_t<u64> word = time_at(index);
-		m_frame_start_written = vm::try_access(pbd::game_address::frame_start_time, &word, sizeof(word), true);
+		m_frame_start_written = pbd::guest_memory::access(pbd::game_address::frame_start_time, &word, sizeof(word), true);
 		return m_frame_start_written;
 	}
 } // namespace pbd::session_runtime

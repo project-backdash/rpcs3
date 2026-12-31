@@ -207,6 +207,7 @@ PBD_TEST(PbdCustomLook, PracticeStartCarriesAnOptionalLook)
 	{
 		const auto invalid = parse(head + R"(,"custom":)" + custom + "}");
 		check(invalid.value && invalid.value->custom && *invalid.value->custom == look{77}, custom);
+		check(!parse(head + R"(,"portrait":true,"custom":)" + custom + "}").value);
 	}
 }
 

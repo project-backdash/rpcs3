@@ -211,6 +211,8 @@ namespace pbd::practice_store
 				m_kept[character] = {it->value.content, true};
 				m_saved[{character, it->position}] = std::move(it->value);
 			}
+			else
+				m_failed[character] = true;
 			out.push_back({character, it->position, saved});
 			it = m_pending.erase(it);
 		}

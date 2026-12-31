@@ -3,7 +3,8 @@
 #include "Emu/PBD/core/match/pbd_stage_names.h"
 #include "Emu/PBD/core/match/pbd_stage_rule.h"
 
-#include <vector>
+#include <algorithm>
+#include <array>
 
 namespace pbd::versus
 {
@@ -110,10 +111,16 @@ namespace pbd::versus
 
 	u32 draw_stage(u32 random, std::optional<u32> avoid)
 	{
-		std::vector<u32> stages;
-		for (const auto& [id, name] : pbd::stage_names::names)
+		constexpr auto& roster = pbd::stage_names::names;
+		static_assert(std::count_if(roster.begin(), roster.end(), [](const auto& stage)
+						  {
+							  return pbd::stage_rule::loadable(stage.first);
+						  }) >= 2);
+		std::array<u32, roster.size()> stages;
+		std::size_t used = 0;
+		for (const auto& [id, name] : roster)
 			if (pbd::stage_rule::loadable(id) && (!avoid || id != *avoid))
-				stages.push_back(id);
-		return stages[random % stages.size()];
+				stages[used++] = id;
+		return stages[random % used];
 	}
 } // namespace pbd::versus

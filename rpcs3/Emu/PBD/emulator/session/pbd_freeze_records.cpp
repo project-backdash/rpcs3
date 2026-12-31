@@ -101,7 +101,7 @@ namespace pbd::freeze_probe
 					row.registers.state_flags = static_cast<u32>(thread.state.load());
 					row.snapshot = thread.pbd_freeze_snapshot;
 					row.snapshot->take(); // Discard a response to an earlier timed-out census.
-					row.requested = row.snapshot->request();
+					row.requested = request_registers(id, *row.snapshot);
 					if (row.requested)
 						thread.add_remove_flags(cpu_flag::pending, {});
 					row.joiner = static_cast<u32>(thread.joiner.load());

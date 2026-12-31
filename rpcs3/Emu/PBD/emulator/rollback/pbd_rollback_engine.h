@@ -11,15 +11,19 @@
 #include "Emu/PBD/core/session/pbd_environment_snapshot.h"
 #include "Emu/PBD/core/session/pbd_match_summary.h"
 #include "Emu/PBD/core/session/pbd_session_policy.h"
+#include "Emu/PBD/core/session/pbd_session_start.h"
+#include "Emu/PBD/core/session/pbd_session_trace.h"
 #include "Emu/PBD/core/session/pbd_stop_request.h"
 #include "Emu/PBD/core/util/pbd_host.h"
 #include "Emu/PBD/core/util/pbd_host_timing.h"
 #include "Emu/PBD/emulator/display/pbd_game_overlay_state.h"
 #include "Emu/PBD/emulator/rollback/pbd_battle_clock.h"
 #include "Emu/PBD/emulator/rollback/pbd_callback_presence.h"
-#include "Emu/PBD/emulator/rollback/pbd_checkpoint_ring.h"
+#include "Emu/PBD/emulator/rollback/pbd_checkpoint_capture.h"
+#include "Emu/PBD/emulator/rollback/pbd_checkpoint_memory.h"
+#include "Emu/PBD/emulator/rollback/pbd_checkpoint_restore.h"
 #include "Emu/PBD/emulator/rollback/pbd_correction_state.h"
-#include "Emu/PBD/emulator/rollback/pbd_diagnostic_session.h"
+#include "Emu/PBD/emulator/diagnostics/pbd_diagnostic_session.h"
 #include "Emu/PBD/emulator/rollback/pbd_rollback_session.h"
 #include "Emu/PBD/emulator/session/pbd_session_samples.h"
 #include "Emu/PBD/emulator/rollback/pbd_tick_history.h"
@@ -34,17 +38,43 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace pbd::session_runtime
 {
+	struct peer_state;
+
+	// The static-page checkpoints, the tick trace and its probe.
+	struct checkpoint_state
+	{
+		// Tick boundary records live in their own file.
+		bool tick = false;
+		pbd::diagnostic_output tick_file;
+		checkpoint_pages pages; // None when the run keeps no checkpoints.
+		std::filesystem::path capture_directory;
+		checkpoint_memory_writer memory;
+		u32 exclusion_file_ranges = 0;
+		bool unreadable_named = false; // The log has named the pages a capture could not read.
+		// Checkpoint ring: one entry per boundary, slot index % ring.size(). A restore to m writes each page back once, from
+		// the earliest of the entries m..T-1 that kept a copy (undo_restore::plan).
+		std::vector<ring_entry> ring;
+	};
+
 	struct rollback_engine
 	{
 		// The switches as this boot began.
 		const pbd::configuration::environment& configuration;
 		const pbd::session_policy::description launch;
+
+		// Raw traces do not feed the game. A finite verification run still requires its output.
+		bool optional_trace() const noexcept
+		{
+			const auto& mode = configuration.launch();
+			return launch.direct() || mode.spectator || mode.replay_game;
+		}
 		// The renderer's catch-up pacing, taken when the session is configured.
 		pbd::replay_pacing::channel& pacing;
 		rollback_engine(pbd::replay_pacing::channel& renderer_pacing, const pbd::configuration::environment& settings)
@@ -60,13 +90,35 @@ namespace pbd::session_runtime
 		tick_rows rows;
 		std::atomic<u32> written_through{0}; // The record writer is done with the rows below it.
 		std::unique_ptr<pbd::session_runtime::trace_buffer> trace;
+		bool trace_missing = false;
+
+		// A rolling session never lends history to the writer, even if there is no space for copies.
+		void prepare_trace(bool quiet_spectator = false) noexcept
+		{
+			if (quiet_spectator)
+				rows.quiet_spectator = true;
+			else if (!trace && !trace_missing)
+			{
+				trace.reset(new (std::nothrow) trace_buffer);
+				trace_missing = !trace;
+			}
+		}
+		bool detached_trace() const noexcept
+		{
+			return trace || trace_missing || rows.quiet_watch();
+		}
+
 		callback_presence callback;
 		pbd::diagnostic_slot<pbd::session_runtime::boundary_diagnostic> boundary_slot; // The newest boundary, for the freeze probe.
 		u64 diagnostic_sequence = 0;
 		pbd::match_summary::counter match_summary;
+		pbd::session_trace::buffer<std::string, 64> pending_summaries;
 		pbd::match_summary::append_file match_summary_file;
+		void drain_match_summaries(const peer_state* ending = nullptr) noexcept;
 		std::atomic<u32> reason{collecting};
 		std::atomic<const char*> guard_failure{nullptr}; // Static guard name, published before the reason.
+		// Local diagnostics for checks that must retain the launcher's general guard_failed classification.
+		std::atomic<const char*> guard_detail{nullptr};
 		// The main thread owns these until the run has ended and that thread has left the callback.
 		bool update_active = false;
 		u32 stage = 0;
@@ -108,6 +160,20 @@ namespace pbd::session_runtime
 		// What this game's first frames must show: the arcade start, unless the launch names another or a session reads its own.
 		initial_state_expectations start;
 		battle_clock_state battle_clock;
+
+		// The skipped coordinates never ran here. Compare counters with the last real tick
+		// and advance guest time by just one frame, on both the player and the watching PC.
+		void align_boundary(u32 target)
+		{
+			if (target <= next_index)
+				return;
+			if (next_index)
+				rows.claim_tick(target - 1) = rows.tick_at(next_index - 1);
+			battle_clock.renumber(next_index, target);
+			carried.consumer_offset = pbd::session_start::counter_offset(static_cast<u32>(carried.consumer_offset), 0, target - next_index);
+			next_index = target;
+		}
+
 		write_capture writes;                                              // The pages that each tick writes.
 		pbd::host_timing::state host_timing{.enabled = pbd::host::wine()}; // host_timing rows, under Wine only
 		session_state session;
@@ -118,6 +184,16 @@ namespace pbd::session_runtime
 #ifdef PBD_DIAGNOSTIC_BUILD
 		pbd::session_runtime::diagnostic_state diagnostic;
 #endif
+		checkpoint_restore_target restore_target() noexcept
+		{
+			checkpoint_restore_target target{checkpoint.memory, checkpoint.pages.addresses(), pacing.restores_started, static_cast<bool>(correction.file)};
+#ifdef PBD_DIAGNOSTIC_BUILD
+			if (diagnostic.restore_suspend)
+				target.suspend = diagnostic_hooks::restore_suspended;
+#endif
+			return target;
+		}
+
 		// Nanoseconds since origin on the session clock.
 		u64 now_ns() const noexcept
 		{

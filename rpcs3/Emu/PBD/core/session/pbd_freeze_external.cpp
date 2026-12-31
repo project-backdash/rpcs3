@@ -27,6 +27,23 @@ namespace pbd::freeze_probe
 		}
 	} // namespace
 
+	outside_ppu read_ppu_snapshot(const ppu_snapshot& snapshot)
+	{
+		outside_ppu out;
+		out.available = true;
+		out.state_flags = snapshot.state_flags;
+		out.pc = snapshot.pc;
+		out.lr = snapshot.lr;
+		out.gpr = snapshot.gpr;
+		out.call_args = snapshot.call_args;
+		out.in_function = snapshot.current_function != nullptr;
+		if (snapshot.current_function)
+			out.current_function = snapshot.current_function;
+		if (snapshot.last_function)
+			out.last_function = snapshot.last_function;
+		return out;
+	}
+
 	std::string outside_thread_text(std::uint32_t id, bool main, const outside_ppu& p,
 		const char* kind, std::uint32_t object, std::uint32_t owner)
 	{

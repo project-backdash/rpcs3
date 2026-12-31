@@ -7,7 +7,6 @@
 #include "Emu/PBD/core/practice/pbd_practice_limits.h"
 #include "Emu/PBD/core/game/pbd_supported_game.h"
 #include "Emu/PBD/core/util/pbd_env.h"
-#include "Emu/PBD/core/practice/pbd_practice_reference.h"
 
 #include <algorithm>
 #include <array>
@@ -91,6 +90,12 @@ namespace pbd::practice
 		after_contact kind = after_contact::none;
 		std::uint32_t slot = 0;                                                                            // the Dummy Action slot (0..7) when kind is action
 		pbd::practice::movement::reaction_input input = pbd::practice::movement::reaction_input::backdash; // when kind is movement
+		void slot_emptied(std::uint32_t at) noexcept
+		{
+			if (kind == after_contact::action && slot == at)
+				*this = {};
+		}
+
 		friend constexpr bool operator==(const contact_reaction&, const contact_reaction&) = default;
 	};
 	// The reaction an option of the main list stands for. Recording's slot comes from its own list (slot 0 here).
@@ -269,13 +274,18 @@ namespace pbd::practice
 		// The latest contact's hit level ("High", "Mid", "Low", "Special Mid", "Special Low", "Unblockable", "Throw"; empty
 		// when not read): pbd::practice::frames::hit_level_text, a static string.
 		std::string_view hit_level;
-		pbd::practice::reference::result calculated;
 		contact outcome = contact::unknown;
 		// The Frame Advantage text from both fighters' readiness, with the taken branch highlighted; empty when only a
 		// plain value is known.
 		std::string advantage_text;
 		std::size_t advantage_marked_at = 0, advantage_marked_size = 0;
 	};
+
+	// The life bars store 16.16 values. Each damaging update rounds up independently.
+	constexpr std::uint32_t damage_dealt(std::uint32_t before, std::uint32_t after) noexcept
+	{
+		return before > after ? 1 + ((before - after - 1) >> 16) : 0;
+	}
 
 	// One fighter's latest combo: hits and damage until the defender is back at rest, or a gap of combo_gap_frames
 	// without a reading, capped at combo_cap_frames.
@@ -284,24 +294,45 @@ namespace pbd::practice
 	{
 		bool active = false;
 		std::uint32_t hits = 0, damage = 0, since_hit = 0;
+		// Holds the totals after a ground hit, until the defender rests: more ground hits leave them as they are.
+		bool floored = false;
 
-		// One advancing frame: the damage the attacker dealt on it (0: none) and the defender's rest reading.
-		void frame(std::uint32_t dealt, std::optional<bool> defender_rest) noexcept
+		// One advancing frame: the damage the attacker dealt on it (0: none), the defender's rest reading, and whether the
+		// defender had a way out before this contact. An actual block ends the run even without damage.
+		void frame(std::uint32_t dealt, std::optional<bool> defender_rest, bool split = false) noexcept
 		{
+			if (split)
+				active = floored = false;
 			if (dealt)
 			{
 				if (!active)
-					*this = {true, 0, 0, 0};
+					*this = {true};
 				++hits;
 				damage += dealt;
 				since_hit = 0;
 				return;
 			}
-			if (!active)
+			if (!active && !floored)
 				return;
 			++since_hit;
 			if (since_hit > combo_cap_frames || (defender_rest ? *defender_rest && since_hit >= combo_rest_frames : since_hit > combo_gap_frames))
-				active = false;
+				active = floored = false;
+		}
+		// A hit on a fighter lying on the floor ends the combo and is no part of it. With no combo before it there is
+		// nothing to show.
+		void ground() noexcept
+		{
+			if (!active && !floored)
+				hits = damage = 0;
+			active = false;
+			floored = true;
+			since_hit = 0;
+		}
+		// Life the wall takes belongs to the hit that sent the defender there. It adds damage without another hit.
+		void wall(std::uint32_t dealt) noexcept
+		{
+			if (active)
+				damage += dealt;
 		}
 		void reset() noexcept
 		{

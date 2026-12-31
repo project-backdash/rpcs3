@@ -95,6 +95,7 @@ PBD_TEST(PbdMatchRecording, ScenesAndPendingStatesNameThePhase)
 
 PBD_TEST(PbdMatchRecording, AMissingLoadPhaseOrRoundIsRefused)
 {
+	// The recording started late, lost the VS phase or reached the fight without seeing its round start.
 	lifecycle capture;
 	check(capture.begin(1, 0, 0, 3, false).refused == refusal::clean_load_missing);
 	capture.begin(1, 0, 0, 3, true);
@@ -108,6 +109,7 @@ PBD_TEST(PbdMatchRecording, AMissingLoadPhaseOrRoundIsRefused)
 
 PBD_TEST(PbdMatchRecording, AnUnknownPhaseIsRefused)
 {
+	// No supported game phase produces this value. A corrupt sample must not stand in for a round.
 	lifecycle capture;
 	capture.begin(1, 0, 0, 1, true);
 	check(at(capture, 0, static_cast<phase>(255)).refused == refusal::phase_unverified);
@@ -199,5 +201,19 @@ PBD_TEST(PbdMatchRecording, TheConfirmedRoundsDecideAMatchWhoseEndCannotBeReadAn
 			check(!capture.complete() && end.refused == (variant == 2    ? refusal::outcome_invalid :
 															variant == 3 ? refusal::score_invalid :
 																		   refusal::result_unverified));
+	}
+}
+
+PBD_TEST(PbdMatchRecording, AnUnreadWinnerCannotHideAContradictoryScore)
+{
+	for (const bool agrees : {false, true})
+	{
+		lifecycle capture;
+		play_to_fight(capture);
+		at(capture, 4, phase::round_result, 1, 0, true);
+		observation exit{5, phase::match_end, true, false, true, agrees ? 1u : 0u, agrees ? 0u : 1u};
+		exit.missing_winner();
+		check(capture.observe(exit).refused == (agrees ? refusal::none : refusal::score_invalid));
+		check(capture.complete() == agrees);
 	}
 }

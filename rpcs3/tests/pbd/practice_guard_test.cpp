@@ -175,3 +175,17 @@ PBD_TEST(PbdPracticeGuard, TheHostGeneratorGivesBothChoices)
 	}
 	check(guarded > 400 && guarded < 600 && counters > 400 && counters < 600, "about half of each, from the host's own generator");
 }
+
+PBD_TEST(PbdPracticeGuard, OnlyTheQuietPartOfAfterFirstHitNeedsTheFloor)
+{
+	guard_state state;
+	words draw{{on}};
+	for (const auto option : {guard::game, guard::random, guard::after_first_hit})
+	{
+		state.choose(option);
+		check(!state.needs_neutral(quiet));
+		state.frame(hit, draw);
+		check(!state.needs_neutral(hit) && !state.needs_neutral(blocked));
+		check(state.needs_neutral(quiet) == (option == guard::after_first_hit));
+	}
+}

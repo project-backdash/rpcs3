@@ -9,9 +9,10 @@ finds the code that reads it.
 
 ## Player switches
 
-The route is where the launcher, Setup or a replay tool sets the switch. "Every game" means the shared launch settings.
+The middle column gives examples of where a switch applies. Shared launch settings appear as “Every game”.
+A mode can use native defaults or inherit settings from a ready game.
 
-| Name | Route | Meaning |
+| Name | Use | Meaning |
 |---|---|---|
 | `PBD_AUDIO_ICON_PATH` | Every game | Icon for the Windows audio session. |
 | `PBD_BATTLE_CLOCK` | Online, Practice, Spectate, Replay | Game-clock policy; 2 is the battle clock. |
@@ -25,7 +26,7 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_CUSTOM_PICTURES` | Every game | Index of local costume pictures. |
 | `PBD_CUSTOMIZE_REQUEST` | Customize | Customize request file. |
 | `PBD_DISPLAY_SHAPE` | Every game, Setup | `4:3` shows a 4:3 picture with the same game logic. Unset or `16:9` is the game's own picture. |
-| `PBD_DISPLAY_VIEW` | Every game | `arcade` gives a 4:3 picture the arcade cabinet's zoom and HUD. Unset is a PS3's 4:3 picture. Not read at 16:9. |
+| `PBD_DISPLAY_VIEW` | Every game | `arcade` selects the arcade zoom and HUD preset at 4:3. Unset is a PS3's 4:3 picture. Not read at 16:9. |
 | `PBD_FIRST_RUN_CHECKPOINT_KIND`, `PBD_FIRST_RUN_EXE_SHA256` | Setup, Replay | Checkpoint kind and emulator identity a first run verifies. |
 | `PBD_FIRST_RUN_RUN_ID`, `PBD_FIRST_RUN_VERIFY_PATH` | Setup | First-run identity and verification file. |
 | `PBD_FIXTURE_BATTLE_COUNTER`, `PBD_FIXTURE_INPUT_COUNTER` | Online, Spectate, Replay | Counters that the loaded checkpoint must have. |
@@ -36,37 +37,38 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_GAME_SETTINGS_JSON` | Every game | Saved game settings. |
 | `PBD_GAME_SETTINGS_CHANGES` | Practice, Offline, Spectate, Replay | File for changes made in the game's settings menu. An online set names none and writes `game-settings-changes.json` beside its stop file. |
 | `PBD_HLE_ORDER_EXPECT` | Online | Expected firmware slot digest; a mismatch refuses the checkpoint. |
-| `PBD_INPUT_LIVE_DIR`, `PBD_INPUT_LIVE_RUN_ID`, `PBD_INPUT_LIVE_DEADMAN_POLLS` | Setup, Replay | Live menu commands: folder, run identity, poll limit. |
-| `PBD_INPUT_TAPE`, `PBD_INPUT_TAPE_SAVESTATE` | Online, Practice, Setup | Recorded menu input, and the savestate it ends in. |
-| `PBD_JIT_COPY16` | Online | 1 compiles 16-byte copy loops to one copy. |
+| `PBD_INPUT_LIVE_DIR`, `PBD_INPUT_LIVE_RUN_ID`, `PBD_INPUT_LIVE_DEADMAN_POLLS` | Setup, Replay | Live menu command folder, run identity and replay poll limit. |
+| `PBD_INPUT_TAPE`, `PBD_INPUT_TAPE_SAVESTATE` | Online, Practice, Setup | Recorded menu input and Setup's destination savestate. |
+| `PBD_JIT_COPY16` | Online | 1 enables fusion of eligible 16-byte copy loops. |
 | `PBD_LAUNCHER_PID` | Practice, Offline, Spectate, Replay | Launcher process, which may then come to the front. |
 | `PBD_LDD_PADS` | Online, Spectate, Replay, Setup | Virtual pad ports the session owns. |
 | `PBD_LOBBY_PRESELECT` | Online | Fixed picks for a lobby start. |
-| `PBD_LOCAL_STANDBY_CHANNEL`, `PBD_LOCAL_STANDBY_TOKEN` | Online, Replay | Ready-game folder and the token that binds it. |
+| `PBD_LOCAL_STANDBY_CHANNEL`, `PBD_LOCAL_STANDBY_TOKEN` | Ready local game | Ready-game folder and the token that binds it. |
 | `PBD_MATCH_REPLAY_RECORD`, `PBD_MATCH_REPLAY_CLEAN_STATE` | Online | 1 records the match; the clean start it is bound to. |
 | `PBD_MATCH_REPLAY_RECIPE_SHA256`, `PBD_MATCH_REPLAY_STATE_SHA256` | Online, Spectate, Replay | Digests of that start and of its recipe. |
 | `PBD_MATCH_SEED` | Online, Spectate, Replay | Match reseed base; both players use the same. |
 | `PBD_MATCH_STANDBY_CHANNEL` | Online | Folder of an online game held before binding. |
 | `PBD_MEASUREMENT` | Every game | 0 turns off measurements only test runs read. |
 | `PBD_MENU_CHANNEL` | Online, Practice, Customize, Offline | Overlay menu folder. |
-| `PBD_MOVE_TRACE` | Online, Replay | Folder for the tick rows: both fighters at every confirmed tick, one file a session. Unset records none. |
-| `PBD_MOVE_TRACE_SESSION` | Replay | Name of the one saved game the replay reader records whole. |
+| `PBD_MOVE_TRACE` | Online, replay reader | Folder for the tick rows: both fighters at every readable confirmed tick, one file a session. Unset records none. |
+| `PBD_MOVE_TRACE_SESSION` | Replay reader | Name of the one saved game the replay reader records whole. |
 | `PBD_NAVIGATE_REQUEST` | Practice, Offline, Spectate, Replay | File for Return to Launcher and Exit Game. |
 | `PBD_NET_OVERLAY` | Every game | 1 shows the connection line, the leave prompt while Select is held and Practice's hold countdown. An online set without it still shows both input delays and the leave prompt. |
 | `PBD_NOTICE_ART` | Online, Practice, Replay | Notice art folder. |
 | `PBD_OFFLINE_PLAY` | Offline | 1 starts offline Versus without a session. |
-| `PBD_ORDINARY_OUTPUT` | Online, Setup | Folder for the records kept of every run, such as the stall trace. |
+| `PBD_ORDINARY_OUTPUT` | Online, Replay | Folder for the records kept of every run, such as the stall trace. |
 | `PBD_PAD_CANONICAL` | Online, Practice, Spectate, Replay | 1 gives the game the same form of pad data whatever the device: sticks centred, no sensors or pressure. |
 | `PBD_PEER_ADDRESS`, `PBD_PEER_LOCAL_PORT`, `PBD_PEER_REMOTE_PORT` | Online | Peer address and ports. |
 | `PBD_PEER_AUTH_REQUIRED`, `PBD_PEER_AUTH_PIPE` | Online | 1 asks for a key; the pipe that delivers it. The key itself is never in a switch. No match against another PC starts without one: `peer_auth_key_missing`. |
 | `PBD_PEER_AUTH_NONCE`, `PBD_PEER_AUTH_SET_ID` | Online | What the game shows on that pipe; the set of the first key. |
 | `PBD_PEER_ALLOW_AUTO_ZERO` | Online | 1 lets automatic delay choose 0. |
-| `PBD_PEER_USE_ARRIVED`, `PBD_PEER_LEARN_ENDPOINT` | Online | For a scripted run. A set uses an input as soon as it arrives and lets the other PC's address change; 0 turns that off. |
+| `PBD_PEER_AUTO_EXTRA`, `PBD_PEER_AUTO_BOTH`, `PBD_PEER_AUTO_DEPTH` | Online | A negotiated Auto opening of 1–3. Give the accepted steps (0–2), whether both depths were measured (0 or 1), and the other PC's depth (shared uses pair depth, 0–8, omitted if unknown). Omit all three for Custom. |
+| `PBD_PEER_USE_ARRIVED` | Online | A scripted run may set 0 to defer received inputs. |
 | `PBD_PEER_DELAY` | Online | Ticks before an arrived input is used with `PBD_PEER_USE_ARRIVED=0`; at least 1. |
 | `PBD_PEER_DELAY_FLOOR` | Online | Lowest delay this seat may change to (0-5); with `PBD_PEER_OPPONENT_DELAY`. |
-| `PBD_PEER_DELAY_LOCKED` | Online | 1 keeps the delay for the whole set (Ranked). |
+| `PBD_PEER_DELAY_LOCKED` | Online | 1 keeps the delay shared and disables manual changes (Ranked). |
 | `PBD_PEER_FIGHT_START` | Online | First fight tick for the phase-delay policy. |
-| `PBD_PEER_INPUT_DELAY` | Online | Input delay 0-6, or automatic. |
+| `PBD_PEER_INPUT_DELAY` | Online | Native range 0–6 or automatic. The launcher offers 0–5 for manual delay. |
 | `PBD_PEER_LIVE` | Online | 1 takes live controller input. |
 | `PBD_PEER_MAX_PREDICTION` | Online | Most unconfirmed frames predicted. |
 | `PBD_PEER_NAME` | Online | Name on the peer-wait screen. |
@@ -77,10 +79,9 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_PEER_WAIT_MS` | Online | How long a frame waits for its newest input before it predicts, in milliseconds. 10 without it; 0 in a scripted run. |
 | `PBD_PLAYER_PLATES` | Online | Display profiles for a direct match without a set. |
 | `PBD_PRACTICE_BUTTON_MAP`, `PBD_PRACTICE_GLYPHS` | Practice, Replay | Practice button map and prompt glyphs. |
-| `PBD_PRACTICE_DUMMY`, `PBD_PRACTICE_RESET`, `PBD_PRACTICE_REWIND`, `PBD_PRACTICE_ROLLING` | Practice | Dummy, reset, rewind and rolling-correction controls. |
+| `PBD_PRACTICE_DUMMY`, `PBD_PRACTICE_RESET`, `PBD_PRACTICE_REWIND`, `PBD_PRACTICE_ROLLING` | Practice | Dummy, reset, rewind and rolling-correction controls. Practice keeps rewind history without writing update or tick traces. |
 | `PBD_PRACTICE_HINT` | Practice | 1 shows the opening hint. |
-| `PBD_PRACTICE_LESSON_CHANNEL`, `PBD_PRACTICE_STORE` | Practice | Lesson folder; saved recordings and settings. |
-| `PBD_PRACTICE_REWIND_QUIET` | Practice | 1 runs rewind without an update trace. |
+| `PBD_PRACTICE_STORE` | Practice | Saved recordings and settings. |
 | `PBD_PREPARE_FOR` | Online, Spectate | `lobby` or `watch`: a hidden start compiles that mode's code. |
 | `PBD_PRESENT_OUTPUT` | Online | Capture of up to 32 presented frames. |
 | `PBD_QUIET_WINDOW` | Setup | 1 keeps the window off the screen and the game silent while it runs for the launcher alone. |
@@ -98,9 +99,11 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_ROUND_LIFECYCLE` | Practice, Spectate, Replay | 1 keeps one network identity across phases. |
 | `PBD_SESSION` | Online, Practice, Customize, Spectate, Replay | 1 runs a session. |
 | `PBD_SESSION_POLICY` | Online | `direct-v1` selects the direct policy. |
-| `PBD_SESSION_EXIT_GATE`, `PBD_SESSION_STAGE_SYNC` | Online, Spectate, Replay | Loading gate and stage reseed. |
-| `PBD_SESSION_FAILSTOP` | Online, Spectate, Replay | 1 watches whether the other PC is still there, and holds the game after the session's end until the program closes. |
-| `PBD_SESSION_MASK_START`, `PBD_SESSION_START_SKIP` | Online, Spectate, Replay | 1 takes the Start button from the game; 1 lets it through for intros and win poses only. |
+| `PBD_SESSION_EXIT_GATE` | Online sets, Spectate | Align loading-screen exits. |
+| `PBD_SESSION_STAGE_SYNC` | Online, Spectate | Reseed before stage setup. |
+| `PBD_SESSION_FAILSTOP` | Online, Replay | 1 watches whether the other PC is still there, and holds the game after the session's end until the program closes. |
+| `PBD_SESSION_MASK_START` | Online | 1 masks the Start button. |
+| `PBD_SESSION_START_SKIP` | Online, Spectate | 1 clears the mask and allows Start for intros and win poses. |
 | `PBD_SESSION_MENU_HASH` | Online, Spectate, Replay | Menu-state hash mask. |
 | `PBD_SET_CHANNEL`, `PBD_SET_BUILD`, `PBD_SET_COMPAT`, `PBD_SET_EMULATOR_SHA256` | Online | Lobby set folder; the build, family and emulator that the set must name. |
 | `PBD_SETUP_CATALOGUE_OUTPUT` | Setup | Where Setup writes the costume catalogue. |
@@ -115,8 +118,9 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_TICK_UNDO_CAPTURE` | Practice | `fault` capture. |
 | `PBD_TICK_TRACE` | Online, Replay | Tick record path. |
 | `PBD_TOUCHPAD_CLICK` | Every game | Touchpad click mapping. |
-| `PBD_UPDATE_TAPE`, `PBD_UPDATE_TRACE` | Online, Practice, Spectate, Replay | Session input sequence and record; either asks for the rollback session. |
-| `PBD_VOICE_CLAIM_LOCK` | Online, Practice, Spectate, Replay | 1 serializes voice claims. |
+| `PBD_UPDATE_TAPE` | Online, Practice, Spectate, Replay | Session input sequence. Setting this or `PBD_UPDATE_TRACE` requests a rollback session. |
+| `PBD_UPDATE_TRACE` | Online, Replay | Session update record path. Practice ignores this path. |
+| `PBD_VOICE_CLAIM_LOCK` | Online, Practice, Spectate, Replay | 1 serializes voice claims. With this option on, a correction that would rewind another thread's voice claim ends the session to protect shared sound data. |
 | `PBD_VOICE_TRACE` | Online | Voice record path. |
 
 ## Diagnostic build only
@@ -129,7 +133,7 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_EARLY_FLUSH_LIVE` | 0 hands each frame to the renderer after the game's vblank wait, not at its flip tail. |
 | `PBD_DIAGNOSTIC_TEST_MODE`, `PBD_DIAGNOSTIC_TEST_SCALE` | 1 with a factor raises the size limits of diagnostic files. |
 | `PBD_DIAGNOSTIC_TEST_FAIL_FILE`, `PBD_DIAGNOSTIC_TEST_FAIL_AFTER_BYTES` | Makes one diagnostic file fail after some bytes. |
-| `PBD_FN_DISPATCH`, `PBD_FN_DISPATCH_SLOTS`, `PBD_FN_SKIP_TASKS` | Task dispatch probes and task skips. |
+| `PBD_FN_DISPATCH`, `PBD_FN_DISPATCH_SLOTS`, `PBD_FN_SKIP_TASKS` | Task dispatch probes and task skips. At a repeated site only the first listed slot is tried. |
 | `PBD_FN_SKIP`, `PBD_FN_SKIP_GATE` | Runtime skips and their gates. |
 | `PBD_FN_REGS` | Registers recorded with probe rows. |
 | `PBD_HOST_FORCE` | `wine` forces the Wine host policy. |
@@ -137,10 +141,10 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_NATIVE_CHECKPOINT_OUTPUT`, `PBD_NATIVE_PROBE_OUTPUT`, `PBD_NATIVE_PROBE_EVIDENCE` | A checkpoint saved for inspection and the records about it. |
 | `PBD_ORDINARY_SCOPES`, `PBD_ORDINARY_CPU_SCOPES`, `PBD_ORDINARY_FIRST_COUNTER` | Timing scopes; CPU scopes; metrics of a loaded generation. |
 | `PBD_PAD_SYNTH` | A seed: random directions and buttons in place of both pads. |
-| `PBD_PRESENT_IDENTITY_FLIP`, `PBD_PRESENT_IDENTITY_COUNTER`, `PBD_PRESENT_IDENTITY_SEGMENT`, `PBD_PRESENT_IDENTITY_ANYTIME` | The one frame captured with its identity, next to `PBD_PRESENT_OUTPUT`. |
+| `PBD_PRESENT_IDENTITY_FLIP`, `PBD_PRESENT_IDENTITY_COUNTER`, `PBD_PRESENT_IDENTITY_SEGMENT`, `PBD_PRESENT_IDENTITY_ANYTIME` | The one frame captured with its identity, next to `PBD_PRESENT_OUTPUT`. With `ANYTIME` set to 1 the capture can interrupt measurement. The header stays the same. |
 | `PBD_PRESENT_TARGET_OFFSETS`, `PBD_PRESENT_TARGET_SEGMENT` | Frames of a session segment captured the same way. |
 | `PBD_PRESENT_IDENTITY_QUEUE_TAG`, `PBD_PRESENT_TAG_TRACE` | 1 ties each flip to its frame of the session; the record of those ties. |
-| `PBD_PRESENT_WAIT_TRACE` | Record of when each presented frame reached the screen. |
+| `PBD_PRESENT_WAIT_TRACE` | Time from present return to the host observing wait completion. The queue can omit samples. |
 | `PBD_REPLAY_CONTROL_TEST` | Scripted replay actions. |
 | `PBD_REPLAY_END_INDEX`, `PBD_REPLAY_FAST_TO`, `PBD_REPLAY_FAST_RATE` | Replay end and fast-forward. |
 | `PBD_REPLAY_EXACT` | 1 holds every frame to all of the recording's hashes. |
@@ -148,7 +152,7 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_REPLAY_WITHHOLD_EXACT`, `PBD_RESTORE_SUSPEND` | Exact withholding of frames; restores with the other threads suspended. |
 | `PBD_ROUND_TRANSITIONS` | 1 relaxes single-round boundary checks. |
 | `PBD_SAVED_FIGHTER_PROBE_INDEX` | Saved-fighter inspection at an input index. |
-| `PBD_SESSION_DUMP_MATCH`, `PBD_SESSION_MATCH_SNAPSHOT` | Match memory snapshots. |
+| `PBD_SESSION_DUMP_MATCH`, `PBD_SESSION_MATCH_SNAPSHOT` | Full match dumps include rejected sound packets and Practice stage geometry in separate local files. Snapshot ranges also apply on replay refusal. |
 | `PBD_SESSION_EXIT_GATE_LAG` | Gate lag. |
 | `PBD_SESSION_REPLAY` | Plays a [session input script](compatibility-identifiers.md#input-files). |
 | `PBD_SKIP_GUARD`, `PBD_SKIP_GUARD_RECORD` | 1 leaves a drawing routine out of a repeated frame only when the record of the live frame allows it; 1 only records. |
@@ -159,7 +163,6 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 | `PBD_TEST_SKIP_GUARD_TAINT`, `PBD_TEST_SKIP_GUARD_MISSING` | Forced skip guard faults. |
 | `PBD_TEST_STEER_STAGE` | Steers the stage select. |
 | `PBD_TEST_VOICE_CLAIM_DELAY_US` | A slow voice claim. |
-| `PBD_THROW_BREAK_TECH_ROLLS` | Landing options count as escapes. |
 | `PBD_TICK_EFFECT_HASH` | Hashes of the memory near the effects in the tick rows; without an opponent they are on unless this is 0. |
 | `PBD_TICK_HOLD_INDEX`, `PBD_TICK_HOLD_MS` | First of the two boundaries where a measured run holds the main thread, and how long. |
 | `PBD_TICK_ROUNDTRIP`, `PBD_TICK_BRANCH_RAW` | Capture and restore round trip. |
@@ -170,7 +173,6 @@ The route is where the launcher, Setup or a replay tool sets the switch. "Every 
 
 ## Build flag and replay refusal
 
-`PBD_DIAGNOSTIC_BUILD` is a CMake option and the MSBuild property `PbdDiagnosticBuild`; both default off. A player
-build compiles no reader of a diagnostic name, so each keeps its unset value there. The replay refusal list
-(`core/replay/pbd_replay_switches.h`) is the same in both builds: a replay does not start while one of its names is set,
+Diagnostic actions require the CMake option `PBD_DIAGNOSTIC_BUILD` or MSBuild property `PbdDiagnosticBuild`, both off by default.
+Both builds check the replay refusal list (`core/replay/pbd_replay_switches.h`). A listed switch blocks replay
 unless `PBD_TEST_REPLAY_DIAGNOSTICS=1`.

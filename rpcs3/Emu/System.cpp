@@ -1,4 +1,8 @@
+// Modified by Project Backdash, 2026-12-10 to 2026-12-30.
 #include "stdafx.h"
+#include "Emu/PBD/emulator/game/pbd_loaded_profile.h"
+#include "Crypto/package_install.h"
+#include "util/pbd_boot_pause.h"
 #include "VFS.h"
 #include "Utilities/bin_patch.h"
 #include "Emu/Memory/vm.h"
@@ -11,6 +15,7 @@
 #include "Emu/vfs_config.h"
 #include "Emu/IPC_config.h"
 #include "Emu/savestate_utils.hpp"
+#include "Emu/PBD/emulator/game/pbd_savedata.h"
 #include "Emu/cache_utils.hpp"
 
 #include "Emu/Cell/ErrorCodes.h"
@@ -20,8 +25,8 @@
 #include "Emu/PBD/emulator/game/pbd_fn_hook.h"
 #include "Emu/Cell/Modules/pbd_input_script_runtime.h"
 #include "Emu/PBD/core/replay/pbd_match_recording.h"
-#include "Emu/PBD/core/rollback/pbd_checkpoint_file.h"
 #include "Emu/PBD/core/session/pbd_setup_capture.h"
+#include "Emu/PBD/platform/pbd_probe_save.h"
 #include "Emu/PBD/core/session/pbd_stop_request.h"
 #include "Emu/PBD/core/session/pbd_supported_title.h"
 #include "Emu/Cell/PPUDisAsm.h"
@@ -61,9 +66,12 @@
 #include "util/sysinfo.hpp"
 #include "util/cctype.hpp"
 
+#include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <shared_mutex>
+#include <string>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -91,32 +99,44 @@
 
 LOG_CHANNEL(sys_log, "SYS");
 
+namespace pbd
+{
+	// Exact identity of one checkpoint file: normalized path, byte size and SHA-256 of contents.
+	struct checkpoint_file
+	{
+		std::string path;
+		std::uint64_t bytes = 0;
+		std::array<std::uint8_t, 32> sha256{};
+	};
+} // namespace pbd
+
 namespace
 {
 	// Normalized path, size and SHA-256 of a checkpoint file; empty unless read completely and unchanged.
-	std::optional<pbd::checkpoint_file> pbd_checkpoint_identity(const std::string& path)
+	std::optional<pbd::checkpoint_file> pbd_checkpoint_identity(const std::string& path, const fs::file& file)
 	{
 		std::error_code ec;
 		const auto normalized = std::filesystem::weakly_canonical(std::filesystem::path(std::u8string(path.begin(), path.end())), ec).u8string();
 		if (ec)
 			return std::nullopt;
 		pbd::checkpoint_file result{std::string(normalized.begin(), normalized.end())};
-		fs::file file(result.path, fs::read + fs::isfile);
 		if (!file)
 			return std::nullopt;
-		result.bytes = file.size();
+		result.bytes = file.size_checked();
+		if (result.bytes == umax)
+			return std::nullopt;
+		std::vector<u8> buffer(1 << 20);
 		mbedtls_sha256_context ctx;
 		mbedtls_sha256_init(&ctx);
 		bool ok = mbedtls_sha256_starts_ret(&ctx, 0) == 0;
-		std::vector<u8> buffer(1 << 20);
 		for (u64 remaining = result.bytes; ok && remaining;)
 		{
-			const u64 chunk = file.read(buffer.data(), static_cast<usz>(std::min<u64>(buffer.size(), remaining)));
-			ok = chunk && mbedtls_sha256_update_ret(&ctx, buffer.data(), static_cast<usz>(chunk)) == 0;
+			const u64 chunk = std::min<u64>(buffer.size(), remaining);
+			ok = file.read_checked(buffer.data(), chunk) == chunk && mbedtls_sha256_update_ret(&ctx, buffer.data(), static_cast<usz>(chunk)) == 0;
 			remaining -= chunk;
 		}
 		u8 extra = 0;
-		ok = ok && file.read(&extra, 1) == 0 && file.size() == result.bytes && mbedtls_sha256_finish_ret(&ctx, result.sha256.data()) == 0;
+		ok = ok && file.read_checked(&extra, 1) == 0 && file.size_checked() == result.bytes && mbedtls_sha256_finish_ret(&ctx, result.sha256.data()) == 0;
 		mbedtls_sha256_free(&ctx);
 		if (!ok)
 			return std::nullopt;
@@ -135,7 +155,6 @@ std::string g_cfg_defaults;
 
 atomic_t<u64> g_watchdog_hold_ctr{0};
 
-extern bool ppu_load_exec(const ppu_exec_object&, bool virtual_load, const std::string&, utils::serial* = nullptr);
 extern void spu_load_exec(const spu_exec_object&);
 extern void spu_load_rel_exec(const spu_rel_object&);
 extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_module<lv2_obj>*>* loaded_prx, bool is_fast_compilation);
@@ -535,7 +554,8 @@ void Emulator::Init()
 
 		if (!g_tty)
 		{
-			sys_log.fatal("Failed to create TTY log: %s (%s)", tty_path, fs::g_tls_error);
+			// Not fatal: every use of g_tty allows for it being absent.
+			sys_log.error("Failed to create TTY log: %s (%s)", tty_path, fs::g_tls_error);
 		}
 	}
 
@@ -571,8 +591,8 @@ void Emulator::Init()
 	}
 #endif
 
-	// Save new global config if it doesn't exist or is empty
-	if (fs::stat_t info{}; !fs::get_stat(cfg_path, info) || info.size == 0)
+	// Save new global config if it doesn't exist or is empty. A file that cannot be looked up may hold the player's settings.
+	if (fs::stat_t info{}; fs::get_stat(cfg_path, info) ? info.size == 0 : fs::g_tls_error == fs::error::noent)
 	{
 		Emulator::SaveSettings(g_cfg_defaults, {});
 	}
@@ -813,16 +833,10 @@ void Emulator::Init()
 			const std::string desired = entry.name.substr(8);
 			const std::string pending = save_path + ".working_" + desired;
 
-			if (fs::is_dir(pending))
+			if (!pbd::savedata::recover(save_path + desired, pending, fs::is_dir))
 			{
-				// Finalize interrupted saving
-				if (!fs::rename(pending, save_path + desired, false))
-				{
-					sys_log.fatal("Failed to fix save data: %s (%s)", pending, fs::g_tls_error);
-					continue;
-				}
-
-				sys_log.success("Fixed save data: %s", desired);
+				sys_log.warning("Failed to fix save data: %s (%s)", pending, fs::g_tls_error);
+				continue;
 			}
 
 			// Remove pending backup data
@@ -981,7 +995,8 @@ bool Emulator::BootRsxCapture(const std::string& path)
 	m_path_original.clear();
 	m_path_real.clear();
 	m_title_id.clear();
-	pbd::supported_title::note_boot({});
+	pbd::supported_title::note_boot(nullptr);
+	pbd::setup_capture::served().store(false, std::memory_order_release);
 	m_title.clear();
 	m_localized_title.clear();
 	m_app_version.clear();
@@ -1040,7 +1055,8 @@ bool Emulator::BootBigPictureMode()
 	m_path_original.clear();
 	m_path_real.clear();
 	m_title_id.clear();
-	pbd::supported_title::note_boot({});
+	pbd::supported_title::note_boot(nullptr);
+	pbd::setup_capture::served().store(false, std::memory_order_release);
 	m_title.clear();
 	m_localized_title.clear();
 	m_app_version.clear();
@@ -1270,6 +1286,8 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 	{
 		return game_boot_result::still_running;
 	}
+	pbd::supported_title::note_boot(nullptr); // Neither a prior boot nor PARAM.SFO alone can select the next executable.
+	pbd::setup_capture::served().store(false, std::memory_order_release);
 	if (recursion_count == 0)
 		m_pbd_checkpoint_boot_identity.reset();
 
@@ -1335,13 +1353,26 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		}
 		else
 		{
+			// A replacement by name cannot change the state between identification and reading.
+			fs::file checkpoint{m_path, fs::isfile + fs::read};
 			std::optional<pbd::checkpoint_file> replay_boot_identity;
 			// PBD: replays and spectators name the savestate a game was started from, and a lobby set starts its first game
 			// only when this is known.
-			if (recursion_count == 0 && (pbd::match_recording::replay_recording_requested() || pbd::session_mode::spectator() ||
-				pbd::session_mode::lobby_set()))
-				replay_boot_identity = pbd_checkpoint_identity(m_path);
-			m_ar = make_savestate_reader(m_path);
+			const bool required = pbd::session_mode::spectator() || pbd::session_mode::lobby_set();
+			if (recursion_count == 0 && (required || pbd::match_recording::replay_recording_requested()))
+			{
+				try
+				{
+					replay_boot_identity = pbd_checkpoint_identity(m_path, checkpoint);
+				}
+				catch (...)
+				{
+					// An unavailable identity disables recording on an otherwise independent boot.
+				}
+				if (!replay_boot_identity && required)
+					return game_boot_result::savestate_corrupted;
+			}
+			m_ar = make_savestate_reader(m_path, std::move(checkpoint));
 			if (m_ar && replay_boot_identity)
 			{
 				std::string digest;
@@ -1547,10 +1578,10 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 					break;
 				}
 
-				if (game_data.find_first_of('\0') != umax || !sysutil_check_name_string(game_data.c_str(), 1, CELL_GAME_DIRNAME_SIZE))
+				if (!valid_savestate_game_directory(game_data))
 				{
 					const std::span<const u8> dirname{reinterpret_cast<const u8*>(game_data.data()), game_data.size()};
-					fmt::throw_exception("HDD0 deserialization failed: Invalid directory name: %s, ar=%s", dirname.subspan(0, CELL_GAME_DIRNAME_SIZE + 1), *m_ar);
+					fmt::throw_exception("HDD0 deserialization failed: Invalid directory name: %s, ar=%s", dirname.first(std::min<usz>(dirname.size(), CELL_GAME_DIRNAME_SIZE + 1)), *m_ar);
 				}
 
 				load_tar(hdd0_game + game_data, "");
@@ -1844,7 +1875,6 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 		m_title = std::string(psf::get_string(_psf, "TITLE", std::string_view(m_path).substr(m_path.find_last_of(fs::delim) + 1)));
 		m_title_id = std::string(psf::get_string(_psf, "TITLE_ID"));
-		pbd::supported_title::note_boot(m_title_id);
 		m_cat = std::string(psf::get_string(_psf, "CATEGORY"));
 
 		const auto version_app  = psf::get_string(_psf, "APP_VER", "Unknown");
@@ -2119,7 +2149,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 					const ppu_exec_object obj = src;
 
-					if (obj == elf_error::ok && ppu_load_exec(obj, true, path))
+					if (obj == elf_error::ok && ppu_load_exec(obj, true, path, pbd::identify_image(obj, Emu.GetTitleID())))
 					{
 						ensure(g_fxo->try_get<main_ppu_module<lv2_obj>>())->path = path;
 					}
@@ -2454,10 +2484,12 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			std::string pkg_dir = vfs::get("/dev_bdvd/PS3_GAME/PKGDIR/");
 			std::string extra_dir = vfs::get("/dev_bdvd/PS3_EXTRA/");
 			fs::file lock_file;
+			pkg_install::discovery scan;
 
 			for (const auto path_ptr : {&ins_dir, &pkg_dir, &extra_dir})
 			{
-				if (!fs::is_dir(*path_ptr))
+				const bool directory = fs::is_dir(*path_ptr);
+				if (!scan.found(directory, fs::g_tls_error == fs::error::noent))
 				{
 					path_ptr->clear();
 				}
@@ -2481,7 +2513,8 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			{
 				sys_log.notice("Found INSDIR: %s", ins_dir);
 
-				for (auto&& entry : fs::dir{ins_dir})
+				const fs::dir entries{ins_dir};
+				for (auto&& entry : entries)
 				{
 					std::string pkg_file = ins_dir + entry.name;
 
@@ -2490,42 +2523,49 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 						pkgs.push_back(std::move(pkg_file));
 					}
 				}
+				scan.listed(entries);
 			}
 
 			if (!lock_file && !pkg_dir.empty())
 			{
 				sys_log.notice("Found PKGDIR: %s", pkg_dir);
 
-				for (auto&& entry : fs::dir{pkg_dir})
+				const fs::dir entries{pkg_dir};
+				for (auto&& entry : entries)
 				{
 					if (entry.is_directory && entry.name.starts_with("PKG"))
 					{
 						std::string pkg_file = pkg_dir + entry.name + "/INSTALL.PKG";
 
-						if (fs::is_file(pkg_file))
+						const bool present = fs::is_file(pkg_file);
+						if (scan.found(present, fs::g_tls_error == fs::error::noent))
 						{
 							pkgs.push_back(std::move(pkg_file));
 						}
 					}
 				}
+				scan.listed(entries);
 			}
 
 			if (!lock_file && !extra_dir.empty())
 			{
 				sys_log.notice("Found PS3_EXTRA: %s", extra_dir);
 
-				for (auto&& entry : fs::dir{extra_dir})
+				const fs::dir entries{extra_dir};
+				for (auto&& entry : entries)
 				{
 					if (entry.is_directory && entry.name[0] == 'D')
 					{
 						std::string pkg_file = extra_dir + entry.name + "/DATA000.PKG";
 
-						if (fs::is_file(pkg_file))
+						const bool present = fs::is_file(pkg_file);
+						if (scan.found(present, fs::g_tls_error == fs::error::noent))
 						{
 							pkgs.push_back(std::move(pkg_file));
 						}
 					}
 				}
+				scan.listed(entries);
 			}
 
 			if (!pkgs.empty())
@@ -2545,7 +2585,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				}
 			}
 
-			if (!lock_file)
+			if (!lock_file && scan.complete)
 			{
 				// Create lock file to prevent double installation
 				// Do it after installation to prevent false positives when RPCS3 closed in the middle of the operation
@@ -2708,6 +2748,8 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 		if (ppu_exec == elf_error::ok)
 		{
+			const auto image = pbd::identify_image(ppu_exec, m_title_id);
+			pbd::supported_title::note_boot(image.profile);
 			if (m_ar)
 			{
 				vm::load(*m_ar);
@@ -2836,7 +2878,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			const auto _main = ensure(g_fxo->init<main_ppu_module<lv2_obj>>());
 
-			if (ppu_load_exec(ppu_exec, false, m_path, DeserialManager()))
+			if (ppu_load_exec(ppu_exec, false, m_path, image, DeserialManager()))
 			{
 				if (g_cfg.core.ppu_debug && had_been_decrypted)
 				{
@@ -2850,6 +2892,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			// Overlay (OVL) executable (only load it)
 			else
 			{
+				pbd::supported_title::note_boot(nullptr);
 				g_emu_callbacks.on_ready();
 				g_fxo->init(false);
 
@@ -3031,32 +3074,12 @@ void Emulator::FixGuestTime()
 
 		g_cfg.savestate.state_inspection_mode.set(m_state_inspection_savestate);
 
-		CallFromMainThread([this]
+		// Finalization can release the reader before the main thread runs. Only the loaded file was consumed.
+		CallFromMainThread([old_path = g_cfg.savestate.suspend_emu ? m_path_old : std::string{}]
 		{
-			// Mark a known savestate location and the one we try to boot (in case we boot a moved/copied savestate)
-			if (g_cfg.savestate.suspend_emu)
+			if (const auto new_path = used_savestate_path(old_path); !new_path.empty() && fs::rename(old_path, new_path, true))
 			{
-				for (const std::string& old_path : {m_ar ? m_path_old : ""s, m_title_id.empty() ? ""s : get_savestate_file(m_title_id, m_path_old, -1)})
-				{
-					if (old_path.empty())
-					{
-						continue;
-					}
-
-					std::string new_path = old_path.substr(0, old_path.find_last_not_of(fs::delim) + 1);
-					const usz insert_pos = new_path.find_last_of(fs::delim) + 1;
-					const auto prefix = "used_"sv;
-
-					if (new_path.compare(insert_pos, prefix.size(), prefix) != 0)
-					{
-						new_path.insert(insert_pos, prefix);
-
-						if (fs::rename(old_path, new_path, true))
-						{
-							sys_log.success("Savestate has been moved (hidden) to path='%s'", new_path);
-						}
-					}
-				}
+				sys_log.success("Savestate has been moved (hidden) to path='%s'", new_path);
 			}
 
 			g_tls_log_prefix = []()
@@ -3488,10 +3511,7 @@ void Emulator::GracefulShutdown(bool allow_autoexit, bool async_op, bool savesta
 			}
 
 			// TODO: Prevent pausing by other threads while in this loop
-			CallFromMainThread([this]()
-			{
-				Resume();
-			}, nullptr, true, read_counter);
+			pbd::resume_for_exit(*this, info);
 
 			std::shared_lock rlock(id_manager::g_mutex, std::defer_lock);
 
@@ -3579,6 +3599,23 @@ void Emulator::GracefulShutdown(bool allow_autoexit, bool async_op, bool savesta
 
 extern bool check_if_vdec_contexts_exist();
 extern bool try_lock_spu_threads_in_a_state_compatible_with_savestates(bool revert_lock = false, std::vector<std::pair<shared_ptr<named_thread<spu_thread>>, u32>>* out_list = nullptr);
+
+void Emulator::SaveCurrentGame()
+{
+	const bool restart = !g_cfg.savestate.suspend_emu;
+	Kill(false, true, nullptr, [this, restart](pbd::setup_capture::save_answer answer, std::string)
+	{
+		if (restart && answer == pbd::setup_capture::save_answer::accepted)
+		{
+			// The accepted answer is sent before the prepared stop is posted to the main thread.
+			CallFromMainThread([this]
+			{
+				after_kill_callback = [this] { Restart(true, false); };
+				SetContinuousMode(true);
+			});
+		}
+	});
+}
 
 void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_stage, savestate_answer_callback on_answer)
 {
@@ -3882,17 +3919,18 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 		auto verbose_message = std::make_shared<atomic_ptr<std::string>>();
 		auto init_mtx = std::make_shared<stx::init_mutex>();
-		auto join_ended = std::make_shared<bool>(false);
+		// Set once, by the join thread when it is done or by the watchdog when the time is up.
+		auto stop_decided = std::make_shared<atomic_t<bool>>(false);
 		auto to_ar = std::make_shared<atomic_ptr<utils::serial>>();
 
 		auto stop_watchdog = make_ptr(new named_thread("Stop Watchdog"sv,
-			[to_ar, init_mtx, join_ended, verbose_message, this]()
+			[to_ar, init_mtx, stop_decided, verbose_message, this]()
 		{
 			const auto closed_sucessfully = std::make_shared<atomic_t<bool>>(false);
 
 			bool is_being_held_longer = false;
 
-			for (int i = 0; !*join_ended && thread_ctrl::state() != thread_state::aborting; i++)
+			for (int i = 0; !*stop_decided && thread_ctrl::state() != thread_state::aborting; i++)
 			{
 				if (g_watchdog_hold_ctr)
 				{
@@ -3902,7 +3940,12 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				// We don't need accurate timekeeping, using clocks may interfere with debugging
 				if (i >= (is_being_held_longer ? 5000 : 2000))
 				{
+					// The join may have finished since the loop's check.
+					if (stop_decided->exchange(true))
+						break;
+
 					// Total amount of waiting: about 10s
+					pbd::fn_hook::end_hidden_game("stop_timeout", "Stopping emulator took too long");
 					g_emu_callbacks.on_emulation_stop_no_response(closed_sucessfully, is_being_held_longer ? 25 : 10);
 
 					while (thread_ctrl::state() != thread_state::aborting)
@@ -4052,7 +4095,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			break;
 		}
 
-		*join_ended = true;
+		*stop_decided = true;
 
 		if (savestate)
 		{
@@ -4227,7 +4270,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			// Join it
 			emu_state_cap_thread();
 
-			if (emu_state_cap_thread == thread_state::errored)
+			if (emu_state_cap_thread == thread_state::errored || !to_ar->load()->m_file_handler->is_valid())
 			{
 				sys_log.error("Saving savestate failed due to fatal error!");
 				to_ar->reset();
@@ -4275,19 +4318,11 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 				sys_log.success("Saved savestate! path='%s' (file_size=0x%x (%d MiB), time_to_save=%gs)", path, file_stat.size, utils::aligned_div<u64>(file_stat.size, 1u << 20), (get_system_time() - start_time) / 1000000.);
 
-				if (!g_cfg.savestate.suspend_emu)
-				{
-					// Allow to reboot from GUI
-					m_path = path;
-				}
-
-				// Clean savestates
-				// Cap by number and aggregate file size
-				const u64 max_files = g_cfg.savestate.max_files;
-				const u64 max_files_size_mb = g_cfg.savestate.max_files_size;
-
-				if (pbd_destination.ordinary())
-					clean_savestates(m_title_id, m_path, max_files, max_files_size_mb << 20);
+				finish_savestate(m_path, path, g_cfg.savestate.suspend_emu.get(), pbd_destination.ordinary(), [&](const std::string& boot)
+					{
+						const u64 max_files_size_mb = g_cfg.savestate.max_files_size;
+						clean_savestates(m_title_id, boot, g_cfg.savestate.max_files, max_files_size_mb << 20);
+					});
 			}
 		}
 
@@ -4537,8 +4572,7 @@ void Emulator::PBDInspectCheckpoint()
 	};
 	auto evidence = std::make_shared<fs::file>(utf8(evidence_path), fs::write_new + fs::isfile);
 	if (!output.is_absolute() || !evidence_path.is_absolute() || !*evidence || !utf8(output).ends_with(".SAVESTAT") ||
-		fs::exists(utf8(output)) || g_cfg.savestate.suspend_emu || !pbd::supported_title::running() ||
-		!pbd::setup_capture::set_checkpoint_output(output.c_str()))
+		fs::exists(utf8(output)) || g_cfg.savestate.suspend_emu || !pbd::supported_title::running())
 	{
 		sys_log.error("PBD probe destination/configuration rejected");
 		Kill(false);
@@ -4546,16 +4580,31 @@ void Emulator::PBDInspectCheckpoint()
 	}
 	const auto row = fmt::format("{\"event\":\"probe_requested\",\"generation\":%u,\"flip_base\":%u}\n",
 		static_cast<u64>(GetEmulationIdentifier()), pbd::frame_presentation::flip_base.load());
-	evidence->write(row.data(), row.size());
-	after_kill_callback = [this, output, evidence, utf8]() mutable
+	const auto finish = [evidence](bool saved)
 	{
-		const bool saved = IsStopped(true) && fs::is_file(utf8(output));
-		pbd::setup_capture::set_checkpoint_output(L"");
-		const auto done = fmt::format("{\"event\":\"probe_saved\",\"success\":%s}\n", saved ? "true" : "false");
-		evidence->write(done.data(), done.size());
-		evidence->close();
+		if (!pbd::setup_capture::finish_probe(*evidence, saved, [] { return pbd::setup_capture::set_checkpoint_output(L""); }))
+			sys_log.error("PBD probe completion failed");
 	};
-	Kill(false, true);
+	savestate_answer_callback respond = [this, finish, path = utf8(output)](pbd::setup_capture::save_answer answer, std::string)
+	{
+		if (answer != pbd::setup_capture::save_answer::accepted)
+		{
+			finish(false);
+			return;
+		}
+		// Accepted preparation posts the actual stop after this callback returns.
+		CallFromMainThread([this, finish, path]
+		{
+			after_kill_callback = [this, finish, path] { finish(IsStopped(true) && fs::is_file(path)); };
+		});
+	};
+	if (!pbd::setup_capture::set_checkpoint_output(output.c_str()) || evidence->write_checked(row.data(), row.size()) != row.size())
+	{
+		finish(false);
+		Kill(false);
+		return;
+	}
+	Kill(false, true, nullptr, std::move(respond));
 #endif
 }
 #endif

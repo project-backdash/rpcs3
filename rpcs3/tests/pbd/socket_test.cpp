@@ -1,10 +1,16 @@
 #include "Emu/PBD/platform/pbd_socket.h"
 #include "pbd_test.h"
 
+#include "Emu/PBD/platform/pbd_peer_local_route.h"
+#include <type_traits>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <string_view>
 #include <utility>
+
+static_assert(!std::is_copy_constructible_v<pbd::peer_local_route::socket>);
+static_assert(!std::is_copy_assignable_v<pbd::peer_local_route::socket>);
 
 #ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
@@ -80,7 +86,14 @@ PBD_TEST(PbdSocket, EmptyQueueAndDatagramBoundariesRemainDistinct)
 	sockaddr_storage source{};
 	address_length length = sizeof(source);
 	std::array<char, 8> bytes{};
-	const auto empty = receive(pair.receiver, bytes.data(), bytes.size(), source, length);
+	const auto empty = receive(pair.receiver, bytes.data(), bytes.size(), source, length, []
+		{
+#ifdef _WIN32
+			WSASetLastError(WSAEINVAL);
+#else
+			errno = EINVAL;
+#endif
+		});
 	check(empty.status == receive_status::nothing && empty.size < 0);
 	pair.send("12345678");
 	const auto exact = receive(pair.receiver, bytes.data(), bytes.size(), source, length);

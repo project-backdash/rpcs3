@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-28.
 #pragma once
 
 #include "hid_pad_handler.h"
@@ -64,6 +65,12 @@ namespace reports
 class ds3_device : public HidDevice
 {
 public:
+	ds3_device()
+	{
+		// Sticks at rest until the first report.
+		report.lsx = report.lsy = report.rsx = report.rsy = 0x80;
+	}
+
 #ifdef _WIN32
 	u8 report_id = 0;
 #endif

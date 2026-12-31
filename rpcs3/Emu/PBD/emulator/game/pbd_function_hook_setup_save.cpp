@@ -21,6 +21,7 @@ namespace pbd::fn_hook::detail
 
 		struct save_reply
 		{
+			boundary_result check;
 			std::atomic<save_answer> answer{save_answer::pending};
 			std::string open_hle;
 		};
@@ -28,9 +29,11 @@ namespace pbd::fn_hook::detail
 		// Writes the save's record beside the verification file, for scripted captures too, on the main window's thread so that
 		// the held game waits for no disk. "admitted" says only that the boundary passed its checks; the setup still has to
 		// see that the savestate was written.
-		void capture_record(retry_budget snapshot, std::string open_hle, std::string status)
+		void capture_record(retry_budget snapshot, std::string open_hle, std::string status,
+			std::optional<std::string> checked = {})
 		{
-			Emu.CallFromMainThread([snapshot, open_hle = std::move(open_hle), status = std::move(status)]()
+			Emu.CallFromMainThread([snapshot, open_hle = std::move(open_hle), status = std::move(status),
+				checked = std::move(checked)]()
 				{
 					const auto verification = pbd::configuration::current().path("PBD_FIRST_RUN_VERIFY_PATH");
 					if (verification.empty())
@@ -42,23 +45,25 @@ namespace pbd::fn_hook::detail
 					const auto text = pbd::json::serialize(record) + '\n';
 					if (fs::file out(utf8, fs::rewrite); !out || out.write_checked(text.data(), text.size()) != text.size())
 						pbd_fn_log.error("Setup checkpoint: could not write the save record.");
-					// After the last answer nobody else writes the verification file. A retry goes to the record beside it
-				    // alone, because the next boundary may be writing its own check at the same time.
-					if (status != "retry")
+					if (status == "retry")
+						return;
+					// Only scripted captures use the verification previously written by the pad poll.
+					const auto original = checked ? pbd::json::result<std::string>{} : pbd::json::read_text(verification);
+					const auto& source = checked ? checked : original.value;
+					if (!source || source->empty())
 					{
-						const auto original = pbd::json::read_text(verification);
-						if (original.value)
-						{
-							const auto updated = verification_with_save_record(*original.value, record);
-							if (updated.value)
-							{
-								const auto name = pbd::env::to_utf8(verification);
-								if (fs::file out(name, fs::rewrite);
-									!out || out.write_checked(updated.value->data(), updated.value->size()) != updated.value->size())
-									pbd_fn_log.error("Setup checkpoint: could not update the verification record.");
-							}
-						}
+						pbd_fn_log.error("Setup checkpoint: no verification for this boundary.");
+						return;
 					}
+					const auto updated = verification_with_save_record(*source, record);
+					if (!updated.value)
+					{
+						pbd_fn_log.error("Setup checkpoint: invalid verification record.");
+						return;
+					}
+					fs::file out(pbd::env::to_utf8(verification), fs::rewrite);
+					if (!out || out.write_checked(updated.value->data(), updated.value->size()) != updated.value->size())
+						pbd_fn_log.error("Setup checkpoint: could not update the verification record.");
 				});
 		}
 	} // namespace
@@ -74,9 +79,11 @@ namespace pbd::fn_hook::detail
 		auto& budget = pbd::setup_capture::budget();
 		const auto generation = static_cast<u64>(Emu.GetEmulationIdentifier());
 		static std::string last_open_hle;
+		auto reply = std::make_shared<save_reply>();
+		reply->check.verification.emplace();
 		const auto end_capture = [&](std::string_view failure)
 		{
-			capture_record(budget, last_open_hle, std::string(failure));
+			capture_record(budget, last_open_hle, std::string(failure), std::move(reply->check.verification));
 			pbd_fn_log.error("Setup checkpoint: %s; refusal %s; open HLE %s; boundaries %u; refusals %u.",
 				failure, reason(budget.last_refusal), last_open_hle, budget.boundaries, budget.refusals);
 			Emu.CallFromMainThread([]()
@@ -90,9 +97,9 @@ namespace pbd::fn_hook::detail
 		if (budget.boundaries == 1)
 			last_open_hle.clear();
 		// Recheck every candidate boundary: the scene and options may have changed while the guest was released.
-		if (!pbd::setup_capture::confirm(ppu.cia, static_cast<u32>(ppu.lr)))
+		reply->check = pbd::setup_capture::confirm(ppu.cia, static_cast<u32>(ppu.lr));
+		if (!reply->check.valid)
 			return end_capture("setup_checkpoint_boundary_check_failed");
-		auto reply = std::make_shared<save_reply>();
 		Emu.CallFromMainThread([reply, snapshot = budget, previous_hle = last_open_hle]()
 			{
 				// Setup stops after saving. Let no-GUI shutdown clear the reset object map before Qt exits.
@@ -100,7 +107,7 @@ namespace pbd::fn_hook::detail
 					{
 						// The accepted record is queued before Kill schedules the actual stop and serialization.
 						if (answer == save_answer::accepted)
-							capture_record(snapshot, previous_hle, "admitted");
+							capture_record(snapshot, previous_hle, "admitted", std::move(reply->check.verification));
 						reply->open_hle = std::move(open_hle);
 						reply->answer.store(answer, std::memory_order_release);
 					});

@@ -1,5 +1,7 @@
 #include "Emu/PBD/core/match/pbd_corner_chat.h"
 
+#include "Emu/PBD/core/util/pbd_exception_text.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -134,7 +136,13 @@ namespace pbd::corner_chat
 	bool publish(u64 generation, bool visible, const std::vector<message>& additions)
 	{
 		std::lock_guard lock(surface_mutex);
-		return surface.apply(generation, visible, additions, steady_ms());
+		bool applied = false;
+		if (!pbd::try_optional([&]
+				{
+					applied = surface.apply(generation, visible, additions, steady_ms());
+				}))
+			return false;
+		return applied;
 	}
 
 	snapshot load()

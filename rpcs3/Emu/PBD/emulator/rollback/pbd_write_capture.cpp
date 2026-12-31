@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Emu/PBD/emulator/rollback/pbd_write_capture.h"
+#include "Emu/PBD/core/util/pbd_exception_text.h"
 #include "Emu/RSX/RSXThread.h"
 
 // Capture first writes through the base mapping; unprotected aliases do not fault.
@@ -196,14 +197,22 @@ namespace pbd::session_runtime
 	void write_capture::protect_all() noexcept
 	{
 		mark_never_armed();
-		auto pages = armable_pages();
-		// Active before the first page is protected: a fault on an armed page must never reach the guest page-fault path. From
-		// here another thread that writes waits for the lock, so its holder no longer allocates or formats anything.
-		g_pbd_fault_capture_active.store(true, std::memory_order_release);
+		// Active before the pages are looked at: a mapping change that comes now waits for the lock. One that found no capture
+		// yet has changed its page flags already (pbd_tick_pages_remapped), so the scan below sees them. A fault on an armed
+		// page must never reach the guest page-fault path either.
+		g_pbd_fault_capture_active.store(true, std::memory_order_seq_cst);
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		// Before the first protection no page has been released. This list already fits the entire guest.
+		auto& pages = m_released.restart();
+		armable_pages(pages);
+		// The journal alone needs a copy after the fault handler takes the list back.
+		m_added.armed_pages.clear();
+		pbd::try_optional([&] { m_added.armed_pages = pages; });
+		// From here another thread that writes waits for the lock, so its holder no longer allocates or formats anything.
 		change_protection(pages, true);
 		m_counts.armed_pages = pages.size();
 		m_armed = true;
-		m_added.armed_pages = std::move(pages);
+		pages.clear();
 	}
 
 	void write_capture::protect_released() noexcept
@@ -306,17 +315,14 @@ namespace pbd::session_runtime
 				mark(page);
 	}
 
-	std::vector<u32> write_capture::armable_pages() const
+	void write_capture::armable_pages(std::vector<u32>& pages) const noexcept
 	{
-		std::vector<u32> pages;
-		pages.reserve(1u << 16);
 		for (u64 address = 0x10000; address < 0xE0000000ull; address += 4096)
 		{
 			const u32 p = static_cast<u32>(address >> 12);
 			if (candidate_address(address) && may_arm(p) && vm::check_addr(static_cast<u32>(address), vm::page_writable))
 				pages.push_back(p);
 		}
-		return pages;
 	}
 
 	bool write_capture::may_arm(u32 page) const noexcept

@@ -41,7 +41,7 @@ namespace
 		{
 			for (std::size_t i = 0; i < saves.size(); ++i)
 				if (address >= saves[i] && address - saves[i] + size <= data[i].size())
-					return data[i].data() + address - saves[i];
+					return data[i].data() + (address - saves[i]);
 			return nullptr;
 		}
 		result apply(bool pinned = true)
@@ -149,12 +149,16 @@ PBD_TEST(PbdFightMoney, ReadAndWritePreflightFailuresNeverWrite)
 
 PBD_TEST(PbdFightMoney, AHalfWrittenWordGetsItsOldValueBack)
 {
-	memory m;
-	for (auto& save : m.data)
-		memory::put(save, money_offset, 27000);
-	const auto before = m.data;
-	m.torn_write = saves[0] + money_offset;
-	check(m.apply().state == status::refused && m.data == before);
+	for (const auto base : saves)
+	{
+		memory m;
+		memory::put(m.data[0], money_offset, 27000);
+		memory::put(m.data[1], money_offset, 81000);
+		const auto before = m.data;
+		m.torn_write = base + money_offset;
+		const auto result = m.apply();
+		check(result.state == status::refused && result.writes == 0 && m.data == before);
+	}
 }
 
 PBD_TEST(PbdFightMoney, OnlyASaveThatIsNotThereYetIsLookedForAgain)

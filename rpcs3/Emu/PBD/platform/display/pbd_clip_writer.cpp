@@ -3,6 +3,7 @@
 #include "Emu/PBD/platform/display/pbd_clip_checks.h"
 #include "Emu/PBD/platform/display/pbd_clip_colours.h"
 #include "Emu/PBD/core/util/pbd_env.h"
+#include "Utilities/File.h"
 #include "util/pbd_clips.h"
 
 #include <algorithm>
@@ -72,7 +73,7 @@ namespace pbd::clips
 	} // namespace
 
 	mp4::mp4(const std::filesystem::path& file, const display_shape::clip_size& size, const std::vector<std::uint8_t>& h264,
-		const audio_track& track, std::int64_t from)
+		const audio_track& track, std::int64_t from, bool recording)
 		: temporary(file), destination(file), start(from)
 	{
 		temporary += ".part";
@@ -103,9 +104,17 @@ namespace pbd::clips
 				sound->time_base = microseconds;
 				require(track.copy_to(*sound->codecpar));
 			}
-			check_codec(avio_open(&format->pb, env::to_utf8(temporary).c_str(), AVIO_FLAG_WRITE));
+			// FFmpeg truncates on open. Claim the name first, including against other recorder processes.
+			const auto path = env::to_utf8(temporary);
+			fs::file claim(path, fs::write_new + fs::isfile);
+			require(static_cast<bool>(claim));
+			claimed = true;
+			claim.close();
+			check_codec(avio_open(&format->pb, path.c_str(), AVIO_FLAG_WRITE));
 			AVDictionary* flags = nullptr;
-			av_dict_set(&flags, "movflags", "+faststart", 0);
+			// Moving the index to the front rewrites all the media at close. Only short clips have a bounded size.
+			if (!recording)
+				av_dict_set(&flags, "movflags", "+faststart", 0);
 			const auto result = avformat_write_header(format, &flags);
 			av_dict_free(&flags);
 			check_codec(result);
@@ -170,11 +179,13 @@ namespace pbd::clips
 		if (!format)
 			return;
 		close();
+		if (!claimed)
+			return;
 		std::error_code error;
 		std::filesystem::remove(temporary, error);
 	}
 
-	written_file mp4::finish()
+	written_file mp4::finish(bool all_packets)
 	{
 		if (!video)
 		{
@@ -183,25 +194,19 @@ namespace pbd::clips
 		}
 		if (!format)
 			return {};
-		const bool complete = close();
+		const bool complete = close() && all_packets;
+		// The destination could have been taken during the recording, or even while picking a fallback.
+		const auto source = env::to_utf8(temporary);
+		if (complete && fs::rename(source, env::to_utf8(destination), false))
+			return {destination, true};
 		std::error_code error;
-		if (complete)
-		{
-			std::filesystem::rename(temporary, destination, error);
-			if (!error)
-				return {destination, true};
-		}
 		const auto directory = destination.parent_path();
 		const auto name = available_filename(env::to_utf8(destination.stem()) + (complete ? "" : " (unfinished)"), [&](const std::string& file)
 			{
 				return std::filesystem::exists(directory / file, error);
 			});
-		if (name)
-		{
-			std::filesystem::rename(temporary, directory / *name, error);
-			if (!error)
-				return {directory / *name, complete};
-		}
+		if (name && fs::rename(source, env::to_utf8(directory / *name), false))
+			return {directory / *name, complete};
 		return {temporary, false};
 	}
 
@@ -210,6 +215,6 @@ namespace pbd::clips
 	{
 		// Both output threads hold the lock through MP4 creation. Active .part files reserve their names.
 		std::lock_guard lock(output_name_mutex);
-		return std::make_unique<mp4>(filename(config, recording), size, h264, track, from);
+		return std::make_unique<mp4>(filename(config, recording), size, h264, track, from, recording);
 	}
 } // namespace pbd::clips

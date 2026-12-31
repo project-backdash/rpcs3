@@ -232,3 +232,28 @@ PBD_TEST(PbdCatalogueBuilder, ARegularBootRepairsOnlyItsProfileFile)
 	check(calls == 2 && fs::is_empty(outside));
 #endif
 }
+
+#ifndef _WIN32
+// A home folder reached through a link (/home -> /var/home, or a home moved to another disk) is an ordinary PC.
+PBD_TEST(PbdCatalogueBuilder, AProfileReachedThroughALinkIsRepairedToo)
+{
+	namespace files = std::filesystem;
+	using namespace pbd::custom_catalogue;
+	using pbd::test::check;
+	const pbd::test::temporary_directory disk;
+	const auto real = disk.path / "real", home = disk.path / "home";
+	check(files::create_directory(real));
+	files::create_directory_symlink(real, home);
+	const auto generate = []
+	{
+		return builder::result{};
+	};
+	check(repair_profile(home / "custom-catalogue" / "catalogue.bin", generate), "the costume catalogue was not rebuilt");
+	check(files::file_size(real / "custom-catalogue" / "catalogue.bin") == file_size);
+	// A link in place of the folder itself is still refused.
+	files::remove_all(real / "custom-catalogue");
+	files::create_directory(disk.path / "other");
+	files::create_directory_symlink(disk.path / "other", real / "custom-catalogue");
+	check(!repair_profile(home / "custom-catalogue" / "catalogue.bin", generate) && files::is_empty(disk.path / "other"));
+}
+#endif

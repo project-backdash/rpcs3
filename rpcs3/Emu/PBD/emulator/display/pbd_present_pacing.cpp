@@ -43,21 +43,21 @@ namespace pbd::present_pacing
 		counts.to_renderer.add(static_cast<s32>(static_cast<s64>(now) - static_cast<s64>(written)));
 		const bool waited_on = current != vblank;
 		const u64 until = rhythm.target(now, waited_on ? now : current + period - 1'000, period);
+		u64 shown = now;
 		if (until <= now)
 			counts.late++;
 		else
 		{
-			counts.held_us += until - now;
 			// Sleep to within a millisecond of the slot, then yield until it: the host's sleep is coarser than that.
-			for (u64 at = now; at < until; at = get_system_time())
+			for (; shown < until; shown = get_system_time())
 			{
-				if (until - at > 1'500)
-					std::this_thread::sleep_for(std::chrono::microseconds(until - at - 1'000));
+				if (until - shown > 1'500)
+					std::this_thread::sleep_for(std::chrono::microseconds(until - shown - 1'000));
 				else
 					std::this_thread::yield();
 			}
+			counts.held_us += shown - now;
 		}
-		const u64 shown = std::max(now, until);
 		if (counts.last_shown_us)
 			counts.intervals.add(static_cast<s32>(std::min<u64>(shown - counts.last_shown_us, 1'000'000)));
 		counts.last_shown_us = shown;

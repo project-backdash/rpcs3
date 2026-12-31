@@ -1,4 +1,5 @@
 #include "pbd_test.h"
+#include "failing_allocations.h"
 
 #include "Emu/PBD/core/match/pbd_select_band.h"
 #include <string_view>
@@ -88,6 +89,17 @@ PBD_TEST(PbdSelectBand, TheStageOwnerSeesTheControlsAndTheOtherPlayerTheRule)
 	check(watcher.visible && watcher.title.find("Koi") != std::string::npos && watcher.detail == pbd::select_band::right_side_rule && watcher.hint.empty());
 	// Both screens count the same seconds from the same boundary.
 	check(picker.seconds == watcher.seconds && picker.frames == watcher.frames);
+	for (const auto source : {400u, 1300u})
+	{
+		const auto now = in_select(10, 13);
+		const auto band = right.status(source, now);
+		bool shown;
+		{
+			pbd::test::failing_allocations fail;
+			shown = pbd::select_band::publish_view(3, band, now, 1, "Ant");
+		}
+		check(!shown && band.seconds == (source == 400 ? 15u : 0u));
+	}
 	const auto late = compose(right.status(1290, in_select(10, 13)), in_select(10, 13), 1, "Ant");
 	check(late.seconds == 1 && late.frames == 10);
 	check(compose(right.status(1400, in_select(10, 13)), in_select(10, 13), 1, "Ant").seconds == 0);

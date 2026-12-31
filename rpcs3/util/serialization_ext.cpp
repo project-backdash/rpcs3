@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-14 to 2026-12-28.
 #include "util/types.hpp"
 #include "util/logs.hpp"
 #include "util/asm.hpp"
@@ -183,6 +184,12 @@ struct compressed_stream_data
 	lf_queue<std::vector<u8>> m_queued_data_to_process;
 	lf_queue<std::vector<u8>> m_queued_data_to_write;
 };
+
+compressed_serialization_file_handler::~compressed_serialization_file_handler()
+{
+	if (m_read_inited)
+		inflateEnd(&m_stream->m_zs);
+}
 
 void compressed_serialization_file_handler::initialize(utils::serial& ar)
 {
@@ -781,8 +788,7 @@ usz compressed_serialization_file_handler::get_size(const utils::serial& ar, usz
 
 struct compressed_zstd_stream_data
 {
-	ZSTD_DCtx* m_zd{};
-	ZSTD_DStream* m_zs{};
+	std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> m_zd{nullptr, ZSTD_freeDCtx};
 	lf_queue<std::vector<u8>> m_queued_data_to_process;
 	lf_queue<std::vector<u8>> m_queued_data_to_write;
 };
@@ -801,13 +807,14 @@ void compressed_zstd_serialization_file_handler::initialize(utils::serial& ar)
 			return;
 		}
 
-		if (m_read_inited && m_stream->m_zd)
+		if (m_read_inited)
 		{
 			finalize(ar);
 		}
 
 		m_write_inited = true;
 		m_errored = false;
+		m_write_failed = false;
 
 		m_compression_threads.clear();
 		m_file_writer_thread.reset();
@@ -844,10 +851,9 @@ void compressed_zstd_serialization_file_handler::initialize(utils::serial& ar)
 		}
 
 		auto& m_zd = m_stream->m_zd;
-		m_zd = ZSTD_createDCtx();
-		m_stream->m_zs = ZSTD_createDStream();
+		m_zd.reset(ZSTD_createDCtx());
 		m_read_inited = true;
-		m_errored = false;
+		m_errored = !m_zd;
 	}
 }
 
@@ -1020,7 +1026,9 @@ usz compressed_zstd_serialization_file_handler::read_at(utils::serial& ar, usz r
 
 	initialize(ar);
 
-	auto& m_zd = m_stream->m_zd;
+	auto* m_zd = m_stream->m_zd.get();
+	if (!m_zd)
+		return 0;
 
 	const usz total_to_read = size;
 	usz read_size = 0;
@@ -1131,8 +1139,7 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 
 	if (m_read_inited)
 	{
-		//ZSTD_decompressEnd(m_stream->m_zd);
-		ensure(ZSTD_freeDCtx(m_zd));
+		m_zd.reset();
 		m_read_inited = false;
 		return;
 	}
@@ -1214,7 +1221,7 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 	m_write_inited = false;
 	ar.data = {}; // Deallocate and clear
 
-	m_file->sync();
+	m_errored = m_write_failed || !m_file->sync_checked();
 }
 
 void compressed_zstd_serialization_file_handler::stream_data_prepare_thread_op(compression_thread_context_t& context)
@@ -1287,7 +1294,9 @@ void compressed_zstd_serialization_file_handler::file_writer_thread_op()
 			break;
 		}
 
-		m_file->write(*data);
+		// Keep taking queued blocks through the sentinel, even when the file is no longer usable.
+		if (!m_write_failed)
+			m_write_failed = m_file->write_checked(data->data(), data->size()) != data->size();
 	}
 }
 

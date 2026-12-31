@@ -144,6 +144,8 @@ namespace pbd::diagnostics
 		// filesystem setting and no other handle.
 		if (written >= fault_after)
 			close();
+		else if (size > fault_after - written)
+			size = static_cast<std::size_t>(fault_after - written);
 #endif
 		const auto* bytes = static_cast<const char*>(source);
 		std::size_t done = 0;

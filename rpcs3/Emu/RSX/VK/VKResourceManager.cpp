@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-30.
 #include "stdafx.h"
 #include "VKResourceManager.h"
 #include "VKGSRender.h"
@@ -117,15 +118,16 @@ namespace vk
 
 		std::lock_guard lock(g_vmm_stats.mutex);
 
+		// Allocate both counters before publishing a handle that free() will have to subtract.
+		auto& pool_size = g_vmm_stats.pool_usage[pool];
+		auto& vmm_size = g_vmm_stats.memory_usage[memory_type];
 		if (const auto ins = g_vmm_stats.allocations.insert_or_assign(key, info);
 			!ins.second)
 		{
 			rsx_log.error("Duplicate vmm entry with memory handle 0x%llx", key);
 		}
 
-		g_vmm_stats.pool_usage[pool] += memory_size;
-
-		auto& vmm_size = g_vmm_stats.memory_usage[memory_type];
+		pool_size += memory_size;
 		vmm_size += memory_size;
 
 		if (vmm_size > s_vmm_warn_threshold_size && (vmm_size - memory_size) <= s_vmm_warn_threshold_size)

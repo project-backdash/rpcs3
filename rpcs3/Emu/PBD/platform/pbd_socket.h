@@ -55,8 +55,9 @@ namespace pbd::socket
 	{
 #ifdef _WIN32
 		const int n = ::recvfrom(value, bytes, capacity, 0, reinterpret_cast<sockaddr*>(&source), &length);
+		const int error = n < 0 ? WSAGetLastError() : 0;
 		arrived();
-		return {n < 0 ? receive_error(WSAGetLastError()) : receive_status::bytes, n};
+		return {n < 0 ? receive_error(error) : receive_status::bytes, n};
 #else
 		// Linux recvfrom otherwise returns only the copied prefix, making a truncated authenticated datagram look complete.
 		const auto n = ::recvfrom(value, bytes, static_cast<std::size_t>(capacity), MSG_TRUNC, reinterpret_cast<sockaddr*>(&source), &length);

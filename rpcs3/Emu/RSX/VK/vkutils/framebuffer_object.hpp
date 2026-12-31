@@ -1,3 +1,4 @@
+// Modified by Project Backdash, 2026-12-29 to 2026-12-30.
 #pragma once
 
 #include "../VulkanAPI.h"
@@ -10,7 +11,7 @@ namespace vk
 {
 	struct framebuffer
 	{
-		VkFramebuffer value;
+		VkFramebuffer value = VK_NULL_HANDLE;
 		VkFramebufferCreateInfo info = {};
 		std::vector<std::unique_ptr<vk::image_view>> attachments;
 		u32 m_width = 0;
@@ -25,6 +26,9 @@ namespace vk
 			usz i = 0;
 			for (const auto& att : attachments)
 			{
+				// PBD: a refused view has been reported already, and the driver takes no empty one.
+				if (!att->value)
+					return;
 				image_view_array[i++] = att->value;
 			}
 
@@ -39,7 +43,11 @@ namespace vk
 			m_width = width;
 			m_height = height;
 
-			CHECK_RESULT(vkCreateFramebuffer(dev, &info, nullptr, &value));
+			VkFramebuffer created = VK_NULL_HANDLE;
+			if (const auto status = vkCreateFramebuffer(dev, &info, nullptr, &created); status == VK_SUCCESS)
+				value = created;
+			else
+				die_with_error(status);
 		}
 
 		~framebuffer()
